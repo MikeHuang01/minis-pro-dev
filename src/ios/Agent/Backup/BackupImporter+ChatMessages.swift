@@ -72,9 +72,8 @@ extension BackupImporter {
                                         required: Bool = false,
                                         result: inout ChatMessagesImportResult) throws -> [T] {
         let diagnostics = BackupJSONLReaderDiagnostics()
-        let reader = try BackupJSONLStreamReader(directory: dir, base: base,
-                                                 required: required,
-                                                 diagnostics: diagnostics)
+        let reader: BackupJSONLStreamReader<T> = try BackupJSONLStreamReader(
+            directory: dir, base: base, required: required, diagnostics: diagnostics)
         defer { reader.close() }
         var out: [T] = []
         while let record = try reader.next() { out.append(record) }
@@ -103,10 +102,8 @@ extension BackupImporter {
         // shard on its first write, so a backup of empty chats has no file.
         // Directory/permission/read failures still throw; they are never
         // mistaken for an empty stream.
-        let reader = try BackupJSONLStreamReader(directory: dataDir,
-                                                 base: "messages",
-                                                 required: false,
-                                                 diagnostics: diagnostics)
+        let reader: BackupJSONLStreamReader<BackupMessageRecord> = try BackupJSONLStreamReader(
+            directory: dataDir, base: "messages", required: false, diagnostics: diagnostics)
         defer { reader.close() }
 
         let policy = BackupJSONLBatchPolicy.default
@@ -182,6 +179,14 @@ extension BackupImporter {
             case .inserted: result.imported += 1
             case .updated: result.updated += 1
             case .skippedLocalNewer, .skippedNoParent: result.skipped += 1
+            // The wrapper translates these into throws for the streaming
+            // caller; keep the switch exhaustive if that policy changes.
+            case .skippedRunning:
+                result.skipped += 1
+                result.permissionSkipped += 1
+            case .failed(let reason):
+                result.unreadable += 1
+                if result.failed == nil { result.failed = reason }
             }
         } catch BackupRestoreWriteError.sessionRunning {
             result.skipped += 1

@@ -100,8 +100,9 @@ struct DisplayHistoryPagePlan: Equatable, Sendable {
     static func turnAlignedStart(_ proposed: Int, rows: [DisplayHistoryRowKind], limit: Int) -> Int {
         let total = rows.count
         guard total > 0 else { return 0 }
-        var index = min(max(0, proposed), total - 1)
         let upper = min(max(0, limit), total - 1)
+        // Never propose a boundary later than the current window start.
+        var index = min(max(0, proposed), upper)
         while index > 0 && index <= upper {
             switch rows[index] {
             case .userTurn, .compactDivider, .systemInfo:

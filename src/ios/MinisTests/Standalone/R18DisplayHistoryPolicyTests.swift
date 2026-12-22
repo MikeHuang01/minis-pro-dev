@@ -54,7 +54,9 @@ do {
     check("plan: short transcript loads entirely", DisplayHistoryPagePlan.initial(totalRowCount: 12, pageSize: 60).loadedRange == 0..<12)
     check("plan: empty transcript is an empty window", DisplayHistoryPagePlan.initial(totalRowCount: 0, pageSize: 60).loadedCount == 0)
     check("plan: page size is clamped to at least one", DisplayHistoryPagePlan.initial(totalRowCount: 5, pageSize: 0).loadedCount == 1)
-    check("plan: fully loaded window does not page further", initial.loadingEarlier(rows: Array(repeating: .assistant, count: 200), pageSize: 60) == initial)
+    let fullyLoaded = DisplayHistoryPagePlan.initial(totalRowCount: 12, pageSize: 60)
+    check("plan: fully loaded window does not page further",
+          fullyLoaded.loadingEarlier(rows: Array(repeating: .assistant, count: 12), pageSize: 60) == fullyLoaded)
 
     // Rows: 0 user, 1 assistant, 2 assistant, 3 user, 4 assistant ... 200 rows.
     var rows: [DisplayHistoryRowKind] = []
@@ -94,8 +96,11 @@ do {
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     let prep = root.appendingPathComponent("src/ios/Agent/Chat/DisplayHistoryPreparation.swift")
     if let text = try? String(contentsOf: prep, encoding: .utf8) {
+        let code = text.components(separatedBy: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
         check("source: preparation iterates every raw row for model history", text.contains("for raw in rawMessages {") && text.contains("history.append(agentMsg)"))
-        check("source: no LIMIT / prefix / suffix truncation on model history", !text.contains("LIMIT") && !text.contains("prefix(") && !text.contains("suffix("))
+        check("source: no LIMIT / prefix / suffix truncation on model history", !code.contains("LIMIT") && !code.contains("prefix(") && !code.contains("suffix("))
         check("source: off-main entry uses Task.detached", text.contains("Task.detached(priority: .userInitiated)"))
     } else {
         check("source: DisplayHistoryPreparation.swift readable (run from repo root)", false)

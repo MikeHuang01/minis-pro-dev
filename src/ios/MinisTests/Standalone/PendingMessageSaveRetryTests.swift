@@ -58,7 +58,8 @@ check("a second tap cannot start a concurrent retry",
 check("retry rejects another session or a stale session generation",
       retryBody.contains("pending.sessionId == sessionId")
       && retryBody.contains("pending.sessionGeneration == sessionGeneration")
-      && retryBody.contains("pending.sessionGeneration == generation"))
+      && retryBody.contains("sessionGeneration == generation")
+      && occurrences("sessionGeneration == generation", in: retryBody) >= 3)
 check("post-await completion is identity-checked before writing baseline or clearing",
       occurrences("pendingMessageSaveFailure?.raw.id == identity else { return }", in: retryBody) == 3)
 check("a failed retry preserves the row, bumping attempts and leaving a retry button",

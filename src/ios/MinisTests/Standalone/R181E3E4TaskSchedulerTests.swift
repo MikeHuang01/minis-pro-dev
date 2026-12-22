@@ -414,7 +414,7 @@ if compile.0 != 0 {
 print("\n2. E3 real wiring sites")
 check("ThumbnailCache gates decode with the shared fileDecode lease",
       thumbnailSource.contains("HeavyResourceScheduler.shared.withLease(.fileDecode)")
-      && thumbnailSource.contains("self.finishDecode(path: path, key: key"))
+      && thumbnailSource.contains("self.finishDecode(path: path, key: key")
       && thumbnailSource.contains("operation.addExecutionBlock"))
 check("read_image runs read+decode+gate off-main under the fileDecode lease",
       concurrentToolsSource.contains("HeavyResourceScheduler.shared.withLease(.fileDecode) {\n                    Self.loadReadImageInference(at: resolvedURL)")

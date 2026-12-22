@@ -54,7 +54,7 @@
 	  │ r2-original-release-patches/entitlements.plist). The iOS 15+ tipa   │
 	  │ therefore ends up byte-for-byte equivalent to that proven set, once │
 	  │ dynamic-codesigning / allow-jit / allow-unsigned-executable-memory  │
-	  │ are stripped below. `build-r4.yml` asserts the match.              │
+	  │ are stripped below. `r17-build.yml` asserts the match.              │
 	  └───────────────────────────────────────────────────────────────────┘
 	-->
 	<key>platform-application</key>

@@ -219,10 +219,12 @@ for key, (hans, hant) in new_keys.items():
           and zh2.get("state") == "translated" and zh2.get("value") == hant)
     check("three-locale key: " + key[:70], ok)
 
-workflow = open(os.path.join(ROOT, ".github", "workflows", "build-r4.yml"), encoding="utf-8").read()
+workflow = open(os.path.join(ROOT, ".github", "workflows", "r17-build.yml"), encoding="utf-8").read()
+standalone_runner = open(os.path.join(ROOT, "scripts", "r17_run_standalone_tests.sh"), encoding="utf-8").read()
+check("build workflow invokes R17 standalone regression gate", "scripts/r17_run_standalone_tests.sh" in workflow)
 for name in ["R9RuntimeEnvironment", "R9SidebarPerf", "R9BackgroundEntry",
              "R9BackupNavigation", "R9TelemetrySingleRow"]:
-    check("workflow runs " + name + "Tests", name in workflow)
+    check("workflow runs " + name + "Tests", name in standalone_runner)
 
 print()
 if failures:

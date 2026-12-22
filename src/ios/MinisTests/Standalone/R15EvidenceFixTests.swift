@@ -73,14 +73,20 @@ check("DebugLocalDispatch lookup has module-qualified fallbacks", offload.contai
 check("cmd_logs error text still present for real failures", offload.contains("MinisDebugLogReader bridge unavailable"))
 check("MinisDebugLogReader is in the sources phase", readIOS("Minis.xcodeproj/project.pbxproj").contains("MinisDebugLogReader.swift in Sources"))
 
-// CI wiring + release notes.
-let workflow = (try? String(contentsOf: root.appendingPathComponent(".github/workflows/build-r4.yml"), encoding: .utf8)) ?? ""
-check("CI runs R15EvidenceFixTests", workflow.contains("swift src/ios/MinisTests/Standalone/R15EvidenceFixTests.swift"))
+// CI wiring.  R17 split the monolithic R16 build/publish workflow into an
+// artifacts-only builder, a separate approval-gated releaser and an explicit
+// regression-gate script.  These assertions follow that split without dropping
+// the underlying coverage.
+let workflow = readRoot(".github/workflows/r17-build.yml")
+let runner = readRoot("scripts/r17_run_standalone_tests.sh")
+let releaseWorkflow = readRoot(".github/workflows/release.yml")
+let historicalR16 = readRoot("docs/history/R16-build-r4.yml.txt")
+check("CI runs R15EvidenceFixTests", workflow.contains("scripts/r17_run_standalone_tests.sh") && runner.contains("R15EvidenceFixTests"))
 check("CI static verification prints NSBonjourServices", workflow.contains("Print :NSBonjourServices"))
 check("CI static verification fails if NSBonjourServices is missing", workflow.contains("bonjour_count") || workflow.contains("/tmp/bonjour.txt"))
-check("release notes mention Fifteenth-round", workflow.contains("Fifteenth-round release"))
-check("release notes mention NSBonjourServices", workflow.contains("NSBonjourServices"))
-check("release notes mention MinisDebugLogReader", workflow.contains("MinisDebugLogReader"))
+check("candidate build workflow cannot publish a release", workflow.contains("contents: read") && !workflow.contains("gh release create"))
+check("release is a separate approval-gated workflow", releaseWorkflow.contains("environment: release") && releaseWorkflow.contains("scripts/r17_verify_release.py"))
+check("historical R16 release notes are preserved outside active workflows", historicalR16.contains("Fifteenth-round release") && historicalR16.contains("NSBonjourServices") && historicalR16.contains("MinisDebugLogReader"))
 
 if failures > 0 {
     print("R15EvidenceFixTests FAILED (\(failures))")

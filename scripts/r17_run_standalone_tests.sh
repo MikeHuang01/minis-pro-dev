@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# R17 source/contract regression gate.
+#
+# Runs the same R16 standalone steps in one visible log, then exits non-zero if
+# any failed.  These tests are mostly source contracts and a few executable
+# Foundation-only harnesses; passing them is NOT a substitute for Xcode tests
+# or an on-device check.
+set -uo pipefail
+
+mkdir -p test-logs
+failed=0
+
+run_swift() {
+  local name="$1"
+  local file="${2:-src/ios/MinisTests/Standalone/${name}Tests.swift}"
+  local log="test-logs/${name}.log"
+  echo "::group::${name}"
+  if swift "$file" 2>&1 | tee "$log"; then
+    echo "PASS ${name}"
+  else
+    echo "::error::${name} failed"
+    failed=1
+  fi
+  echo "::endgroup::"
+}
+
+run_cmd() {
+  local name="$1"
+  shift
+  local log="test-logs/${name}.log"
+  echo "::group::${name}"
+  if "$@" 2>&1 | tee "$log"; then
+    echo "PASS ${name}"
+  else
+    echo "::error::${name} failed"
+    failed=1
+  fi
+  echo "::endgroup::"
+}
+
+# R4-R16 executable/contract harnesses.  Keep every original CI entry.
+for name in \
+  ChatShareModelTests \
+  ResponsesReasoningPassbackTests \
+  MinisDevRootfsInstallerTests \
+  BackgroundSettingsReachabilityTests \
+  KeepAliveAudioLostTests \
+  Compat14StreamOpenTests \
+  WebSearchHardeningTests \
+  WebSearchR16HardeningTests \
+  R15EvidenceFixTests \
+  R15BackgroundRetryTests \
+  R15HistorySummaryTests \
+  R15UIFixesTests \
+  R15TelemetryAnimationTests \
+  R15SkillsFreezeTests \
+  R16UIFixesTests \
+  R16SkillsStabilityTests \
+  R16DiagnosticsExportTests
+do
+  run_swift "$name"
+done
+
+# Source cards compile the production Foundation-only parser with its harness.
+echo "::group::R16WebSourcesUITests"
+r16_sources_tmp="$(mktemp -d)"
+if (
+  cp src/ios/Views/Chat/AIChatView/Support/WebSearchSources.swift "$r16_sources_tmp/WebSearchSources.swift"
+  cp src/ios/MinisTests/Standalone/R16WebSourcesUITests.swift "$r16_sources_tmp/main.swift"
+  swiftc "$r16_sources_tmp/WebSearchSources.swift" "$r16_sources_tmp/main.swift" -o "$r16_sources_tmp/r16-web-sources"
+  "$r16_sources_tmp/r16-web-sources"
+) 2>&1 | tee test-logs/R16WebSourcesUITests.log; then
+  echo "PASS R16WebSourcesUITests"
+else
+  echo "::error::R16WebSourcesUITests failed"
+  failed=1
+fi
+rm -rf "$r16_sources_tmp"
+echo "::endgroup::"
+
+for name in RuntimeJITCapability SessionTelemetry ComposerThinkingControl AgentLoopPauseRecovery
+do
+  run_swift "$name"
+done
+
+run_cmd runtime_jit_code_region_size_wiring python3 scripts/r8_jit_verify.py
+
+for name in \
+  R9RuntimeEnvironment R9SidebarPerf R9BackgroundEntry R9BackupNavigation \
+  R9TelemetrySingleRow MinisDevLocalization RootfsActionsContract \
+  RootHideReachability MinisDevRootfsInstaller MinisDevGenericArchive \
+  RootfsMaintenanceOperation RootfsMaintenanceMode MarketplacePaginationGuard \
+  RootfsFirstEntryAndMinisDevUI SkillSettingsNavigationInvariant \
+  CompactionSummaryRecovery HelperSafeResumeRetry SessionLoadAssistantScanReuse \
+  AgentCallbackEmbeddedEnvelope SoulRestore AOJITRepair SummaryCopy \
+  BlockquoteCopyAccessory FirstDisplaySeed HeightCacheKey MarkdownPerf \
+  SessionDiffPerf StreamPacing ComposerRecovery BackgroundOwnership
+do
+  run_swift "$name"
+done
+
+# R17 pure helper tests are added explicitly as they land.  They run before
+# the simulator/device gates and must remain real executable checks.
+if [ -f src/ios/MinisTests/Standalone/R17DataPolicyTests.swift ]; then
+  run_swift R17DataPolicy
+fi
+if [ -f scripts/r17_tests.py ]; then
+  run_cmd r17_toolchain_tools python3 scripts/r17_tests.py
+fi
+
+{
+  echo "Standalone gate aggregate result: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL)"
+  echo "Timestamp (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "Note: source contracts and pure-logic checks only; no device claim."
+} | tee test-logs/SUMMARY.txt
+
+exit "$failed"

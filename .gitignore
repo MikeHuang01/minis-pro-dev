@@ -155,3 +155,8 @@ deps/lame-3.100/**/.deps/
 # not a vendored binary — same treatment as the iOS Rclone.xcframework it is
 # built alongside (deps/build_rclone_ios.sh).
 src/android/app/libs/rclone.aar
+
+# Python bytecode from local R17 helper tests (never source or CI inputs)
+__pycache__/
+*.py[cod]
+/ci-inputs/aojit-images.zip

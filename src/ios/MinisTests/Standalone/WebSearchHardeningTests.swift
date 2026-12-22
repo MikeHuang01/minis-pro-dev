@@ -24,7 +24,8 @@ let systemPrompt = readIOS("Agent/Chat/AIChatViewModel+SystemPrompt.swift")
 let agentLoop = readIOS("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let settingsView = readIOS("Views/Settings/ToolsSettingsView.swift")
 let pbx = readIOS("Minis.xcodeproj/project.pbxproj")
-let workflow = readRoot(".github/workflows/build-r4.yml")
+let workflow = readRoot(".github/workflows/r17-build.yml")
+let standaloneRunner = readRoot("scripts/r17_run_standalone_tests.sh")
 let shellNet = readIOS("Agent/Network/ShellTransparentNet.swift")
 
 let harness = ##"""
@@ -354,7 +355,7 @@ check("old type-only automatic adapter removed", !service.contains("automaticAda
 check("UI footer mentions Network routing", settingsView.contains("Search API requests follow Settings › Network (Default Route)."))
 check("UI has automatic adapter footer", settingsView.contains("Automatic only matches official provider endpoints and compatible sign-ins."))
 check("UI status understands native adapters", settingsView.contains("private var statusText: String") && settingsView.contains("WebSearchSettings.anyNativeAdapterAvailable"))
-check("CI runs WebSearchHardeningTests", workflow.contains("swift src/ios/MinisTests/Standalone/WebSearchHardeningTests.swift"))
+check("CI runs WebSearchHardeningTests", workflow.contains("scripts/r17_run_standalone_tests.sh") && standaloneRunner.contains("WebSearchHardeningTests"))
 check("R14 localization data exists", readRoot("scripts/r14_l10n_data.json").contains("No Search API key is set. Provider-native search adapters can still answer web_search."))
 
 if let catalogData = try? Data(contentsOf: ios.appendingPathComponent("Localizable.xcstrings")),

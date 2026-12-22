@@ -101,10 +101,12 @@ check("ISH container DNS regression test expects the RootFS page to drop the dup
 // MARK: 4. Workflow wiring for R15 standalone tests
 
 let root = ios.deletingLastPathComponent().deletingLastPathComponent()
-let workflow = (try? String(contentsOf: root.appendingPathComponent(".github/workflows/build-r4.yml"), encoding: .utf8)) ?? ""
+let workflow = (try? String(contentsOf: root.appendingPathComponent(".github/workflows/r17-build.yml"), encoding: .utf8)) ?? ""
+let runner = (try? String(contentsOf: root.appendingPathComponent("scripts/r17_run_standalone_tests.sh"), encoding: .utf8)) ?? ""
+check("build workflow invokes the standalone regression gate", workflow.contains("scripts/r17_run_standalone_tests.sh"))
 for test in ["R15EvidenceFixTests", "R15BackgroundRetryTests", "R15HistorySummaryTests", "R15UIFixesTests",
              "R15TelemetryAnimationTests", "R15SkillsFreezeTests"] {
-    check("CI runs \(test)", workflow.contains("swift src/ios/MinisTests/Standalone/\(test).swift"))
+    check("CI runs \(test)", runner.contains(test))
 }
 
 if failures > 0 {

@@ -1,0 +1,110 @@
+name: r17-release
+
+# Deliberately separate from r17-build.yml.  This is the only workflow with
+# contents: write, and it is manual: the owner must approve the protected
+# `release` environment deployment after reviewing the candidate artifact and
+# committing its exact SHA-256 to release-approvals/<version>.json on main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval_record:
+        description: 'Committed approval record, e.g. release-approvals/R17.json'
+        required: true
+        type: string
+      confirm_tag:
+        description: 'Type the exact tag from the approval record to confirm'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: minis-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish already-built, owner-approved bytes
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout main approval records (read-only)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate approval record and build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL_RECORD: ${{ inputs.approval_record }}
+          CONFIRM_TAG: ${{ inputs.confirm_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/r17_verify_release.py "$APPROVAL_RECORD" "$CONFIRM_TAG" "$REPO"
+
+      - name: Download candidate artifacts by immutable run id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL_RECORD: ${{ inputs.approval_record }}
+        run: |
+          set -euo pipefail
+          run_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$APPROVAL_RECORD")
+          mkdir -p release-input
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --name "MinisPro-R17-${run_id}-packages" --dir release-input
+
+      - name: Independently verify approved byte hashes and archive audit
+        env:
+          APPROVAL_RECORD: ${{ inputs.approval_record }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          approval=json.load(open(os.environ['APPROVAL_RECORD'], encoding='utf-8'))
+          root=Path('release-input')
+          for name_key, sha_key in [('tipa_name','tipa_sha256'),('ipa_name','ipa_sha256')]:
+              p=root/approval[name_key]
+              if not p.is_file():
+                  raise SystemExit(f'missing approved asset {p}')
+              got=hashlib.sha256(p.read_bytes()).hexdigest()
+              if got != approval[sha_key]:
+                  raise SystemExit(f'{p.name}: digest mismatch: {got} != {approval[sha_key]}')
+              print(f'{p.name}: {sha_key} OK ({got})')
+          PY
+          tipa=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tipa_name"])' "$APPROVAL_RECORD")
+          python3 scripts/r17_package_audit.py "release-input/$tipa" \
+            --expected-version "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["expected_version"])' "$APPROVAL_RECORD")" \
+            --expected-build "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["expected_build"])' "$APPROVAL_RECORD")" \
+            --expected-min-ios "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["expected_min_ios"])' "$APPROVAL_RECORD")" \
+            --json-out release-input/release-audit.json >/dev/null
+
+      - name: Publish approved release assets without overwriting old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL_RECORD: ${{ inputs.approval_record }}
+        run: |
+          set -euo pipefail
+          readarray -t fields < <(python3 - "$APPROVAL_RECORD" <<'PY'
+          import json, sys
+          a=json.load(open(sys.argv[1]))
+          for k in ('tag','source_sha','tipa_name','ipa_name','notes_file'):
+              print(a[k])
+          PY
+          )
+          tag="${fields[0]}"; source="${fields[1]}"; tipa="${fields[2]}"; ipa="${fields[3]}"; notes="${fields[4]}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $tag already exists; refusing to overwrite"
+            exit 1
+          fi
+          gh release create "$tag" "release-input/$tipa" "release-input/$ipa" \
+            --repo "$GITHUB_REPOSITORY" --target "$source" \
+            --title "Minis Pro $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["release_title"])' "$APPROVAL_RECORD")" \
+            --notes-file "$notes"

@@ -102,7 +102,7 @@ final class DebugJSONRPC: @unchecked Sendable {
     /// Static meta included in every JSON-RPC response.
     private static let responseMeta: [String: Any] = {
         let info = Bundle.main.infoDictionary ?? [:]
-        return [
+        let result: [String: Any] = [
             "app": "MinisApp",
             "version": info["CFBundleShortVersionString"] as? String ?? "?",
             "build": info["CFBundleVersion"] as? String ?? "?",
@@ -2450,6 +2450,7 @@ final class DebugJSONRPC: @unchecked Sendable {
             "hostPageSize": hostPage,
             "appFootprintMB": footprintMB,
         ]
+        return result
     }
 
     private func handleAppInfo(params: [String: Any] = [:]) -> Any {

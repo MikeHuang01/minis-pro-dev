@@ -77,6 +77,12 @@ extension ChatStore {
         guard !messages.isEmpty else { return true }
         let outcome = performAppendMessages(messages)
         guard outcome.committed else { return false }
+        // R18 P1: message bodies changed — advance the sync-refresh revision. Only
+        // sessions that actually gained rows, so an empty/dropped batch and an
+        // idempotent replay (no changed session) correctly leave it alone.
+        if !outcome.changedSessions.isEmpty {
+            noteMessageWrite(sessionIds: outcome.changedSessions, reason: "appendMessages")
+        }
         for sessionId in outcome.changedSessions {
             // PER-SESSION: only sessions that actually gained rows after COMMIT.
             invalidateSessionListCache(sessionId: sessionId)
@@ -759,6 +765,8 @@ extension ChatStore {
             sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
+        // R18 P1: every row of this session went away.
+        noteMessageWrite(sessionIds: [sessionId], reason: "deleteMessages")
     }
 
     /// [T-ios-rerun-from-tool-block-position] Rewrite a single message row's
@@ -838,6 +846,9 @@ extension ChatStore {
             return false
         }
         guard commitWriteTransaction() else { return false }
+
+        // R18 P1: this row's parts/updated_at changed in place.
+        noteMessageWrite(sessionIds: [previewSession], reason: "updateMessageParts")
 
         // Post-commit only: cache invalidation and sync scheduling.
         // PER-SESSION: only this message's session changed.
@@ -953,6 +964,10 @@ extension ChatStore {
         sqlite3_finalize(stmt)
 
         let afterStats = sessionWriteStats(sessionId: sessionId)
+        if deletedRows > 0 {
+            // R18 P1: truncation dropped rows from this session.
+            noteMessageWrite(sessionIds: [sessionId], reason: "deleteMessagesAfter")
+        }
         let boundaryDesc = deleteAll ? "ALL" : String(boundarySortOrder ?? -1)
         logger.warning("[EditSync] [DeleteAfter] DONE sid=\(sessionId.prefix(8)) keepCount=\(keepCount) boundarySortOrder=\(boundaryDesc) deletedRows=\(deletedRows) toDeleteMarked=\(toDelete.count) — after: count=\(afterStats.count) maxSortOrder=\(afterStats.maxSortOrder)")
         if deletedRows > 0 {

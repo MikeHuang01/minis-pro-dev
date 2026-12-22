@@ -142,7 +142,8 @@ check("Native request checks official-host mismatch before credential resolution
       mismatchPos != nil && credentialPos != nil && mismatchPos!.lowerBound < credentialPos!.lowerBound
       && buildBody.contains("throw NativeSearchError(message: mismatch)"))
 check("Search loop records failed native mismatch results and continues to the next candidate",
-      service.components(separatedBy: "errors.append(result.output)").count - 1 == 2
+      service.components(separatedBy: "errors.append(message)").count - 1 == 2
+      && !service.contains("errors.append(result.output)")
       && service.contains("return Result(output: \"Error: all Web Search sources failed. \" + errors.joined(separator: \" | \"), success: false)"))
 
 let usabilityStart = service.range(of: "static func isAdapterUsable(")

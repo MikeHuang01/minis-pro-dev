@@ -18,7 +18,8 @@ final class KaTeXRenderer: NSObject {
     private var pendingTimeout: DispatchWorkItem?
 
     /// Queued render requests.
-    private var requestQueue: [(latex: String, displayMode: Bool, fontSize: CGFloat, completion: (UIImage?, CGSize) -> Void)] = []
+    private var requestQueue: [(latex: String, displayMode: Bool, fontSize: CGFloat, key: String, completions: [(UIImage?, CGSize) -> Void])] = []
+    private var queuedKeys: [String: Int] = [:]
     private var isRendering = false
 
     /// CSS font size in points for rendered math. Matches the chat theme base font.
@@ -26,16 +27,19 @@ final class KaTeXRenderer: NSObject {
 
     override private init() {
         cache.countLimit = 200
+        cache.totalCostLimit = 32 * 1024 * 1024
         super.init()
     }
 
     // MARK: - Public API
 
-    /// Pre-create the WKWebView and load KaTeX so first render is instant.
+    /// Best-effort idle warm-up. Never build WebKit synchronously during launch.
     func warmUp() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.webView == nil else { return }
-            self.setupWebView()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.webView == nil, self.requestQueue.isEmpty else { return }
+                self.setupWebView()
+            }
         }
     }
 
@@ -49,7 +53,12 @@ final class KaTeXRenderer: NSObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.requestQueue.append((latex, displayMode, fontSize, completion))
+            if let index = self.queuedKeys[key], self.requestQueue.indices.contains(index) {
+                self.requestQueue[index].completions.append(completion)
+            } else {
+                self.queuedKeys[key] = self.requestQueue.count
+                self.requestQueue.append((latex, displayMode, fontSize, key, [completion]))
+            }
             self.processNextRequest()
         }
     }
@@ -84,7 +93,13 @@ final class KaTeXRenderer: NSObject {
 
         isRendering = true
         let req = requestQueue.removeFirst()
-        executeRender(latex: req.latex, displayMode: req.displayMode, fontSize: req.fontSize, completion: req.completion)
+        queuedKeys.removeValue(forKey: req.key)
+        queuedKeys = queuedKeys.reduce(into: [:]) { result, entry in
+            result[entry.key] = max(0, entry.value - 1)
+        }
+        executeRender(latex: req.latex, displayMode: req.displayMode, fontSize: req.fontSize) { image, size in
+            req.completions.forEach { $0(image, size) }
+        }
     }
 
     private func setupWebView() {
@@ -202,8 +217,9 @@ final class KaTeXRenderer: NSObject {
     private func drainQueueWithError() {
         let queued = requestQueue
         requestQueue.removeAll()
+        queuedKeys.removeAll()
         for req in queued {
-            DispatchQueue.main.async { req.completion(nil, .zero) }
+            DispatchQueue.main.async { req.completions.forEach { $0(nil, .zero) } }
         }
     }
 }

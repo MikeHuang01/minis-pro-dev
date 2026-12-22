@@ -30,6 +30,7 @@ let scheduler = read("Agent/Jobs/ScheduledJobRunner.swift")
 let jobRegistry = read("Agent/Jobs/AgentJobRegistry.swift")
 let pendingShare = read("Views/ContentView/ContentView+PendingShare.swift")
 let appDelegate = read("AppDelegate.swift")
+let urlRouter = read("Shared/ExternalURLOpenRouter.swift")
 let anthropicAdapter = repoSource("deps/spm/SwiftAnthropic/Sources/Anthropic/Private/Networking/URLSessionHTTPClientAdapter.swift")
 let localizationData = (try? Data(contentsOf: ios.appendingPathComponent("Localizable.xcstrings"))) ?? Data()
 let localization = (try? JSONSerialization.jsonObject(with: localizationData)) as? [String: Any] ?? [:]
@@ -123,10 +124,14 @@ check("pending share and external URL intents are preserved until maintenance ex
         && pendingShare.contains("pending share kept untouched")
         && manager.contains("deferExternalURL(_ url: URL)")
         && manager.contains("takeDeferredExternalURLs()")
-        && appDelegate.contains("RootfsMaintenanceState.shared.deferExternalURL(url)"))
+        // [T-r18-c1-url-router] Cold/warm scene URLs now enter the shared
+        // router, which holds them in one FIFO while maintenance is active.
+        && appDelegate.contains("ExternalURLOpenRouter.shared.receive(url, source: source)")
+        && urlRouter.contains("RootfsMaintenanceState.shared.isActive"))
 check("deferred URLs replay only after explicit maintenance exit",
       app.contains("publisher(for: .rootfsMaintenanceExited)")
-        && app.contains("takeDeferredExternalURLs()")
+        && app.contains("ExternalURLOpenRouter.shared.replayIfPossible()")
+        && urlRouter.contains("func replayIfPossible()")
         && content.contains("shareCoordinator.checkForPendingShare()")
         && content.contains("rearmEnabledJobsAfterMaintenance()"))
 check("Anthropic stream open is also cancellation-aware",

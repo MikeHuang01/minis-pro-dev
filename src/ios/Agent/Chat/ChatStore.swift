@@ -308,6 +308,15 @@ actor ChatStore {
     /// for changes when the agent loop finishes.
     var pendingSyncSessionIds = Set<String>()
 
+    /// R18 P1: store-wide monotonic counter, bumped by `noteMessageWrite` on every
+    /// committed message write (see ChatStore+RefreshFingerprint.swift). The sync
+    /// refresh compares it against the view model's recorded baseline instead of
+    /// re-reading and re-decoding every row's body just to detect a diff.
+    /// In-memory on purpose: the baseline it is compared against is also in-memory
+    /// and process-scoped, and data written by another process still differs in the
+    /// fingerprint's content aggregates.
+    var messageWriteRevision: UInt64 = 0
+
     /// Flush deferred sync: scan session file directories and trigger CloudKit upload.
     /// Dirty marks for messages/sessions are already persisted in DB (written at
     /// appendMessage/touchSession time), so this only handles file scanning and

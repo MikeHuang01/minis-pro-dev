@@ -63,6 +63,7 @@
 		AA71B0222F44BEB200A28A5E /* Launch Screen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = AA71B0212F44BEB200A28A5E /* Launch Screen.storyboard */; };
 		AA9C2BF92F65996900F41633 /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = E5X000021 /* SwiftMath */; };
 		AADDA9E12F6ECCF400B66649 /* ThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = AADDA9E02F6ECCF400B66649 /* ThumbnailCache.swift */; };
+AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */; };
 		AAF00F012F50A00000049557 /* FFmpeg.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AAF00F002F50A00000049557 /* FFmpeg.framework */; };
 		AAF00F022F50A00000049557 /* FFmpeg.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = AAF00F002F50A00000049557 /* FFmpeg.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		AAF10F012F50A00000049557 /* libavcodec.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AAF10F002F50A00000049557 /* libavcodec.framework */; };
@@ -168,6 +169,7 @@
 		E5ACB0001 /* AgentCallback.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5ACB0011 /* AgentCallback.swift */; };
 		E5ACB0002 /* AgentCallbackCellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5ACB0012 /* AgentCallbackCellView.swift */; };
 		E5AJR0001 /* AgentJobRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0011 /* AgentJobRegistry.swift */; };
+		E5AJR0005 /* HeavyResourceScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0015 /* HeavyResourceScheduler.swift */; };
 		E5AJR0002 /* HelperRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0012 /* HelperRunner.swift */; };
 		E5AJR0003 /* ModelTierResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0013 /* ModelTierResolver.swift */; };
 		E5AJR0004 /* HelperSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0014 /* HelperSheet.swift */; };
@@ -247,6 +249,8 @@
 		E5CSSPL021B /* ChatStore+SyncRemoteSessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CSSPL021R /* ChatStore+SyncRemoteSessions.swift */; };
 		E5CSSPL022B /* ChatStore+SyncRemoteRecords.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CSSPL022R /* ChatStore+SyncRemoteRecords.swift */; };
 		E5CSSPL023B /* ChatStore+BackupRestore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CSSPL023R /* ChatStore+BackupRestore.swift */; };
+		E5R18P1B001 /* ChatStore+RefreshFingerprint.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R18P1R001 /* ChatStore+RefreshFingerprint.swift */; };
+		E5R18P1B002 /* SessionRefreshGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R18P1R002 /* SessionRefreshGate.swift */; };
 		E5CVSET0000000000000A001 /* SettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CVSET0000000000000A011 /* SettingsSheet.swift */; };
 		E5CVSET0000000000000A002 /* AppearanceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CVSET0000000000000A012 /* AppearanceSettingsView.swift */; };
 		E5D00001 /* ProviderTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D00011 /* ProviderTypes.swift */; };
@@ -387,6 +391,7 @@
 		E5LOCK002 /* FaceIDProtectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5LOCK102 /* FaceIDProtectionSettingsView.swift */; };
 		E5LOCK003 /* AppLockOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5LOCK103 /* AppLockOverlay.swift */; };
 		E5LRD0001 /* LogRedaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5LRD0002 /* LogRedaction.swift */; };
+		E5URL00001 /* ExternalURLOpenRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5URL00011 /* ExternalURLOpenRouter.swift */; };
 		E5M000001 /* cmark-gfm in Frameworks */ = {isa = PBXBuildFile; productRef = E5M000021 /* cmark-gfm */; };
 		E5M000002 /* cmark-gfm-extensions in Frameworks */ = {isa = PBXBuildFile; productRef = E5M000022 /* cmark-gfm-extensions */; };
 		E5M000003 /* MinisMarkdownParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5M000013 /* MinisMarkdownParser.swift */; };
@@ -490,6 +495,7 @@
 		E5TLC0001 /* ThinkingLevelCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TLC0002 /* ThinkingLevelCatalog.swift */; };
 		E5TLS0001 /* ToolsSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TLS0011 /* ToolsSettingsView.swift */; };
 		WBS000001 /* WebSearchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = WBS000002 /* WebSearchService.swift */; };
+		WBS000003 /* WebSearchAttemptPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = WBS000004 /* WebSearchAttemptPolicy.swift */; };
 		E5TRC001 /* ThinkingRuleCoding.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TRC002 /* ThinkingRuleCoding.swift */; };
 		E5TRC0010 /* ThinkingRulesCollection.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TRC0020 /* ThinkingRulesCollection.swift */; };
 		E5TRE001 /* ThinkingRuleEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TRE002 /* ThinkingRuleEditorView.swift */; };
@@ -560,6 +566,10 @@
 		E5VMSPL014B /* AIChatViewModel+AgentLoop.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMSPL014R /* AIChatViewModel+AgentLoop.swift */; };
 		E5VMSPL015B /* AIChatViewModel+ThinkingLevel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMSPL015R /* AIChatViewModel+ThinkingLevel.swift */; };
 		E5VMSPL016B /* LLMProviderError.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMSPL016R /* LLMProviderError.swift */; };
+		A18P3POLICYB000000000001 /* RichTextWarmupPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P3POLICY0000000000001 /* RichTextWarmupPolicy.swift */; };
+		A18P3COORDB0000000000001 /* AIChatViewModel+RichTextWarmup.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P3COORD00000000000001 /* AIChatViewModel+RichTextWarmup.swift */; };
+		A18P4POLICYB000000000001 /* StreamingDisplayPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P4POLICY0000000000001 /* StreamingDisplayPolicy.swift */; };
+		A18P4COORDB0000000000001 /* AIChatViewModel+StreamingDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P4COORD00000000000001 /* AIChatViewModel+StreamingDisplay.swift */; };
 		E5W000001 /* PortableRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5W000011 /* PortableRecord.swift */; };
 		E5W000002 /* Syncable.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5W000012 /* Syncable.swift */; };
 		E5W000003 /* SyncableTypeRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5W000013 /* SyncableTypeRegistry.swift */; };
@@ -895,6 +905,7 @@
 		AA71B0212F44BEB200A28A5E /* Launch Screen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = "Launch Screen.storyboard"; sourceTree = "<group>"; };
 		AA8A568B2F6FBB7A00A3E54E /* MinisUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MinisUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AADDA9E02F6ECCF400B66649 /* ThumbnailCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailCache.swift; sourceTree = "<group>"; };
+AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCacheCostPolicy.swift; sourceTree = "<group>"; };
 		AAF00F002F50A00000049557 /* FFmpeg.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = FFmpeg.xcframework; path = ../../deps/frameworks/FFmpeg.xcframework; sourceTree = "<group>"; };
 		AAF10F002F50A00000049557 /* libavcodec.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = libavcodec.xcframework; path = ../../deps/frameworks/libavcodec.xcframework; sourceTree = "<group>"; };
 		AAF10F042F50A00000049557 /* libavformat.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = libavformat.xcframework; path = ../../deps/frameworks/libavformat.xcframework; sourceTree = "<group>"; };
@@ -999,6 +1010,7 @@
 		E5ACB0011 /* AgentCallback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentCallback.swift; sourceTree = "<group>"; };
 		E5ACB0012 /* AgentCallbackCellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentCallbackCellView.swift; sourceTree = "<group>"; };
 		E5AJR0011 /* AgentJobRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentJobRegistry.swift; sourceTree = "<group>"; };
+		E5AJR0015 /* HeavyResourceScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeavyResourceScheduler.swift; sourceTree = "<group>"; };
 		E5AJR0012 /* HelperRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelperRunner.swift; sourceTree = "<group>"; };
 		E5AJR0013 /* ModelTierResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelTierResolver.swift; sourceTree = "<group>"; };
 		E5AJR0014 /* HelperSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelperSheet.swift; sourceTree = "<group>"; };
@@ -1081,6 +1093,8 @@
 		E5CSSPL021R /* ChatStore+SyncRemoteSessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+SyncRemoteSessions.swift"; sourceTree = "<group>"; };
 		E5CSSPL022R /* ChatStore+SyncRemoteRecords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+SyncRemoteRecords.swift"; sourceTree = "<group>"; };
 		E5CSSPL023R /* ChatStore+BackupRestore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+BackupRestore.swift"; sourceTree = "<group>"; };
+		E5R18P1R001 /* ChatStore+RefreshFingerprint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+RefreshFingerprint.swift"; sourceTree = "<group>"; };
+		E5R18P1R002 /* SessionRefreshGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SessionRefreshGate.swift"; sourceTree = "<group>"; };
 		E5CVSET0000000000000A011 /* SettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsSheet.swift; sourceTree = "<group>"; };
 		E5CVSET0000000000000A012 /* AppearanceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsView.swift; sourceTree = "<group>"; };
 		E5D00011 /* ProviderTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderTypes.swift; sourceTree = "<group>"; };
@@ -1271,6 +1285,7 @@
 		E5LOCK102 /* FaceIDProtectionSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceIDProtectionSettingsView.swift; sourceTree = "<group>"; };
 		E5LOCK103 /* AppLockOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLockOverlay.swift; sourceTree = "<group>"; };
 		E5LRD0002 /* LogRedaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRedaction.swift; sourceTree = "<group>"; };
+		E5URL00011 /* ExternalURLOpenRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalURLOpenRouter.swift; sourceTree = "<group>"; };
 		E5M000013 /* MinisMarkdownParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MinisMarkdownParser.swift; sourceTree = "<group>"; };
 		E5M000017 /* MarkdownRenderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownRenderView.swift; sourceTree = "<group>"; };
 		E5MDS0013 /* MarkdownStripper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownStripper.swift; sourceTree = "<group>"; };
@@ -1371,6 +1386,7 @@
 		E5TLC0002 /* ThinkingLevelCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThinkingLevelCatalog.swift; sourceTree = "<group>"; };
 		E5TLS0011 /* ToolsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsSettingsView.swift; sourceTree = "<group>"; };
 		WBS000002 /* WebSearchService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSearchService.swift; sourceTree = "<group>"; };
+		WBS000004 /* WebSearchAttemptPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSearchAttemptPolicy.swift; sourceTree = "<group>"; };
 		E5TRC002 /* ThinkingRuleCoding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThinkingRuleCoding.swift; path = Thinking/ThinkingRuleCoding.swift; sourceTree = "<group>"; };
 		E5TRC0020 /* ThinkingRulesCollection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThinkingRulesCollection.swift; path = Config/Collections/ThinkingRulesCollection.swift; sourceTree = "<group>"; };
 		E5TRE002 /* ThinkingRuleEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThinkingRuleEditorView.swift; sourceTree = "<group>"; };
@@ -1440,6 +1456,10 @@
 		E5VMSPL014R /* AIChatViewModel+AgentLoop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+AgentLoop.swift"; sourceTree = "<group>"; };
 		E5VMSPL015R /* AIChatViewModel+ThinkingLevel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+ThinkingLevel.swift"; sourceTree = "<group>"; };
 		E5VMSPL016R /* LLMProviderError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LLMProviderError.swift; sourceTree = "<group>"; };
+		A18P3POLICY0000000000001 /* RichTextWarmupPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichTextWarmupPolicy.swift; sourceTree = "<group>"; };
+		A18P3COORD00000000000001 /* AIChatViewModel+RichTextWarmup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+RichTextWarmup.swift"; sourceTree = "<group>"; };
+		A18P4POLICY0000000000001 /* StreamingDisplayPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingDisplayPolicy.swift; sourceTree = "<group>"; };
+		A18P4COORD00000000000001 /* AIChatViewModel+StreamingDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+StreamingDisplay.swift"; sourceTree = "<group>"; };
 		E5W000011 /* PortableRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PortableRecord.swift; sourceTree = "<group>"; };
 		E5W000012 /* Syncable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Syncable.swift; sourceTree = "<group>"; };
 		E5W000013 /* SyncableTypeRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncableTypeRegistry.swift; sourceTree = "<group>"; };
@@ -2092,6 +2112,7 @@
 			isa = PBXGroup;
 			children = (
 				WBS000002 /* WebSearchService.swift */,
+				WBS000004 /* WebSearchAttemptPolicy.swift */,
 			);
 			path = WebSearch;
 			sourceTree = "<group>";
@@ -2120,6 +2141,7 @@
 			isa = PBXGroup;
 			children = (
 				E5AJR0011 /* AgentJobRegistry.swift */,
+				E5AJR0015 /* HeavyResourceScheduler.swift */,
 				E5AJR0012 /* HelperRunner.swift */,
 				E5SAT0011 /* SubAgentTermination.swift */,
 				E5ACB0011 /* AgentCallback.swift */,
@@ -2239,6 +2261,7 @@
 				E5AT00011 /* AudioTogglePlaybackIntent.swift */,
 				E5Q000013 /* AppLogger.swift */,
 				E5LRD0002 /* LogRedaction.swift */,
+				E5URL00011 /* ExternalURLOpenRouter.swift */,
 				4D7227A3A4F8E20ED979981C /* NotificationCategoryCenter.swift */,
 				LOC00002 /* AppLocalization.swift */,
 				E5Q000011 /* BPETokenizer.swift */,
@@ -2298,6 +2321,7 @@
 				E5E0000A2 /* ExternalFileImporter.swift */,
 				E5E000017 /* SharedContainerStore.swift */,
 				AADDA9E02F6ECCF400B66649 /* ThumbnailCache.swift */,
+				AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -2547,6 +2571,10 @@
 				E5VMSPL001R /* AIChatViewModel+Lifecycle.swift */,
 				E5VMSPL002R /* AIChatViewModel+ContextUsage.swift */,
 				E5VMSPL003R /* AIChatViewModel+StreamingUI.swift */,
+				A18P3POLICY0000000000001 /* RichTextWarmupPolicy.swift */,
+				A18P3COORD00000000000001 /* AIChatViewModel+RichTextWarmup.swift */,
+				A18P4POLICY0000000000001 /* StreamingDisplayPolicy.swift */,
+				A18P4COORD00000000000001 /* AIChatViewModel+StreamingDisplay.swift */,
 				E5VMSPL004R /* AIChatViewModel+Speech.swift */,
 				E5VMSPL005R /* AIChatViewModel+AutoPlayAudio.swift */,
 				E5VMSPL006R /* AIChatViewModel+SystemPrompt.swift */,
@@ -2606,6 +2634,8 @@
 				E5CSSPL021R /* ChatStore+SyncRemoteSessions.swift */,
 				E5CSSPL022R /* ChatStore+SyncRemoteRecords.swift */,
 				E5CSSPL023R /* ChatStore+BackupRestore.swift */,
+				E5R18P1R001 /* ChatStore+RefreshFingerprint.swift */,
+				E5R18P1R002 /* SessionRefreshGate.swift */,
 				E5SDS0011 /* SessionDeletionSupport.swift */,
 				BB1000110F700000000000AA /* ContextPolicy.swift */,
 				E5FMI0011 /* FileMentionIndex.swift */,
@@ -3314,6 +3344,7 @@
 				AA0838A02F3B941A00049557 /* AboutView.swift in Sources */,
 				BB1000100F700000000000AA /* ContextPolicy.swift in Sources */,
 				AADDA9E12F6ECCF400B66649 /* ThumbnailCache.swift in Sources */,
+				AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */,
 				E5SRS0001 /* SessionRefreshScheduler.swift in Sources */,
 				AA26CCBA2F31080100AECF2D /* ISHKernel.m in Sources */,
 				E5JB00001 /* JiebaWrapper.mm in Sources */,
@@ -3390,6 +3421,10 @@
 				E5VMSPL001B /* AIChatViewModel+Lifecycle.swift in Sources */,
 				E5VMSPL002B /* AIChatViewModel+ContextUsage.swift in Sources */,
 				E5VMSPL003B /* AIChatViewModel+StreamingUI.swift in Sources */,
+				A18P3POLICYB000000000001 /* RichTextWarmupPolicy.swift in Sources */,
+				A18P3COORDB0000000000001 /* AIChatViewModel+RichTextWarmup.swift in Sources */,
+				A18P4POLICYB000000000001 /* StreamingDisplayPolicy.swift in Sources */,
+				A18P4COORDB0000000000001 /* AIChatViewModel+StreamingDisplay.swift in Sources */,
 				E5VMSPL004B /* AIChatViewModel+Speech.swift in Sources */,
 				E5VMSPL005B /* AIChatViewModel+AutoPlayAudio.swift in Sources */,
 				E5VMSPL006B /* AIChatViewModel+SystemPrompt.swift in Sources */,
@@ -3406,6 +3441,7 @@
 				E5VMSPL016B /* LLMProviderError.swift in Sources */,
 				E5PPR0001 /* AIChatViewModel+ProgrammaticPrompt.swift in Sources */,
 				E5AJR0001 /* AgentJobRegistry.swift in Sources */,
+				E5AJR0005 /* HeavyResourceScheduler.swift in Sources */,
 				E5AJR0002 /* HelperRunner.swift in Sources */,
 				E5SAT0001 /* SubAgentTermination.swift in Sources */,
 				E5AJR0003 /* ModelTierResolver.swift in Sources */,
@@ -3428,6 +3464,7 @@
 				E5SCH0004 /* HelperSettingsView.swift in Sources */,
 				E5TLS0001 /* ToolsSettingsView.swift in Sources */,
 				WBS000001 /* WebSearchService.swift in Sources */,
+				WBS000003 /* WebSearchAttemptPolicy.swift in Sources */,
 				E5STD0003 /* ScheduledTasksSettingsView.swift in Sources */,
 				E5VMB0002 /* AIChatViewModel+Fallback.swift in Sources */,
 				E5VMB0003 /* AIChatViewModel+Misc.swift in Sources */,
@@ -3542,6 +3579,8 @@
 				E5CSSPL021B /* ChatStore+SyncRemoteSessions.swift in Sources */,
 				E5CSSPL022B /* ChatStore+SyncRemoteRecords.swift in Sources */,
 				E5CSSPL023B /* ChatStore+BackupRestore.swift in Sources */,
+				E5R18P1B001 /* ChatStore+RefreshFingerprint.swift in Sources */,
+				E5R18P1B002 /* SessionRefreshGate.swift in Sources */,
 				E5SDS0001 /* SessionDeletionSupport.swift in Sources */,
 				E5FMI0001 /* FileMentionIndex.swift in Sources */,
 				E53000005 /* UsageStatsView.swift in Sources */,
@@ -3760,6 +3799,7 @@
 				E5MDS0003 /* MarkdownStripper.swift in Sources */,
 				E5Q000003 /* AppLogger.swift in Sources */,
 				E5LRD0001 /* LogRedaction.swift in Sources */,
+				E5URL00001 /* ExternalURLOpenRouter.swift in Sources */,
 				9214E78B060BCD8BA7E118D4 /* NotificationCategoryCenter.swift in Sources */,
 				LOC00001 /* AppLocalization.swift in Sources */,
 				F1S00012 /* ChatSessionIdEnvironment.swift in Sources */,
@@ -4004,7 +4044,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = (
@@ -4013,7 +4053,7 @@
 				);
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -4028,12 +4068,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -4048,7 +4088,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = (
@@ -4075,7 +4115,7 @@
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Frameworks",
 					"$(BUILT_PRODUCTS_DIR)/PackageFrameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Minis.debug.dylib",
@@ -4095,7 +4135,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -4118,7 +4158,7 @@
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Frameworks",
 					"$(BUILT_PRODUCTS_DIR)/PackageFrameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Minis.debug.dylib",
@@ -4271,7 +4311,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = Minis.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_ASSET_PATHS = "\"Preview Content\"";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -4304,7 +4344,7 @@
 				ISH_LIBS_DIR = "$(SRCROOT)/../../deps/libs";
 				"ISH_LIBS_DIR[sdk=iphonesimulator*]" = "$(SRCROOT)/../../deps/libs/iphonesimulator";
 				LIBRARY_SEARCH_PATHS = "$(ISH_LIBS_DIR)";
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = (
 					"-lish_emu",
 					"-lish",
@@ -4342,7 +4382,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = Minis.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_ASSET_PATHS = "\"Preview Content\"";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -4375,7 +4415,7 @@
 				ISH_LIBS_DIR = "$(SRCROOT)/../../deps/libs";
 				"ISH_LIBS_DIR[sdk=iphonesimulator*]" = "$(SRCROOT)/../../deps/libs/iphonesimulator";
 				LIBRARY_SEARCH_PATHS = "$(ISH_LIBS_DIR)";
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = (
 					"-lish_emu",
 					"-lish",
@@ -4409,7 +4449,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
@@ -4421,7 +4461,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4436,7 +4476,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
@@ -4448,7 +4488,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4463,7 +4503,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FileProvider/FileProvider.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FileProvider/Info.plist;
@@ -4475,7 +4515,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.FileProvider;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4490,7 +4530,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FileProvider/FileProvider.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FileProvider/Info.plist;
@@ -4502,7 +4542,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.FileProvider;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4517,7 +4557,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = AgentWidget/AgentWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AgentWidget/Info.plist;
@@ -4529,7 +4569,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-weak_framework",
@@ -4549,7 +4589,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = AgentWidget/AgentWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AgentWidget/Info.plist;
@@ -4561,7 +4601,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-weak_framework",
@@ -4580,7 +4620,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -4591,7 +4631,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisTestHost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4605,7 +4645,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -4616,7 +4656,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.1;
+				MARKETING_VERSION = 1.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisTestHost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

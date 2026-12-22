@@ -241,29 +241,40 @@ class ISHTerminalViewModel: ObservableObject {
         Self.generationLock.unlock()
         myGeneration = gen
 
-        // Coalesce TTY output bursts. ISHKernel fires outputCallback thousands
-        // of times per millisecond with tiny (4–24 byte) chunks during commands
-        // like `ls`. Dispatching each chunk to the main queue floods it and
-        // starves touch/keyboard events. Instead: append to a pending buffer
-        // under a lock, and schedule a single main.async only on the
-        // empty→non-empty transition. The main block drains whatever has
-        // accumulated by the time it runs — typically the entire burst.
+        // Coalesce TTY output bursts with bounded, time-sliced draining. Never
+        // feed the whole pending buffer in one main-queue turn: large output
+        // must yield to touch/keyboard events while preserving byte order.
         let pendingLock = NSLock()
         var pendingData = Data()
-        ISHKernel.shared.outputCallback = { (data: Data) in
+        var drainScheduled = false
+        let backpressure = TerminalOutputBackpressure()
+        func scheduleDrain() {
             pendingLock.lock()
-            let wasEmpty = pendingData.isEmpty
-            pendingData.append(data)
+            guard !drainScheduled else { pendingLock.unlock(); return }
+            drainScheduled = true
             pendingLock.unlock()
-            guard wasEmpty else { return }
             DispatchQueue.main.async {
                 pendingLock.lock()
-                let drained = pendingData
-                pendingData.removeAll(keepingCapacity: true)
+                let (slice, rest) = backpressure.nextSlice(from: pendingData)
+                pendingData = rest
+                if pendingData.isEmpty { drainScheduled = false }
                 pendingLock.unlock()
-                guard !drained.isEmpty else { return }
-                emulator.feed(drained)
+                if !slice.isEmpty { emulator.feed(slice) }
+                pendingLock.lock()
+                let more = !pendingData.isEmpty
+                if more { drainScheduled = false }
+                pendingLock.unlock()
+                if more { scheduleDrain() }
             }
+        }
+        ISHKernel.shared.outputCallback = { (data: Data) in
+            pendingLock.lock()
+            pendingData.append(data)
+            // Keep temporary bursts bounded; do not block the kernel callback.
+            // Data remains queued and is drained in order on the main actor.
+            let shouldSchedule = backpressure.shouldSchedule(bufferedBytes: pendingData.count, drainScheduled: drainScheduled)
+            pendingLock.unlock()
+            if shouldSchedule { scheduleDrain() }
         }
         // Wire up the terminal → TTY response path so the emulator can reply
         // to queries like DSR (ESC[6n → ESC[row;colR). Without this, programs

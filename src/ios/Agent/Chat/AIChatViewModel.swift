@@ -1414,6 +1414,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     }
     var deferredStreamingTextUpdates: [DeferredStreamingTextUpdate] = []
     var streamingUIUpdatesSuspended = false
+    /// [R18-P3] Budgeted tail rich-text warmup owner (see +RichTextWarmup).
+    lazy var richTextWarmupCoordinator = RichTextWarmupCoordinator(viewModel: self)
+    /// [R18-P4] Streaming display scheduler: single-flight parses + one latest
+    /// snapshot + ordered deferred updates (see +StreamingDisplay).
+    lazy var streamingDisplayCoordinator = StreamingDisplayCoordinator(viewModel: self)
 
     /// Set when `isProcessing` transitions to false but `retrySnapshotReloadSignal`
     /// cannot fire because `streamingUIUpdatesSuspended` is true. Cleared when the
@@ -1925,6 +1930,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// silent reorder by another sync path (HEAL on LWW skip) where neither
     /// the count nor the max sort_order changed.
     var lastKnownDbOrderHash: Int = 0
+    /// R18 P1: body-free fingerprint of the message rows this view model last
+    /// built `messages` / `agentHistory` from. `reloadMessagesFromDB` compares
+    /// it against a fresh aggregate query instead of re-reading (and
+    /// re-decoding) every row's parts just to detect a diff. Nil until the
+    /// first successful load.
+    var lastKnownMessageFingerprint: SessionMessageFingerprint?
     /// Number of assistant turns in `agentHistory` at the moment we LAST marked
     /// this session unread. `endBackgroundProcessing()` is called from ~15 sites
     /// (normal completions, kernel-failure early-returns, cancel cleanup, the

@@ -467,16 +467,20 @@ extension AIChatViewModel {
                 shown = min(targetCount, shown + step)
                 let snapshot = String(target.prefix(shown))
                 guard let self else { return }
-                let parsed = MarkdownContent(prepareMarkdownForRender(snapshot))
                 await MainActor.run {
                     guard !drip.read().cancelled,
-                          msgIdx < self.messages.count, blockIdx < self.messages[msgIdx].blocks.count,
-                          self.messages[msgIdx].blocks[blockIdx].content.utf8.count < snapshot.utf8.count else { return }
-                    self.setStreamingTextBlockContent(
+                          msgIdx < self.messages.count, blockIdx < self.messages[msgIdx].blocks.count else { return }
+                    let message = self.messages[msgIdx]
+                    let block = message.blocks[blockIdx]
+                    guard snapshot.utf8.count >= block.content.utf8.count else { return }
+                    // Full-snapshot display scheduler: single-flight parse,
+                    // newest waiting snapshot, generation-checked completion.
+                    self.streamingDisplayCoordinator.submit(
                         msgIdx: msgIdx,
                         blockIdx: blockIdx,
+                        messageId: message.id,
+                        blockId: block.id,
                         text: snapshot,
-                        parsedMarkdown: parsed,
                         cacheAttributedString: false,
                         requestScroll: true
                     )
@@ -506,11 +510,11 @@ extension AIChatViewModel {
         var pacing = StreamPacing()
         var lastSpeechScanLength = 0
         var thinkingUTF16Length = 0
+        var thinkingCoalescer = ThinkingDeltaCoalescer()
         // [T-smooth-streaming] Character-paced reveal of the current text block.
         var textDrip: SmoothTextDrip? = nil
         var textDripTask: Task<Void, Never>? = nil
         var textDripBlockIdx: Int? = nil
-        var lastThinkingDeltaFlush: Date = .distantPast
         var lastFileWriteStreamUpdate: Date = .distantPast
         var lastToolInputStreamUpdate: Date = .distantPast
         var lastToolInputScroll: Date = .distantPast
@@ -522,6 +526,30 @@ extension AIChatViewModel {
         /// dump them when an empty/invalid tool call is detected.
         var toolInputChunkRings: [String: [String]] = [:]
         let toolInputChunkRingMax = 10
+
+        /// [R18-P4] Flush buffered thinking deltas to the current thinking
+        /// block. First segment / time / size are the normal coalescing flushes;
+        /// blockChange / streamEnd / cancelled / error force the complete tail.
+        func flushThinkingToUI(_ trigger: ThinkingFlushTrigger,
+                               now: TimeInterval = ProcessInfo.processInfo.systemUptime) async {
+            let delta = thinkingCoalescer.forceFlush(trigger, now: now)
+            let finalText: String? = (trigger == .streamEnd || trigger == .cancelled || trigger == .error)
+                ? result.thinkingText : nil
+            guard !delta.isEmpty || finalText != nil else { return }
+            await MainActor.run {
+                guard msgIdx < messages.count,
+                      let thinkIdx = currentThinkingBlockIdx,
+                      thinkIdx < messages[msgIdx].blocks.count else { return }
+                let block = messages[msgIdx].blocks[thinkIdx]
+                if !delta.isEmpty { block.appendThinkingDelta(delta) }
+                if let finalText { block.thinkingContentBuffer = finalText }
+                block.flushThinkingBuffer()
+                self.publishUnlessTransitioning()
+                if StreamingScrollPolicy.shouldFollow(requestScroll: true, isNearBottom: self.isNearBottom) {
+                    self.scrollToBottomSignal.send()
+                }
+            }
+        }
 
         // [T-dedupe-toolcallid 03fbcbfd] Per-turn dedupe of tool_call_id.
         // Some upstream providers (mid-tier OpenAI-compat gateways have been
@@ -670,14 +698,11 @@ extension AIChatViewModel {
                 switch start {
                 case .text:
                     // Finalize thinking block content if it was streaming
-                    if let thinkIdx = currentThinkingBlockIdx, !result.thinkingText.isEmpty {
-                        await MainActor.run {
-                            guard msgIdx < messages.count,
-                                  thinkIdx < messages[msgIdx].blocks.count else { return }
-                            messages[msgIdx].blocks[thinkIdx].flushThinkingBuffer()
-                        }
+                    if currentThinkingBlockIdx != nil, !result.thinkingText.isEmpty {
+                        await flushThinkingToUI(.blockChange)
                         currentThinkingBlockIdx = nil
                         result.thinkingText = ""
+                        thinkingCoalescer.reset()
                     }
                     if currentTextBlockIdx == nil {
                         let idx = await MainActor.run {
@@ -704,14 +729,11 @@ extension AIChatViewModel {
                     let tuId = dedupeToolStartId(rawTuId)
                     // Finalize any in-flight thinking block before the tool block appends,
                     // so the next thinking segment (after this tool) opens its own block.
-                    if let thinkIdx = currentThinkingBlockIdx, !result.thinkingText.isEmpty {
-                        await MainActor.run {
-                            guard msgIdx < messages.count,
-                                  thinkIdx < messages[msgIdx].blocks.count else { return }
-                            messages[msgIdx].blocks[thinkIdx].flushThinkingBuffer()
-                        }
+                    if currentThinkingBlockIdx != nil, !result.thinkingText.isEmpty {
+                        await flushThinkingToUI(.blockChange)
                         currentThinkingBlockIdx = nil
                         result.thinkingText = ""
+                        thinkingCoalescer.reset()
                     }
                     // Cache markdown on any preceding text block BEFORE appending the
                     // tool block. This prevents an expensive Markdown re-parse when
@@ -751,6 +773,7 @@ extension AIChatViewModel {
                             guard msgIdx < messages.count, textIdx < messages[msgIdx].blocks.count else { return }
                             // Write content directly, bypassing suspend check
                             let block = messages[msgIdx].blocks[textIdx]
+                            self.streamingDisplayCoordinator.invalidate(blockId: block.id)
                             let wasEmpty = block.content.isEmpty
                             block.content = assistantText
                             block.cachedMarkdown = parsed
@@ -796,7 +819,9 @@ extension AIChatViewModel {
                         logger.info("[ToolLifecycle] RECEIVED toolId=\(tuId.prefix(20)) tool=\(name) sid=\(self.sessionId?.prefix(8) ?? "nil") appState=\(UIApplication.shared.applicationState == .active ? "fg" : "bg") suspended=\(self.streamingUIUpdatesSuspended) isProcessing=\(self.isProcessing)")
                         // [T-ios-stream-publish-transition-gap]
                         publishUnlessTransitioning()
-                        scrollToBottomSignal.send()
+                        if StreamingScrollPolicy.shouldFollow(requestScroll: true, isNearBottom: isNearBottom) {
+                            scrollToBottomSignal.send()
+                        }
                     }
                     currentStreamingToolId = tuId
                 }
@@ -876,16 +901,19 @@ extension AIChatViewModel {
 
                     if textDrip == nil, pacing.takeBatch(now: ProcessInfo.processInfo.systemUptime) {
                         let snapshot = result.assistantText
-                        // Parse markdown off main thread — cmark + math extraction + regex transforms
-                        let prepared = prepareMarkdownForRender(snapshot)
-                        let parsed = MarkdownContent(prepared)
+                        // [R18-P4] Hand the full snapshot to the display scheduler.
+                        // Parsing is off-main, single-flight per block with one
+                        // latest waiting snapshot; pause is checked before parse.
                         await MainActor.run {
                             guard msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count else { return }
-                            self.setStreamingTextBlockContent(
+                            let message = messages[msgIdx]
+                            let block = message.blocks[blockIdx]
+                            self.streamingDisplayCoordinator.submit(
                                 msgIdx: msgIdx,
                                 blockIdx: blockIdx,
+                                messageId: message.id,
+                                blockId: block.id,
                                 text: snapshot,
-                                parsedMarkdown: parsed,
                                 cacheAttributedString: false,
                                 requestScroll: true
                             )
@@ -1008,7 +1036,10 @@ extension AIChatViewModel {
                         // teardown in the 2026-08-10 crash log.
                         publishUnlessTransitioning()
                     }
-                    if shouldScroll { scrollToBottomSignal.send() }
+                    if shouldScroll,
+                       StreamingScrollPolicy.shouldFollow(requestScroll: true, isNearBottom: isNearBottom) {
+                        scrollToBottomSignal.send()
+                    }
                 }
 
             case .toolCallComplete(let rawId, let name, let args, let metadata):
@@ -1124,7 +1155,9 @@ extension AIChatViewModel {
                     // natural cue about what's running. Queued (ordered) so it
                     // follows any preceding text and precedes the next text.
                     self.speakQueued(Self.makeToolSpeech(name: name, args: args, title: messages[msgIdx].blocks[blockIdx].toolSummary))
-                    scrollToBottomSignal.send()
+                    if StreamingScrollPolicy.shouldFollow(requestScroll: true, isNearBottom: isNearBottom) {
+                        scrollToBottomSignal.send()
+                    }
 
                     // Flush the fresh snapshot + its freshly-parsed markdown
                     // (computed above off the main thread). Don't fall back
@@ -1203,37 +1236,17 @@ extension AIChatViewModel {
                     // Reset accumulator — each thinking block has its own text.
                     result.thinkingText = ""
                     thinkingUTF16Length = 0
-                    lastThinkingDeltaFlush = .distantPast
+                    thinkingCoalescer.reset()
                 }
                 result.thinkingText += text
                 thinkingUTF16Length += text.utf16.count
-                // Append to the block's non-published buffer (O(1) for SwiftUI).
-                await MainActor.run {
-                    guard msgIdx < self.messages.count,
-                          let thinkIdx = currentThinkingBlockIdx,
-                          thinkIdx < self.messages[msgIdx].blocks.count else { return }
-                    self.messages[msgIdx].blocks[thinkIdx].appendThinkingDelta(text)
-                }
-                // Throttled flush to @Published content — only fires
-                // objectWillChange when we actually push to `content`. The
-                // interval is ADAPTIVE [T-thinking-stream-jank]: it widens as
-                // the thinking grows (0.3s under 1K → 1.5s past 6K, see
-                // AssistantBlock.thinkingFlushTiers) so long thinking streams
-                // trigger proportionally fewer body re-evals + scrollTos in
-                // the expanded view. `.done` still force-flushes the tail.
-                let thinkNow = Date()
-                let flushInterval = AssistantBlock.thinkingFlushInterval(forLength: thinkingUTF16Length)
-                if thinkNow.timeIntervalSince(lastThinkingDeltaFlush) >= flushInterval {
-                    lastThinkingDeltaFlush = thinkNow
-                    await MainActor.run {
-                        guard msgIdx < self.messages.count,
-                              let thinkIdx = currentThinkingBlockIdx,
-                              thinkIdx < self.messages[msgIdx].blocks.count else { return }
-                        self.messages[msgIdx].blocks[thinkIdx].flushThinkingBuffer()
-                        // [T-ios-stream-publish-transition-gap]
-                        self.publishUnlessTransitioning()
-                        if self.isNearBottom { self.scrollToBottomSignal.send() }
-                    }
+                // [R18-P4] Stream-side coalescing: single-character thinking
+                // streams buffer here and hop to the MainActor only when the
+                // first delta / time / size threshold asks for a flush. The
+                // block's non-published buffer is fed in exact arrival order.
+                let thinkNow = ProcessInfo.processInfo.systemUptime
+                if let trigger = thinkingCoalescer.append(text, now: thinkNow) {
+                    await flushThinkingToUI(trigger, now: thinkNow)
                 }
 
             case .reasoningContent(let rc):
@@ -1268,6 +1281,7 @@ extension AIChatViewModel {
             case .done(let reason):
                 // Final flush of thinking block content
                 if let thinkIdx = currentThinkingBlockIdx, !result.thinkingText.isEmpty {
+                    await flushThinkingToUI(.streamEnd)
                     let finalThinking = result.thinkingText
                     await MainActor.run {
                         guard msgIdx < messages.count,
@@ -1295,6 +1309,9 @@ extension AIChatViewModel {
         try Task.checkCancellation()
         } catch is CancellationError {
             textDrip?.cancel()
+            if currentThinkingBlockIdx != nil, !result.thinkingText.isEmpty {
+                await flushThinkingToUI(.cancelled)
+            }
             // Flush any throttled text to the block before propagating cancellation,
             // so handleUserCancelledCleanup sees the full streamed content.
             if let blockIdx = currentTextBlockIdx, !result.assistantText.isEmpty {
@@ -1316,6 +1333,14 @@ extension AIChatViewModel {
         } catch {
             result.isStreamInterrupted = true
             _streamError = error
+            if currentThinkingBlockIdx != nil, !result.thinkingText.isEmpty {
+                await flushThinkingToUI(.error)
+            }
+        }
+        // Force-flush thinking deltas still buffered when a provider ends the
+        // stream without a terminal `.done` event.
+        if _streamError == nil, currentThinkingBlockIdx != nil, !result.thinkingText.isEmpty {
+            await flushThinkingToUI(.streamEnd)
         }
         // [T-smooth-streaming] Clean end: let the paced reveal catch up (it
         // speeds up once finished, well under a second) so the tail does not

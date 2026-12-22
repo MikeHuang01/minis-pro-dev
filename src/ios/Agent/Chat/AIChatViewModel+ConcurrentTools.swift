@@ -512,7 +512,15 @@ extension AIChatViewModel {
             let (command, timeout, delay) = parseToolInput(from: argsJson)
 
             if command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ctLogger.warning("[ToolArgsProbe] shell_execute called with empty command — argsJson=<<<\(argsJson)>>>")
+                // [T-r18-c1-log-privacy] No raw args/tool arguments in the
+                // warning: parameter NAMES and sizes only. A limited-time
+                // detail window may add the key list (never values).
+                var argsLog = "[ToolArgsProbe] shell_execute rejected kind=emptyCommand argsChars=\(argsJson.count) argsBytes=\(argsJson.utf8.count) callId=\(tu.id.prefix(12))"
+                if AppLogger.isDetailEnabled() {
+                    let keys = toolArgs.keys.sorted().prefix(12).joined(separator: ",")
+                    argsLog += " argsKeys=[\(keys)]"
+                }
+                ctLogger.warning(argsLog)
                 toolOutput = "Error: Missing required 'command' parameter. Please call shell_execute again with a non-empty `command` field."
                 toolSuccess = false
                 if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
@@ -525,7 +533,9 @@ extension AIChatViewModel {
             // unified gate above (it unwraps `sh -c`, `env`, pipes, …), so
             // there is deliberately no second check here — two matchers over
             // one decision drift, and that drift was the 1.x bypass.
-            ctLogger.info("[Permissions] shell command allowed: \(command.prefix(200))")
+            // [T-r18-c1-log-privacy] Executable basename + counts only; the
+            // command text (URLs, tokens, here-docs) is not written to logs.
+            ctLogger.info("[Permissions] shell_execute allowed \(AppLogger.commandSummary(command)) callId=\(tu.id.prefix(12))")
 
             // Delay execution.
             if delay > 0 {
@@ -925,7 +935,9 @@ extension AIChatViewModel {
         case "read_image":
             let pathArg = toolArgs["path"] as? String ?? ""
             let resolvedURL = await resolveMinisPath(pathArg)
-            ctLogger.info("[read_image] pathArg=\(pathArg) resolvedURL=\(resolvedURL?.path ?? "nil") exists=\(resolvedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)")
+            // [T-r18-c1-log-privacy] Path shape only (length / extension /
+            // scheme kind); never the model-supplied path or full URL.
+            ctLogger.info("[read_image] path \(AppLogger.pathSummary(pathArg)) resolved=\(resolvedURL != nil) resolvedExt=\(resolvedURL?.pathExtension.lowercased() ?? "-") exists=\(resolvedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) callId=\(tu.id.prefix(12))")
             if let resolvedURL {
                 let dataOK = (try? Data(contentsOf: resolvedURL)) != nil
                 let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap { UIImage(data: $0) } != nil
@@ -1046,7 +1058,11 @@ extension AIChatViewModel {
                             ?? error.localizedDescription
                         toolOutput = meta + "\n\n" + VisionGroupResolver.failureText(reason)
                         toolSuccess = true
-                        ctLogger.error("[read_image] vision-group describe FAILED: \(reason)")
+                        var failLog = "[read_image] vision-group describe FAILED kind=\(AppLogger.errorKind(error)) reasonChars=\(reason.count) callId=\(tu.id.prefix(12))"
+                        if AppLogger.isDetailEnabled() {
+                            failLog += " detail=\"\(AppLogger.safeDetail(reason))\""
+                        }
+                        ctLogger.error(failLog)
                     }
                 }
 
@@ -1058,7 +1074,7 @@ extension AIChatViewModel {
                     messages[msgIdx].blocks[blockIdx].content = toolOutput
                 }
             } else {
-                ctLogger.error("[read_image] FAILED pathArg=\(pathArg) resolvedURL=\(resolvedURL?.path ?? "nil")")
+                ctLogger.error("[read_image] FAILED kind=unreadableImage path \(AppLogger.pathSummary(pathArg)) resolved=\(resolvedURL != nil) callId=\(tu.id.prefix(12))")
                 // [T-readimage-fail-visible] Say WHICH failure it was. The
                 // single "Could not read image … Verify the path exists"
                 // text sent models off guessing (caches, delays) when the
@@ -1217,7 +1233,14 @@ extension AIChatViewModel {
                 messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
             }
         } catch {
-            ctLogger.error("Tool execution threw non-cancellation error: \(error)")
+            // [T-r18-c1-log-privacy] Error type on the default line; a
+            // sanitised, capped description only inside the opt-in detail
+            // window (`AppLogger.enableDetail`), which expires on its own.
+            var toolErrorLog = "Tool execution threw non-cancellation error kind=\(AppLogger.errorKind(error)) tool=\(tu.name) callId=\(tu.id.prefix(12))"
+            if AppLogger.isDetailEnabled() {
+                toolErrorLog += " detail=\"\(AppLogger.safeDetail(String(describing: error)))\""
+            }
+            ctLogger.error(toolErrorLog)
             toolOutput = "Error: \(error.localizedDescription)"
             toolSuccess = false
         }

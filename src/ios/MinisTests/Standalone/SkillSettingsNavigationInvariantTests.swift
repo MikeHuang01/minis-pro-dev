@@ -134,7 +134,11 @@ check("the visible Skills row keeps its label/icon and uses the stable identity"
       && skillRow.contains("SettingsRowIcon(symbol: \"puzzlepiece.extension\"")
       && agentSection.contains("id: \"settings.agent.skills\""))
 check("the .skills Settings destination builds SkillsManagementView",
-      destination.contains("case .skills:\n                SkillsManagementView()"))
+      destination.contains("case .skills:\n                SkillsManagementView { skillId in")
+      && destination.contains("pushSettings(.skillDetail(id: skillId))"))
+check("skill detail is a route in the same Settings navigation host",
+      destination.contains("case .skillDetail(let skillId):\n                SkillDetailView(skillId: skillId)")
+      && destination.contains("withTransaction(transaction) { navPath.removeLast() }"))
 check("a Skills deep link appends SettingsDestination.skills",
       pendingRoute.contains("case .skills:\n            appendSettingsDestination(.skills)"))
 
@@ -151,18 +155,17 @@ let searchablePosition = skillsRoot.range(of: ".compatSearchable(text: $searchQu
 check("Skills fixes the title bar to inline before searchable is attached",
       titlePosition != nil && inlineModePosition != nil && searchablePosition != nil
       && titlePosition! < inlineModePosition! && inlineModePosition! < searchablePosition!)
-// [T-skill-detail-freeze] R16: the skill detail is presented in a lazy sheet
-// that hosts its own CompatNavigationStack inside the sheet content. The root
-// List itself must still not be wrapped in another stack (SettingsSheet owns
-// the navigation for this page); only the presented sheet may host one.
+// [R17-freeze] The detail is pushed into the Settings host stack, not presented
+// as a second modal from the Skills destination.
 let skillsRootBody = section(skillsRoot, from: "    var body: some View {", to: ".sheet(isPresented: $showImportSheet)") ?? ""
 check("the Settings Skills root List is not wrapped in another NavigationStack/View",
       !skillsRootBody.isEmpty
       && !skillsRootBody.contains("NavigationStack") && !skillsRootBody.contains("NavigationView")
       && !skillsRootBody.contains("CompatNavigationStack"))
-check("the only CompatNavigationStack in Skills is the lazy detail sheet host",
-      skillsRoot.components(separatedBy: "CompatNavigationStack").count - 1 == 1
-      && skillsRoot.contains(".sheet(item: $selectedSkillForDetail, onDismiss: { selectedSkillForDetail = nil }) { skill in\n            CompatNavigationStack {\n                SkillDetailView(skillId: skill.id)"))
+check("the Skills detail no longer creates a nested sheet presenter",
+      skillsRoot.contains("var onOpenSkill: ((String) -> Void)? = nil")
+      && skillsRoot.contains("if let onOpenSkill {\n                            onOpenSkill(skill.id)")
+      && !skillsRoot.contains(".sheet(item: $selectedSkillForDetail"))
 check("only explicit import/browser actions add presentations to Skills",
       skillsRoot.contains(".sheet(isPresented: $showImportSheet)")
       && skillsRoot.contains(".fullScreenCover(isPresented: $showSkillsBrowser, onDismiss: {"))

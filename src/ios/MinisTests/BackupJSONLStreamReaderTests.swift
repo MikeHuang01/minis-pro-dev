@@ -343,4 +343,36 @@ final class BackupJSONLStreamReaderTests: XCTestCase {
         XCTAssertEqual(total, 5000)
         XCTAssertEqual(batches, 313)   // ceil(5000 / 16)
     }
+
+    /// Categories must not regress to the legacy whole-file reader. This is a
+    /// source contract because importing real app stores requires the iOS app
+    /// runtime; the actual bounded reader behaviour is covered above.
+    func testEveryCategoryJSONLUsesBoundedReader() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let categoriesURL = testFile.deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Agent/Backup/BackupImporter+Categories.swift")
+        let categories = try String(contentsOf: categoriesURL, encoding: .utf8)
+
+        XCTAssertFalse(categories.contains("func readJSONL<"),
+                       "legacy whole-file JSONL helper must be removed")
+        XCTAssertFalse(categories.contains("readJSONL("),
+                       "no category callsite may use the old reader")
+        XCTAssertTrue(categories.contains("BackupJSONLStreamReader<T>"))
+
+        for base in ["folders", "sessions", "compact_markers", "skills",
+                     "thinking_rules", "sub_agents", "voice_correction"] {
+            XCTAssertTrue(categories.contains("base: \"\(base)\""),
+                          "\(base) must use the bounded stream path")
+        }
+
+        let helperStart = try XCTUnwrap(categories.range(of: "func forEachJSONLBatch"))
+        let helperEnd = try XCTUnwrap(categories.range(of: "private func encodeParts", range: helperStart.lowerBound..<categories.endIndex))
+        let helper = categories[helperStart.lowerBound..<helperEnd.lowerBound]
+        XCTAssertFalse(helper.contains("Data(contentsOf:"),
+                        "category JSONL helper must not slurp the file")
+        XCTAssertTrue(helper.contains("reader.nextBatch"))
+        XCTAssertTrue(helper.contains("BackupCategoryReadFailure"),
+                      "I/O errors must preserve report diagnostics and fail")
+    }
 }

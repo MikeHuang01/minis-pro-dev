@@ -218,9 +218,9 @@ check("the old synchronous directory helpers are gone",
 print("\n[5] R15 interactions preserved")
 let row = between(list, "ForEach(filteredSkills) { skill in", ".onDelete { offsets in")
 let rowCode = codeLines(row)
-check("row detail is still a Button selecting the sheet item",
+check("row detail is still a Button selecting the outer navigation route",
       row.contains("Button {")
-      && row.contains("selectedSkillForDetail = skill")
+      && row.contains("onOpenSkill?(skill.id)")
       && row.contains("} label: {")
       && !rowCode.contains("NavigationLink"))
 check("the enable Toggle stays a sibling and writes through the store",

@@ -28,8 +28,30 @@ class SystemResourceMonitor: ObservableObject {
     @Published var memTotal: UInt64 = 0     // bytes
     private var timer: Timer?
     private var prevCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
+    private var isRunning = false
+    private var lifecycleObserver: NSObjectProtocol?
+
+    deinit {
+        timer?.invalidate()
+        if let lifecycleObserver { NotificationCenter.default.removeObserver(lifecycleObserver) }
+    }
 
     func start() {
+        guard !isRunning else { return }
+        isRunning = true
+        prevCPUTicks = nil
+        if lifecycleObserver == nil {
+            lifecycleObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self, self.isRunning else { return }
+                // The first post-resume sample establishes a new baseline; never
+                // report the entire suspended interval as CPU activity.
+                self.prevCPUTicks = nil
+                self.sampleCPU()
+                self.updateMemory()
+            }
+        }
         sampleCPU() // prime the previous ticks
         updateMemory()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -41,8 +63,14 @@ class SystemResourceMonitor: ObservableObject {
     }
 
     func stop() {
+        isRunning = false
         timer?.invalidate()
         timer = nil
+        prevCPUTicks = nil
+        if let lifecycleObserver {
+            NotificationCenter.default.removeObserver(lifecycleObserver)
+            self.lifecycleObserver = nil
+        }
     }
 
     private func sampleCPU() {

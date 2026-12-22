@@ -19,6 +19,7 @@ private enum SettingsDestination: Hashable {
     case modelGroupDetail(groupId: String)
     case usage
     case skills
+    case skillDetail(id: String)
     // [T-ios-assistant-header-open-soul]
     case soul
     // [T-tools-master-switch]
@@ -116,6 +117,17 @@ struct SettingsSheet: View {
         presentationInFlight = true
         presentationArmedAt = now
         return true
+    }
+
+    /// Called by the presenting ContentView's `.sheet(onDismiss:)`, i.e. only
+    /// after UIKit has finished dismissing the modal.  A sheet's inner
+    /// `onDisappear` can fire on navigation/coverage changes; tying the guard
+    /// to the actual root dismissal prevents both a permanently wedged guard
+    /// and a quick reopen racing the dismissal transition.
+    static func endPresentation() {
+        presentationInFlight = false
+        presentationArmedAt = 0
+        presentStart = 0
     }
 
     init(showTerminal: Binding<Bool>) {
@@ -229,7 +241,16 @@ struct SettingsSheet: View {
             case .usage:
                 UsageStatsView()
             case .skills:
-                SkillsManagementView()
+                SkillsManagementView { skillId in
+                    pushSettings(.skillDetail(id: skillId))
+                }
+            case .skillDetail(let skillId):
+                SkillDetailView(skillId: skillId) {
+                    guard !navPath.isEmpty else { return }
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { navPath.removeLast() }
+                }
             case .soul:
                 SoulSettingsView()
             case .tools:

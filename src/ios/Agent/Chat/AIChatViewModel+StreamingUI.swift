@@ -151,6 +151,7 @@ extension AIChatViewModel {
             // snapshot it deferred during the suspend window.
             flushDeferredStreamingTextUpdateIfNeeded()
             clearStreamingUIUpdatesSuspended()
+            streamingDisplayCoordinator.resumePendingParses()
             // [T-ios-tool-status-desync] Republish so tool-status views
             // (FloatingToolBar, ToolStatusBar) pick up any toolBlocks /
             // tool_use mutations that landed while suspended. Without this,
@@ -184,6 +185,7 @@ extension AIChatViewModel {
             // the Coordinator's resume hook fires too (rebuilds any deferred
             // snapshot), in addition to the republish below.
             clearStreamingUIUpdatesSuspended()
+            streamingDisplayCoordinator.resumePendingParses()
             // Republish so the new (or returning) message-list binding picks
             // up the current `messages` snapshot — Published only fires on
             // assignment, so any mutations that occurred during suspend are
@@ -205,28 +207,24 @@ extension AIChatViewModel {
               blockIdx >= 0, blockIdx < messages[msgIdx].blocks.count else { return }
         let message = messages[msgIdx]
         let block = message.blocks[blockIdx]
+        // Direct writes (final flush, stop, tool boundary) are authoritative:
+        // drop any older scheduled snapshot/parse so it cannot overwrite them.
+        streamingDisplayCoordinator.invalidate(blockId: block.id)
 
         if streamingUIUpdatesSuspended {
             // [DIAG-SUSPEND] UI updates are suspended (e.g. tool detail sheet is presented).
             // If this is the FINAL flush (cacheAttributedString=true), the content will be
             // deferred until the sheet is dismissed. If the sheet never dismisses properly,
             // the cell stays empty.
-            let existingIdx = deferredStreamingTextUpdates.firstIndex(where: {
-                $0.messageId == message.id && $0.blockId == block.id
-            })
-            let mergedCacheFlag = shouldCacheAttributedString || existingIdx.map { deferredStreamingTextUpdates[$0].cacheAttributedString } == true
-            let pending = DeferredStreamingTextUpdate(
+            // Ordered-key queue: O(1) replace by (messageId, blockId), order
+            // preserved, final-cache flags OR-merged.
+            streamingDisplayCoordinator.enqueueDeferred(
                 messageId: message.id,
                 blockId: block.id,
                 text: text,
                 parsedMarkdown: parsedMarkdown,
-                cacheAttributedString: mergedCacheFlag
+                cacheAttributedString: shouldCacheAttributedString
             )
-            if let existingIdx {
-                deferredStreamingTextUpdates[existingIdx] = pending
-            } else {
-                deferredStreamingTextUpdates.append(pending)
-            }
             return
         }
 
@@ -237,13 +235,13 @@ extension AIChatViewModel {
             parsedMarkdown: parsedMarkdown,
             cacheAttributedString: shouldCacheAttributedString
         )
-        if requestScroll && isNearBottom {
+        if StreamingScrollPolicy.shouldFollow(requestScroll: requestScroll, isNearBottom: isNearBottom) {
             scrollToBottomSignal.send()
         }
     }
 
     @MainActor
-    private func applyStreamingTextBlockContent(
+    func applyStreamingTextBlockContent(
         _ block: AssistantBlock,
         messageId: UUID,
         text: String,
@@ -257,7 +255,10 @@ extension AIChatViewModel {
         block.content = text
         if let parsedMarkdown {
             block.cachedMarkdown = parsedMarkdown
-        } else if block.cachedMarkdown == nil {
+        } else {
+            // No parse was supplied (e.g. flushed after a paused stream): the
+            // cached AST may be from an older, shorter snapshot, so rebuild it
+            // from the complete current text. Never render a stale prefix.
             block.cachedMarkdown = MarkdownContent(prepareMarkdownForRender(text))
         }
         if shouldCacheAttributedString {
@@ -275,22 +276,8 @@ extension AIChatViewModel {
 
     @MainActor
     func flushDeferredStreamingTextUpdateIfNeeded() {
-        guard !deferredStreamingTextUpdates.isEmpty else { return }
-        let pendingUpdates = deferredStreamingTextUpdates
-        deferredStreamingTextUpdates.removeAll()
-        for pending in pendingUpdates {
-            guard let message = messages.first(where: { $0.id == pending.messageId }),
-                  let block = message.blocks.first(where: { $0.id == pending.blockId }) else { continue }
-            applyStreamingTextBlockContent(
-                block,
-                messageId: message.id,
-                text: pending.text,
-                parsedMarkdown: pending.parsedMarkdown,
-                cacheAttributedString: pending.cacheAttributedString
-            )
-        }
-        if isNearBottom {
-            scrollToBottomSignal.send()
-        }
+        // Ordered keys drained in first-insertion order; message/block lookup
+        // uses one ID index built per flush instead of a linear scan each time.
+        streamingDisplayCoordinator.flushDeferred(on: self)
     }
 }

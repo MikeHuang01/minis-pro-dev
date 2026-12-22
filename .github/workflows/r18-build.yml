@@ -1,6 +1,6 @@
-name: r17-build
+name: r18-build
 
-# Minis Pro R17 candidate builds.
+# Minis Pro R18 candidate builds.
 #
 # Security boundary:
 #   * manual dispatch only; no push/tag/cron trigger;
@@ -8,7 +8,7 @@ name: r17-build
 #   * outputs are workflow artifacts with explicit retention, never Releases;
 #   * public releases use the separate manually-approved release.yml workflow.
 #
-# Inputs are pinned: R17 snapshot based on R16 commit 04b15449, Xcode 26.3 / SDK 26.2,
+# Inputs are pinned: R18 snapshot based on verified R17 code, Xcode 26.3 / SDK 26.2,
 # Go 1.25.5, and the verified 25-image AOJIT recording (ABI c7e70f43).
 
 on:
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: r17-build-${{ github.ref }}
+  group: r18-build-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -52,7 +52,7 @@ jobs:
           sw_vers
       - name: Assemble pinned AOJIT input for helper self-tests
         run: cat ci-inputs/aojit-images.zip.part-* > ci-inputs/aojit-images.zip
-      - name: Run R16/R17 standalone regression gate
+      - name: Run R16/R17/R18 standalone regression gate
         run: |
           set -o pipefail
           bash scripts/r17_run_standalone_tests.sh
@@ -60,20 +60,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R17-${{ github.run_id }}-standalone-test-logs
+          name: MinisPro-R18-${{ github.run_id }}-standalone-test-logs
           path: test-logs/
           if-no-files-found: warn
           retention-days: 30
 
   build:
-    name: Build verified R17 TIPA candidate
+    name: Build verified R18 TIPA candidate
     needs: source-tests
     runs-on: macos-15
     timeout-minutes: 360
     permissions:
       contents: read
     steps:
-      - name: Checkout R17 source
+      - name: Checkout R18 source
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -107,7 +107,7 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 9;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 10;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes
@@ -540,11 +540,11 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.8.1 --expected-build 9 --expected-min-ios 14.0 \
+            --expected-version 1.8.2 --expected-build 10 --expected-min-ios 14.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
           {
-            echo '### Minis Pro R17 candidate'
+            echo '### Minis Pro R18 candidate'
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -560,7 +560,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R17-${{ github.run_id }}-dSYMs
+          name: MinisPro-R18-${{ github.run_id }}-dSYMs
           path: build/Minis.xcarchive/dSYMs
           if-no-files-found: error
           retention-days: 30
@@ -569,7 +569,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R17-${{ github.run_id }}-xcodebuild-log
+          name: MinisPro-R18-${{ github.run_id }}-xcodebuild-log
           path: xcodebuild.log
           if-no-files-found: warn
           retention-days: 30
@@ -581,7 +581,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.8.1', 'build': '9', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.8.2', 'build': '10', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),
@@ -598,7 +598,7 @@ jobs:
         id: upload-packages
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R17-${{ github.run_id }}-packages
+          name: MinisPro-R18-${{ github.run_id }}-packages
           path: |
             out/${{ inputs.app_name }}-unsigned.ipa
             out/${{ inputs.app_name }}-TrollStore.tipa

@@ -1024,7 +1024,12 @@ struct ContentView: View {
         .sheet(isPresented: $showAlarmList, onDismiss: { fetchAlarmsIfNeeded() }) {
             AlarmListView()
         }
-        .sheet(item: $activeToolSheet) { sheet in
+        .sheet(item: $activeToolSheet, onDismiss: {
+            // Explicit completion callback from the modal host.  The old
+            // inner onDisappear alone could run during coverage/navigation,
+            // leaving the "presenting" gate out of sync on repeated opens.
+            SettingsSheet.endPresentation()
+        }) { sheet in
             toolSheetContent(sheet)
         }
         // Something else is taking over the screen (an incoming share, a

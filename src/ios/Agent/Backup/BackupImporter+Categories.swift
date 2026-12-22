@@ -2,6 +2,38 @@ import Foundation
 
 private let logger = AppLogger(category: "Backup")
 
+private struct BackupVoiceConfusionRecord: Codable {
+    let id: String, phoneticKey: String, variants: [String], correctedTerm: String
+    let locale: String, frequency: Int, negativeFeedbackCount: Int
+    let confidence: Double, lastSeen: Double, source: String
+}
+
+private struct BackupVoiceVocabularyRecord: Codable {
+    let id: String, term: String, phoneticKey: String, locale: String
+    let posTag: String?, frequency: Int, distinctDays: Int
+    let backgroundRank: Int?, lastSeen: Double, source: String
+}
+
+private enum BackupVoiceCorrectionRecord: Codable {
+    case confusion(BackupVoiceConfusionRecord)
+    case vocabulary(BackupVoiceVocabularyRecord)
+
+    init(from decoder: Decoder) throws {
+        if let record = try? BackupVoiceConfusionRecord(from: decoder) {
+            self = .confusion(record)
+        } else {
+            self = .vocabulary(try BackupVoiceVocabularyRecord(from: decoder))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .confusion(let record): try record.encode(to: encoder)
+        case .vocabulary(let record): try record.encode(to: encoder)
+        }
+    }
+}
+
 /// What was captured before a category was touched, so it can be undone.
 ///
 /// §8.1 says the snapshot covers "only the categories that will be modified".
@@ -158,8 +190,9 @@ extension BackupImporter {
 
         // Folders first: sessions carry a folderId, and applying the folder
         // beforehand means the reference resolves immediately.
-        for env in readJSONL(dataDir, base: "folders", as: ChatFolder.self) {
-            await store.applyRemoteFolder(env)
+        report = try await forEachJSONLBatch(dataDir, base: "folders", as: ChatFolder.self, report: report) { records, currentReport in
+            for env in records { await store.applyRemoteFolder(env) }
+            return currentReport
         }
 
         // Sessions before messages — restoreMessage requires the parent row.
@@ -170,24 +203,28 @@ extension BackupImporter {
             let memoryEnabled: Bool
             let modelBinding: String?
         }
-        for rec in readJSONL(dataDir, base: "sessions", as: SessionRecord.self) {
-            let sid = rec.session.id
-            // Refuse rather than silently skip: a running agent loop owns its
-            // message list, and writing under it would scramble sort_order.
-            if await store.isSessionRunning(sid) {
-                report.skipped += 1
-                continue
+        report = try await forEachJSONLBatch(dataDir, base: "sessions", as: SessionRecord.self, report: report) { records, currentReport in
+            var report = currentReport
+            for rec in records {
+                let sid = rec.session.id
+                // Refuse rather than silently skip: a running agent loop owns its
+                // message list, and writing under it would scramble sort_order.
+                if await store.isSessionRunning(sid) {
+                    report.skipped += 1
+                    continue
+                }
+                let outcome = await store.restoreSessionWithTombstoneClear(rec.session,
+                                                         memoryEnabled: rec.memoryEnabled,
+                                                         modelBinding: rec.modelBinding)
+                switch outcome {
+                case .inserted: report.imported += 1; restoredSessionIds.append(sid); allowedSessionIds.insert(sid)
+                case .updated: report.updated += 1; restoredSessionIds.append(sid); allowedSessionIds.insert(sid)
+                case .skippedLocalNewer: report.skipped += 1; allowedSessionIds.insert(sid)
+                case .skippedNoParent, .skippedRunning: report.skipped += 1
+                case .failed(let reason): report.unreadable += 1; report.failed = reason
+                }
             }
-            let outcome = await store.restoreSessionWithTombstoneClear(rec.session,
-                                                     memoryEnabled: rec.memoryEnabled,
-                                                     modelBinding: rec.modelBinding)
-            switch outcome {
-            case .inserted: report.imported += 1; restoredSessionIds.append(sid); allowedSessionIds.insert(sid)
-            case .updated: report.updated += 1; restoredSessionIds.append(sid); allowedSessionIds.insert(sid)
-            case .skippedLocalNewer: report.skipped += 1; allowedSessionIds.insert(sid)
-            case .skippedNoParent, .skippedRunning: report.skipped += 1
-            case .failed(let reason): report.unreadable += 1; report.failed = reason
-            }
+            return report
         }
 
         // [D5] Streamed, batched, cancellation-aware message restore. The D2
@@ -195,23 +232,41 @@ extension BackupImporter {
         // ChatStore before each write. Lines over the cap / malformed lines are
         // counted with content-free shard/line diagnostics, never silently
         // dropped; a read failure fails the category rather than looking empty.
-        var messageResult = try await importChatMessagesStreaming(
-            dataDir: dataDir, store: store,
-            allowedSessionIds: allowedSessionIds)
-        messageResult.merge(into: &report)
+        do {
+            var messageResult = try await importChatMessagesStreaming(
+                dataDir: dataDir, store: store,
+                allowedSessionIds: allowedSessionIds)
+            messageResult.merge(into: &report)
+        } catch let failure as BackupCategoryReadFailure {
+            var failedReport = report
+            failedReport.imported += failure.report.imported
+            failedReport.updated += failure.report.updated
+            failedReport.skipped += failure.report.skipped
+            failedReport.unreadable += failure.report.unreadable
+            failedReport.filesSkippedByPermission += failure.report.filesSkippedByPermission
+            failedReport.linesScanned += failure.report.linesScanned
+            failedReport.shardsRead += failure.report.shardsRead
+            failedReport.badLines += failure.report.badLines
+            failedReport.warnings.append(contentsOf: failure.report.warnings)
+            throw BackupCategoryReadFailure(report: failedReport, message: failure.message)
+        }
 
-        for marker in readJSONL(dataDir, base: "compact_markers", as: CompactMarker.self) {
-            guard allowedSessionIds.contains(marker.sessionId) else {
-                report.skipped += 1
-                continue
+        report = try await forEachJSONLBatch(dataDir, base: "compact_markers", as: CompactMarker.self, report: report) { records, currentReport in
+            var report = currentReport
+            for marker in records {
+                guard allowedSessionIds.contains(marker.sessionId) else {
+                    report.skipped += 1
+                    continue
+                }
+                if store.isSessionRunning(marker.sessionId) { report.skipped += 1; report.filesSkippedByPermission += 1; continue }
+                switch await store.restoreCompactMarker(marker) {
+                case .inserted: report.imported += 1
+                case .updated: report.updated += 1
+                case .skippedLocalNewer, .skippedNoParent, .skippedRunning: report.skipped += 1
+                case .failed(let reason): report.unreadable += 1; report.failed = reason
+                }
             }
-            if store.isSessionRunning(marker.sessionId) { report.skipped += 1; report.filesSkippedByPermission += 1; continue }
-            switch await store.restoreCompactMarker(marker) {
-            case .inserted: report.imported += 1
-            case .updated: report.updated += 1
-            case .skippedLocalNewer, .skippedNoParent, .skippedRunning: report.skipped += 1
-            case .failed(let reason): report.unreadable += 1; report.failed = reason
-            }
+            return report
         }
 
         // Session file trees: rebuild <sid>/ wholesale (§8.3).
@@ -283,7 +338,8 @@ extension BackupImporter {
             let isEnabled: Bool, installedAt: Date, updatedAt: Date, body: String
             let sourceURL: String?
         }
-        for rec in readJSONL(dataDir, base: "skills", as: SkillRecord.self) {
+        report = try await forEachJSONLBatch(dataDir, base: "skills", as: SkillRecord.self, report: report) { records, currentReport in
+            var report = currentReport
             // importSkillFromSync preserves the id and applies its own LWW,
             // which is exactly Merge semantics; it also skips markDirty, so the
             // rescan below stages the changes instead.
@@ -291,13 +347,16 @@ extension BackupImporter {
             // It is only consulted if parsing rec.body fails to yield one —
             // a skill whose SKILL.md has malformed frontmatter would otherwise
             // restore as "Untitled Skill" despite the backup knowing better.
-            let applied = await MainActor.run {
-                SkillStore.shared.importSkillFromSync(
-                    skillId: rec.id, content: rec.body, source: .file,
-                    isEnabled: rec.isEnabled, installedAt: rec.installedAt,
-                    updatedAt: rec.updatedAt, fallbackName: rec.name)
+            for rec in records {
+                let applied = await MainActor.run {
+                    SkillStore.shared.importSkillFromSync(
+                        skillId: rec.id, content: rec.body, source: .file,
+                        isEnabled: rec.isEnabled, installedAt: rec.installedAt,
+                        updatedAt: rec.updatedAt, fallbackName: rec.name)
+                }
+                if applied { report.imported += 1 } else { report.skipped += 1 }
             }
-            if applied { report.imported += 1 } else { report.skipped += 1 }
+            return report
         }
 
         let files = try restoreFileTree(
@@ -484,25 +543,27 @@ extension BackupImporter {
         // would resolve to nothing, silently.
         //
         // Absent in packages written by older builds — that is not an error,
-        // the file simply isn't there and `readJSONL` returns [].
-        let rules = readJSONL(root.appendingPathComponent("data", isDirectory: true),
-                              base: "thinking_rules", as: BackupThinkingRuleRecord.self)
-        if !rules.isEmpty {
+        // the optional streaming reader returns an empty stream.
+        report = try await forEachJSONLBatch(root.appendingPathComponent("data", isDirectory: true),
+                               base: "thinking_rules", as: BackupThinkingRuleRecord.self, report: report) { rules, currentReport in
+            var report = currentReport
             let outcome = await Self.importThinkingRules(rules)
             report.imported += outcome.written
             report.skipped += outcome.skipped
+            return report
         }
 
         // [T-subagent-own-store] Also after the instance merge: a definition's
         // modelGroupId points at a model group that the merge above may have
         // just restored. Absent in packages written before sub agents moved out
-        // of provider_config.json — readJSONL returns [] and that is not an error.
-        let agents = readJSONL(root.appendingPathComponent("data", isDirectory: true),
-                               base: "sub_agents", as: BackupSubAgentRecord.self)
-        if !agents.isEmpty {
+        // of provider_config.json — the optional streaming reader returns empty.
+        report = try await forEachJSONLBatch(root.appendingPathComponent("data", isDirectory: true),
+                               base: "sub_agents", as: BackupSubAgentRecord.self, report: report) { agents, currentReport in
+            var report = currentReport
             let outcome = await Self.importSubAgents(agents)
             report.imported += outcome.written
             report.skipped += outcome.skipped
+            return report
         }
 
         // §3.3: credentials belong to this category and restore with it.
@@ -826,39 +887,75 @@ extension BackupImporter {
             return report
         }
 
-        struct ConfusionRecord: Codable {
-            let id: String, phoneticKey: String, variants: [String], correctedTerm: String
-            let locale: String, frequency: Int, negativeFeedbackCount: Int
-            let confidence: Double, lastSeen: Double, source: String
-        }
-        struct VocabularyRecord: Codable {
-            let id: String, term: String, phoneticKey: String, locale: String
-            let posTag: String?, frequency: Int, distinctDays: Int
-            let backgroundRank: Int?, lastSeen: Double, source: String
-        }
-
         // NOTE: the DB exposes only aggregate upserts (they BUMP frequency
         // rather than setting it), so counters are not restored verbatim —
         // a restored dictionary keeps its terms but its frequencies re-converge
         // through use. Faithful counter restore needs a set-exact API; recorded
         // as a known limitation rather than silently pretending otherwise.
-        for rec in readJSONL(dataDir, base: "voice_correction", as: ConfusionRecord.self)
-        where !rec.correctedTerm.isEmpty {
-            await db.upsertConfusion(
-                phoneticKey: rec.phoneticKey,
-                originalVariant: rec.variants.first ?? rec.correctedTerm,
-                correctedTerm: rec.correctedTerm, locale: rec.locale,
-                contextSample: nil, asrProvider: "restore", source: rec.source)
-            report.imported += 1
+        report = try await forEachJSONLBatch(dataDir, base: "voice_correction", as: BackupVoiceCorrectionRecord.self, report: report) { records, currentReport in
+            var report = currentReport
+            for record in records {
+                switch record {
+                case .confusion(let rec):
+                    guard !rec.correctedTerm.isEmpty else { report.skipped += 1; continue }
+                    await db.upsertConfusion(
+                        phoneticKey: rec.phoneticKey,
+                        originalVariant: rec.variants.first ?? rec.correctedTerm,
+                        correctedTerm: rec.correctedTerm, locale: rec.locale,
+                        contextSample: nil, asrProvider: "restore", source: rec.source)
+                    report.imported += 1
+                case .vocabulary(let rec):
+                    guard !rec.term.isEmpty else { report.skipped += 1; continue }
+                    await db.upsertVocabulary(
+                        term: rec.term, phoneticKey: rec.phoneticKey, locale: rec.locale,
+                        posTag: rec.posTag, backgroundRank: rec.backgroundRank,
+                        occurrences: max(rec.frequency, 1),
+                        day: Self.dayKey(from: rec.lastSeen))
+                    report.imported += 1
+                }
+            }
+            return report
         }
-        for rec in readJSONL(dataDir, base: "voice_correction", as: VocabularyRecord.self)
-        where !rec.term.isEmpty {
-            await db.upsertVocabulary(
-                term: rec.term, phoneticKey: rec.phoneticKey, locale: rec.locale,
-                posTag: rec.posTag, backgroundRank: rec.backgroundRank,
-                occurrences: max(rec.frequency, 1),
-                day: Self.dayKey(from: rec.lastSeen))
-            report.imported += 1
+        return report
+    }
+
+    /// Read one JSONL category as bounded batches. Missing streams stay
+    /// optional for old packages and empty exports; existing unreadable
+    /// directories/shards throw. Diagnostics are merged exactly once per
+    /// stream and never include record content.
+    func forEachJSONLBatch<T: Codable>(
+        _ dir: URL,
+        base: String,
+        as type: T.Type,
+        required: Bool = false,
+        report initialReport: CategoryReport,
+        batchPolicy: BackupJSONLBatchPolicy = .default,
+        consume: ([T], CategoryReport) async -> CategoryReport
+    ) async throws -> CategoryReport {
+        let diagnostics = BackupJSONLReaderDiagnostics()
+        var report = initialReport
+        do {
+            let reader: BackupJSONLStreamReader<T> = try BackupJSONLStreamReader(
+                directory: dir, base: base, required: required, diagnostics: diagnostics)
+            defer { reader.close() }
+            while let batch = try reader.nextBatch(batchPolicy) {
+                report = await consume(batch, report)
+            }
+        } catch {
+            if error is CancellationError { throw error }
+            report.linesScanned += diagnostics.linesRead
+            report.shardsRead += diagnostics.shardsRead
+            report.badLines += diagnostics.badLines
+            if diagnostics.hasProblems {
+                report.warnings.append("\(base): \(diagnostics.summary)")
+            }
+            throw BackupCategoryReadFailure(report: report, message: error.localizedDescription)
+        }
+        report.linesScanned += diagnostics.linesRead
+        report.shardsRead += diagnostics.shardsRead
+        report.badLines += diagnostics.badLines
+        if diagnostics.hasProblems {
+            report.warnings.append("\(base): \(diagnostics.summary)")
         }
         return report
     }
@@ -1035,29 +1132,6 @@ extension BackupImporter {
             logger.error("[Restore] \(category.rawValue): \(missingBlobs) file(s) referenced by the index are MISSING from the package")
         }
         return (written, bytes, missingBlobs, rejectedPaths, writeFailures, permissionDenied)
-    }
-
-    /// Read every shard of a JSONL stream, unwrapping the `t`/`v`/`d` envelope.
-    func readJSONL<T: Codable>(_ dir: URL, base: String, as type: T.Type) -> [T] {
-        let fm = FileManager.default
-        let names = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
-            .filter { $0 == "\(base).jsonl" || ($0.hasPrefix("\(base)-") && $0.hasSuffix(".jsonl")) }
-            .sorted()
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        var out: [T] = []
-        for name in names {
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)) else { continue }
-            for line in data.split(separator: 0x0A) where !line.isEmpty {
-                // Per-line tolerance (§2.2 rule 3): a record this build cannot
-                // parse is skipped, and the rest of the file still imports.
-                if let env = try? decoder.decode(BackupRecordEnvelope<T>.self, from: Data(line)) {
-                    out.append(env.d)
-                }
-            }
-        }
-        return out
     }
 
     private func encodeParts(_ parts: [ContentPart]) -> String? {

@@ -59,33 +59,6 @@ extension BackupImporter {
         }
     }
 
-    /// Streaming replacement for the small-category `readJSONL` helper.
-    ///
-    /// Same tolerance contract (one bad line never kills the file) but built on
-    /// `BackupJSONLStreamReader`, so it no longer slurps a whole shard with
-    /// `try? Data(contentsOf:)`. `required == false` keeps an absent stream as
-    /// an empty result — correct for categories older packages simply do not
-    /// contain — while an UNREADABLE directory or shard still throws.
-    func readJSONLStreaming<T: Codable>(_ dir: URL,
-                                        base: String,
-                                        as type: T.Type,
-                                        required: Bool = false,
-                                        result: inout ChatMessagesImportResult) throws -> [T] {
-        let diagnostics = BackupJSONLReaderDiagnostics()
-        let reader: BackupJSONLStreamReader<T> = try BackupJSONLStreamReader(
-            directory: dir, base: base, required: required, diagnostics: diagnostics)
-        defer { reader.close() }
-        var out: [T] = []
-        while let record = try reader.next() { out.append(record) }
-        result.linesScanned += diagnostics.linesRead
-        result.shardsRead += diagnostics.shardsRead
-        result.badLines += diagnostics.badLines
-        if diagnostics.hasProblems {
-            result.warnings.append("\(base): \(diagnostics.summary)")
-        }
-        return out
-    }
-
     /// Restore every `data/messages*.jsonl` record, in order, in bounded
     /// batches. Throws on I/O and cancellation; per-line decode failures are
     /// counted and reported, never thrown.
@@ -102,24 +75,39 @@ extension BackupImporter {
         // shard on its first write, so a backup of empty chats has no file.
         // Directory/permission/read failures still throw; they are never
         // mistaken for an empty stream.
-        let reader: BackupJSONLStreamReader<BackupMessageRecord> = try BackupJSONLStreamReader(
-            directory: dataDir, base: "messages", required: false, diagnostics: diagnostics)
-        defer { reader.close() }
+        do {
+            let reader: BackupJSONLStreamReader<BackupMessageRecord> = try BackupJSONLStreamReader(
+                directory: dataDir, base: "messages", required: false, diagnostics: diagnostics)
+            defer { reader.close() }
 
-        let policy = BackupJSONLBatchPolicy.default
-        while true {
-            guard let batch = try reader.nextBatch(policy), !batch.isEmpty else { break }
-            for msg in batch {
-                if let allowed = allowedSessionIds, !allowed.contains(msg.sessionId) {
-                    result.skipped += 1
-                    result.permissionSkipped += 1
-                    continue
+            let policy = BackupJSONLBatchPolicy.default
+            while true {
+                guard let batch = try reader.nextBatch(policy), !batch.isEmpty else { break }
+                for msg in batch {
+                    if let allowed = allowedSessionIds, !allowed.contains(msg.sessionId) {
+                        result.skipped += 1
+                        result.permissionSkipped += 1
+                        continue
+                    }
+                    await restoreOneMessage(msg, store: store, result: &result)
                 }
-                await restoreOneMessage(msg, store: store, result: &result)
+                // No reference to `batch` survives the loop body: the next
+                // `nextBatch` call is made with the previous array already out of
+                // scope, so a 100k-message history is never resident at once.
             }
-            // No reference to `batch` survives the loop body: the next
-            // `nextBatch` call is made with the previous array already out of
-            // scope, so a 100k-message history is never resident at once.
+        } catch {
+            if error is CancellationError { throw error }
+            result.linesScanned += diagnostics.linesRead
+            result.shardsRead += diagnostics.shardsRead
+            result.badLines += diagnostics.badLines
+            if diagnostics.hasProblems {
+                result.warnings.append("messages: \(diagnostics.summary)")
+            }
+            throw BackupCategoryReadFailure(report: {
+                var report = CategoryReport(category: BackupCategory.chats.rawValue)
+                result.merge(into: &report)
+                return report
+            }(), message: error.localizedDescription)
         }
 
         result.linesScanned += diagnostics.linesRead

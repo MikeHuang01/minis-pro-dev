@@ -1,5 +1,15 @@
 import Foundation
 
+/// Preserves the partially accumulated category report when a JSONL shard
+/// fails after earlier rows were already applied. The outer category boundary
+/// can then trigger rollback without hiding diagnostics as an empty success.
+struct BackupCategoryReadFailure: LocalizedError {
+    let report: BackupImporter.CategoryReport
+    let message: String
+
+    var errorDescription: String? { message }
+}
+
 private let logger = AppLogger(category: "Backup")
 
 /// Restores a `.minisbak` package (docs/backup-restore-design.md §8).
@@ -279,7 +289,12 @@ actor BackupImporter {
                 }
             } catch {
                 logger.error("[Restore] category \(category.rawValue) failed: \(error.localizedDescription)")
-                var cat = CategoryReport(category: category.rawValue)
+                var cat: CategoryReport
+                if let readFailure = error as? BackupCategoryReadFailure {
+                    cat = readFailure.report
+                } else {
+                    cat = CategoryReport(category: category.rawValue)
+                }
                 cat.failed = error.localizedDescription
                 report.categories.append(cat)
                 if let snapshot {

@@ -103,7 +103,6 @@ struct MinisApp: App {
     /// presenting `WebAppWebViewScreen`. Cleared when the user dismisses the
     /// immersive WebView (back-edge swipe / programmatic dismiss).
     @State private var pendingWebAppPresentation: WebAppPresentation?
-    @State private var pendingURLWhileLocked: URL?
 
     #if DEBUG
     let debugServer = DebugServer()
@@ -246,44 +245,17 @@ struct MinisApp: App {
                 SpeechPlayerControl()
                 AppLockOverlay()
             }
-                .onReceive(SessionLockStore.shared.$appIsLocked) { locked in
-                    guard !RootfsMaintenanceState.shared.isActive,
-                          !locked, let url = pendingURLWhileLocked else { return }
-                    pendingURLWhileLocked = nil
-                    if BackupOpenRouter.handle(url) {
-                        // .minisbak → restore flow, not the attachment pipeline.
-                    } else if ExternalFileImporter.canIngest(url) {
-                        ExternalFileImporter.ingest(url, into: shareCoordinator)
-                        return
-                    }
-                    DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
+                // [T-r18-c1-url-router] One queue and one replay trigger for
+                // external URLs. Both notifications only ask the router to
+                // drain; it re-reads lock + maintenance itself, so an unlock
+                // during maintenance stays queued and the two former
+                // `.rootfsMaintenanceExited` observers cannot process an
+                // event twice.
+                .onReceive(SessionLockStore.shared.$appIsLocked) { _ in
+                    ExternalURLOpenRouter.shared.replayIfPossible()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .rootfsMaintenanceExited)) { _ in
-                    guard !SessionLockStore.shared.appIsLocked,
-                          let url = pendingURLWhileLocked else { return }
-                    pendingURLWhileLocked = nil
-                    if BackupOpenRouter.handle(url) {
-                        return
-                    }
-                    if ExternalFileImporter.canIngest(url) {
-                        ExternalFileImporter.ingest(url, into: shareCoordinator)
-                        return
-                    }
-                    DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .rootfsMaintenanceExited)) { _ in
-                    Task { @MainActor in
-                        for url in RootfsMaintenanceState.shared.takeDeferredExternalURLs() {
-                            if BackupOpenRouter.handle(url) {
-                                continue
-                            }
-                            if ExternalFileImporter.canIngest(url) {
-                                ExternalFileImporter.ingest(url, into: shareCoordinator)
-                            } else {
-                                DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
-                            }
-                        }
-                    }
+                    ExternalURLOpenRouter.shared.replayIfPossible()
                 }
                 // Force a full ContentView rebuild whenever the user-selected
                 // language changes. Without this, SwiftUI keeps Text/Label
@@ -355,29 +327,7 @@ struct MinisApp: App {
                 .environment(\.locale, appLanguage.isEmpty ? .current : Locale(identifier: appLanguage))
                 .compat14DynamicTypeSize(fontSettings.appBaseScale.dynamicTypeSize)
                 .onOpenURL { url in
-                    shareLog.info("[Share] onOpenURL: \(url.absoluteString)")
-                    guard !SessionLockStore.shared.appIsLocked else {
-                        shareLog.info("[Share] onOpenURL deferred — app is locked")
-                        pendingURLWhileLocked = url
-                        return
-                    }
-                    guard !RootfsMaintenanceState.shared.isActive else {
-                        RootfsMaintenanceState.shared.deferExternalURL(url)
-                        shareLog.info("[RootFS Maintenance] onOpenURL deferred until maintenance exit")
-                        return
-                    }
-                    guard !RootfsMaintenanceState.shared.isActive else {
-                        shareLog.info("[RootFS Maintenance] deferring external URL until maintenance exit")
-                        pendingURLWhileLocked = url
-                        return
-                    }
-                    if BackupOpenRouter.handle(url) {
-                        // .minisbak → restore flow, not the attachment pipeline.
-                    } else if ExternalFileImporter.canIngest(url) {
-                        ExternalFileImporter.ingest(url, into: shareCoordinator)
-                        return
-                    }
-                    DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
+                    ExternalURLOpenRouter.shared.receive(url, source: .swiftUIOnOpenURL)
                 }
                 // Fullscreen immersive WebView for HTML web-app shortcuts.
                 // Driven by `.openWebAppDeepLink` (posted by DeepLinkRouter
@@ -1369,7 +1319,14 @@ struct MinisApp: App {
             let resolved = try WebAppPathResolver.resolve(shortcut)
             binding.wrappedValue = WebAppPresentation(id: shortcut.id, shortcut: shortcut, resolved: resolved)
         } catch {
-            lifecycleLog.error("[WebApp] deeplink resolve failed scope=\(shortcut.pathScope.rawValue) htmlPath=\(shortcut.htmlPath) error=\(error)")
+            // [T-r18-c1-log-privacy] No raw path/query or full error text on
+            // the default line; sanitised detail only inside the limited
+            // detail window.
+            var detail = "kind=\(AppLogger.errorKind(error)) htmlPath=\(AppLogger.pathSummary(shortcut.htmlPath))"
+            if AppLogger.isDetailEnabled() {
+                detail += " error=\"\(AppLogger.safeDetail(String(describing: error)))\""
+            }
+            lifecycleLog.error("[WebApp] deeplink resolve failed scope=\(shortcut.pathScope.rawValue) \(detail)")
         }
     }
 }

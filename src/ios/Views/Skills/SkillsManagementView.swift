@@ -29,13 +29,9 @@ struct SkillsManagementView: View {
     @ObservedObject private var store = SkillStore.shared
     @State private var showImportSheet = false
     @State private var showSkillsBrowser = false
-    /// [T-skill-detail-freeze] The tapped skill, presented in a lazy sheet.
-    /// The row used to be a closure `NavigationLink` inside this `List`; on
-    /// iOS 16 the pushed destination was built as part of the row's navigation
-    /// update, and `SkillDetailView.body` walked the filesystem on every render
-    /// (see `reloadDetailSnapshot`). Keep the destination out of the row and
-    /// present it only after the tap lands.
-    @State private var selectedSkillForDetail: Skill?
+    /// Open detail through the enclosing Settings navigation host. Keeping
+    /// details in the same stack avoids a nested modal presenter on iOS 16.
+    var onOpenSkill: ((String) -> Void)? = nil
     @State private var searchQuery = ""
     /// Top toast shared by "Force iCloud Sync All" and "Copy Source URL".
     @State private var toastMessage: String?
@@ -97,7 +93,7 @@ struct SkillsManagementView: View {
                     // Toggle is a sibling, not part of the Button label, so
                     // flipping it never also opens the detail.
                     Button {
-                        selectedSkillForDetail = skill
+                        if let onOpenSkill { onOpenSkill(skill.id) }
                         // [R16-skills-breadcrumbs] id hash only — no name/path.
                         CrashBreadcrumbs.record("skills.row.tap",
                                                 detail: "id=\(CrashBreadcrumbs.hash8(skill.id))")
@@ -133,7 +129,7 @@ struct SkillsManagementView: View {
                         .foregroundColor(.secondary)
                         .frame(width: 16, height: 28)
                         .contentShape(Rectangle())
-                        .onTapGesture { selectedSkillForDetail = skill }
+                        .onTapGesture { onOpenSkill?(skill.id) }
                         .accessibilityHidden(true)
                 }
                 .modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {
@@ -217,14 +213,6 @@ struct SkillsManagementView: View {
         }
         .sheet(isPresented: $showImportSheet) {
             ImportSkillSheet()
-        }
-        // [T-skill-detail-freeze] Lazy detail presentation: the destination is
-        // only built once a row is tapped, and it gets its own navigation stack
-        // so the file rows inside `SkillDetailView` still push normally.
-        .sheet(item: $selectedSkillForDetail, onDismiss: { selectedSkillForDetail = nil }) { skill in
-            CompatNavigationStack {
-                SkillDetailView(skillId: skill.id)
-            }
         }
         // [R16-skills-list-refresh] The browser can install skills through a
         // path that does not go through this store's mutators, so it still
@@ -514,8 +502,9 @@ private struct SettingsActionIcon: View {
 
 // MARK: - Skill Detail View
 
-private struct SkillDetailView: View {
+struct SkillDetailView: View {
     let skillId: String
+    var onDone: (() -> Void)? = nil
     @ObservedObject private var store = SkillStore.shared
     @State private var isUpdating = false
     @State private var showFilePicker = false
@@ -770,7 +759,10 @@ private struct SkillDetailView: View {
             // navigation stack inside a sheet, so it needs an explicit Done
             // button (the pushed route used to get the system Back button).
             ToolbarItem(placement: .compatTopBarLeading) {
-                Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
+                Button(AppLocalized("Done")) {
+                    if let onDone { onDone() }
+                    else { presentationMode.wrappedValue.dismiss() }
+                }
             }
             ToolbarItem(placement: .compatTopBarTrailing) {
                 Button { shareSkill() } label: {

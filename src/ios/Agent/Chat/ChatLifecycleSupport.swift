@@ -602,6 +602,128 @@ final class ViewModelCache {
     /// would only keep more finished children's text in memory.
     static let childSoftCap: Int = 10
 
+    // BEGIN VMCacheCostBudget
+    /// [T-vmcache-cost-budget] P5: an ADDITIONAL budget beside the count caps
+    /// above — not a replacement for them, and not a second cache.
+    ///
+    /// The count caps say "how many conversations"; they cannot say "how much
+    /// memory", and that is exactly what varies by two orders of magnitude
+    /// between a two-line chat and a session holding forty tool results and
+    /// rendered tables. This budget measures the VMs ALREADY in `cache` and
+    /// trims the coldest ones when the total goes over the high-water mark,
+    /// stopping at the low-water mark so a cache sitting on the line does not
+    /// thrash.
+    ///
+    /// The decision itself lives in `SessionCacheCostPolicy` (pure,
+    /// UIKit-free, executable on its own). Nothing here decides anything: it
+    /// measures, asks the policy, then performs what the policy returned.
+    private var lastKnownProcessFootprint: Int?
+
+    /// Measurement is real but counts only: text in UTF-8 BYTES, blocks whose
+    /// parsed tree is still resident, and images. No string is copied out and
+    /// nothing measured is ever logged.
+    private func measure(_ vm: AIChatViewModel) -> SessionCacheCostPolicy.Measurement {
+        var textBytes = 0
+        var renderedBlocks = 0
+        var renderedBytes = 0
+        var images = 0
+        // `messages`, not `agentHistory`: the cache holds what was RENDERED,
+        // which is what stays resident. Checking both parsed forms keeps the
+        // count honest whether the block was laid out by the SwiftUI path or
+        // the TextKit one.
+        for message in vm.messages {
+            textBytes += message.content.utf8.count
+            images += message.attachments.filter(\.isImage).count
+            for block in message.blocks {
+                let bytes = block.content.utf8.count
+                textBytes += bytes
+                if block.cachedMarkdown != nil || block.cachedAttributedString != nil {
+                    renderedBlocks += 1
+                    renderedBytes += bytes
+                }
+            }
+        }
+        return SessionCacheCostPolicy.Measurement(
+            textBytes: textBytes,
+            renderedBlockCount: renderedBlocks,
+            renderedBlockTextBytes: renderedBytes,
+            imageCount: images)
+    }
+
+    /// [T-vmcache-cost-budget] The states a cached VM must never lose.
+    ///
+    /// Every source here already existed; nothing new tracks the user. Note
+    /// what is deliberately NOT read as a protection for the render tier:
+    /// `hasUnsentDraft` is passed through, and the POLICY decides that a draft
+    /// blocks an eviction but not a render release — a release leaves
+    /// `inputText` and `attachments` untouched, so a draft survives it.
+    private func protection(for sessionId: String, _ vm: AIChatViewModel) -> SessionCacheCostPolicy.Protection {
+        var flags: SessionCacheCostPolicy.Protection = []
+        if isOnScreen(sessionId) { flags.insert(.onScreen) }
+        if vm.isProcessing { flags.insert(.running) }
+        if SessionActivityTracker.shared.activeSessions.contains(sessionId) { flags.insert(.running) }
+        if AgentJobRegistry.shared.hasActiveChildren(parent: sessionId) { flags.insert(.resumableBackground) }
+        if UserAskCenter.shared.hasPendingAsk(inSession: sessionId) { flags.insert(.awaitingAnswer) }
+        if vm.hasUnsentDraft { flags.insert(.unsentDraft) }
+        return flags
+    }
+
+    /// The budget in force. Rebuilt on every sweep so a process that has grown
+    /// (iSH booted, a big import ran) tightens automatically, and one that has
+    /// shrunk relaxes again.
+    private func costLimits() -> SessionCacheCostPolicy.Limits {
+        let footprint = SessionCacheCostPolicy.ProcessFootprint.currentBytes() ?? lastKnownProcessFootprint
+        if let footprint { lastKnownProcessFootprint = footprint }
+        return SessionCacheCostPolicy.Limits.shipping(
+            processFootprintBytes: footprint,
+            deviceMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            sessionSlots: ConcurrencyLimits.sessionSlots,
+            childCountCap: Self.childSoftCap)
+    }
+
+    /// One policy entry per resident VM. `lastUsed` is the LRU position, so
+    /// the policy needs no clock of its own.
+    private func costEntry(for sessionId: String, _ vm: AIChatViewModel) -> SessionCacheCostPolicy.Entry {
+        SessionCacheCostPolicy.Entry(
+            id: sessionId,
+            pool: poolKind(sessionId) == .child ? .child : .normal,
+            measurement: measure(vm),
+            lastUsed: lruOrder.firstIndex(of: sessionId) ?? 0,
+            protection: protection(for: sessionId, vm))
+    }
+
+    /// Estimated cost of what the cache holds right now. Counts and bytes only.
+    var estimatedCacheCostBytes: Int {
+        cache.reduce(0) { total, pair in total + costEntry(for: pair.key, pair.value).cost }
+    }
+
+    /// Run the cost sweep.
+    ///
+    /// Called after every mutation of the cache (the same call sites that sweep
+    /// the count caps) and from the memory-warning path. The count caps keep
+    /// running FIRST and unchanged, so this can only ever remove something the
+    /// old code would have kept — never keep something it would have dropped.
+    private func enforceCostBudget(keeping: String? = nil) {
+        guard !cache.isEmpty else { return }
+        let limits = costLimits()
+        let entries = lruOrder.compactMap { id in cache[id].map { costEntry(for: id, $0) } }
+        let actions = SessionCacheCostPolicy.decide(entries: entries, limits: limits, keeping: keeping)
+        guard !actions.isEmpty else { return }
+        let before = entries.reduce(0) { $0 + $1.cost }
+        for action in actions {
+            switch action {
+            case .releaseRender(let id):
+                // Free and reversible: the next render rebuilds the tree; the
+                // vm keeps its text, its draft and its scroll state.
+                cache[id]?.releaseRenderState()
+            case .evict(let id):
+                if let vm = cache[id] { evict(id, vm: vm, reason: "over cost budget") }
+            }
+        }
+        logger.info("🔄SESSION ViewModelCache cost sweep high=\(limits.highWaterCost) low=\(limits.lowWaterCost) actions=\(actions.count) costBefore=\(before) resident=\(self.cache.count)")
+    }
+    // END VMCacheCostBudget
+
     init() {
         // Evict aggressively under memory pressure — same hook BrowserTabPool
         // and ThumbnailCache use. Drops every non-processing cached VM (and
@@ -923,6 +1045,9 @@ final class ViewModelCache {
     private func evictIfOverCap(keeping: String? = nil) {
         evictPool(.normal, cap: Self.softCap, keeping: keeping)
         evictPool(.child, cap: Self.childSoftCap, keeping: keeping)
+        // [T-vmcache-cost-budget] Only after the count caps have run, so this
+        // adds removals and never rescues one.
+        enforceCostBudget(keeping: keeping)
     }
 
     private func poolKind(_ sessionId: String) -> PoolKind {

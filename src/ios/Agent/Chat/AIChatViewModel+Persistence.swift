@@ -112,9 +112,11 @@ extension AIChatViewModel {
             logger.info("[ReloadTrace] DEFER reason=\(reason) sid=\(sessionId.prefix(8)) — canResume with unpersisted candidate (blocks=\(candidate.blocks.count) > committed=\(self.committedBlockCount)); not overwriting in-memory interrupted content")
             return
         }
-        let dbMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
+        let fingerprint = await ChatStore.shared.sessionMessageFingerprint(
+            sessionId: sessionId, deviceId: remoteDeviceId
+        ) ?? SessionMessageFingerprint.empty
         // [T-stream-empty-banner-trace race fix] Re-check after the
-        // `await loadMessages` suspension: a `send()` invocation
+        // `await` suspension: a `send()` invocation
         // queued just behind us on the main thread can have flipped
         // `isProcessing` to true and appended a placeholder assistant
         // message while we were waiting on disk I/O. If we proceed
@@ -126,46 +128,50 @@ extension AIChatViewModel {
         // assistant to attach the error to, so it falls back to
         // `vm.errorMessage`). Punt to the idle-drain path which will
         // pick this up after `isProcessing` returns to false.
-        if isProcessing || isCompacting {
+        //
+        // R18 P1: the same post-await check also covers the session switch,
+        // compaction and retry-truncation windows, and the fingerprint is
+        // re-read so a write that landed during the suspension is not lost.
+        var checkpoint = SessionRefreshGate.AwaitCheckpoint(
+            sessionId: sessionId,
+            fingerprint: fingerprint,
+            isProcessing: isProcessing,
+            isCompacting: isCompacting,
+            isTruncatingForRetry: isTruncatingForRetry
+        )
+        if isProcessing || isCompacting || isTruncatingForRetry {
             self.pendingSyncReloadOnIdle = true
-            logger.info("[ReloadTrace] DEFER-AFTER-AWAIT reason=\(reason) sid=\(sessionId.prefix(8)) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) — race detected after loadMessages await, will reload on idle")
+            logger.info("[ReloadTrace] DEFER-AFTER-AWAIT reason=\(reason) sid=\(sessionId.prefix(8)) isProcessing=\(self.isProcessing) isCompacting=\(self.isCompacting) isTruncating=\(self.isTruncatingForRetry) — race detected after fingerprint await, will reload on idle")
             return
         }
-        let lastDbSortOrder = dbMessages.last?.sortOrder ?? 0
-        let dbCount = dbMessages.count
-        // Reload when new messages exist beyond our baseline. The second condition
-        // handles synced sessions that were initially empty (lastKnownDbSortOrder == 0)
-        // — messages arriving via iCloud should trigger a reload in that case too.
-        // Also reload when messages were removed (e.g. retry deletion propagated from
-        // another device) — detected by DB count being less than the known baseline.
-        let hasNewMessages = lastDbSortOrder > lastKnownDbSortOrder
-        let wasEmptyNowHasMessages = lastKnownDbSortOrder == 0 && !dbMessages.isEmpty && messages.count <= 1
-        let hasRemovedMessages = dbCount < lastKnownDbCount
-        // Detect a silent sort_order rewrite by another sync path (e.g.
-        // iCloud HEAL when LWW skipped the message but sort_order
-        // disagreed with server). Without this, the view model's
-        // in-memory ChatMessage array stays in the old order forever
-        // because lastDbSortOrder is unchanged. Hash the sequence of
-        // (id, sortOrder) pairs and compare against the last seen.
-        let hash = Self.computeOrderHash(of: dbMessages)
-        let hasReorderedMessages = hash != lastKnownDbOrderHash && lastKnownDbOrderHash != 0
-        if hasNewMessages || wasEmptyNowHasMessages || hasRemovedMessages || hasReorderedMessages {
-            let branch: String
-            if hasRemovedMessages { branch = "hasRemovedMessages" }
-            else if hasReorderedMessages { branch = "hasReorderedMessages" }
-            else if wasEmptyNowHasMessages { branch = "wasEmptyNowHasMessages" }
-            else { branch = "hasNewMessages" }
-            logger.info("[ReloadTrace] LOAD reason=\(reason) branch=\(branch) sid=\(sessionId.prefix(8)) dbCount=\(dbCount) knownCount=\(self.lastKnownDbCount) lastDB=\(lastDbSortOrder) lastKnown=\(self.lastKnownDbSortOrder) uiMsgs=\(self.messages.count) hashDiff=\(hash != self.lastKnownDbOrderHash)")
-            lastKnownDbSortOrder = lastDbSortOrder
-            lastKnownDbCount = dbCount
-            lastKnownDbOrderHash = hash
+        // Remote-device sessions read `remote_messages`, which this build does
+        // not revision-track; the gate always reloads them, matching the old
+        // probe-and-load behaviour for that path. Everything local is decided by
+        // the body-free fingerprint: no change ⇒ zero decode batches, change ⇒
+        // exactly one (the loadSession below).
+        let decision = SessionRefreshGate.decide(
+            known: lastKnownMessageFingerprint,
+            current: fingerprint,
+            isRemoteSession: remoteDeviceId != nil
+        )
+        if decision.shouldReload {
+            // Re-check after the (synchronous-to-us) decision so a session swap
+            // that happened while we were awaiting cannot apply the old result.
+            guard SessionRefreshGate.isStillCurrent(checkpoint, sessionId: sessionId, fingerprint: fingerprint) else {
+                self.pendingSyncReloadOnIdle = true
+                logger.info("[ReloadTrace] ABANDON-AFTER-AWAIT reason=\(reason) sid=\(sessionId.prefix(8)) checkpointSid=\(checkpoint.sessionId?.prefix(8) ?? "nil") revNow=\(fingerprint.revision) revAwait=\(checkpoint.fingerprint.revision)")
+                return
+            }
+            logger.info("[ReloadTrace] LOAD reason=\(reason) branch=\(decision.reason.rawValue) sid=\(sessionId.prefix(8)) fp=[\(fingerprint.debugSummary)] uiMsgs=\(self.messages.count)")
+            lastKnownDbSortOrder = max(fingerprint.maxSortOrder, 0)
+            lastKnownDbCount = fingerprint.messageCount
             await loadSession()
         } else {
-            logger.info("[ReloadTrace] SKIP-LOAD reason=\(reason) sid=\(sessionId.prefix(8)) dbCount=\(dbCount) lastDB=\(lastDbSortOrder) hashSame=\(hash == self.lastKnownDbOrderHash)")
+            logger.info("[ReloadTrace] SKIP-LOAD reason=\(reason) branch=\(decision.reason.rawValue) sid=\(sessionId.prefix(8)) fp=[\(fingerprint.debugSummary)]")
             // Update baseline without reloading
-            lastKnownDbSortOrder = max(lastKnownDbSortOrder, lastDbSortOrder)
-            lastKnownDbCount = dbCount
-            lastKnownDbOrderHash = hash
+            lastKnownDbSortOrder = max(lastKnownDbSortOrder, max(fingerprint.maxSortOrder, 0))
+            lastKnownDbCount = fingerprint.messageCount
+            lastKnownMessageFingerprint = fingerprint
             // [T-ios-paused-badge-desync] SKIP-LOAD skips loadSession(), which
             // is the only place that evaluates the interrupted-loop tail and
             // sets canResume. If reconcileInterruptedSessions (foreground
@@ -174,6 +180,7 @@ extension AIChatViewModel {
             // even though the list shows ⏸. Re-run the lightweight check here.
             recheckCanResumeFromHistory()
         }
+        _ = checkpoint
     }
 
     /// [T-sessionload-debug-alloc] The `[BlocksLost] RAW-MERGE` descriptor,
@@ -284,6 +291,14 @@ extension AIChatViewModel {
 
         // Phase 1: Load raw messages from DB
         let dbStart = CFAbsoluteTimeGetCurrent()
+        // R18 P1: snapshot the body-free baseline BEFORE decoding rows. If a
+        // concurrent writer lands between these two reads, this baseline stays
+        // older than what is on disk, so the next refresh reloads once. Reading
+        // it after the rows could absorb an unseen write into the baseline and
+        // let the unchanged-fingerprint check skip the new/disappeared message.
+        let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(
+            sessionId: sessionId, deviceId: remoteDeviceId
+        )
         let rawMessages: [RawMessage]
         if let remoteDeviceId {
             rawMessages = await ChatStore.shared.loadRemoteMessages(sessionId: sessionId, deviceId: remoteDeviceId)
@@ -291,6 +306,9 @@ extension AIChatViewModel {
             rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
         }
         let dbElapsed = (CFAbsoluteTimeGetCurrent() - dbStart) * 1000
+        // Record the pre-read fingerprint (nil on an unhealthy store keeps the
+        // gate conservative by forcing a later reload).
+        lastKnownMessageFingerprint = loadedFingerprint
         // Track the highest sortOrder and count so iCloud sync reload triggers for new or removed messages.
         lastKnownDbSortOrder = rawMessages.last?.sortOrder ?? 0
         lastKnownDbCount = rawMessages.count
@@ -824,11 +842,16 @@ extension AIChatViewModel {
         let precacheTargets = assistantMessages.count > precacheTail
             ? Array(assistantMessages.suffix(precacheTail))
             : assistantMessages
-        for msg in precacheTargets {
-            for block in msg.blocks where block.kind == .text && !block.content.isEmpty {
-                cacheAttributedString(for: block)
-            }
-        }
+        // [R18-P3] Budgeted warmup (visible -> adjacent -> idle, <=2 ms/slice by
+        // default, oversized blocks staged). Runs after `messages` is assigned
+        // and only fills plain-text / parse / attributed DATA caches; it never
+        // pre-sizes off-screen cells. The old synchronous loop blocked the first
+        // frame behind every text block of the 80-message tail.
+        richTextWarmupCoordinator.schedule(
+            targets: precacheTargets,
+            totalAssistantMessages: assistantMessages.count,
+            tailLimit: precacheTail
+        )
         if assistantMessages.count > precacheTail {
             logger.info("[SessionLoad] Phase 2b tail-limited: pre-cached \(precacheTargets.count)/\(assistantMessages.count) assistant messages (older ones render lazily on scroll)")
         }

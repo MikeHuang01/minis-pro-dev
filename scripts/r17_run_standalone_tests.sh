@@ -120,9 +120,85 @@ done
 
 # R17 pure helper tests are added explicitly as they land.  They run before
 # the simulator/device gates and must remain real executable checks.
+# R18 P3: compile the shipping Foundation-only rich-text warmup policy with its
+# executable harness (tail 79/80/81, hundreds of blocks, budgets, staging).
+echo "::group::R18RichTextWarmupPolicyTests"
+r18_warmup_tmp="$(mktemp -d)"
+if (
+  cp src/ios/Agent/Chat/RichTextWarmupPolicy.swift "$r18_warmup_tmp/RichTextWarmupPolicy.swift"
+  cp src/ios/MinisTests/Standalone/R18RichTextWarmupPolicyTests.swift "$r18_warmup_tmp/main.swift"
+  swiftc "$r18_warmup_tmp/RichTextWarmupPolicy.swift" "$r18_warmup_tmp/main.swift" -o "$r18_warmup_tmp/r18-rich-warmup"
+  "$r18_warmup_tmp/r18-rich-warmup"
+) 2>&1 | tee test-logs/R18RichTextWarmupPolicyTests.log; then
+  echo "PASS R18RichTextWarmupPolicyTests"
+else
+  echo "::error::R18RichTextWarmupPolicyTests failed"
+  failed=1
+fi
+rm -rf "$r18_warmup_tmp"
+echo "::endgroup::"
+
+# R18 P4: compile the shipping Foundation-only streaming display policies with
+# their executable harness (thinking coalescing, single-flight generations,
+# ordered deferred queue + union flags, final-text equality, follow scroll).
+echo "::group::R18StreamingDisplayPolicyTests"
+r18_display_tmp="$(mktemp -d)"
+if (
+  cp src/ios/Agent/Chat/StreamingDisplayPolicy.swift "$r18_display_tmp/StreamingDisplayPolicy.swift"
+  cp src/ios/MinisTests/Standalone/R18StreamingDisplayPolicyTests.swift "$r18_display_tmp/main.swift"
+  swiftc "$r18_display_tmp/StreamingDisplayPolicy.swift" "$r18_display_tmp/main.swift" -o "$r18_display_tmp/r18-stream-display"
+  "$r18_display_tmp/r18-stream-display"
+) 2>&1 | tee test-logs/R18StreamingDisplayPolicyTests.log; then
+  echo "PASS R18StreamingDisplayPolicyTests"
+else
+  echo "::error::R18StreamingDisplayPolicyTests failed"
+  failed=1
+fi
+rm -rf "$r18_display_tmp"
+echo "::endgroup::"
+
 if [ -f src/ios/MinisTests/Standalone/R17DataPolicyTests.swift ]; then
   run_swift R17DataPolicyTests
 fi
+
+# R18 P1: compile the shipping Foundation-only refresh gate with its harness.
+if [ -f src/ios/Agent/Chat/SessionRefreshGate.swift ]; then
+  echo "::group::R18SessionRefreshGateTests"
+  r18_gate_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/Chat/SessionRefreshGate.swift "$r18_gate_tmp/SessionRefreshGate.swift"
+    cp src/ios/MinisTests/Standalone/R18SessionRefreshGateTests.swift "$r18_gate_tmp/main.swift"
+    swiftc "$r18_gate_tmp/SessionRefreshGate.swift" "$r18_gate_tmp/main.swift" -o "$r18_gate_tmp/r18-gate"
+    "$r18_gate_tmp/r18-gate"
+  ) 2>&1 | tee test-logs/R18SessionRefreshGateTests.log; then
+    echo "PASS R18SessionRefreshGateTests"
+  else
+    echo "::error::R18SessionRefreshGateTests failed"
+    failed=1
+  fi
+  rm -rf "$r18_gate_tmp"
+  echo "::endgroup::"
+fi
+
+# R18 N1: shipping Foundation-only Web Search attempt policy harness.
+if [ -f src/ios/Agent/WebSearch/WebSearchAttemptPolicy.swift ]; then
+  echo "::group::R18WebSearchAttemptPolicyTests"
+  r18_attempt_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/WebSearch/WebSearchAttemptPolicy.swift "$r18_attempt_tmp/WebSearchAttemptPolicy.swift"
+    cp src/ios/MinisTests/Standalone/R18WebSearchAttemptPolicyTests.swift "$r18_attempt_tmp/main.swift"
+    swiftc "$r18_attempt_tmp/WebSearchAttemptPolicy.swift" "$r18_attempt_tmp/main.swift" -o "$r18_attempt_tmp/r18-attempt"
+    "$r18_attempt_tmp/r18-attempt"
+  ) 2>&1 | tee test-logs/R18WebSearchAttemptPolicyTests.log; then
+    echo "PASS R18WebSearchAttemptPolicyTests"
+  else
+    echo "::error::R18WebSearchAttemptPolicyTests failed"
+    failed=1
+  fi
+  rm -rf "$r18_attempt_tmp"
+  echo "::endgroup::"
+fi
+
 if [ -f scripts/r17_tests.py ]; then
   run_cmd r17_toolchain_tools python3 scripts/r17_tests.py
 fi

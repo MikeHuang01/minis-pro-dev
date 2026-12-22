@@ -151,6 +151,27 @@ enum WebSearchService {
         }
         if candidates.isEmpty { return Result(output: unavailableText, success: false) }
         var errors: [String] = []
+        // [R18-N1] One dedupe ledger and one wall-clock budget for THIS call.
+        //
+        // The loop below is sequential on purpose: several paid sources are
+        // never raced against each other, so a turn cannot buy three answers
+        // for one question. What it can still do is ask the SAME question
+        // twice — a Search API group whose five members all resolve to the
+        // global Tavily key, or two entries of one provider resolving to the
+        // same native adapter on the same route. The deduper answers exactly
+        // that question and nothing broader: adapter + config generation +
+        // route + query + result count. Two different native adapters, or two
+        // providers, are different requests and keep their attempt AND their
+        // order.
+        var deduper = WebSearchAttemptDeduper()
+        var budget = WebSearchBudget()
+        let configGeneration = store.configRevision
+        /// The route an adapter actually uses, read from the same snapshot the
+        /// session factory reads. Independent APIs are app traffic without a
+        /// provider tag (`NetworkSessionFactory.plain()` follows the ambient
+        /// tag, i.e. the default route).
+        let independentRoute = WebSearchAttemptDeduper.normalizeRoute(
+            NetworkRuntime.shared.snapshot.route(for: NetworkSessionFactory.ambientTag).raw)
         for entry in candidates {
             guard let instance = store.instance(for: entry.providerInstanceId) else { continue }
             guard instance.isEnabled else { errors.append("\(instance.label): provider disabled"); continue }
@@ -161,15 +182,64 @@ enum WebSearchService {
                 errors.append("\(instance.label): adapter off")
                 continue
             }
+            // Cancellation and the call's total budget are checked before every
+            // attempt: a stopped turn must not send another request just
+            // because another candidate is left in the list.
+            do { try budget.checkCancellation() } catch { return Result(output: "Search cancelled.", success: false) }
+            if budget.isExhausted {
+                errors.append("web search ran out of time before \(instance.label)")
+                break
+            }
             if WebSearchPolicy.independentAdapters.contains(adapter) {
                 guard WebSearchSettings.isConfigured else { errors.append("\(instance.label): Search API not configured"); continue }
-                let result = await searchIndependent(query: query, count: count, provider: WebSearchSettings.Provider(rawValue: adapter) ?? .none)
-                if result.success { return result }
-                errors.append(result.output)
+                // Every independent adapter reads the same global provider and
+                // key, so a repeat here is the same paid request.
+                let key = WebSearchAttemptDeduper.key(adapter: adapter,
+                                                      configGeneration: configGeneration,
+                                                      route: independentRoute,
+                                                      query: query,
+                                                      resultCount: count)
+                guard deduper.begin(key) else {
+                    errors.append("\(instance.label): same \(adapter) request already attempted in this call")
+                    continue
+                }
+                let result = await searchIndependent(query: query, count: count,
+                                                     provider: WebSearchSettings.Provider(rawValue: adapter) ?? .none,
+                                                     budget: budget)
+                switch result {
+                case .cancelled: return Result(output: "Search cancelled.", success: false)
+                case .success(let output): return Result(output: output, success: true)
+                // A 2xx with no hits is a successful search that found nothing;
+                // it must not trigger the next paid request.
+                case .empty: return Result(output: "No search results found.", success: true)
+                case .failure(let message): errors.append(message)
+                // Out of time is not a provider failure, but the loop ends the
+                // same way: this candidate recorded why it was never asked.
+                case .outOfTime(let message): errors.append(message)
+                }
             } else if WebSearchPolicy.nativeAdapters.contains(adapter) {
-                let result = await searchNative(query: query, count: count, entry: entry, instance: instance, adapter: adapter)
-                if result.success { return result }
-                errors.append(result.output)
+                // Native search is provider-hosted: the route is the provider's
+                // own tag, and two entries of the same provider with the same
+                // model id resolve to the identical request.
+                let route = NetworkSessionFactory.tag(forProvider: instance.id)
+                let key = WebSearchAttemptDeduper.key(adapter: adapter,
+                                                      configGeneration: configGeneration,
+                                                      route: route,
+                                                      query: query,
+                                                      resultCount: count)
+                guard deduper.begin(key) else {
+                    errors.append("\(instance.label): same \(adapter) request already attempted in this call")
+                    continue
+                }
+                let result = await searchNative(query: query, count: count, entry: entry,
+                                                instance: instance, adapter: adapter, budget: budget)
+                switch result {
+                case .cancelled: return Result(output: "Search cancelled.", success: false)
+                case .success(let output): return Result(output: output, success: true)
+                case .empty: return Result(output: "No search results found.", success: true)
+                case .failure(let message): errors.append(message)
+                case .outOfTime(let message): errors.append(message)
+                }
             } else {
                 errors.append("\(instance.label): no compatible Web Search adapter")
             }
@@ -194,19 +264,44 @@ enum WebSearchService {
         let secrets: [String]
     }
 
+    /// In-loop outcome of ONE adapter attempt. Distinct cases on purpose: the
+    /// R16 code folded "cancelled", "out of time" and "this adapter failed" into
+    /// one `success == false` result, so a stopped turn kept walking the
+    /// candidate list and an empty answer was indistinguishable from an error.
+    enum AttemptResult {
+        case success(String)
+        /// The adapter answered, with nothing to cite.
+        case empty(String)
+        /// This adapter failed; the loop may try the next DISTINCT candidate.
+        case failure(String)
+        /// The turn was cancelled: no further request may be sent.
+        case cancelled
+        /// This call's total budget is spent: no further request may be sent.
+        case outOfTime(String)
+    }
+
     private static func searchNative(query: String, count: Int, entry: ModelEntry,
-                                     instance: ProviderInstance, adapter: String) async -> Result {
+                                     instance: ProviderInstance, adapter: String,
+                                     budget: WebSearchBudget) async -> AttemptResult {
         do {
             var prepared = try await buildNativeRequest(query: query, count: count, entry: entry,
                                                         instance: instance, adapter: adapter)
-            prepared.request.timeoutInterval = 45
+            // Credentials/URL resolution may have awaited (token refresh);
+            // stop before the request leaves the device if the turn is gone.
+            try budget.checkCancellation()
+            // The adapter's own timeout, capped by what is left of the call.
+            guard let timeout = budget.slice(perAttempt: 45) else {
+                return .outOfTime("web search ran out of time before \(adapter) could be asked")
+            }
+            prepared.request.timeoutInterval = timeout
             // Settings → Network: a provider-tagged session follows that
             // provider's route (Direct returns the shared session unchanged).
             let session = NetworkSessionFactory.plain(tag: NetworkSessionFactory.tag(forProvider: instance.id))
             let first = try await perform(prepared.request, session: session)
+            try budget.checkCancellation()
             var data = first.0
             guard var http = first.1 as? HTTPURLResponse else {
-                return Result(output: "Error: \(adapter) Web Search returned no HTTP response.", success: false)
+                return .failure("Error: \(adapter) Web Search returned no HTTP response.")
             }
             var firstErrorDetail: String?
             // Anthropic's web search tool is GA (`web_search_20250305`) and the
@@ -220,8 +315,16 @@ enum WebSearchService {
                 let existingBeta = retryRequest.value(forHTTPHeaderField: WebSearchPolicy.anthropicBetaHeaderName)
                 retryRequest.setValue(WebSearchPolicy.anthropicBetaHeaderValue(existing: existingBeta),
                                       forHTTPHeaderField: WebSearchPolicy.anthropicBetaHeaderName)
+                // The explicit beta rejection keeps its ONE retry, but only
+                // while the call still has time and was not cancelled.
+                try budget.checkCancellation()
+                guard let retryTimeout = budget.slice(perAttempt: 45) else {
+                    return .outOfTime("web search ran out of time before the \(adapter) beta retry")
+                }
+                retryRequest.timeoutInterval = retryTimeout
                 do {
                     let retry = try await perform(retryRequest, session: session)
+                    try budget.checkCancellation()
                     if let retryHTTP = retry.1 as? HTTPURLResponse {
                         data = retry.0
                         http = retryHTTP
@@ -242,16 +345,23 @@ enum WebSearchService {
                 // back with an empty body.
                 let detail = retryDetail.isEmpty ? (firstErrorDetail ?? "") : retryDetail
                 let suffix = detail.isEmpty ? "" : " — \(detail)"
-                return Result(output: "Error: \(adapter) Web Search returned HTTP \(http.statusCode)\(suffix).", success: false)
+                // 401/403/429/5xx and plain parameter errors land here and are
+                // NOT retried: only the explicit beta rejection above is, once.
+                return .failure("Error: \(adapter) Web Search returned HTTP \(http.statusCode)\(suffix).")
             }
             let parsed = WebSearchPolicy.parseNative(data, adapter: adapter)
             let text = WebSearchPolicy.formatNative(parsed)
-            return Result(output: text.isEmpty ? "Error: \(adapter) search response contained no result text." : text,
-                          success: !text.isEmpty)
+            // A 2xx with no extractable result is an EMPTY answer, not a
+            // failure: it must not spend the next candidate's paid request.
+            return text.isEmpty ? .empty(adapter) : .success(text)
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as URLError where error.code == .cancelled {
+            return .cancelled
         } catch let error as NativeSearchError {
-            return Result(output: "Error: \(error.message)", success: false)
+            return .failure("Error: \(error.message)")
         } catch {
-            return Result(output: "Error: \(adapter) Web Search failed (\(error.localizedDescription)).", success: false)
+            return .failure("Error: \(adapter) Web Search failed (\(error.localizedDescription)).")
         }
     }
 
@@ -462,7 +572,8 @@ enum WebSearchService {
 
     // MARK: - Independent Search APIs (Tavily / Brave / Exa)
 
-    private static func searchIndependent(query: String, count: Int, provider: WebSearchSettings.Provider) async -> Result {
+    private static func searchIndependent(query: String, count: Int, provider: WebSearchSettings.Provider,
+                                          budget: WebSearchBudget) async -> AttemptResult {
         let key = WebSearchSettings.apiKey
         do {
             var request: URLRequest
@@ -485,24 +596,34 @@ enum WebSearchService {
                 request.setValue(key, forHTTPHeaderField: "x-api-key")
                 request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "numResults": count, "contents": ["text": true]])
             case .none:
-                return Result(output: "Error: no Search API selected.", success: false)
+                return .failure("Error: no Search API selected.")
             }
-            request.timeoutInterval = 30
+            // Keep the R16 timeout unless this call's budget is smaller.
+            guard let timeout = budget.slice(perAttempt: 30) else {
+                return .outOfTime("web search ran out of time before the Search API could be asked")
+            }
+            request.timeoutInterval = timeout
             // Independent APIs are app traffic without a provider tag: follow
             // the ambient tag (defaults to the Default Route).
             let session = NetworkSessionFactory.plain()
             let (responseData, response) = try await perform(request, session: session)
+            try budget.checkCancellation()
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 let detail = WebSearchPolicy.errorDetail(from: responseData, secrets: [key])
                 let suffix = detail.isEmpty ? "" : " — \(detail)"
-                return Result(output: "Error: Search API returned HTTP \(status). Check the provider and API key.\(suffix)", success: false)
+                // 401/429/5xx: reported, never retried behind the user's back.
+                return .failure("Error: Search API returned HTTP \(status). Check the provider and API key.\(suffix)")
             }
             let items = WebSearchPolicy.independentItems(responseData, provider: provider.rawValue)
-            guard !items.isEmpty else { return Result(output: "No search results found.", success: true) }
-            return Result(output: WebSearchPolicy.formatIndependent(items, count: count), success: true)
+            guard !items.isEmpty else { return .empty(provider.rawValue) }
+            return .success(WebSearchPolicy.formatIndependent(items, count: count))
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as URLError where error.code == .cancelled {
+            return .cancelled
         } catch {
-            return Result(output: "Error: web search failed (\(error.localizedDescription)).", success: false)
+            return .failure("Error: web search failed (\(error.localizedDescription)).")
         }
     }
 

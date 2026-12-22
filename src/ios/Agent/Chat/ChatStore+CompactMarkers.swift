@@ -61,6 +61,9 @@ extension ChatStore {
             sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
+        // R18 P1: a marker changes how the session's history is presented (grayed
+        // zone + divider + compaction count), so a cached view model must refresh.
+        noteMessageWrite(sessionIds: [marker.sessionId], reason: "insertCompactMarker")
         markDirty(recordType: "CompactMarker", recordId: marker.id)
     }
 

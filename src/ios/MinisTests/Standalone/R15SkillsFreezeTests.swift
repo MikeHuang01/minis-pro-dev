@@ -65,8 +65,9 @@ check("the disclosure chevron stays for sighted users, is hidden from VoiceOver 
 check("the source URL context menu and swipe-to-delete stay on the row",
       row.contains(".modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {")
       && root.contains(".onDelete { offsets in"))
-check("the detail is presented in a lazy sheet with its own CompatNavigationStack",
-      root.contains(".sheet(item: $selectedSkillForDetail, onDismiss: { selectedSkillForDetail = nil }) { skill in\n            CompatNavigationStack {\n                SkillDetailView(skillId: skill.id)\n            }\n        }"))
+check("detail opens through the enclosing Settings navigation callback",
+      root.contains("var onOpenSkill: ((String) -> Void)? = nil")
+      && root.contains("onOpenSkill(skill.id)"))
 check("the existing import sheet and skills browser presentations are untouched",
       root.contains(".sheet(isPresented: $showImportSheet) {\n            ImportSkillSheet()\n        }")
       && root.contains(".fullScreenCover(isPresented: $showSkillsBrowser, onDismiss: {")
@@ -132,8 +133,9 @@ let fileDetail = section(skills, from: "private struct SkillFileDetailView: View
 check("SkillFileDetailView notifies the detail after a successful save",
       fileDetail.contains("var onSaved: () -> Void = {}")
       && fileDetail.contains("            saveError = nil\n            onSaved()\n        } catch {"))
-check("the detail sheet gets an explicit Done button instead of the system Back button",
-      detail.contains("ToolbarItem(placement: .compatTopBarLeading) {\n                Button(AppLocalized(\"Done\")) { presentationMode.wrappedValue.dismiss() }\n            }"))
+check("detail Done delegates to route pop while retaining standalone dismiss fallback",
+      detail.contains("if let onDone { onDone() }")
+      && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))
 
 if failures > 0 {
     print("R15SkillsFreezeTests FAILED (\(failures))")

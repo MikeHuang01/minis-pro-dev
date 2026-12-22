@@ -56,6 +56,15 @@ actor BackupImporter {
         var filesSkippedByPermission = 0
         /// Files that failed during staging/replacement.
         var fileWriteFailures = 0
+        // MARK: D5 · bounded streaming import accounting
+        /// JSONL lines consumed for this category (blank and bad lines included).
+        var linesScanned = 0
+        /// Shard files opened by the line-incremental reader.
+        var shardsRead = 0
+        /// Lines skipped because they could not decode or exceeded the line cap.
+        var badLines = 0
+        /// Content-free diagnostics: shard/line/category only, never message text.
+        var warnings: [String] = []
         /// Providers whose Keychain credentials were written back (§5.4).
         var credentialsRestored = 0
         /// Credentials left alone because a local one already exists — an old

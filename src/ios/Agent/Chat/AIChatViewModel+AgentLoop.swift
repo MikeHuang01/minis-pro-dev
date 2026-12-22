@@ -632,9 +632,13 @@ extension AIChatViewModel {
                 // same iteration. Incrementing here too would move the index
                 // past the message and leave the resync nothing wrong to fix.
                 if let raw = await buildRawMessage(steerMsg) {
-                    await ChatStore.shared.appendMessages([raw])
-                    if steerIdx < agentHistory.count {
-                        agentHistory[steerIdx].dbMessageId = raw.id
+                    let appended = await ChatStore.shared.appendMessages([raw])
+                    if appended {
+                        if steerIdx < agentHistory.count {
+                            agentHistory[steerIdx].dbMessageId = raw.id
+                        }
+                    } else {
+                        logger.error("[subagent_task] steer persist FAILED mid=\(raw.id.prefix(8)) sid=\(raw.sessionId.prefix(8)) — kept in memory without dbMessageId")
                     }
                 }
                 logger.info("[subagent_task] steer delivered count=\(steers.count) turn=\(turnCount + 1)/\(turnCap)")
@@ -2326,18 +2330,25 @@ extension AIChatViewModel {
                 var batch: [RawMessage] = []
                 if let assistantRaw = deferredAssistantRaw { batch.append(assistantRaw) }
                 batch.append(toolResultRaw)
-                await ChatStore.shared.appendMessages(batch)
-                // [T-user-ask] The answers are in the transcript now: drop the
-                // recovery records (delivery is exactly-once per toolCallId).
-                let askIds = toolEntries.filter { $0.name == UserAskTool.name }.map(\.id)
-                if !askIds.isEmpty { UserAskCenter.shared.markDelivered(toolUseIds: askIds) }
-                // Phase B: write the DB id back into agentHistory entries so compact
-                // can resolve boundaries by id.
-                if toolResultAgentIdx < agentHistory.count {
-                    agentHistory[toolResultAgentIdx].dbMessageId = toolResultRaw.id
+                let batchAppended = await ChatStore.shared.appendMessages(batch)
+                if batchAppended {
+                    // [T-user-ask] The answers are in the transcript now: drop the
+                    // recovery records (delivery is exactly-once per toolCallId).
+                    let askIds = toolEntries.filter { $0.name == UserAskTool.name }.map(\.id)
+                    if !askIds.isEmpty { UserAskCenter.shared.markDelivered(toolUseIds: askIds) }
+                    // Phase B: write the DB id back into agentHistory entries so compact
+                    // can resolve boundaries by id.
+                    if toolResultAgentIdx < agentHistory.count {
+                        agentHistory[toolResultAgentIdx].dbMessageId = toolResultRaw.id
+                    }
+                } else {
+                    logger.error("[BlocksLost] PERSIST mid-loop (tool) appendMessages FAILED count=\(batch.count) sid=\(toolResultRaw.sessionId.prefix(8)) — rows rolled back, dbMessageId not assigned")
                 }
             } else if let assistantRaw = deferredAssistantRaw {
-                await ChatStore.shared.appendMessage(assistantRaw)
+                let appended = await ChatStore.shared.appendMessage(assistantRaw)
+                if !appended {
+                    logger.error("[BlocksLost] PERSIST mid-loop assistant appendMessage FAILED mid=\(assistantRaw.id.prefix(8)) sid=\(assistantRaw.sessionId.prefix(8))")
+                }
                 // (assistantAgentIdx was already populated above via deferredAssistantRaw path)
             }
 

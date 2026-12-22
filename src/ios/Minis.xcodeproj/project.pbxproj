@@ -674,6 +674,10 @@
 		E12BFDC9B8F0792CF76DFB0F /* ISHKernel+TransparentNetShim.m in Sources */ = {isa = PBXBuildFile; fileRef = E12FFDC9B8F0792CF76DFB0F /* ISHKernel+TransparentNetShim.m */; };
 		E12BBDA80C1EEFC7BE5E151B /* BonjourOffload.m in Sources */ = {isa = PBXBuildFile; fileRef = E12FBDA80C1EEFC7BE5E151B /* BonjourOffload.m */; };
 		E12B35003BA2C9F2D0A26F0A /* WebSearchPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E12F35003BA2C9F2D0A26F0A /* WebSearchPolicy.swift */; };
+		D45B996F7EC37DFB886123AF /* BackupMessageRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45F996F7EC37DFB886123AF /* BackupMessageRecord.swift */; };
+		D45BC5538A498ECC13111029 /* BackupJSONLStreamReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */; };
+		D45B2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */; };
+		D45B3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1554,6 +1558,10 @@
 		E12FCFD690EB65794943FFCE /* BonjourOffload.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "BonjourOffload.h"; path = "NativeOffloads/BonjourOffload.h"; sourceTree = "<group>"; };
 		E12FBDA80C1EEFC7BE5E151B /* BonjourOffload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = "BonjourOffload.m"; path = "NativeOffloads/BonjourOffload.m"; sourceTree = "<group>"; };
 		E12F35003BA2C9F2D0A26F0A /* WebSearchPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebSearchPolicy.swift"; path = "Agent/WebSearch/WebSearchPolicy.swift"; sourceTree = "<group>"; };
+		D45F996F7EC37DFB886123AF /* BackupMessageRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BackupMessageRecord.swift"; path = "Agent/Backup/BackupMessageRecord.swift"; sourceTree = "<group>"; };
+		D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BackupJSONLStreamReader.swift"; path = "Agent/Backup/BackupJSONLStreamReader.swift"; sourceTree = "<group>"; };
+		D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BackupImporter+ChatMessages.swift"; path = "Agent/Backup/BackupImporter+ChatMessages.swift"; sourceTree = "<group>"; };
+		D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ChatStore+BackupFidelity.swift"; path = "Agent/Chat/ChatStore+BackupFidelity.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -1809,6 +1817,9 @@
 				BKP000205 /* BackupExporter.swift */,
 				BKP000202 /* BackupBlobStore.swift */,
 				BKP000203 /* BackupJSONLWriter.swift */,
+				D45F996F7EC37DFB886123AF /* BackupMessageRecord.swift */,
+				D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */,
+				D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */,
 			);
 			path = Backup;
 			sourceTree = "<group>";
@@ -2047,6 +2058,7 @@
 				E5400003B /* DebugRPCPerfTrace.swift */,
 				E5400001D /* StreamingHangLogger.swift */,
 				E54300030 /* TestData */,
+				D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */,
 			);
 			path = Debug;
 			sourceTree = "<group>";
@@ -3870,6 +3882,10 @@
 				E12BFDC9B8F0792CF76DFB0F /* ISHKernel+TransparentNetShim.m in Sources */,
 				E12BBDA80C1EEFC7BE5E151B /* BonjourOffload.m in Sources */,
 				E12B35003BA2C9F2D0A26F0A /* WebSearchPolicy.swift in Sources */,
+				D45B996F7EC37DFB886123AF /* BackupMessageRecord.swift in Sources */,
+				D45BC5538A498ECC13111029 /* BackupJSONLStreamReader.swift in Sources */,
+				D45B2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift in Sources */,
+				D45B3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

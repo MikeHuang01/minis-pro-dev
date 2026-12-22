@@ -2536,8 +2536,12 @@ extension AIChatViewModel {
         return history
     }
 
-    /// Persist an agent message to DB. Returns the assigned DB row id on success,
-    /// or nil if buildRawMessage fails (e.g. no sessionId yet).
+    /// Persist an agent message to DB. Returns the assigned DB row id only after
+    /// the SQLite COMMIT succeeded; nil if buildRawMessage fails (e.g. no
+    /// sessionId yet) or the append failed and rolled back. In the failure case
+    /// the message stays in `agentHistory` without a dbMessageId and the
+    /// lastKnownDb* baselines are not advanced, so a later retry persists the
+    /// still-unsaved message instead of assuming it already landed.
     ///
     /// Callers should write the returned id back to `agentHistory[i].dbMessageId`
     /// so compact logic can later resolve boundaries by id.
@@ -2550,7 +2554,11 @@ extension AIChatViewModel {
             return nil
         }
         logger.info("[Persist] built raw.sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue)")
-        await ChatStore.shared.appendMessage(raw)
+        let appended = await ChatStore.shared.appendMessage(raw)
+        guard appended else {
+            logger.error("[Persist] appendMessage FAILED sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue) — row rolled back; caller keeps message without dbMessageId")
+            return nil
+        }
         // Post-write DB sanity check: query count + max(sort_order) for this session
         let stats = await ChatStore.shared.sessionWriteStats(sessionId: raw.sessionId)
         logger.info("[Persist] post-write sid=\(raw.sessionId.prefix(8)) dbCount=\(stats.count) dbMaxSortOrder=\(stats.maxSortOrder)")

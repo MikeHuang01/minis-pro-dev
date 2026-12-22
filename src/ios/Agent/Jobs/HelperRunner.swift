@@ -1326,9 +1326,15 @@ extension AIChatViewModel {
                                                   mediaRef: tr.mediaRef, snapshot: tr.snapshot,
                                                   pageURL: tr.pageURL, status: statusText))
                 }
-                await ChatStore.shared.updateMessageParts(messageId: raw.id, parts: parts)
-                await ChatStore.shared.markDirty(recordType: "Message", recordId: raw.id)
-                logger.info("[delegate_task] persisted final result into message \(raw.id.prefix(8)) tool=\(toolUseId.prefix(12))")
+                // updateMessageParts now marks the Message dirty inside its own
+                // transaction; a second markDirty here would dirty a row whose
+                // UPDATE failed. Log success only when the rewrite committed.
+                let updated = await ChatStore.shared.updateMessageParts(messageId: raw.id, parts: parts)
+                if updated {
+                    logger.info("[delegate_task] persisted final result into message \(raw.id.prefix(8)) tool=\(toolUseId.prefix(12))")
+                } else {
+                    logger.error("[delegate_task] updateMessageParts FAILED for message \(raw.id.prefix(8)) tool=\(toolUseId.prefix(12)) — stored tool_result unchanged")
+                }
                 return
             }
             logger.warning("[delegate_task] final result NOT persisted — no stored tool_result for \(toolUseId.prefix(12))")

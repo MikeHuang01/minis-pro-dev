@@ -57,6 +57,31 @@ extension ChatStore {
         }
     }
 
+    // MARK: - Checked bind helpers (R17 D1)
+
+    /// Checked variants used by the message-write transactions, where a bind
+    /// failure must abort the transaction instead of silently writing NULL.
+    /// The existing `bindOptionalText` keeps its fire-and-forget behaviour for
+    /// every unrelated caller.
+    static func bindTextChecked(_ stmt: OpaquePointer?, at index: Int32, value: String) -> Bool {
+        sqlite3_bind_text(stmt, index, (value as NSString).utf8String, -1, nil) == SQLITE_OK
+    }
+
+    static func bindOptionalTextChecked(_ stmt: OpaquePointer?, at index: Int32, value: String?) -> Bool {
+        if let value {
+            return bindTextChecked(stmt, at: index, value: value)
+        }
+        return sqlite3_bind_null(stmt, index) == SQLITE_OK
+    }
+
+    static func bindDoubleChecked(_ stmt: OpaquePointer?, at index: Int32, value: Double) -> Bool {
+        sqlite3_bind_double(stmt, index, value) == SQLITE_OK
+    }
+
+    static func bindInt64Checked(_ stmt: OpaquePointer?, at index: Int32, value: Int64) -> Bool {
+        sqlite3_bind_int64(stmt, index, value) == SQLITE_OK
+    }
+
     static func fileExtension(for mimeType: String) -> String {
         switch mimeType.lowercased() {
         case "image/jpeg": return "jpg"

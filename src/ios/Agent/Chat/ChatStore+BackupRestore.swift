@@ -197,7 +197,10 @@ extension ChatStore {
                         // restore so a restored package keeps its attribution.
                         // nil for packages written before the fields existed.
                         modelId: String? = nil, modelDisplayName: String? = nil,
-                        providerType: String? = nil, providerInstanceId: String? = nil) -> RestoreOutcome {
+                        providerType: String? = nil, providerInstanceId: String? = nil,
+                        // D4: already validated by BackupMessageRecord's gate. nil means
+                        // "nothing safe/available to contribute" — preserve a local echo.
+                        reasoningEchoJSON: String? = nil) -> RestoreOutcome {
         guard !isSessionRunning(sessionId) else { return .skippedRunning }
         var exists = false
         var stmt: OpaquePointer?
@@ -229,8 +232,9 @@ extension ChatStore {
             INSERT INTO messages
               (id, session_id, role, parts_json, created_at, token_usage, sort_order,
                reasoning_content, stream_interrupt_count, updated_at, part_flags,
-               model_id, model_display_name, provider_type, provider_instance_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.partFlagsSQLExpr("?4")), ?, ?, ?, ?)
+               model_id, model_display_name, provider_type, provider_instance_id,
+               reasoning_echo)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.partFlagsSQLExpr("?4")), ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               session_id=excluded.session_id, role=excluded.role, parts_json=excluded.parts_json,
               created_at=excluded.created_at, token_usage=excluded.token_usage,
@@ -238,7 +242,8 @@ extension ChatStore {
               stream_interrupt_count=excluded.stream_interrupt_count, updated_at=excluded.updated_at,
               part_flags=excluded.part_flags, model_id=excluded.model_id,
               model_display_name=excluded.model_display_name, provider_type=excluded.provider_type,
-              provider_instance_id=excluded.provider_instance_id
+              provider_instance_id=excluded.provider_instance_id,
+              reasoning_echo=COALESCE(excluded.reasoning_echo, messages.reasoning_echo)
             """
         var ins: OpaquePointer?
         var outcome: RestoreOutcome = localUpdated == nil ? .inserted : .updated
@@ -257,6 +262,7 @@ extension ChatStore {
             bindText(ins, 12, modelDisplayName)
             bindText(ins, 13, providerType)
             bindText(ins, 14, providerInstanceId)
+            bindText(ins, 15, reasoningEchoJSON)
             if sqlite3_step(ins) != SQLITE_DONE {
                 logger.warning("[Restore] message insert failed id=\(id.prefix(8)): \(String(cString: sqlite3_errmsg(db)))")
                 outcome = .failed("message insert")

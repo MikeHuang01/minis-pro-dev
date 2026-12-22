@@ -26,7 +26,12 @@ extension ChatStore {
     // MARK: - Sync Dirty Tracking
 
     /// Mark a record as needing sync to iCloud. Only active in DEBUG builds.
-    func markDirty(recordType: String, recordId: String, operation: String = "upsert", priority: Int = 0) {
+    ///
+    /// Returns `false` only when a dirty row could not be written. Callers that
+    /// wrap other writes in a transaction pass `scheduleSend: false`, check the
+    /// result, and call `scheduleSyncSendIfNeeded()` after COMMIT.
+    @discardableResult
+    func markDirty(recordType: String, recordId: String, operation: String = "upsert", priority: Int = 0, scheduleSend: Bool = true) -> Bool {
         // DIAG: log every silent early-return so "I added a Skill but
         // no markDirty appears in logs" can be diagnosed without
         // re-instrumenting. Previously both guards returned silently,
@@ -34,7 +39,7 @@ extension ChatStore {
         // from "user toggled the category off in Settings".
         guard !syncZoneName.isEmpty else {
             iCloudLogger.info("[iCloudTrace] markDirty SKIP type=\(recordType) id=\(recordId.prefix(20)) op=\(operation) reason=zoneEmpty(syncNotInitialized)")
-            return
+            return true
         }
         // User-configurable upload policy: skip categories the user has
         // disabled in iCloud Sync settings (Chat Sessions / Skills /
@@ -42,7 +47,7 @@ extension ChatStore {
         // always allowed because peer discovery depends on it.
         guard UploadPolicy.allowsRecordType(recordType) else {
             iCloudLogger.info("[iCloudTrace] markDirty SKIP type=\(recordType) id=\(recordId.prefix(20)) op=\(operation) reason=uploadPolicyDisabled(user-toggled-off-in-Settings)")
-            return
+            return true
         }
         // [T-icloud-record-delete-resurrection] A local op=delete on these
         // types must leave a recent-delete tombstone so an inbound merge that
@@ -111,19 +116,29 @@ extension ChatStore {
         var prepareRC: Int32 = 0
         var stepRC: Int32 = -999
         var changesAfter: Int32 = -1
+        var v1OK = true
         if writeV1Row {
             prepareRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
             if prepareRC == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, (recordType as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 2, (recordId as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 3, (zoneName as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 4, (operation as NSString).utf8String, -1, nil)
-                sqlite3_bind_int(stmt, 5, Int32(priority))
-                sqlite3_bind_double(stmt, 6, now)
-                stepRC = sqlite3_step(stmt)
+                let bindsOK = Self.bindTextChecked(stmt, at: 1, value: recordType)
+                    && Self.bindTextChecked(stmt, at: 2, value: recordId)
+                    && Self.bindTextChecked(stmt, at: 3, value: zoneName)
+                    && Self.bindTextChecked(stmt, at: 4, value: operation)
+                    && (sqlite3_bind_int(stmt, 5, Int32(priority)) == SQLITE_OK)
+                    && Self.bindDoubleChecked(stmt, at: 6, value: now)
+                if bindsOK {
+                    stepRC = sqlite3_step(stmt)
+                } else {
+                    v1OK = false
+                }
                 changesAfter = Int32(sqlite3_changes(db))
+                if stepRC != SQLITE_DONE { v1OK = false }
+            } else {
+                v1OK = false
             }
             sqlite3_finalize(stmt)
+        } else {
+            stepRC = SQLITE_DONE
         }
         if recordType.hasPrefix("Memory") || recordType == "SoulV2" {
             let errMsg = String(cString: sqlite3_errmsg(db))
@@ -133,16 +148,22 @@ extension ChatStore {
         // looks up by V2-suffixed type names, so dual-writing here lets
         // both engines coexist during the v2 rollout. v1 ignores rows it
         // doesn't recognize; v2 ignores the un-suffixed names.
+        var v2OK = true
         if v2Type != recordType {
             var v2Stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &v2Stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(v2Stmt, 1, (v2Type as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(v2Stmt, 2, (recordId as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(v2Stmt, 3, (zoneName as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(v2Stmt, 4, (operation as NSString).utf8String, -1, nil)
-                sqlite3_bind_int(v2Stmt, 5, Int32(priority))
-                sqlite3_bind_double(v2Stmt, 6, now)
-                sqlite3_step(v2Stmt)
+            let v2PrepRC = sqlite3_prepare_v2(db, sql, -1, &v2Stmt, nil)
+            if v2PrepRC == SQLITE_OK {
+                let bindsOK = Self.bindTextChecked(v2Stmt, at: 1, value: v2Type)
+                    && Self.bindTextChecked(v2Stmt, at: 2, value: recordId)
+                    && Self.bindTextChecked(v2Stmt, at: 3, value: zoneName)
+                    && Self.bindTextChecked(v2Stmt, at: 4, value: operation)
+                    && (sqlite3_bind_int(v2Stmt, 5, Int32(priority)) == SQLITE_OK)
+                    && Self.bindDoubleChecked(v2Stmt, at: 6, value: now)
+                if !bindsOK || sqlite3_step(v2Stmt) != SQLITE_DONE {
+                    v2OK = false
+                }
+            } else {
+                v2OK = false
             }
             sqlite3_finalize(v2Stmt)
 
@@ -157,15 +178,24 @@ extension ChatStore {
         // without triggering a full sync on every individual write.
         // Skip during agent processing (syncSendDeferred) — flushPendingSyncDirty
         // will trigger a single send when the agent loop finishes.
-        if !syncSendDeferred {
-            if #available(iOS 17.0, *) {
-                Task { @MainActor in
-                    // Drive whichever engine the user is currently on.
-                    if SyncV2Bootstrap.isEnabled {
-                        SyncCore.shared.scheduleSend()
-                    } else {
-                        CloudSyncEngine.shared.scheduleSend()
-                    }
+        let ok = v1OK && v2OK
+        if ok && scheduleSend && !syncSendDeferred {
+            scheduleSyncSendIfNeeded()
+        }
+        return ok
+    }
+
+    /// Trigger the debounced CloudKit send. Callers that wrote dirty rows inside
+    /// an explicit transaction call this only after COMMIT succeeded.
+    func scheduleSyncSendIfNeeded() {
+        guard !syncSendDeferred else { return }
+        if #available(iOS 17.0, *) {
+            Task { @MainActor in
+                // Drive whichever engine the user is currently on.
+                if SyncV2Bootstrap.isEnabled {
+                    SyncCore.shared.scheduleSend()
+                } else {
+                    CloudSyncEngine.shared.scheduleSend()
                 }
             }
         }

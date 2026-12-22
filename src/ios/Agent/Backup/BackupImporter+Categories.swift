@@ -190,35 +190,15 @@ extension BackupImporter {
             }
         }
 
-        for msg in readJSONL(dataDir, base: "messages", as: RawMessage.self) {
-            guard allowedSessionIds.contains(msg.sessionId) else {
-                report.skipped += 1
-                continue
-            }
-            if store.isSessionRunning(msg.sessionId) { report.skipped += 1; report.filesSkippedByPermission += 1; continue }
-            guard let partsJson = encodeParts(msg.parts) else {
-                report.unreadable += 1
-                continue
-            }
-            let outcome = await store.restoreMessage(
-                id: msg.id, sessionId: msg.sessionId, role: msg.role.rawValue,
-                partsJson: partsJson, createdAt: msg.createdAt,
-                tokenUsageJson: encodeTokenUsage(msg.tokenUsage), sortOrder: msg.sortOrder,
-                reasoningContent: msg.reasoningContent,
-                streamInterruptCount: msg.streamInterruptCount,
-                updatedAt: msg.createdAt,
-                // [T-token-attribution-snapshot] RawMessage decodes these
-                // straight from the package; nil for older packages.
-                modelId: msg.modelId, modelDisplayName: msg.modelDisplayName,
-                providerType: msg.providerType,
-                providerInstanceId: msg.providerInstanceId)
-            switch outcome {
-            case .inserted: report.imported += 1
-            case .updated: report.updated += 1
-            case .skippedLocalNewer, .skippedNoParent, .skippedRunning: report.skipped += 1
-            case .failed(let reason): report.unreadable += 1; report.failed = reason
-            }
-        }
+        // [D5] Streamed, batched, cancellation-aware message restore. The D2
+        // permission set is passed through unchanged and rechecked again inside
+        // ChatStore before each write. Lines over the cap / malformed lines are
+        // counted with content-free shard/line diagnostics, never silently
+        // dropped; a read failure fails the category rather than looking empty.
+        var messageResult = try await importChatMessagesStreaming(
+            dataDir: dataDir, store: store,
+            allowedSessionIds: allowedSessionIds)
+        messageResult.merge(into: &report)
 
         for marker in readJSONL(dataDir, base: "compact_markers", as: CompactMarker.self) {
             guard allowedSessionIds.contains(marker.sessionId) else {

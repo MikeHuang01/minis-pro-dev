@@ -573,7 +573,11 @@ final class UserAskCenter: ObservableObject {
         guard var r = records[rid], let data = r.assistantRawJSON,
               let raw = try? JSONDecoder().decode(RawMessage.self, from: data) else { return }
         if await !Self.toolUseExists(sessionId: raw.sessionId, toolUseId: r.ask.toolCallId) {
-            await ChatStore.shared.appendMessages([raw])
+            let appended = await ChatStore.shared.appendMessages([raw])
+            guard appended else {
+                logger.error("[UserAsk] RECOVER assistant row append FAILED req=\(rid.prefix(8)) mid=\(raw.id.prefix(8)) — assistantPersisted stays false")
+                return
+            }
         }
         r.assistantPersisted = true
         persist(r)
@@ -616,7 +620,11 @@ final class UserAskCenter: ObservableObject {
             return .toolResult(ToolResult(toolUseId: id, output: interrupted, success: false, mediaRef: nil, snapshot: nil, pageURL: nil, status: "cancelled"))
         }
         rows.append(RawMessage(id: UUID().uuidString, sessionId: sid, role: .user, parts: parts, createdAt: Date()))
-        await ChatStore.shared.appendMessages(rows)
+        let appended = await ChatStore.shared.appendMessages(rows)
+        guard appended else {
+            logger.error("[UserAsk] RECOVER append FAILED req=\(requestId.prefix(8)) rows=\(rows.count) sid=\(sid.prefix(8)) — not marking delivered")
+            return
+        }
         markDelivered(toolUseIds: [ask.toolCallId])
         logger.info("[UserAsk] RECOVER delivered req=\(requestId.prefix(8)) rows=\(rows.count) — resuming session \(sid.prefix(8))")
         let (vm, _) = ViewModelCache.shared.getOrCreate(for: sid)
@@ -698,7 +706,10 @@ extension UserAskCenter {
                                           mediaRef: tr.mediaRef, snapshot: tr.snapshot, pageURL: tr.pageURL,
                                           status: tr.status))
         }
-        await ChatStore.shared.updateMessageParts(messageId: m.id, parts: parts)
+        let updated = await ChatStore.shared.updateMessageParts(messageId: m.id, parts: parts)
+        if !updated {
+            AppLogger(category: "UserAsk").error("[UserAsk] replaceToolResult FAILED sid=\(sessionId.prefix(8)) mid=\(m.id.prefix(8)) tool=\(toolUseId.prefix(12))")
+        }
     }
 }
 

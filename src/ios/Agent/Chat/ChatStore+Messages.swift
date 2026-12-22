@@ -16,28 +16,97 @@ import os.log
 
 private let logger = AppLogger(category: "ChatStore")
 
+/// R17 D1: the single place message parts / usage are encoded before a write.
+/// Factored out so the "encoding fails before any SQL runs" contract can be
+/// exercised directly with a throwing `Encodable` in tests.
+enum R17MessageWriteCoding {
+    enum CodingError: Error { case invalidUTF8 }
+
+    static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
+        let data = try JSONEncoder().encode(value)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw CodingError.invalidUTF8
+        }
+        return json
+    }
+}
+
+private struct R17PreparedMessage {
+    let message: RawMessage
+    let partsJSON: String
+    let usageJSON: String?
+    let partFlags: Int
+}
+
+private struct R17AppendOutcome {
+    let committed: Bool
+    let changedSessions: Set<String>
+    let notifySessions: Set<String>
+    static let failed = R17AppendOutcome(committed: false, changedSessions: [], notifySessions: [])
+}
+
+private struct R17StoredMessageContent {
+    let sessionId: String
+    let role: String
+    let partsJSON: String?
+    let tokenUsageJSON: String?
+    let reasoningContent: String?
+    let streamInterruptCount: Int
+    let errorInfo: String?
+    let modelId: String?
+    let modelDisplayName: String?
+    let providerType: String?
+    let providerInstanceId: String?
+    let reasoningEchoJSON: String?
+}
+
 extension ChatStore {
     // MARK: - Message CRUD
 
-    func appendMessage(_ message: RawMessage) {
-        appendMessages([message])
+    @discardableResult
+    func appendMessage(_ message: RawMessage) -> Bool {
+        return appendMessages([message])
     }
 
     /// Batch-insert multiple messages in a single SQLite transaction.
     /// This reduces disk I/O by coalescing multiple writes into one fsync.
-    func appendMessages(_ messages: [RawMessage]) {
-        guard !messages.isEmpty else { return }
-        // PER-SESSION: a batch can span sessions, so mark each one it touches.
-        // Moved below the empty guard — an empty batch changes nothing and
-        // should not invalidate at all.
-        for sessionId in Set(messages.map(\.sessionId)) {
+    /// Returns true only after COMMIT; on any failure the transaction is
+    /// rolled back and no in-memory state / notification is touched.
+    @discardableResult
+    func appendMessages(_ messages: [RawMessage]) -> Bool {
+        guard !messages.isEmpty else { return true }
+        let outcome = performAppendMessages(messages)
+        guard outcome.committed else { return false }
+        for sessionId in outcome.changedSessions {
+            // PER-SESSION: only sessions that actually gained rows after COMMIT.
             invalidateSessionListCache(sessionId: sessionId)
+        }
+        for sessionId in outcome.changedSessions {
+            pendingSyncSessionIds.insert(sessionId)
+            pruneOldMessages(sessionId: sessionId)
+        }
+        if !outcome.changedSessions.isEmpty {
+            scheduleSyncSendIfNeeded()
+        }
+        for sessionId in outcome.notifySessions {
+            NotificationCenter.default.post(name: .sessionDidUpdate, object: sessionId)
+        }
+        return true
+    }
+
+    /// The transactional half of `appendMessages`. Performs SQLite and
+    /// dictionary-backed DB work only; memory mutations, pruning, sync wakeup
+    /// and notifications stay in the caller after COMMIT.
+    private func performAppendMessages(_ messages: [RawMessage]) -> R17AppendOutcome {
+        guard db != nil else {
+            logger.error("[Store] appendMessages failed: database is closed")
+            return .failed
         }
         // Drop assistant messages that carry no content the model could echo back —
         // a stream that aborts before producing any text or tool_use leaves an
         // assistant row with empty parts. On the next turn DeepSeek/OpenAI-compat
         // servers reject that history with `400 content or tool_calls must be set`.
-        let messages = messages.filter { msg in
+        let filtered = messages.filter { msg in
             guard msg.role == .assistant else { return true }
             return msg.parts.contains { part in
                 switch part {
@@ -46,116 +115,326 @@ extension ChatStore {
                 }
             }
         }
-        guard !messages.isEmpty else {
+        guard !filtered.isEmpty else {
             logger.info("[Store] appendMessages: all messages dropped after empty-assistant filter")
-            return
+            return R17AppendOutcome(committed: true, changedSessions: [], notifySessions: [])
         }
-        let dbOK = (db != nil)
-        let firstSid = messages.first?.sessionId.prefix(8) ?? "?"
-        logger.info("[Store] appendMessages enter count=\(messages.count) dbOpen=\(dbOK) sid=\(firstSid)")
+        let firstSid = filtered.first?.sessionId.prefix(8) ?? "?"
+        logger.info("[Store] appendMessages enter count=\(filtered.count) dbOpen=true sid=\(firstSid)")
+
+        // Encode and validate the whole batch BEFORE the first SQL statement, so
+        // an encoding error cannot leave a half-written batch or touch the DB.
+        var prepared: [R17PreparedMessage] = []
+        prepared.reserveCapacity(filtered.count)
+        for message in filtered {
+            do {
+                let partsJSON = try R17MessageWriteCoding.encodeJSON(message.parts)
+                var usageJSON: String? = nil
+                if let usage = message.tokenUsage {
+                    usageJSON = try R17MessageWriteCoding.encodeJSON(usage)
+                }
+                prepared.append(R17PreparedMessage(
+                    message: message,
+                    partsJSON: partsJSON,
+                    usageJSON: usageJSON,
+                    // [T-ios-listsessions-part-flags] derived from the parts we just encoded.
+                    partFlags: Self.partFlags(for: message.parts)
+                ))
+            } catch {
+                logger.error("[Store] appendMessages encode failed sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8)): \(error)")
+                return .failed
+            }
+        }
 
         let sql = """
             INSERT INTO messages (id, session_id, role, parts_json, created_at, token_usage, sort_order, reasoning_content, stream_interrupt_count, updated_at, error_info, part_flags, model_id, model_display_name, provider_type, provider_instance_id, reasoning_echo)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
-        exec("BEGIN TRANSACTION")
+        guard beginWriteTransaction() else { return .failed }
 
-        var touchedSessions = Set<String>()
-        for message in messages {
-            let sortOrder = nextSortOrder(sessionId: message.sessionId)
+        var insertedSessions = Set<String>()
+        var notifySessions = Set<String>()
+        var succeeded = true
 
-            let partsJSON: String
-            do {
-                let data = try JSONEncoder().encode(message.parts)
-                partsJSON = String(data: data, encoding: .utf8) ?? "[]"
-            } catch {
-                logger.error("Failed to encode message parts: \(error)")
-                continue
+        for item in prepared {
+            let message = item.message
+            notifySessions.insert(message.sessionId)
+
+            // Duplicate id: same session + same content is an idempotent replay
+            // (skip the INSERT); anything else is a real conflict that fails
+            // and rolls back the entire batch. Never use INSERT OR REPLACE: it
+            // would silently overwrite a different row and change its sort_order.
+            var lookupFailed = false
+            let existing = fetchStoredMessageContent(id: message.id, failed: &lookupFailed)
+            if lookupFailed {
+                logger.error("[Store] appendMessages duplicate lookup failed mid=\(message.id.prefix(8))")
+                succeeded = false
+                break
             }
-            // [T-ios-listsessions-part-flags] derived from the parts we just encoded.
-            let partFlags = Self.partFlags(for: message.parts)
+            if let existing {
+                if replayMatches(existing, prepared: item) {
+                    logger.info("[Store] appendMessages idempotent replay sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8))")
+                    continue
+                }
+                logger.error("[Store] appendMessages duplicate id with different content mid=\(message.id.prefix(8)) sid=\(message.sessionId.prefix(8))")
+                succeeded = false
+                break
+            }
 
-            let usageJSON: String?
-            if let usage = message.tokenUsage {
-                usageJSON = (try? JSONEncoder().encode(usage)).flatMap { String(data: $0, encoding: .utf8) }
-            } else {
-                usageJSON = nil
+            guard let sortOrder = nextSortOrderChecked(sessionId: message.sessionId) else {
+                logger.error("[Store] appendMessages nextSortOrder failed sid=\(message.sessionId.prefix(8))")
+                succeeded = false
+                break
             }
 
             var stmt: OpaquePointer?
             let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-            if prepRC == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, (message.id as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 2, (message.sessionId as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 3, (message.role.rawValue as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(stmt, 4, (partsJSON as NSString).utf8String, -1, nil)
-                sqlite3_bind_double(stmt, 5, message.createdAt.timeIntervalSince1970)
-                bindOptionalText(stmt, index: 6, value: usageJSON)
-                sqlite3_bind_int64(stmt, 7, Int64(sortOrder))
-                bindOptionalText(stmt, index: 8, value: message.reasoningContent)
-                sqlite3_bind_int64(stmt, 9, Int64(message.streamInterruptCount))
-                sqlite3_bind_double(stmt, 10, message.createdAt.timeIntervalSince1970)
-                bindOptionalText(stmt, index: 11, value: message.errorInfo)  // [T-error-persist-ios]
-                sqlite3_bind_int64(stmt, 12, Int64(partFlags))  // [T-ios-listsessions-part-flags]
+            guard prepRC == SQLITE_OK else {
+                let errMsg = String(cString: sqlite3_errmsg(db))
+                logger.error("[Store] INSERT prepare failed rc=\(prepRC) sid=\(message.sessionId.prefix(8)) err=\(errMsg)")
+                sqlite3_finalize(stmt)
+                succeeded = false
+                break
+            }
+            let bindsOK = Self.bindTextChecked(stmt, at: 1, value: message.id)
+                && Self.bindTextChecked(stmt, at: 2, value: message.sessionId)
+                && Self.bindTextChecked(stmt, at: 3, value: message.role.rawValue)
+                && Self.bindTextChecked(stmt, at: 4, value: item.partsJSON)
+                && Self.bindDoubleChecked(stmt, at: 5, value: message.createdAt.timeIntervalSince1970)
+                && Self.bindOptionalTextChecked(stmt, at: 6, value: item.usageJSON)
+                && Self.bindInt64Checked(stmt, at: 7, value: Int64(sortOrder))
+                && Self.bindOptionalTextChecked(stmt, at: 8, value: message.reasoningContent)
+                && Self.bindInt64Checked(stmt, at: 9, value: Int64(message.streamInterruptCount))
+                && Self.bindDoubleChecked(stmt, at: 10, value: message.createdAt.timeIntervalSince1970)
+                && Self.bindOptionalTextChecked(stmt, at: 11, value: message.errorInfo)  // [T-error-persist-ios]
+                && Self.bindInt64Checked(stmt, at: 12, value: Int64(item.partFlags))  // [T-ios-listsessions-part-flags]
                 // [T-token-attribution-snapshot] Written from the message the
                 // caller built, which carries the model that actually served
                 // the turn. Never re-read from the session here — failover can
                 // already have repointed it.
-                bindOptionalText(stmt, index: 13, value: message.modelId)
-                bindOptionalText(stmt, index: 14, value: message.modelDisplayName)
-                bindOptionalText(stmt, index: 15, value: message.providerType)
-                bindOptionalText(stmt, index: 16, value: message.providerInstanceId)
+                && Self.bindOptionalTextChecked(stmt, at: 13, value: message.modelId)
+                && Self.bindOptionalTextChecked(stmt, at: 14, value: message.modelDisplayName)
+                && Self.bindOptionalTextChecked(stmt, at: 15, value: message.providerType)
+                && Self.bindOptionalTextChecked(stmt, at: 16, value: message.providerInstanceId)
                 // [T-responses-echo-persist]
-                bindOptionalText(stmt, index: 17, value: message.reasoningEchoJSON)
-                let stepRC = sqlite3_step(stmt)
-                if stepRC != SQLITE_DONE {
-                    let errMsg = String(cString: sqlite3_errmsg(db))
-                    logger.error("[Store] INSERT step failed rc=\(stepRC) sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8)) so=\(sortOrder) err=\(errMsg)")
-                } else {
-                    logger.info("[Store] INSERT ok sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8)) so=\(sortOrder) role=\(message.role.rawValue)")
-                }
-            } else {
+                && Self.bindOptionalTextChecked(stmt, at: 17, value: message.reasoningEchoJSON)
+            guard bindsOK else {
                 let errMsg = String(cString: sqlite3_errmsg(db))
-                logger.error("[Store] INSERT prepare failed rc=\(prepRC) sid=\(message.sessionId.prefix(8)) err=\(errMsg)")
+                logger.error("[Store] INSERT bind failed sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8)) err=\(errMsg)")
+                sqlite3_finalize(stmt)
+                succeeded = false
+                break
             }
-            sqlite3_finalize(stmt)
+            let stepRC = sqlite3_step(stmt)
+            let finRC = sqlite3_finalize(stmt)
+            guard stepRC == SQLITE_DONE && finRC == SQLITE_OK else {
+                let errMsg = String(cString: sqlite3_errmsg(db))
+                logger.error("[Store] INSERT step failed rc=\(stepRC) fin=\(finRC) sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8)) so=\(sortOrder) err=\(errMsg)")
+                succeeded = false
+                break
+            }
+            logger.info("[Store] INSERT ok sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8)) so=\(sortOrder) role=\(message.role.rawValue)")
 
             // [T-ios-listsessions-perf] Fold this message into the session's
             // stored preview while its parts and sort_order are in hand — the
             // work listSessions used to redo for every session on every
             // refresh. Inside the same transaction as the INSERT, so the row
             // and its preview can never disagree after a crash.
-            updateStoredPreview(
+            let previewOK = updateStoredPreview(
                 sessionId: message.sessionId, parts: message.parts,
-                partsJSON: partsJSON, role: message.role, sortOrder: sortOrder
+                partsJSON: item.partsJSON, role: message.role, sortOrder: sortOrder
             )
+            guard previewOK else {
+                logger.error("[Store] preview update failed sid=\(message.sessionId.prefix(8)) mid=\(message.id.prefix(8))")
+                succeeded = false
+                break
+            }
 
-            touchedSessions.insert(message.sessionId)
             // Always write dirty mark to DB immediately (crash-safe).
-            // Only the CloudKit upload trigger (scheduleSend) is deferred.
-            markDirty(recordType: "Message", recordId: message.id)
+            // Only the CloudKit upload trigger (scheduleSend) is deferred until
+            // COMMIT by the caller.
+            let messageDirtyOK = markDirty(recordType: "Message", recordId: message.id, scheduleSend: false)
+            guard messageDirtyOK else {
+                logger.error("[Store] dirty mark failed for Message mid=\(message.id.prefix(8))")
+                succeeded = false
+                break
+            }
+
+            insertedSessions.insert(message.sessionId)
         }
 
-        // Touch sessions once per session
-        for sessionId in touchedSessions {
-            touchSession(sessionId)
-            markDirty(recordType: "Session", recordId: sessionId)
-            // Track for file scanning on flush
-            pendingSyncSessionIds.insert(sessionId)
+        // Touch + dirty-mark each session whose rows were actually inserted, once.
+        if succeeded {
+            for sessionId in insertedSessions {
+                guard touchSessionChecked(sessionId) else {
+                    logger.error("[Store] touchSession failed sid=\(sessionId.prefix(8))")
+                    succeeded = false
+                    break
+                }
+                guard markDirty(recordType: "Session", recordId: sessionId, scheduleSend: false) else {
+                    logger.error("[Store] dirty mark failed for Session sid=\(sessionId.prefix(8))")
+                    succeeded = false
+                    break
+                }
+            }
         }
 
-        exec("COMMIT")
-
-        // Prune oldest messages if any session exceeds the threshold
-        for sessionId in touchedSessions {
-            pruneOldMessages(sessionId: sessionId)
+        if succeeded {
+            guard commitWriteTransaction() else { return .failed }
+            return R17AppendOutcome(committed: true, changedSessions: insertedSessions, notifySessions: notifySessions)
         }
+        rollbackWriteTransaction()
+        return .failed
+    }
 
-        // Post notifications after commit
-        for sessionId in touchedSessions {
-            NotificationCenter.default.post(name: .sessionDidUpdate, object: sessionId)
+    // MARK: - Checked write helpers (R17 D1)
+
+    private func beginWriteTransaction() -> Bool {
+        if sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION", nil, nil, nil) == SQLITE_OK {
+            return true
         }
+        logger.error("[Store] BEGIN IMMEDIATE failed rc=\(sqlite3_errcode(db)) err=\(String(cString: sqlite3_errmsg(db)))")
+        return false
+    }
+
+    private func commitWriteTransaction() -> Bool {
+        let rc = sqlite3_exec(db, "COMMIT", nil, nil, nil)
+        if rc == SQLITE_OK { return true }
+        logger.error("[Store] COMMIT failed rc=\(rc) err=\(String(cString: sqlite3_errmsg(db)))")
+        if sqlite3_get_autocommit(db) == 0 {
+            rollbackWriteTransaction()
+        }
+        return false
+    }
+
+    private func rollbackWriteTransaction() {
+        let rc = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        if rc != SQLITE_OK {
+            logger.error("[Store] ROLLBACK failed rc=\(rc) err=\(String(cString: sqlite3_errmsg(db)))")
+        }
+    }
+
+    private func nextSortOrderChecked(sessionId: String) -> Int? {
+        let sql = "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM messages WHERE session_id = ?"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logger.error("[Store] nextSortOrder prepare failed sid=\(sessionId.prefix(8))")
+            return nil
+        }
+        guard Self.bindTextChecked(stmt, at: 1, value: sessionId) else {
+            logger.error("[Store] nextSortOrder bind failed sid=\(sessionId.prefix(8))")
+            return nil
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            logger.error("[Store] nextSortOrder step failed sid=\(sessionId.prefix(8))")
+            return nil
+        }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    private func touchSessionChecked(_ sessionId: String) -> Bool {
+        let sql = "UPDATE sessions SET updated_at = ? WHERE id = ?"
+        var stmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK else {
+            logger.error("[Store] touchSession prepare failed rc=\(prepRC) sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        let bindsOK = Self.bindDoubleChecked(stmt, at: 1, value: Date().timeIntervalSince1970)
+            && Self.bindTextChecked(stmt, at: 2, value: sessionId)
+        guard bindsOK else {
+            logger.error("[Store] touchSession bind failed sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        let stepRC = sqlite3_step(stmt)
+        let finRC = sqlite3_finalize(stmt)
+        if stepRC != SQLITE_DONE || finRC != SQLITE_OK {
+            logger.error("[Store] touchSession step failed rc=\(stepRC) fin=\(finRC) sid=\(sessionId.prefix(8))")
+            return false
+        }
+        return true
+    }
+
+    private func fetchStoredMessageContent(id: String, failed: inout Bool) -> R17StoredMessageContent? {
+        failed = false
+        let sql = """
+            SELECT session_id, role, parts_json, token_usage, reasoning_content, stream_interrupt_count,
+                   error_info, model_id, model_display_name, provider_type, provider_instance_id, reasoning_echo
+            FROM messages WHERE id = ?
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logger.error("[Store] duplicate lookup prepare failed mid=\(id.prefix(8))")
+            sqlite3_finalize(stmt)
+            failed = true
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard Self.bindTextChecked(stmt, at: 1, value: id) else {
+            logger.error("[Store] duplicate lookup bind failed mid=\(id.prefix(8))")
+            failed = true
+            return nil
+        }
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            logger.error("[Store] duplicate lookup step failed rc=\(rc) mid=\(id.prefix(8))")
+            failed = true
+            return nil
+        }
+        return R17StoredMessageContent(
+            sessionId: Self.colTextOpt(stmt, 0) ?? "",
+            role: Self.colTextOpt(stmt, 1) ?? "",
+            partsJSON: Self.colTextOpt(stmt, 2),
+            tokenUsageJSON: Self.colTextOpt(stmt, 3),
+            reasoningContent: Self.colTextOpt(stmt, 4),
+            streamInterruptCount: Int(sqlite3_column_int64(stmt, 5)),
+            errorInfo: Self.colTextOpt(stmt, 6),
+            modelId: Self.colTextOpt(stmt, 7),
+            modelDisplayName: Self.colTextOpt(stmt, 8),
+            providerType: Self.colTextOpt(stmt, 9),
+            providerInstanceId: Self.colTextOpt(stmt, 10),
+            reasoningEchoJSON: Self.colTextOpt(stmt, 11)
+        )
+    }
+
+    /// True only when an existing row with this id is the same logical message
+    /// (same session, role, parts and persisted metadata). `sort_order`,
+    /// `created_at` and `updated_at` are assigned by the store, not content.
+    private func replayMatches(_ stored: R17StoredMessageContent, prepared item: R17PreparedMessage) -> Bool {
+        let message = item.message
+        guard stored.sessionId == message.sessionId,
+              stored.role == message.role.rawValue,
+              stored.reasoningContent == message.reasoningContent,
+              stored.streamInterruptCount == message.streamInterruptCount,
+              stored.errorInfo == message.errorInfo,
+              stored.modelId == message.modelId,
+              stored.modelDisplayName == message.modelDisplayName,
+              stored.providerType == message.providerType,
+              stored.providerInstanceId == message.providerInstanceId,
+              stored.reasoningEchoJSON == message.reasoningEchoJSON
+        else { return false }
+
+        guard let storedPartsJSON = stored.partsJSON,
+              let storedPartsData = storedPartsJSON.data(using: .utf8),
+              let storedParts = try? JSONDecoder().decode([ContentPart].self, from: storedPartsData),
+              storedParts == message.parts
+        else { return false }
+
+        if let storedUsageJSON = stored.tokenUsageJSON {
+            guard let storedUsageData = storedUsageJSON.data(using: .utf8),
+                  let storedUsage = try? JSONDecoder().decode(StoredTokenUsage.self, from: storedUsageData),
+                  let messageUsage = message.tokenUsage,
+                  storedUsage == messageUsage
+            else { return false }
+        } else if message.tokenUsage != nil {
+            return false
+        }
+        return true
     }
 
     /// Diagnostic helper: returns (count, maxSortOrder) for a session. Used to detect
@@ -489,48 +768,83 @@ extension ChatStore {
     /// to that exact row (deleteMessagesAfter only drops whole rows after the
     /// boundary; it does not rewrite a kept row). Mirrors appendMessage's
     /// parts_json encoding.
-    func updateMessageParts(messageId: String, parts: [ContentPart]) {
-        // PER-SESSION: the row's session is resolved here once and reused by
-        // the preview recompute at the end. This runs on every assistant-turn
-        // finalize — the hottest path after appendMessages — and a FULL
-        // rebuild here would re-mint every ChatSession value each turn,
-        // undoing the incremental patch on exactly the path it exists for.
-        // Falls back to FULL only if the row cannot be resolved.
-        let previewSession = sessionIdForMessage(messageId)
-        if let sid = previewSession {
-            // PER-SESSION: parts rewrite on a known session.
-            invalidateSessionListCache(sessionId: sid)
-        } else {
-            // FULL: row could not be resolved — conservative fallback.
-            invalidateSessionListCache()
+    ///
+    /// R17 D1: returns true only after the row UPDATE, dirty mark and preview
+    /// recompute all committed together. Any failure (missing row, encode,
+    /// prepare/bind/step, COMMIT) rolls back and leaves cache/sync untouched.
+    @discardableResult
+    func updateMessageParts(messageId: String, parts: [ContentPart]) -> Bool {
+        // Resolve the session first. A missing row is a failure, not a silent
+        // success, and must not invalidate anything.
+        guard let previewSession = sessionIdForMessage(messageId) else {
+            logger.error("[updateMessageParts] target row not found id=\(messageId.prefix(8))")
+            return false
         }
         let partsJSON: String
         do {
-            let data = try JSONEncoder().encode(parts)
-            partsJSON = String(data: data, encoding: .utf8) ?? "[]"
+            partsJSON = try R17MessageWriteCoding.encodeJSON(parts)
         } catch {
             logger.error("[updateMessageParts] encode failed id=\(messageId.prefix(8)): \(error)")
-            return
+            return false
         }
         // [T-ios-listsessions-part-flags] keep the bitmask in lockstep with parts_json.
         let partFlags = Self.partFlags(for: parts)
+        // Preserve the old updated_at semantics: stamped when the rewrite runs.
+        let updatedAt = Date().timeIntervalSince1970
         let sql = "UPDATE messages SET parts_json = ?, updated_at = ?, part_flags = ? WHERE id = ?"
+
+        guard beginWriteTransaction() else { return false }
+
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (partsJSON as NSString).utf8String, -1, nil)
-            sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
-            sqlite3_bind_int64(stmt, 3, Int64(partFlags))
-            sqlite3_bind_text(stmt, 4, (messageId as NSString).utf8String, -1, nil)
-            let rc = sqlite3_step(stmt)
-            logger.info("[updateMessageParts] id=\(messageId.prefix(8)) parts=\(parts.count) stepRC=\(rc)")
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK else {
+            logger.error("[updateMessageParts] prepare failed rc=\(prepRC) id=\(messageId.prefix(8))")
+            sqlite3_finalize(stmt)
+            rollbackWriteTransaction()
+            return false
         }
-        sqlite3_finalize(stmt)
-        // Mark dirty so the rewritten row syncs to iCloud.
-        markDirty(recordType: "Message", recordId: messageId)
+        let bindsOK = Self.bindTextChecked(stmt, at: 1, value: partsJSON)
+            && Self.bindDoubleChecked(stmt, at: 2, value: updatedAt)
+            && Self.bindInt64Checked(stmt, at: 3, value: Int64(partFlags))
+            && Self.bindTextChecked(stmt, at: 4, value: messageId)
+        guard bindsOK else {
+            logger.error("[updateMessageParts] bind failed id=\(messageId.prefix(8))")
+            sqlite3_finalize(stmt)
+            rollbackWriteTransaction()
+            return false
+        }
+        let stepRC = sqlite3_step(stmt)
+        let changedRows = sqlite3_changes(db)
+        let finRC = sqlite3_finalize(stmt)
+        guard stepRC == SQLITE_DONE && finRC == SQLITE_OK && changedRows > 0 else {
+            logger.error("[updateMessageParts] UPDATE failed id=\(messageId.prefix(8)) stepRC=\(stepRC) fin=\(finRC) changes=\(changedRows)")
+            rollbackWriteTransaction()
+            return false
+        }
+
+        // Mark dirty in the SAME transaction so the rewritten row syncs to
+        // iCloud only if the parts update commits.
+        guard markDirty(recordType: "Message", recordId: messageId, scheduleSend: false) else {
+            logger.error("[updateMessageParts] markDirty failed id=\(messageId.prefix(8))")
+            rollbackWriteTransaction()
+            return false
+        }
         // [T-ios-listsessions-perf] Rewriting a message's parts can change the
         // preview in either direction (text replaced, or emptied out), so
-        // recompute rather than fold forward.
-        if let sid = previewSession { recomputeStoredPreview(sessionId: sid) }
+        // recompute rather than fold forward. Also inside the transaction.
+        guard recomputeStoredPreview(sessionId: previewSession) else {
+            logger.error("[updateMessageParts] preview recompute failed id=\(messageId.prefix(8)) sid=\(previewSession.prefix(8))")
+            rollbackWriteTransaction()
+            return false
+        }
+        guard commitWriteTransaction() else { return false }
+
+        // Post-commit only: cache invalidation and sync scheduling.
+        // PER-SESSION: only this message's session changed.
+        invalidateSessionListCache(sessionId: previewSession)
+        scheduleSyncSendIfNeeded()
+        logger.info("[updateMessageParts] id=\(messageId.prefix(8)) parts=\(parts.count) committed")
+        return true
     }
 
     /// Delete all message rows AFTER the first `keepCount` rows (ordered by

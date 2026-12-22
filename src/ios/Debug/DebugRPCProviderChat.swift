@@ -1839,7 +1839,10 @@ enum DebugRPCChat {
             streamInterruptCount: 0,
             sortOrder: 0
         )
-        await ChatStore.shared.appendMessage(raw)
+        let appended = await ChatStore.shared.appendMessage(raw)
+        if !appended {
+            AppLogger(category: "DebugRPC").error("[DebugRPC] appendMessage FAILED mid=\(msgId.prefix(8)) sid=\(sid.prefix(8)) — assignedSortOrder will be -1")
+        }
 
         // Re-read to pull back the sort_order ChatStore actually assigned.
         let after = await ChatStore.shared.loadMessages(sessionId: sid)

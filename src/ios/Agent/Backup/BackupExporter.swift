@@ -587,10 +587,22 @@ actor BackupExporter {
             // JSON-encoding of a long session's messages produces a burst of
             // autoreleased buffers that otherwise pile up across all 2284
             // sessions (the pool can't drain inside a loop that suspends).
-            let sessionMsgs = await store.loadMessages(sessionId: sid)
+            //
+            // [D4] `loadMessagesForBackup` is the dedicated export query: it
+            // selects the real `messages.updated_at` (which `loadMessages`
+            // omits) so the package carries a modification time that survives
+            // an edit made inside the same second as creation. Each row is
+            // mapped to `BackupMessageRecord`, a versioned DTO whose wire shape
+            // is a superset of `RawMessage` — an older reader still decodes
+            // every line, and a newer reader learns from `updatedAtMicros`
+            // being absent that the package predates the field.
+            let sessionMsgs = await store.loadMessagesForBackup(sessionId: sid)
             try autoreleasepool {
-                for msg in sessionMsgs where msg.createdAt <= snapshotAt {
-                    try messages.write(BackupRecordEnvelope(t: "MessageV2", d: msg))
+                for row in sessionMsgs where row.message.createdAt <= snapshotAt {
+                    let record = BackupMessageRecord(
+                        message: row.message,
+                        updatedAt: row.updatedAt ?? row.message.createdAt)
+                    try messages.write(BackupRecordEnvelope(t: "MessageV2", d: record))
                     messageCount += 1
                     sessionMessages += 1
                 }

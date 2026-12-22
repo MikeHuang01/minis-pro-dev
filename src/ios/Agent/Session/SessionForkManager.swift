@@ -43,6 +43,7 @@ final class SessionForkManager {
 
         // Load and deep-copy messages
         let remoteMessages = await store.loadRemoteMessages(sessionId: remoteSessionId, deviceId: remoteDeviceId)
+        var copiedMessageCount = 0
         for msg in remoteMessages {
             let newMsg = RawMessage(
                 id: UUID().uuidString,
@@ -54,10 +55,14 @@ final class SessionForkManager {
                 reasoningContent: msg.reasoningContent,
                 streamInterruptCount: msg.streamInterruptCount
             )
-            await store.appendMessage(newMsg)
+            if await store.appendMessage(newMsg) {
+                copiedMessageCount += 1
+            } else {
+                logger.error("[Fork] appendMessage FAILED during remote fork newMid=\(newMsg.id.prefix(8)) sid=\(newSession.id.prefix(8)) — message row rolled back")
+            }
         }
 
-        logger.info("[Fork] Forked remote session \(remoteSessionId) → \(newSession.id) (\(remoteMessages.count) messages)")
+        logger.info("[Fork] Forked remote session \(remoteSessionId) → \(newSession.id) (\(copiedMessageCount)/\(remoteMessages.count) messages)")
         NotificationCenter.default.post(name: .sessionDidCreate, object: newSession.id)
 
         return newSession
@@ -110,9 +115,10 @@ final class SessionForkManager {
         // remapped onto the freshly-minted duplicate messages. Without this the
         // markers dangle and the compact divider/shadow is lost on the copy.
         var oldToNewMessageId: [String: String] = [:]
+        var copiedMessageCount = 0
+        var messageAppendFailed = false
         for msg in messages {
             let newId = UUID().uuidString
-            oldToNewMessageId[msg.id] = newId
             let newMsg = RawMessage(
                 id: newId,
                 sessionId: newSession.id,
@@ -123,7 +129,14 @@ final class SessionForkManager {
                 reasoningContent: msg.reasoningContent,
                 streamInterruptCount: msg.streamInterruptCount
             )
-            await store.appendMessage(newMsg)
+            if await store.appendMessage(newMsg) {
+                oldToNewMessageId[msg.id] = newId
+                copiedMessageCount += 1
+            } else {
+                messageAppendFailed = true
+                logger.error("[Fork] appendMessage FAILED during duplicate newMid=\(newId.prefix(8)) sid=\(newSession.id.prefix(8)) — stopping message copy")
+                break
+            }
         }
 
         // [T-session-duplicate-compact-marker-ios] Copy compact markers AFTER
@@ -193,7 +206,10 @@ final class SessionForkManager {
             logger.info("[Fork] Copied \(copied)/\(markers.count) compact marker(s) to \(newSession.id)")
         }
 
-        logger.info("[Fork] Duplicated session \(sessionId) → \(newSession.id) (\(messages.count) messages)")
+        logger.info("[Fork] Duplicated session \(sessionId) → \(newSession.id) (\(copiedMessageCount)/\(messages.count) messages)")
+        if messageAppendFailed {
+            logger.error("[Fork] Duplicated session \(newSession.id.prefix(8)) is INCOMPLETE — message append failed after \(copiedMessageCount)/\(messages.count) rows; caller still receives the session")
+        }
         NotificationCenter.default.post(name: .sessionDidCreate, object: newSession.id)
 
         return newSession

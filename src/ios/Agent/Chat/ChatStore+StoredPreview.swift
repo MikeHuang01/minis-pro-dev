@@ -15,6 +15,8 @@ import SwiftAnthropic
 import UIKit
 import os.log
 
+private let previewLogger = AppLogger(category: "ChatStore")
+
 extension ChatStore {
     // MARK: - Persisted session preview [T-ios-listsessions-perf]
 
@@ -39,20 +41,21 @@ extension ChatStore {
     /// Messages carrying no displayable part (a tool_result, an empty
     /// assistant row) leave the stored preview alone: they are exactly the
     /// rows the old SQL's part_flags filter excluded.
+    @discardableResult
     func updateStoredPreview(
         sessionId: String, parts: [ContentPart], partsJSON: String,
         role: MessageRole, sortOrder: Int
-    ) {
+    ) -> Bool {
         let flags = Self.partFlags(for: parts)
         // Assistant rows qualify on text OR tool_use; user rows on text only.
         let qualifies = role == .assistant
             ? (flags & (Self.partFlagHasText | Self.partFlagHasToolUse)) != 0
             : (flags & Self.partFlagHasText) != 0
-        guard qualifies else { return }
+        guard qualifies else { return true }
 
         // `partsJSON` is the string the caller just bound into the INSERT —
         // reuse it rather than encoding `parts` a second time per message.
-        guard let preview = extractTextFromPartsJSON(partsJSON) else { return }
+        guard let preview = extractTextFromPartsJSON(partsJSON) else { return true }
 
         // `>=` for an assistant row (it wins ties), `>` for a user row (it must
         // be strictly newer to displace the assistant).
@@ -61,15 +64,29 @@ extension ChatStore {
         let comparison = role == .assistant ? ">=" : ">"
         let sql = SessionOrderRules.storedPreviewUpdateSQL(comparison: comparison)
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (preview as NSString).utf8String, -1, nil)
-            sqlite3_bind_int64(stmt, 2, Int64(sortOrder))
-            sqlite3_bind_text(stmt, 3, (sessionId as NSString).utf8String, -1, nil)
-            sqlite3_bind_int64(stmt, 4, Int64(sortOrder))
-            sqlite3_bind_text(stmt, 5, (sessionId as NSString).utf8String, -1, nil)
-            sqlite3_step(stmt)
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK else {
+            previewLogger.error("[updateStoredPreview] prepare failed rc=\(prepRC) sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
         }
-        sqlite3_finalize(stmt)
+        let bindsOK = Self.bindTextChecked(stmt, at: 1, value: preview)
+            && Self.bindInt64Checked(stmt, at: 2, value: Int64(sortOrder))
+            && Self.bindTextChecked(stmt, at: 3, value: sessionId)
+            && Self.bindInt64Checked(stmt, at: 4, value: Int64(sortOrder))
+            && Self.bindTextChecked(stmt, at: 5, value: sessionId)
+        guard bindsOK else {
+            previewLogger.error("[updateStoredPreview] bind failed sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        let stepRC = sqlite3_step(stmt)
+        let finRC = sqlite3_finalize(stmt)
+        if stepRC != SQLITE_DONE || finRC != SQLITE_OK {
+            previewLogger.error("[updateStoredPreview] step failed rc=\(stepRC) fin=\(finRC) sid=\(sessionId.prefix(8))")
+            return false
+        }
+        return true
     }
 
     /// Recompute one session's preview from its messages the way listSessions
@@ -77,7 +94,8 @@ extension ChatStore {
     /// before the column existed) and after a delete, where the winning
     /// message may have been the one removed and the preview must move
     /// BACKWARDS — something the incremental rule deliberately cannot do.
-    func recomputeStoredPreview(sessionId: String) {
+    @discardableResult
+    func recomputeStoredPreview(sessionId: String) -> Bool {
         let asstMask = Self.partFlagHasText | Self.partFlagHasToolUse
         let userMask = Self.partFlagHasText
         let sql = """
@@ -102,37 +120,53 @@ extension ChatStore {
         var stmt: OpaquePointer?
         var preview: String?
         var order: Int?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            for i in 1...4 {
-                sqlite3_bind_text(stmt, Int32(i), (sessionId as NSString).utf8String, -1, nil)
-            }
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                let asstRaw = Self.colTextOpt(stmt, 0)
-                let userRaw = Self.colTextOpt(stmt, 1)
-                let asstOrder: Int? = sqlite3_column_type(stmt, 2) != SQLITE_NULL
-                    ? Int(sqlite3_column_int64(stmt, 2)) : nil
-                let userOrder: Int? = sqlite3_column_type(stmt, 3) != SQLITE_NULL
-                    ? Int(sqlite3_column_int64(stmt, 3)) : nil
-                let asstText = asstRaw.flatMap { extractTextFromPartsJSON($0) }
-                let userText = userRaw.flatMap { extractTextFromPartsJSON($0) }
-                switch (asstText, userText) {
-                case let (a?, u?):
-                    if let ao = asstOrder, let uo = userOrder, uo > ao {
-                        preview = u; order = uo
-                    } else {
-                        preview = a; order = asstOrder
-                    }
-                case let (a?, nil): preview = a; order = asstOrder
-                case let (nil, u?): preview = u; order = userOrder
-                default: break
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK else {
+            previewLogger.error("[recomputeStoredPreview] prepare failed rc=\(prepRC) sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        var bindsOK = true
+        for i in 1...4 {
+            if !Self.bindTextChecked(stmt, at: Int32(i), value: sessionId) { bindsOK = false }
+        }
+        guard bindsOK else {
+            previewLogger.error("[recomputeStoredPreview] bind failed sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC == SQLITE_ROW || stepRC == SQLITE_DONE else {
+            previewLogger.error("[recomputeStoredPreview] step failed rc=\(stepRC) sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        if stepRC == SQLITE_ROW {
+            let asstRaw = Self.colTextOpt(stmt, 0)
+            let userRaw = Self.colTextOpt(stmt, 1)
+            let asstOrder: Int? = sqlite3_column_type(stmt, 2) != SQLITE_NULL
+                ? Int(sqlite3_column_int64(stmt, 2)) : nil
+            let userOrder: Int? = sqlite3_column_type(stmt, 3) != SQLITE_NULL
+                ? Int(sqlite3_column_int64(stmt, 3)) : nil
+            let asstText = asstRaw.flatMap { extractTextFromPartsJSON($0) }
+            let userText = userRaw.flatMap { extractTextFromPartsJSON($0) }
+            switch (asstText, userText) {
+            case let (a?, u?):
+                if let ao = asstOrder, let uo = userOrder, uo > ao {
+                    preview = u; order = uo
+                } else {
+                    preview = a; order = asstOrder
                 }
+            case let (a?, nil): preview = a; order = asstOrder
+            case let (nil, u?): preview = u; order = userOrder
+            default: break
             }
         }
         sqlite3_finalize(stmt)
         // Empty-string sentinel rather than NULL when nothing is displayable —
         // NULL means "never computed" and would re-trigger the slow backfill
         // path on every refresh. See the backfill write in listSessions.
-        storePreview(sessionId: sessionId, text: preview ?? "", sortOrder: order)
+        return storePreview(sessionId: sessionId, text: preview ?? "", sortOrder: order)
     }
 
     /// The session a message belongs to, or nil if the row is gone.
@@ -149,16 +183,34 @@ extension ChatStore {
 
     /// Unconditional write of the preview pair (used by the recompute paths,
     /// which have already decided the winner).
-    func storePreview(sessionId: String, text: String?, sortOrder: Int?) {
+    @discardableResult
+    func storePreview(sessionId: String, text: String?, sortOrder: Int?) -> Bool {
         let sql = "UPDATE sessions SET preview_text = ?, preview_sort_order = ? WHERE id = ?"
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            bindOptionalText(stmt, index: 1, value: text)
-            if let sortOrder { sqlite3_bind_int64(stmt, 2, Int64(sortOrder)) }
-            else { sqlite3_bind_null(stmt, 2) }
-            sqlite3_bind_text(stmt, 3, (sessionId as NSString).utf8String, -1, nil)
-            sqlite3_step(stmt)
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK else {
+            previewLogger.error("[storePreview] prepare failed rc=\(prepRC) sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
         }
-        sqlite3_finalize(stmt)
+        var bindsOK = Self.bindOptionalTextChecked(stmt, at: 1, value: text)
+        if let sortOrder {
+            bindsOK = Self.bindInt64Checked(stmt, at: 2, value: Int64(sortOrder)) && bindsOK
+        } else {
+            bindsOK = (sqlite3_bind_null(stmt, 2) == SQLITE_OK) && bindsOK
+        }
+        bindsOK = Self.bindTextChecked(stmt, at: 3, value: sessionId) && bindsOK
+        guard bindsOK else {
+            previewLogger.error("[storePreview] bind failed sid=\(sessionId.prefix(8))")
+            sqlite3_finalize(stmt)
+            return false
+        }
+        let stepRC = sqlite3_step(stmt)
+        let finRC = sqlite3_finalize(stmt)
+        if stepRC != SQLITE_DONE || finRC != SQLITE_OK {
+            previewLogger.error("[storePreview] step failed rc=\(stepRC) fin=\(finRC) sid=\(sessionId.prefix(8))")
+            return false
+        }
+        return true
     }
 }

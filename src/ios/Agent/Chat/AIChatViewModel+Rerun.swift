@@ -529,7 +529,10 @@ extension AIChatViewModel {
                 await ChatStore.shared.deleteMessagesAfter(sessionId: sessionId, keepCount: persistedKeepCount)
                 if let dbId {
                     let raw = await self.buildRawMessage(trimmedEntry)
-                    await ChatStore.shared.updateMessageParts(messageId: dbId, parts: raw?.parts ?? Self.contentPartsFallback(trimmedParts))
+                    let updated = await ChatStore.shared.updateMessageParts(messageId: dbId, parts: raw?.parts ?? Self.contentPartsFallback(trimmedParts))
+                    if !updated {
+                        logger.error("[RerunToolBlock] updateMessageParts FAILED trimmedRow=\(dbId.prefix(8)) sid=\(sessionId.prefix(8)) — stored parts unchanged")
+                    }
                 }
             }
         }

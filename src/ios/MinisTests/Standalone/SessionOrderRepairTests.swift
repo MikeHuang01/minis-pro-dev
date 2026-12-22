@@ -372,7 +372,7 @@ check("repairSessionIfNeeded heals a stale preview first",
       maintenance.contains("if storedPreviewIsStale(sessionId: sessionId) {"))
 check("updateStoredPreview uses the shared SQL and binds the 5th parameter",
       preview.contains("SessionOrderRules.storedPreviewUpdateSQL(comparison: comparison)")
-      && preview.contains("sqlite3_bind_text(stmt, 5, (sessionId as NSString).utf8String, -1, nil)"))
+      && preview.contains("Self.bindTextChecked(stmt, at: 5, value: sessionId)"))
 check("persistAgentMessage caps the count baseline at the post-prune count",
       persistence.contains("lastKnownDbCount = min(lastKnownDbCount + 1, stats.count)"))
 check("loadSession sets the order-hash baseline from the rows it loaded",

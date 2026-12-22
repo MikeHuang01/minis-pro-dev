@@ -2,7 +2,7 @@
 
 > 维护规则：每个版本开始时更新本表；只有源码、代码审查、自动化测试、CI 产物、包体对比、安装说明和回退方式都完成后，才可把该版本标为“待机主验收”。**“CI 通过/静态检查通过”不等于真机验证通过。**
 >
-> 当前在制版本：**R18.1（1.8.3 build 11）**，合并 R17.1/R18 反馈修复与剩余工单。机主测试 R18.0 后确认其它正常，仅新增 Skills 详情点文件 `SKILL.md` 卡死；诊断同时显示一次 KaTeX 后台 warmup attach 的 9.8s hang。两者均已源码修复并集成 R18.1，收口报告见 `docs/r18/R18.1_CANDIDATE_REPORT.md`。R18.1 最终 Xcode/Actions 构建目前被 GitHub-hosted runner 无法启动（runner_id=0/steps=0，疑似免费 macOS 分钟或 spending limit）阻塞，**尚无新可安装 TIPA，不进入 R19**。
+> 当前在制版本：**R18.1（1.8.3 build 11）**。2026-12-23 真实 CI run `51129946438` 已构建成功：source gate PASS、Xcode Release archive 成功、TIPA 审计通过；新 TIPA `deliverables/R18.1/MinisPro-R18.1-1.8.3-11-TrollStore.tipa`（116,513,529 B，SHA-256 `d945dfa1…4f4701`）。**待机主真机验收，不进入 R19。** 详见 `docs/r18/R18.1_FINAL_BUILD_REPORT.md`。
 
 ## 1. 基线、规则与当前状态
 
@@ -117,3 +117,10 @@
 - 已收口：D1 本地重试保存 UI；P2 展示草稿/模型历史离主线程准备与代际提交门（无 UI 分页，按工单安全降级）；E1 Marketplace 首次选中懒加载；E2 BackgroundTask 定时器状态驱动/前台立即取消/详情门控/单次到期警告与摘要、StreamingHangLogger 根所有权幂等；E3 fileDecode 真实接入与取消安全调度；E4 per-job registry/真实 shell 接线；N2 影子估算/费用 snapshot 未知价；N3 单飞/尝试成功分离/退避/持久跨启动窗口；修正 L2 DebugJSONRPC/目标依赖/simulator boot/async XCTest 及 P2 Draft 可变编译错。
 - L2 与 R18.1 最终 source-tests 尚待 runner 恢复后验证；目前不能把新增 harness、完整 Xcode 编译或真机结果标为通过。详见 `docs/r18/R18.1_CANDIDATE_REPORT.md`。
 - 后续每轮记录：提交 SHA、CI run/结论、代码审查发现、真机反馈、是否进入下一版本。
+
+### R18.1 最终构建记录（2026-12-23 03:12 +08）
+- 真实 CI run `51129946438`（`r18-build.yml`，`r18.1/dev`，head `70dc1054`）success；runner `1000000554`，`macos-26` 镜像（macOS 26.7.3 arm64），Xcode 26.3/SDK 26.2/Go 1.25.5。单 job 内 source gate PASS → Release archive 成功 → 打包/审计/上传成功。
+- 产物：TIPA `116,513,529 B`，SHA-256 `d945dfa1848003b1312280b2f1c2cacb0483d9ba3b46e7ef3509fdfc654f4701`；unsigned IPA `113,125,205 B`；dSYMs/logs/packages 已下载并核对 GitHub artifact digest。
+- 包体：vs R17 TIPA +357,342 B（+0.30764%），展开 +967,588 B；vs R18.0 +46,337 B；AOJIT 段与 rootfs 不变。包体略增，无真机性能数据。
+- 构建环境说明：macOS 15 arm64 hosted runner 排队 15 分钟被取消（annotation: not acquired by Runner / capacity constraints），改为可选 `runner_label=macos-26`，仍强制同一 Xcode 26.3/SDK 26.2；并将 source gate 并入 build job 以减少 runner 获取次数。
+- L2 模拟器 XCTest 本次已实际启动（run `51142742769`），结果以 `R18.1_FINAL_BUILD_REPORT.md` 为准；真机验收前不标最终完成。

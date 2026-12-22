@@ -554,7 +554,7 @@ struct MessageListTestView: View {
                     .font(.system(.caption, design: .monospaced).weight(.bold))
                 Text("Action #\(jitterMonitor.actionNumber)")
                     .font(.system(.caption, design: .monospaced).weight(.bold))
-                    .foregroundColor(.cyan)
+                    .foregroundColor(Color(UIColor.systemCyan))
             }
             if !jitterMonitor.actionDesc.isEmpty {
                 Text(jitterMonitor.actionDesc)

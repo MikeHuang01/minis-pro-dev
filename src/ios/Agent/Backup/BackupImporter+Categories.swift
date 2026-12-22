@@ -164,6 +164,7 @@ extension BackupImporter {
 
         // Sessions before messages — restoreMessage requires the parent row.
         var restoredSessionIds: [String] = []
+        var allowedSessionIds = Set<String>()
         struct SessionRecord: Codable {
             let session: ChatSession
             let memoryEnabled: Bool
@@ -177,19 +178,24 @@ extension BackupImporter {
                 report.skipped += 1
                 continue
             }
-            await store.clearRestoreTombstone(sessionId: sid)
-            let outcome = await store.restoreSession(rec.session,
+            let outcome = await store.restoreSessionWithTombstoneClear(rec.session,
                                                      memoryEnabled: rec.memoryEnabled,
                                                      modelBinding: rec.modelBinding)
             switch outcome {
-            case .inserted: report.imported += 1; restoredSessionIds.append(sid)
-            case .updated: report.updated += 1; restoredSessionIds.append(sid)
-            case .skippedLocalNewer: report.skipped += 1; restoredSessionIds.append(sid)
-            case .skippedNoParent: report.skipped += 1
+            case .inserted: report.imported += 1; restoredSessionIds.append(sid); allowedSessionIds.insert(sid)
+            case .updated: report.updated += 1; restoredSessionIds.append(sid); allowedSessionIds.insert(sid)
+            case .skippedLocalNewer: report.skipped += 1; allowedSessionIds.insert(sid)
+            case .skippedNoParent, .skippedRunning: report.skipped += 1
+            case .failed(let reason): report.unreadable += 1; report.failed = reason
             }
         }
 
         for msg in readJSONL(dataDir, base: "messages", as: RawMessage.self) {
+            guard allowedSessionIds.contains(msg.sessionId) else {
+                report.skipped += 1
+                continue
+            }
+            if store.isSessionRunning(msg.sessionId) { report.skipped += 1; report.filesSkippedByPermission += 1; continue }
             guard let partsJson = encodeParts(msg.parts) else {
                 report.unreadable += 1
                 continue
@@ -209,25 +215,38 @@ extension BackupImporter {
             switch outcome {
             case .inserted: report.imported += 1
             case .updated: report.updated += 1
-            case .skippedLocalNewer, .skippedNoParent: report.skipped += 1
+            case .skippedLocalNewer, .skippedNoParent, .skippedRunning: report.skipped += 1
+            case .failed(let reason): report.unreadable += 1; report.failed = reason
             }
         }
 
         for marker in readJSONL(dataDir, base: "compact_markers", as: CompactMarker.self) {
+            guard allowedSessionIds.contains(marker.sessionId) else {
+                report.skipped += 1
+                continue
+            }
+            if store.isSessionRunning(marker.sessionId) { report.skipped += 1; report.filesSkippedByPermission += 1; continue }
             switch await store.restoreCompactMarker(marker) {
             case .inserted: report.imported += 1
             case .updated: report.updated += 1
-            case .skippedLocalNewer, .skippedNoParent: report.skipped += 1
+            case .skippedLocalNewer, .skippedNoParent, .skippedRunning: report.skipped += 1
+            case .failed(let reason): report.unreadable += 1; report.failed = reason
             }
         }
 
         // Session file trees: rebuild <sid>/ wholesale (§8.3).
         let files = try restoreFileTree(
             root: root, fileIndex: fileIndex, category: .chats,
+            permissionDeniedFor: { path in
+                let parts = path.split(separator: "/", maxSplits: 2).map(String.init)
+                guard parts.count >= 3, parts[0] == "chats" else { return false }
+                return !allowedSessionIds.contains(parts[1]) || store.isSessionRunning(parts[1])
+            },
             destinationFor: { path in
                 // "chats/<sid>/<rel…>" → Library/MinisChat/minis/<sid>/<rel…>
                 let parts = path.split(separator: "/", maxSplits: 2).map(String.init)
                 guard parts.count >= 3, parts[0] == "chats" else { return nil }
+                guard allowedSessionIds.contains(parts[1]), !store.isSessionRunning(parts[1]) else { return nil }
                 return AIChatViewModel.minisPersistentBase
                     .appendingPathComponent(parts[1], isDirectory: true)
                     .appendingPathComponent(parts[2])
@@ -235,6 +254,9 @@ extension BackupImporter {
         report.filesWritten = files.written
         report.bytesWritten = files.bytes
         report.missingBlobs = files.missingBlobs
+        report.fileWriteFailures = files.writeFailures
+        report.filesSkippedByPermission = files.rejectedPaths
+        report.filesSkippedByPermission += files.permissionDenied
 
         // §8.3: restored rows go through NORMAL dirty marking so the local sync
         // engine re-uploads them under this device's identity. They carry no
@@ -260,6 +282,9 @@ extension BackupImporter {
         report.filesWritten = files.written
         report.bytesWritten = files.bytes
         report.missingBlobs = files.missingBlobs
+        report.fileWriteFailures = files.writeFailures
+        report.filesSkippedByPermission = files.rejectedPaths
+        report.filesSkippedByPermission += files.permissionDenied
         // Per §3.2 no meta.db write is needed: every mount re-walks this
         // directory and re-registers rows, so the guest sees the files after the
         // next boot.
@@ -307,6 +332,8 @@ extension BackupImporter {
         report.filesWritten = files.written
         report.bytesWritten = files.bytes
         report.missingBlobs = files.missingBlobs
+        report.fileWriteFailures = files.writeFailures
+        report.filesSkippedByPermission = files.rejectedPaths
 
         // [T-ios-skill-backup-fakefs] Make the restored bundled files visible
         // to the guest NOW. restoreFileTree only copies blobs into the App
@@ -932,15 +959,19 @@ extension BackupImporter {
                          fileIndex: [BackupFileIndexEntry],
                          category: BackupCategory,
                          containmentRootOverride: URL? = nil,
+                         permissionDeniedFor: ((String) -> Bool)? = nil,
                          destinationFor: (String) -> URL?)
-        throws -> (written: Int, bytes: Int64, missingBlobs: Int) {
+         throws -> (written: Int, bytes: Int64, missingBlobs: Int, rejectedPaths: Int, writeFailures: Int, permissionDenied: Int) {
         let fm = FileManager.default
         var written = 0
         var bytes: Int64 = 0
         var rejectedPaths = 0
         var missingBlobs = 0
+        var writeFailures = 0
+        var permissionDenied = 0
 
         for entry in fileIndex where entry.category == category.rawValue {
+            if permissionDeniedFor?(entry.path) == true { permissionDenied += 1; continue }
             // §3.4 tombstones carry no content by design — counted, not written.
             if entry.skipped != nil { continue }
             guard let dest = destinationFor(entry.path) else { continue }
@@ -1014,6 +1045,7 @@ extension BackupImporter {
                 bytes += entry.size
             } catch {
                 logger.warning("[Restore] write failed \(entry.path): \(error.localizedDescription)")
+                writeFailures += 1
             }
         }
         if rejectedPaths > 0 {
@@ -1022,7 +1054,7 @@ extension BackupImporter {
         if missingBlobs > 0 {
             logger.error("[Restore] \(category.rawValue): \(missingBlobs) file(s) referenced by the index are MISSING from the package")
         }
-        return (written, bytes, missingBlobs)
+        return (written, bytes, missingBlobs, rejectedPaths, writeFailures, permissionDenied)
     }
 
     /// Read every shard of a JSONL stream, unwrapping the `t`/`v`/`d` envelope.

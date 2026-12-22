@@ -469,16 +469,24 @@ extension ChatStore {
     /// mode, but existing installs still carry rows from before that fix and
     /// from any V2 build that wrote them as dual-write — so sweep them once.
     private func cleanupV1ZombieDirtyRowsIfNeeded() {
-        let zombieCleanupKey = "cloudSync.v2.zombieDirtyCleanupV1Done"
+        let zombieCleanupKey = "cloudSync.v2.zombieDirtyCleanupV2Done"
+        let v2Enabled = UserDefaults.standard.bool(forKey: "cloudSync.v2.enabled")
+        let migrationStatus = UserDefaults.standard.string(forKey: "cloudSync.v2.migrationStatus") ?? "pending"
+        // Do not delete legacy rows while V1 may still be the active consumer.
+        guard v2Enabled && migrationStatus != "failed" else { return }
         guard !UserDefaults.standard.bool(forKey: zombieCleanupKey) else { return }
         let v1Types = ["Session", "Message", "CompactMarker", "SessionFile",
                        "Skill", "ProviderConfig", "EnvVar", "SyncDevice", "Soul"]
         let inList = v1Types.map { "'\($0)'" }.joined(separator: ",")
         var deletedCount: Int32 = 0
         let delSQL = "DELETE FROM sync_dirty_records WHERE record_type IN (\(inList))"
-        if sqlite3_exec(db, delSQL, nil, nil, nil) == SQLITE_OK {
+        let execSucceeded = sqlite3_exec(db, delSQL, nil, nil, nil) == SQLITE_OK
+        if execSucceeded {
             deletedCount = Int32(sqlite3_changes(db))
         }
+        // Mark completion only after sqlite3_exec succeeds; failed/readonly
+        // databases retry on the next launch.
+        guard execSucceeded else { return }
         UserDefaults.standard.set(true, forKey: zombieCleanupKey)
         iCloudLogger.info("[iCloudTrace] v1 dirty-row zombie cleanup: deleted=\(deletedCount) types=\(v1Types.joined(separator: ","))")
     }

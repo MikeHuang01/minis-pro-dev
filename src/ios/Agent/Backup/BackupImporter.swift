@@ -52,6 +52,10 @@ actor BackupImporter {
         /// "your backup was incomplete" is something the user must be told
         /// while they still have the source device.
         var missingBlobs = 0
+        /// Files refused because the target session is running or not approved.
+        var filesSkippedByPermission = 0
+        /// Files that failed during staging/replacement.
+        var fileWriteFailures = 0
         /// Providers whose Keychain credentials were written back (§5.4).
         var credentialsRestored = 0
         /// Credentials left alone because a local one already exists — an old

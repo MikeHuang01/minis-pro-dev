@@ -58,7 +58,7 @@ try Data(splitText.utf8).write(to: splitDir.appendingPathComponent("items.jsonl"
 do {
     let diagnostics = BackupJSONLReaderDiagnostics()
     let limits = BackupJSONLStreamReader<R17EnvelopeValue>.Limits(maxLineBytes: 4096, chunkBytes: 2)
-    let reader = try BackupJSONLStreamReader<R17EnvelopeValue>(directory: splitDir, base: "items", diagnostics: diagnostics, limits: limits)
+    let reader = try BackupJSONLStreamReader<R17EnvelopeValue>(directory: splitDir, base: "items", limits: limits, diagnostics: diagnostics)
     defer { reader.close() }
     let a = try reader.next()
     let b = try reader.next()
@@ -85,7 +85,7 @@ try [good1, badDecode, good2, huge, good3, oversizedTail].joined(separator: "\n"
 do {
     let diagnostics = BackupJSONLReaderDiagnostics()
     let limits = BackupJSONLStreamReader<R17EnvelopeValue>.Limits(maxLineBytes: 512, chunkBytes: 64)
-    let reader = try BackupJSONLStreamReader<R17EnvelopeValue>(directory: badDir, base: "messages", diagnostics: diagnostics, limits: limits)
+    let reader = try BackupJSONLStreamReader<R17EnvelopeValue>(directory: badDir, base: "messages", limits: limits, diagnostics: diagnostics)
     defer { reader.close() }
     var got: [Int] = []
     while let item = try reader.next() { got.append(item.seq) }

@@ -40,23 +40,23 @@ run_cmd() {
 
 # R4-R16 executable/contract harnesses.  Keep every original CI entry.
 for name in \
-  ChatShareModelTests \
-  ResponsesReasoningPassbackTests \
-  MinisDevRootfsInstallerTests \
-  BackgroundSettingsReachabilityTests \
-  KeepAliveAudioLostTests \
-  Compat14StreamOpenTests \
-  WebSearchHardeningTests \
-  WebSearchR16HardeningTests \
-  R15EvidenceFixTests \
-  R15BackgroundRetryTests \
-  R15HistorySummaryTests \
-  R15UIFixesTests \
-  R15TelemetryAnimationTests \
-  R15SkillsFreezeTests \
-  R16UIFixesTests \
-  R16SkillsStabilityTests \
-  R16DiagnosticsExportTests
+  ChatShareModel \
+  ResponsesReasoningPassback \
+  MinisDevRootfsInstaller \
+  BackgroundSettingsReachability \
+  KeepAliveAudioLost \
+  Compat14StreamOpen \
+  WebSearchHardening \
+  WebSearchR16Hardening \
+  R15EvidenceFix \
+  R15BackgroundRetry \
+  R15HistorySummary \
+  R15UIFixes \
+  R15TelemetryAnimation \
+  R15SkillsFreeze \
+  R16UIFixes \
+  R16SkillsStability \
+  R16DiagnosticsExport
 do
   run_swift "$name"
 done

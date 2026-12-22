@@ -1983,7 +1983,7 @@ extension AIChatViewModel {
             legacyTokens: conversationText.count / 4 + 800,
             outputReserve: compactOutputReserve,
             contextWindow: contextWindow > 0 ? contextWindow : nil)
-        logger.debug("[Compact] N2 shadow model=\(shadow.modelId) estimated=\(shadow.inputTokens) legacy=\(shadow.legacyTokens) delta=\(shadow.deltaFromLegacy) reserve=\(shadow.outputReserve) window=\(shadow.contextWindow.map(String.init) ?? "unknown") fits=\(shadow.fitsKnownWindow.map(String.init) ?? "unknown")")
+        logger.debug("[Compact] N2 shadow model=\(shadow.modelId) estimated=\(shadow.inputTokens) legacy=\(shadow.legacyTokens) delta=\(shadow.deltaFromLegacy) reserve=\(shadow.outputReserve) window=\(shadow.contextWindow.map { String($0) } ?? "unknown") fits=\(shadow.fitsKnownWindow.map { $0 ? "true" : "false" } ?? "unknown")")
         #endif
 
         let stream = try await provider.streamMessage(

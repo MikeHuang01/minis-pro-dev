@@ -102,7 +102,7 @@ final class DebugJSONRPC: @unchecked Sendable {
     /// Static meta included in every JSON-RPC response.
     private static let responseMeta: [String: Any] = {
         let info = Bundle.main.infoDictionary ?? [:]
-        let result: [String: Any] = [
+        return [
             "app": "MinisApp",
             "version": info["CFBundleShortVersionString"] as? String ?? "?",
             "build": info["CFBundleVersion"] as? String ?? "?",
@@ -2431,7 +2431,7 @@ final class DebugJSONRPC: @unchecked Sendable {
         }
 
         let decided = full &+ single
-        return [
+        let result: [String: Any] = [
             "clusterCalls": calls,
             "clusterFull": full,
             "clusterSingle": single,

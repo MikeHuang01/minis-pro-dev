@@ -78,7 +78,6 @@ jobs:
           IOS_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -e
-          test -x deps/ffmpeg-6.1.2/configure -o -f deps/ffmpeg-6.1.2/configure
           test -x deps/lame-3.100/configure -o -f deps/lame-3.100/configure
           bash ./deps/build_lame.sh --simulator
           bash ./deps/build_ffmpeg.sh --simulator

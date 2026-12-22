@@ -94,21 +94,21 @@ def verify_provenance(record: dict, repo: str, token: str) -> None:
     run = github_json(f"{base}/actions/runs/{record['run_id']}", token)
     require(run.get("repository", {}).get("full_name") == repo, "run belongs to another repository")
     require(run.get("head_repository", {}).get("full_name") == repo, "run head belongs to another repository")
-    require(run.get("path") == ".github/workflows/r17-build.yml", "run was not produced by the trusted build workflow")
+    require(run.get("path") == ".github/workflows/r18-build.yml", "run was not produced by the trusted build workflow")
     require(run.get("event") == "workflow_dispatch", "run was not a manual build")
     require(run.get("status") == "completed" and run.get("conclusion") == "success", "run did not complete successfully")
     require(run.get("head_sha") == record["source_sha"], "run head SHA differs from approved source SHA")
-    require(isinstance(run.get("head_branch"), str) and run["head_branch"].startswith("r17/"),
-            "run did not come from an R17 development branch")
+    require(isinstance(run.get("head_branch"), str) and run["head_branch"].startswith("r18/"),
+            "run did not come from an R18 development branch")
     artifacts = github_json(
         f"{base}/actions/runs/{record['run_id']}/artifacts?per_page=100", token
     ).get("artifacts", [])
     matching = [
         item for item in artifacts
-        if item.get("name") == f"MinisPro-R17-{record['run_id']}-packages"
+        if item.get("name") == f"MinisPro-R18-{record['run_id']}-packages"
         and not item.get("expired", True)
     ]
-    require(len(matching) == 1, "the immutable R17 packages artifact is unavailable or ambiguous")
+    require(len(matching) == 1, "the immutable R18 packages artifact is unavailable or ambiguous")
     require(matching[0].get("digest", "").startswith("sha256:"), "artifact has no GitHub SHA-256 digest")
 
 

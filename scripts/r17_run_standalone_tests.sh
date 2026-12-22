@@ -203,6 +203,14 @@ if [ -f scripts/r17_tests.py ]; then
   run_cmd r17_toolchain_tools python3 scripts/r17_tests.py
 fi
 
+# R18 C1/P5–P6 executable harnesses (shipping Foundation-only helpers and
+# source contracts; the cache harness also compiles the coordinator slice).
+for name in R18CachePolicyTests AppLoggerNoiseAndPrivacyTests ExternalURLOpenRouterTests; do
+  if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
+    run_swift "$name"
+  fi
+done
+
 {
   echo "Standalone gate aggregate result: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL)"
   echo "Timestamp (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"

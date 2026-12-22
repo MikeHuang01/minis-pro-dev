@@ -1,4 +1,4 @@
-name: r17-release
+name: r18-release
 
 # Deliberately separate from r17-build.yml.  This is the only workflow with
 # contents: write, and it is manual: the owner must approve the protected

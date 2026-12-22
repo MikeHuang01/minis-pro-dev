@@ -90,6 +90,27 @@ extension AIChatView {
             if let error = vm.errorMessage {
                 errorBanner(error)
             }
+            if let pending = vm.pendingMessageSaveFailure {
+                HStack(spacing: 8) {
+                    Image(systemName: CompatSymbol.resolve("externaldrive.badge.exclamationmark"))
+                        .foregroundColor(.orange)
+                    Text(LKey(pending.message))
+                        .font(.caption)
+                        .foregroundColor(ChatColors.secondaryText)
+                    Spacer()
+                    Button {
+                        Task { await vm.retryPendingMessageSave() }
+                    } label: {
+                        Text(LKey("Retry Save"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .disabled(pending.isRetrying)
+                    .accessibilityLabel(Text(LKey("Retry saving message")))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+            }
             // Transient notice (e.g. request-level image budget
             // elision). Auto-dismisses after ~4s.
             if let notice = vm.transientNotice {

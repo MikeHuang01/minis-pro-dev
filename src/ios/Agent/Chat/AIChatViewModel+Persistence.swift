@@ -2015,7 +2015,7 @@ extension AIChatViewModel {
         lastPersonaReminderContextTokens = contextTokens
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let pid = await self.persistAgentMessage(msg), idx < self.agentHistory.count {
+            if let pid = await self.persistAgentMessage(msg, historyIndex: idx), idx < self.agentHistory.count {
                 self.agentHistory[idx].dbMessageId = pid
             }
         }
@@ -2569,7 +2569,7 @@ extension AIChatViewModel {
     /// Callers should write the returned id back to `agentHistory[i].dbMessageId`
     /// so compact logic can later resolve boundaries by id.
     @discardableResult
-    func persistAgentMessage(_ msg: AgentMessage, tokenUsage: TokenUsage? = nil, snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:], thoughtSignatures: [String: String] = [:], reasoningContent: String? = nil, streamInterruptCount: Int = 0, modelEntryId: String? = nil, pastedParts: [String: [ContentPart]] = [:]) async -> String? {
+    func persistAgentMessage(_ msg: AgentMessage, historyIndex: Int? = nil, tokenUsage: TokenUsage? = nil, snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:], thoughtSignatures: [String: String] = [:], reasoningContent: String? = nil, streamInterruptCount: Int = 0, modelEntryId: String? = nil, pastedParts: [String: [ContentPart]] = [:]) async -> String? {
         let sid = self.sessionId ?? "nil"
         logger.info("[Persist] enter sid=\(sid.prefix(8)) role=\(msg.role.rawValue) parts=\(msg.parts.count)")
         guard let raw = await buildRawMessage(msg, tokenUsage: tokenUsage, snapshots: snapshots, thoughtSignatures: thoughtSignatures, reasoningContent: reasoningContent, streamInterruptCount: streamInterruptCount, modelEntryId: modelEntryId, pastedParts: pastedParts) else {
@@ -2580,6 +2580,15 @@ extension AIChatViewModel {
         let appended = await ChatStore.shared.appendMessage(raw)
         guard appended else {
             logger.error("[Persist] appendMessage FAILED sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue) — row rolled back; caller keeps message without dbMessageId")
+            // Keep the exact encoded row (including its stable id) for an
+            // explicit local-only retry. Do not queue draft/model failures.
+            let idx: Int?
+            if let historyIndex, agentHistory.indices.contains(historyIndex), agentHistory[historyIndex].dbMessageId == nil, agentHistory[historyIndex].role == msg.role {
+                idx = historyIndex
+            } else {
+                idx = agentHistory.lastIndex(where: { $0.dbMessageId == nil && $0.role == msg.role })
+            }
+            pendingMessageSaveFailure = PendingMessageSaveFailure(sessionId: raw.sessionId, sessionGeneration: sessionGeneration, raw: raw, historyIndex: idx)
             return nil
         }
         // Post-write DB sanity check: query count + max(sort_order) for this session
@@ -2593,7 +2602,49 @@ extension AIChatViewModel {
         // 2048-row session) for messages this view model wrote itself.
         lastKnownDbSortOrder += 1
         lastKnownDbCount = min(lastKnownDbCount + 1, stats.count)
+        if pendingMessageSaveFailure?.raw.id == raw.id { pendingMessageSaveFailure = nil }
         return raw.id
+    }
+
+    /// Retry only the previously-built SQLite row. This never calls send or
+    /// touches model/network state, and is guarded against duplicate taps.
+    func retryPendingMessageSave() async {
+        guard var pending = pendingMessageSaveFailure,
+              pending.sessionId == sessionId,
+              pending.sessionGeneration == sessionGeneration,
+              !pending.isRetrying else { return }
+        pending.isRetrying = true
+        pendingMessageSaveFailure = pending
+        let identity = pending.raw.id
+        let generation = pending.sessionGeneration
+        let ok = await ChatStore.shared.appendMessage(pending.raw)
+        guard sessionId == pending.sessionId, sessionGeneration == generation,
+              pendingMessageSaveFailure?.raw.id == identity else { return }
+        guard ok else {
+            pending.isRetrying = false
+            pending.attempts += 1
+            pending.message = "Message not saved — kept in chat. Retry failed."
+            pendingMessageSaveFailure = pending
+            return
+        }
+        let stats = await ChatStore.shared.sessionWriteStats(sessionId: pending.sessionId)
+        guard sessionId == pending.sessionId, sessionGeneration == generation,
+              pendingMessageSaveFailure?.raw.id == identity else { return }
+        lastKnownDbSortOrder += 1
+        lastKnownDbCount = min(lastKnownDbCount + 1, stats.count)
+        let fingerprint = await ChatStore.shared.sessionMessageFingerprint(
+            sessionId: pending.sessionId, deviceId: remoteDeviceId
+        )
+        // A session switch or a newer failure may have landed while the final
+        // fingerprint query was suspended. Never apply this result to a
+        // different session or clear a replacement pending row.
+        guard sessionId == pending.sessionId, sessionGeneration == generation,
+              pendingMessageSaveFailure?.raw.id == identity else { return }
+        lastKnownMessageFingerprint = fingerprint
+        if let idx = pending.historyIndex, agentHistory.indices.contains(idx) {
+            agentHistory[idx].dbMessageId = pending.raw.id
+        }
+        pendingMessageSaveFailure = nil
     }
 
     /// [T-error-persist-ios] Persist (or clear, when `error == nil`) the device-local

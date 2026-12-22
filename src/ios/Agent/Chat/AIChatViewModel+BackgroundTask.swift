@@ -896,7 +896,7 @@ extension AIChatViewModel {
             // <system-reminder> and the image is not a picked attachment.
             let idx = agentHistory.count
             agentHistory.append(msg)
-            if let pid = await persistAgentMessage(msg), idx < agentHistory.count {
+            if let pid = await persistAgentMessage(msg, historyIndex: idx), idx < agentHistory.count {
                 agentHistory[idx].dbMessageId = pid
             }
         }

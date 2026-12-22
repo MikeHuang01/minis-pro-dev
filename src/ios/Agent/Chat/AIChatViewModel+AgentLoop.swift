@@ -1907,7 +1907,7 @@ extension AIChatViewModel {
                 // it names the backup model when one took over. Passing it here
                 // (rather than letting the persist layer look up the session) is
                 // what keeps attribution correct across a silent switch.
-                if let persistedId = await persistAgentMessage(assistantMessage, tokenUsage: turnUsage, thoughtSignatures: sigMap, streamInterruptCount: interruptCount, modelEntryId: activeEntryId),
+                if let persistedId = await persistAgentMessage(assistantMessage, historyIndex: assistantAgentIdx, tokenUsage: turnUsage, thoughtSignatures: sigMap, streamInterruptCount: interruptCount, modelEntryId: activeEntryId),
                    assistantAgentIdx < agentHistory.count {
                     agentHistory[assistantAgentIdx].dbMessageId = persistedId
                     // [T-error-persist-ios] Persist this turn's error state AFTER the
@@ -1967,7 +1967,7 @@ extension AIChatViewModel {
                     let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.scheduledResumeNudgeText)])
                     let nudgeIdx = agentHistory.count
                     agentHistory.append(nudge)
-                    if let pid = await persistAgentMessage(nudge), nudgeIdx < agentHistory.count {
+                    if let pid = await persistAgentMessage(nudge, historyIndex: nudgeIdx), nudgeIdx < agentHistory.count {
                         agentHistory[nudgeIdx].dbMessageId = pid
                     }
                     self.prevCommittedBlockCount = self.committedBlockCount
@@ -1989,7 +1989,7 @@ extension AIChatViewModel {
                     let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskTextAskNudgeText)])
                     let nudgeIdx = agentHistory.count
                     agentHistory.append(nudge)
-                    if let pid = await persistAgentMessage(nudge), nudgeIdx < agentHistory.count {
+                    if let pid = await persistAgentMessage(nudge, historyIndex: nudgeIdx), nudgeIdx < agentHistory.count {
                         agentHistory[nudgeIdx].dbMessageId = pid
                     }
                     self.prevCommittedBlockCount = self.committedBlockCount
@@ -2038,7 +2038,7 @@ extension AIChatViewModel {
                     let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.helperClosingNudgeText)])
                     let nudgeIdx = agentHistory.count
                     agentHistory.append(nudge)
-                    if let pid = await persistAgentMessage(nudge), nudgeIdx < agentHistory.count {
+                    if let pid = await persistAgentMessage(nudge, historyIndex: nudgeIdx), nudgeIdx < agentHistory.count {
                         agentHistory[nudgeIdx].dbMessageId = pid
                     }
                     if msgIdx < messages.count {

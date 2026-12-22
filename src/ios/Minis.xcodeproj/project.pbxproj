@@ -726,6 +726,13 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 			remoteGlobalIDString = E5TH00070;
 			remoteInfo = MinisTestHost;
 		};
+		E5TH000B3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = E51000060 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E51000040;
+			remoteInfo = Minis;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -2982,6 +2989,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			);
 			dependencies = (
 				E5TH000B0 /* PBXTargetDependency */,
+				E5TH000B2 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				BB1000012F700000000000AA /* MinisTests */,
@@ -3998,6 +4006,11 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = PBXTargetDependency;
 			target = E5TH00070 /* MinisTestHost */;
 			targetProxy = E5TH000B1 /* PBXContainerItemProxy */;
+		};
+		E5TH000B2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E51000040 /* Minis */;
+			targetProxy = E5TH000B3 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 

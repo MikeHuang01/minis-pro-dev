@@ -56,7 +56,8 @@ for name in \
   R15SkillsFreezeTests \
   R16UIFixesTests \
   R16SkillsStabilityTests \
-  R16DiagnosticsExportTests
+  R16DiagnosticsExportTests \
+  PendingMessageSaveRetryTests
 do
   run_swift "$name"
 done

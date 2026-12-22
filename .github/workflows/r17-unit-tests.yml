@@ -107,11 +107,15 @@ jobs:
         id: simulator
         run: |
           set -e
-          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; xs=[x for run in d.values() for x in run if x.get("isAvailable") and "iPhone" in x.get("name","")]; print(xs[0]["udid"] if xs else "")')
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; xs=[x for rt,run in d.items() if "SimRuntime.iOS-" in rt for x in run if x.get("isAvailable") and "iPhone" in x.get("name","")]; xs.sort(key=lambda x: x["name"]); print(xs[0]["udid"] if xs else "")')
           test -n "$UDID"
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
-          echo "Using simulator $UDID"
+          xcrun simctl list devices | grep -F "$UDID" || true
           xcrun simctl boot "$UDID" || true
+          # Wait until the chosen iOS runtime has actually finished booting so
+          # xcodebuild test never races CoreSimulator (and never waits on a
+          # wrong, non-iOS runtime).
+          xcrun simctl bootstatus "$UDID" -b
 
       - name: Run R17 SQLite behavior suites on iOS Simulator
         run: |

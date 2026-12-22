@@ -210,7 +210,8 @@ extension AIChatViewModel {
             return false
         }
         let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskRetryNudgeText)])
-        let pid = await persistAgentMessage(nudge)
+        let nudgeIndex = agentHistory.count
+        let pid = await persistAgentMessage(nudge, historyIndex: nudgeIndex)
         // A run may have started while the row was being written.
         guard !isProcessing else {
             userAskLogger.info("\(tag) refused after persist: a run started")

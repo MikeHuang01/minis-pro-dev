@@ -254,7 +254,7 @@ extension AIChatViewModel {
                         agentHistory.append(assistantMsg)
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            if let pid = await self.persistAgentMessage(assistantMsg), asstIdx < self.agentHistory.count {
+                            if let pid = await self.persistAgentMessage(assistantMsg, historyIndex: asstIdx), asstIdx < self.agentHistory.count {
                                 self.agentHistory[asstIdx].dbMessageId = pid
                             }
                         }
@@ -341,7 +341,7 @@ extension AIChatViewModel {
                     agentHistory.append(assistantMsg)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        if let pid = await self.persistAgentMessage(assistantMsg), asstIdx < self.agentHistory.count {
+                            if let pid = await self.persistAgentMessage(assistantMsg, historyIndex: asstIdx), asstIdx < self.agentHistory.count {
                             self.agentHistory[asstIdx].dbMessageId = pid
                         }
                     }

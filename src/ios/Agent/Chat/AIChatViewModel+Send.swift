@@ -508,6 +508,7 @@ extension AIChatViewModel {
             }
             let userMessage = AgentMessage(role: .user, parts: userParts)
             self.agentHistory.append(userMessage)
+            let userHistoryIndex = self.agentHistory.count - 1
             userMsg.historyAnchorId = userMessage.anchorId
             userMsg.awaitingHistoryEntry = false
 
@@ -516,7 +517,7 @@ extension AIChatViewModel {
             // [T-bubble-span] Write back by anchor, not by index: a Stop + edit
             // or delete during this await can cut the entry, and the index
             // would then stamp the id onto whatever took its place.
-            if let persistedId = await self.persistAgentMessage(userMessage, pastedParts: pastedStoredParts),
+            if let persistedId = await self.persistAgentMessage(userMessage, historyIndex: userHistoryIndex, pastedParts: pastedStoredParts),
                let i = self.agentHistory.firstIndex(where: { $0.anchorId == userMessage.anchorId }) {
                 self.agentHistory[i].dbMessageId = persistedId
             }
@@ -866,7 +867,7 @@ extension AIChatViewModel {
             agentHistory.append(continueMsg)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if let pid = await self.persistAgentMessage(continueMsg), continueIdx < self.agentHistory.count {
+                if let pid = await self.persistAgentMessage(continueMsg, historyIndex: continueIdx), continueIdx < self.agentHistory.count {
                     self.agentHistory[continueIdx].dbMessageId = pid
                 }
             }

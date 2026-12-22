@@ -270,7 +270,7 @@ extension AIChatViewModel {
             for msg in self.messages where msg.queuedPromptId.map(queuedIds.contains) == true {
                 msg.historyAnchorId = queueAgentMsg.anchorId
             }
-            if let pid = await self.persistAgentMessage(queueAgentMsg, pastedParts: drainPastedParts), qIdx < self.agentHistory.count {
+            if let pid = await self.persistAgentMessage(queueAgentMsg, historyIndex: qIdx, pastedParts: drainPastedParts), qIdx < self.agentHistory.count {
                 self.agentHistory[qIdx].dbMessageId = pid
             }
 
@@ -461,7 +461,7 @@ extension AIChatViewModel {
         for msg in messages where msg.queuedPromptId.map(queuedIds.contains) == true {
             msg.historyAnchorId = queueMsg.anchorId
         }
-        if let pid = await persistAgentMessage(queueMsg, snapshots: [:], pastedParts: qPastedParts), queueIdx < agentHistory.count {
+        if let pid = await persistAgentMessage(queueMsg, historyIndex: queueIdx, snapshots: [:], pastedParts: qPastedParts), queueIdx < agentHistory.count {
             agentHistory[queueIdx].dbMessageId = pid
         }
         // Cache markdown on the completed assistant message before starting a new one

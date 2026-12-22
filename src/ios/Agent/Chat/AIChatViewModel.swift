@@ -1114,6 +1114,20 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var hasCompletedInitialLoad = false
     @Published var errorMessage: String?
 
+    /// A locally-built row whose SQLite append failed. Kept in memory so the
+    /// user can retry the write without invoking the model again.
+    struct PendingMessageSaveFailure {
+        let sessionId: String
+        let sessionGeneration: UInt64
+        let raw: RawMessage
+        let historyIndex: Int?
+        var attempts: Int = 1
+        var isRetrying = false
+        var message: String = "Message not saved — kept in chat"
+    }
+    @Published var pendingMessageSaveFailure: PendingMessageSaveFailure?
+    private(set) var sessionGeneration: UInt64 = 0
+
     /// [T-ios-retry-keyboard] Marks the in-flight turn as one the user started
     /// by tapping Retry / Resume on an EXISTING failed message, rather than by
     /// sending something new.
@@ -1549,8 +1563,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // 上一会话的首 Token 读数不能跟着过去。草稿升级为正式会话
             // （nil → 新 id）是同一轮请求的延续，保留正在测量/已测到的值。
             if let oldValue, oldValue != sessionId {
+                sessionGeneration &+= 1
                 resetFirstTokenLatency()
                 sessionCompactionCount = 0
+                pendingMessageSaveFailure = nil
             }
         }
     }

@@ -215,8 +215,38 @@ if [ -f src/ios/Agent/WebSearch/WebSearchAttemptPolicy.swift ]; then
     echo "::error::R18WebSearchAttemptPolicyTests failed"
     failed=1
   fi
-  rm -rf "$r18_attempt_tmp"
+rm -rf "$r18_attempt_tmp"
+echo "::endgroup::"
+fi
+
+# R18.1 hotfix: the fallback KaTeX renderer built a WKWebView and inserted it
+# into the live key window on a 2 s post-launch timer ("warm-up"). The
+# 2026-12-22 device crash (crash-20261222-231616.log) shows the app going active,
+# the `[KaTeXRenderer] WKWebView attached to window` line two seconds later, and
+# a 9797 ms main-thread hang stacking UIKitCore layout under SwiftUI and
+# AttributeGraph. Two gates, both required:
+#   1. the shipping Foundation-only policy compiles and executes;
+#   2. the renderer/launch source keeps the removed shape removed.
+if [ -f src/ios/Agent/Markdown/KaTeXWebViewPolicy.swift ]; then
+  echo "::group::R18KaTeXWebViewPolicyTests"
+  r18_katex_policy_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/Markdown/KaTeXWebViewPolicy.swift "$r18_katex_policy_tmp/KaTeXWebViewPolicy.swift"
+    cp src/ios/MinisTests/Standalone/R18KaTeXWebViewPolicyTests.swift "$r18_katex_policy_tmp/main.swift"
+    swiftc "$r18_katex_policy_tmp/KaTeXWebViewPolicy.swift" "$r18_katex_policy_tmp/main.swift" -o "$r18_katex_policy_tmp/r18-katex-policy"
+    "$r18_katex_policy_tmp/r18-katex-policy"
+  ) 2>&1 | tee test-logs/R18KaTeXWebViewPolicyTests.log; then
+    echo "PASS R18KaTeXWebViewPolicyTests"
+  else
+    echo "::error::R18KaTeXWebViewPolicyTests failed"
+    failed=1
+  fi
+  rm -rf "$r18_katex_policy_tmp"
   echo "::endgroup::"
+fi
+
+if [ -f src/ios/MinisTests/Standalone/R18KaTeXWarmUpContractTests.swift ]; then
+  run_swift R18KaTeXWarmUpContractTests
 fi
 
 if [ -f scripts/r17_tests.py ]; then

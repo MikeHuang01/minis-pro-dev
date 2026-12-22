@@ -89,14 +89,44 @@ check("Skills rows use the lazy trailing-closure NavigationLink",
       && skillsList.contains("MarketplaceSkillDetailView(item: item)")
       && !skillsList.contains("NavigationLink(destination:"))
 
-// MARK: 3. First page still loads (exactly once) on appear
+// MARK: 3. First page still loads (exactly once), now per FIRST-SELECTED tab
+//
+// [T-marketplace-first-tab-lazy] R18.1 changed appearance to load only the
+// selected tab's store + model instead of priming BOTH synchronously. Opening
+// the sheet used to pay MCP *and* Skills (SQLite + skill-file scan) before the
+// first tab could paint, which is the same main-thread cost shape as the
+// pagination crash above. The guarantee that must survive is narrower but real:
+// whichever tab the user first sees still gets its store primed and its first
+// page fetched, exactly once — not "both stores, always".
 
 let topOnAppear = section(marketplace, from: ".onAppear {", to: ".onChange(of: tab)")
-check("appearance still primes the store and the first page, exactly once",
-      topOnAppear.contains("mcpStore.load()")
-      && topOnAppear.contains("skillStore.reload()")
-      && topOnAppear.contains("mcpModel.loadIfNeeded()")
-      && topOnAppear.contains("skillsModel.loadIfNeeded()"))
+check("appearance defers to the per-tab loader",
+      topOnAppear.contains("loadTabIfNeeded(tab)"))
+check("appearance no longer primes both stores synchronously",
+      !topOnAppear.contains("stores.loadMCP()")
+      && !topOnAppear.contains("stores.loadSkills()"))
+
+let tabLoader = section(marketplace, from: "private func loadTabIfNeeded(", to: "// MARK: MCP tab")
+check("the per-tab loader was found", !tabLoader.isEmpty)
+check("the loader visits each tab at most once",
+      tabLoader.contains("visitedTabs.insert(") && tabLoader.contains(".inserted"))
+check("the MCP branch primes its store and fetches its first page",
+      tabLoader.contains("stores.loadMCP()")
+      && tabLoader.contains("stores.mcp?.load()")
+      && tabLoader.contains("mcpModel.loadIfNeeded()"))
+check("the Skills branch primes its store and fetches its first page",
+      tabLoader.contains("stores.loadSkills()")
+      && tabLoader.contains("stores.skills?.reload()")
+      && tabLoader.contains("skillsModel.loadIfNeeded()"))
+check("switching tabs routes through the same loader",
+      section(marketplace, from: ".onChange(of: tab) {", to: "private func loadTabIfNeeded(")
+          .contains("loadTabIfNeeded(newTab)"))
+
+// The default tab and its reload affordance are user-facing and must not move.
+check("the sheet still opens on the MCP tab",
+      marketplace.contains("@State private var tab: Tab = .mcp"))
+check("the toolbar reload still targets the selected tab",
+      marketplace.contains("if tab == .mcp { mcpModel.reload() } else { skillsModel.load() }"))
 check("loadIfNeeded stays guarded so a redraw does not re-fetch",
       marketplace.contains("if !hasLoaded && !isLoading { start(debounce: 0) }"))
 

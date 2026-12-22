@@ -881,6 +881,7 @@ struct MarketplaceView: View {
     }
 
     @State private var tab: Tab = .mcp
+    @State private var visitedTabs: Set<Tab> = []
     @StateObject private var mcpModel = MarketplaceMCPModel()
     @StateObject private var skillsModel = MarketplaceSkillsModel()
     // Singleton initialization opens SQLite, migrates and scans skill files.
@@ -921,14 +922,24 @@ struct MarketplaceView: View {
             }
         }
         .onAppear {
-            stores.loadMCP()
-            stores.loadSkills()
-            if let mcpStore = stores.mcp { mcpStore.load() }
-            if let skillStore = stores.skills { skillStore.reload() }
-            if tab == .mcp { mcpModel.loadIfNeeded() } else { skillsModel.loadIfNeeded() }
+            loadTabIfNeeded(tab)
         }
         .onChange(of: tab) { newTab in
-            if newTab == .mcp { mcpModel.loadIfNeeded() } else { skillsModel.loadIfNeeded() }
+            loadTabIfNeeded(newTab)
+        }
+    }
+
+    private func loadTabIfNeeded(_ selectedTab: Tab) {
+        guard visitedTabs.insert(selectedTab).inserted else { return }
+        switch selectedTab {
+        case .mcp:
+            stores.loadMCP()
+            stores.mcp?.load()
+            mcpModel.loadIfNeeded()
+        case .skills:
+            stores.loadSkills()
+            stores.skills?.reload()
+            skillsModel.loadIfNeeded()
         }
     }
 

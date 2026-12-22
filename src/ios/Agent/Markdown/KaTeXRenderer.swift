@@ -9,6 +9,9 @@ final class KaTeXRenderer: NSObject {
 
     private var webView: WKWebView?
     private var isReady = false
+    /// [T-ios-katex-launch-warmup-hang] Set once a real, on-screen formula asked
+    /// for a render. WebKit construction is allowed only after this flips.
+    private var renderDemandSeen = false
 
     /// Cache rendered images keyed by "D:latex" or "I:latex".
     private let cache = NSCache<NSString, KaTeXRenderResult>()
@@ -21,6 +24,7 @@ final class KaTeXRenderer: NSObject {
     private var requestQueue: [(latex: String, displayMode: Bool, fontSize: CGFloat, key: String, completions: [(UIImage?, CGSize) -> Void])] = []
     private var queuedKeys: [String: Int] = [:]
     private var isRendering = false
+    private var webViewCreationScheduled = false
 
     /// CSS font size in points for rendered math. Matches the chat theme base font.
     static let defaultFontSize: CGFloat = 17
@@ -33,14 +37,26 @@ final class KaTeXRenderer: NSObject {
 
     // MARK: - Public API
 
-    /// Best-effort idle warm-up. Never build WebKit synchronously during launch.
+    /// [T-ios-katex-launch-warmup-hang] DISABLED background warm-up.
+    ///
+    /// This used to build a `WKWebView` and insert it into the app's key window
+    /// on a 2 s post-launch timer. The 2026-12-22 device crash
+    /// (crash-20261222-231616.log) is exactly that shape: the app went `active`
+    /// at 23:16:14, `[KaTeXRenderer] WKWebView attached to window` logged at
+    /// 23:16:16, and the HangDetector then recorded a 9797 ms main-thread hang
+    /// with UIKitCore layout frames under SwiftUI/AttributeGraph. Attaching a
+    /// hidden `WKWebView` to the live key window forces a WebKit process +
+    /// compositor to be built and laid out while SwiftUI is mid-layout, which
+    /// is precisely the stall that got the process killed.
+    ///
+    /// The warm-up bought nothing user-visible: the first real formula pays
+    /// WebKit start-up on its own (SwiftMath is the primary renderer, this is
+    /// the fallback), while the cost of being wrong is a watchdog kill. Keep the
+    /// entry point as an explicit no-op for source compatibility, and let
+    /// `render` create WebKit on demand only (see `scheduleWebViewCreation`).
     func warmUp() {
-        DispatchQueue.main.async { [weak self] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                guard let self, self.webView == nil, self.requestQueue.isEmpty else { return }
-                self.setupWebView()
-            }
-        }
+        // Intentionally empty: never construct or attach WebKit from launch/idle.
+        logger.info("warmUp ignored — lazy WebView creation only (see T-ios-katex-launch-warmup-hang)")
     }
 
     /// Render a LaTeX formula to a UIImage. Calls completion on main thread.
@@ -59,6 +75,7 @@ final class KaTeXRenderer: NSObject {
                 self.queuedKeys[key] = self.requestQueue.count
                 self.requestQueue.append((latex, displayMode, fontSize, key, [completion]))
             }
+            self.renderDemandSeen = true
             self.processNextRequest()
         }
     }
@@ -86,7 +103,7 @@ final class KaTeXRenderer: NSObject {
         guard !isRendering, !requestQueue.isEmpty else { return }
 
         if webView == nil {
-            setupWebView()
+            scheduleWebViewCreation()
             return
         }
         guard isReady else { return }
@@ -102,6 +119,29 @@ final class KaTeXRenderer: NSObject {
         }
     }
 
+    /// [T-ios-katex-launch-warmup-hang] Create WebKit only in response to a real
+    /// formula, and only on a LATER run-loop turn.
+    ///
+    /// `processNextRequest` runs inside the chat's render pass (a body/layout
+    /// turn driven by SwiftUI). Building `WKWebView` there would add WebKit's
+    /// synchronous start-up cost — and the `insertSubview` layout it triggers —
+    /// to a frame SwiftUI is already committing. Deferring by one short turn
+    /// keeps that work off the frame that asked for it while still rendering
+    /// the formula the user can see.
+    private func scheduleWebViewCreation() {
+        guard !webViewCreationScheduled else { return }
+        // Belt and braces: no demand, no WebKit. Nothing may create a WebView
+        // before an actual formula queued (this is what the launch warm-up did).
+        guard renderDemandSeen else { return }
+        webViewCreationScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.webViewCreationScheduled = false
+            guard self.webView == nil, !self.requestQueue.isEmpty else { return }
+            self.setupWebView()
+        }
+    }
+
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         let contentController = WKUserContentController()
@@ -109,10 +149,10 @@ final class KaTeXRenderer: NSObject {
         config.userContentController = contentController
         // [T-ios-mac-uncaught-nsexception] Undocumented WKPreferences KVC key —
         // NSUnknownKeyException if a WebKit release drops it, and Swift cannot catch an
-        // ObjC exception, so it would take the process down. This site is the riskiest of
-        // the two: `warmUp()` dispatches it onto the main queue from MinisApp.init(), so
-        // it runs during startup on a plain runloop turn — exactly the shape of the two
-        // macOS 27 crashes (NSApplicationMain → -[NSApplication run], no frame of ours).
+        // ObjC exception, so it would take the process down. Since
+        // [T-ios-katex-launch-warmup-hang] this no longer runs from launch: the
+        // only way in is a real formula, so a vanished key would cost one
+        // formula's local-file access rather than the launch path.
         // If the key is gone, KaTeX simply loses local-file access (SwiftMath still
         // renders); losing the app is not an acceptable alternative.
         SafeKVCSetTrue.apply(config.preferences, key: "allowFileAccessFromFileURLs")
@@ -196,8 +236,10 @@ final class KaTeXRenderer: NSObject {
         return (displayMode ? "D:" : "I:") + "\(Int(fontSize)):" + (isDark ? "dk:" : "lt:") + latex
     }
 
-    /// Attach the WKWebView to the app's key window. If no window is available yet
-    /// (e.g. during app launch), retry after a short delay.
+    /// Attach the WKWebView to the app's key window so `takeSnapshot` has a live
+    /// rendering context. [T-ios-katex-launch-warmup-hang] This is now reachable
+    /// ONLY from an on-demand render (`setupWebView` ← `scheduleWebViewCreation`
+    /// ← a real formula), never from launch or an idle warm-up timer.
     private func attachToWindow(_ wv: WKWebView, retries: Int = 10) {
         if let windowScene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first,

@@ -14,6 +14,9 @@ let root = ios.deletingLastPathComponent().deletingLastPathComponent()
 func readIOS(_ rel: String) -> String {
     (try? String(contentsOf: ios.appendingPathComponent(rel), encoding: .utf8)) ?? ""
 }
+func readRoot(_ rel: String) -> String {
+    (try? String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+}
 
 var failures = 0
 func check(_ label: String, _ ok: Bool) {

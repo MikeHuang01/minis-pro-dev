@@ -12,7 +12,7 @@ failed=0
 
 run_swift() {
   local name="$1"
-  local file="${2:-src/ios/MinisTests/Standalone/${name}Tests.swift}"
+  local file="${2:-src/ios/MinisTests/Standalone/${name}.swift}"
   local log="test-logs/${name}.log"
   echo "::group::${name}"
   if swift "$file" 2>&1 | tee "$log"; then
@@ -40,23 +40,23 @@ run_cmd() {
 
 # R4-R16 executable/contract harnesses.  Keep every original CI entry.
 for name in \
-  ChatShareModel \
-  ResponsesReasoningPassback \
-  MinisDevRootfsInstaller \
-  BackgroundSettingsReachability \
-  KeepAliveAudioLost \
-  Compat14StreamOpen \
-  WebSearchHardening \
-  WebSearchR16Hardening \
-  R15EvidenceFix \
-  R15BackgroundRetry \
-  R15HistorySummary \
-  R15UIFixes \
-  R15TelemetryAnimation \
-  R15SkillsFreeze \
-  R16UIFixes \
-  R16SkillsStability \
-  R16DiagnosticsExport
+  ChatShareModelTests \
+  ResponsesReasoningPassbackTests \
+  MinisDevRootfsInstallerTests \
+  BackgroundSettingsReachabilityTests \
+  KeepAliveAudioLostTests \
+  Compat14StreamOpenTests \
+  WebSearchHardeningTests \
+  WebSearchR16HardeningTests \
+  R15EvidenceFixTests \
+  R15BackgroundRetryTests \
+  R15HistorySummaryTests \
+  R15UIFixesTests \
+  R15TelemetryAnimationTests \
+  R15SkillsFreezeTests \
+  R16UIFixesTests \
+  R16SkillsStabilityTests \
+  R16DiagnosticsExportTests
 do
   run_swift "$name"
 done
@@ -80,7 +80,7 @@ echo "::endgroup::"
 
 for name in RuntimeJITCapability SessionTelemetry ComposerThinkingControl AgentLoopPauseRecovery
 do
-  run_swift "$name"
+  run_swift "${name}Tests"
 done
 
 run_cmd runtime_jit_code_region_size_wiring python3 scripts/r8_jit_verify.py
@@ -96,13 +96,13 @@ for name in \
   BlockquoteCopyAccessory FirstDisplaySeed HeightCacheKey MarkdownPerf \
   SessionDiffPerf StreamPacing ComposerRecovery BackgroundOwnership
 do
-  run_swift "$name"
+  run_swift "${name}Tests"
 done
 
 # R17 pure helper tests are added explicitly as they land.  They run before
 # the simulator/device gates and must remain real executable checks.
 if [ -f src/ios/MinisTests/Standalone/R17DataPolicyTests.swift ]; then
-  run_swift R17DataPolicy
+  run_swift R17DataPolicyTests
 fi
 if [ -f scripts/r17_tests.py ]; then
   run_cmd r17_toolchain_tools python3 scripts/r17_tests.py

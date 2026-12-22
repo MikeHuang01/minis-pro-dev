@@ -78,7 +78,8 @@ jobs:
           IOS_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -e
-          test -x deps/lame-3.100/configure -o -f deps/lame-3.100/configure
+          find deps/lame-3.100 deps/ffmpeg-patch -type f \( -name configure -o -name '*.sh' \) -exec chmod +x {} + 2>/dev/null || true
+          if [ ! -x deps/lame-3.100/configure ]; then chmod +x deps/lame-3.100/configure; fi
           bash ./deps/build_lame.sh --simulator
           bash ./deps/build_ffmpeg.sh --simulator
           bash ./deps/build_ffmpeg.sh --xcframeworks

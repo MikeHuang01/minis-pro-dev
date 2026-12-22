@@ -22,11 +22,21 @@ extension RawMessage {
     /// Convert to ChatMessage for UI display.
     /// Images render from file URL — no base64 loading needed.
     func toChatMessage(mediaResolver: (MediaRef) -> URL, showThinking: Bool = true) -> ChatMessage {
+        toDisplayDraft(mediaResolver: mediaResolver, showThinking: showThinking).materialize()
+    }
+
+    /// R18 P2: pure-value first stage of the UI conversion. The expensive part
+    /// (reminder / attachment stripping, long-text splitting, tool-input JSON
+    /// parsing) has no UIKit or observable-object dependency and can run off
+    /// the main thread. `ChatMessageDraft.materialize()` on the main thread
+    /// only allocates the observable UI objects from these immutable values.
+    /// The body below is the former `toChatMessage` body, moved verbatim.
+    func toDisplayDraft(mediaResolver: (MediaRef) -> URL, showThinking: Bool = true) -> ChatMessageDraft {
         let uiRole: ChatMessageRole = role == .user ? .user : .assistant
 
         // Build display content from parts
         var textContent = ""
-        var blocks: [AssistantBlock] = []
+        var blocks: [AssistantBlockDraft] = []
         var userAttachments: [AttachmentMeta] = []
 
         // ISO8601 parser for attachment metadata
@@ -72,7 +82,7 @@ extension RawMessage {
                         // untouched, which is what keeps split points from
                         // shifting under a growing message.
                         for segment in Self.splitLongAssistantText(visible) {
-                            blocks.append(AssistantBlock(kind: .text, content: segment))
+                            blocks.append(AssistantBlockDraft(kind: .text, content: segment))
                         }
                     }
                 }
@@ -227,7 +237,7 @@ extension RawMessage {
                     // comes from <user-attached-files> XML which has the correct paths.
                     // Old sessions stored both YAML/XML + mediaRef (with different filenames), causing duplicates.
                 } else {
-                    let block = AssistantBlock(kind: .text, content: "")
+                    let block = AssistantBlockDraft(kind: .text, content: "")
                     block.imageFilePath = fileURL.path
                     blocks.append(block)
                 }
@@ -286,7 +296,7 @@ extension RawMessage {
                 // .running / .streaming after all messages are processed — those are
                 // orphaned tool_uses (app killed / run cancelled before the result
                 // was persisted) and are marked .cancelled.
-                let block = AssistantBlock(kind: kind, content: content, toolStatus: .running, toolUseId: tu.toolUseId)
+                let block = AssistantBlockDraft(kind: kind, content: content, toolStatus: .running, toolUseId: tu.toolUseId)
                 block.toolSummary = tu.description
                 block.toolInputArgs = tu.input
                 // Restore browserURL: use arg URL or inherit from last browser block
@@ -327,10 +337,10 @@ extension RawMessage {
 
         // Prepend thinking block if reasoning content was stored and thinking display is enabled
         if showThinking, role == .assistant, let rc = reasoningContent, !rc.isEmpty {
-            blocks.insert(AssistantBlock(kind: .thinking, content: rc), at: 0)
+            blocks.insert(AssistantBlockDraft(kind: .thinking, content: rc), at: 0)
         }
 
-        let msg = ChatMessage(role: uiRole, content: textContent, blocks: blocks)
+        let msg = ChatMessageDraft(role: uiRole, content: textContent, blocks: blocks)
         // Deduplicate attachments by path
         var seenPaths = Set<String>()
         msg.attachments = userAttachments.filter { seenPaths.insert($0.path).inserted }

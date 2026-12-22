@@ -171,7 +171,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// boundary through here.
     ///
     /// Mirrors Android's `ImageBudget.rawBytesForBase64Budget`.
-    static func rawBytesForBase64Budget(_ base64Budget: Int) -> Int {
+    nonisolated static func rawBytesForBase64Budget(_ base64Budget: Int) -> Int {
         guard base64Budget > 0 else { return 0 }
         return (base64Budget / 4) * 3
     }
@@ -180,7 +180,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// bytes (see `estimatedBase64Length`). 5 MB of wire payload is ~3.75 MB
     /// of decoded image, still comfortably above what the compressor ladder
     /// targets for a readable photo.
-    static let kPerImageMaxBytes = 5 * 1024 * 1024
+    nonisolated static let kPerImageMaxBytes = 5 * 1024 * 1024
 
     /// Hard ceiling across all inlined images in one user message.
     /// 5 MB under Anthropic's 30 MB request cap, leaving headroom for

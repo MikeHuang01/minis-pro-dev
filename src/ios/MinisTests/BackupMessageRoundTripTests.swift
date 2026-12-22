@@ -189,7 +189,8 @@ final class BackupMessageRoundTripTests: XCTestCase {
             modelId: nil, modelDisplayName: nil, providerType: nil,
             providerInstanceId: nil, reasoningEchoJSON: nil)
         expectUpdated(outcome)
-        let row = try XCTUnwrap(await currentRow())
+        let fetchedRow = await currentRow()
+        let row = try XCTUnwrap(fetchedRow)
         XCTAssertEqual(decodedBody(row), "from-package")
         XCTAssertEqual(try XCTUnwrap(row.updatedAt).timeIntervalSince1970,
                        baseSecond + 0.000_501, accuracy: 0.000_001)
@@ -240,7 +241,8 @@ final class BackupMessageRoundTripTests: XCTestCase {
             modelId: nil, modelDisplayName: nil, providerType: nil,
             providerInstanceId: nil, reasoningEchoJSON: nil)
         expectSkippedLocalNewer(outcome)
-        let row = try XCTUnwrap(await currentRow())
+        let fetchedRow = await currentRow()
+        let row = try XCTUnwrap(fetchedRow)
         XCTAssertEqual(decodedBody(row), "edited-later")
     }
 
@@ -265,7 +267,8 @@ final class BackupMessageRoundTripTests: XCTestCase {
             modelId: nil, modelDisplayName: nil, providerType: nil,
             providerInstanceId: nil, reasoningEchoJSON: nil)
 
-        let row = try XCTUnwrap(await currentRow())
+        let fetchedRow = await currentRow()
+        let row = try XCTUnwrap(fetchedRow)
         XCTAssertEqual(decodedBody(row), "v2-from-backup")
         XCTAssertEqual(row.errorInfo, "quota exceeded",
                        "error_info is device-local and must survive a restore")
@@ -289,7 +292,8 @@ final class BackupMessageRoundTripTests: XCTestCase {
             modelId: nil, modelDisplayName: nil, providerType: nil,
             providerInstanceId: nil, reasoningEchoJSON: nil)
 
-        let row = try XCTUnwrap(await currentRow())
+        let fetchedRow = await currentRow()
+        let row = try XCTUnwrap(fetchedRow)
         XCTAssertEqual(row.reasoningEchoJSON, echo,
                        "an old package must not NULL a locally valid reasoning_echo")
     }
@@ -299,7 +303,8 @@ final class BackupMessageRoundTripTests: XCTestCase {
     func testRestoreInsertWithoutEchoLeavesReasoningEchoNull() async throws {
         await createSession()
         try await seedT1(text: "fresh")
-        let row = try XCTUnwrap(await currentRow())
+        let fetchedRow = await currentRow()
+        let row = try XCTUnwrap(fetchedRow)
         XCTAssertNil(row.reasoningEchoJSON)
         XCTAssertNil(row.errorInfo)
     }

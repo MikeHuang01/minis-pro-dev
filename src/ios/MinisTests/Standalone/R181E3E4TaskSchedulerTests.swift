@@ -1,0 +1,476 @@
+#!/usr/bin/env swift
+// [T-r18.1-e3e4] R18.1 E3/E4 executable harness.
+//
+// Foundation-only, standalone. Two halves:
+//
+//  1. Compiles the SHIPPING `HeavyResourceScheduler.swift` and
+//     `CommandTaskRegistry.swift` as-is (no copy, no mock) together with the
+//     embedded `main.swift` harness and executes it: cancellation while
+//     waiting/before acquiring, pause/unpause, priority + FIFO, idempotent
+//     release, withLease error/cancellation release, and per-job registry
+//     isolation, stale-generation rejection, stop targeting, session scoping.
+//  2. Source contracts for the real wiring sites (ThumbnailCache,
+//     read_image, runRaw, single-tool stop, batch stop) and pbxproj
+//     registration so none of them can silently drift.
+//
+// Not a compile check of the iOS app and not a device test.
+// Run: swift R181E3E4TaskSchedulerTests.swift   (needs swiftc; macOS/Linux)
+
+import Foundation
+
+var failures = 0
+func check(_ label: String, _ condition: Bool) {
+    print(condition ? "  ✅ \(label)" : "  ❌ \(label)")
+    if !condition { failures += 1 }
+}
+
+func source(_ relative: String) -> String {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    return (try? String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)) ?? ""
+}
+
+func run(_ executable: String, _ arguments: [String]) -> (Int32, String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    do { try process.run() } catch { return (-1, "\(error)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+let schedulerSource = source("Agent/Jobs/HeavyResourceScheduler.swift")
+let registrySource = source("Agent/Jobs/CommandTaskRegistry.swift")
+let thumbnailSource = source("Shared/ThumbnailCache.swift")
+let concurrentToolsSource = source("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
+let ishCommandSource = source("Agent/Chat/AIChatViewModel+ISHCommand.swift")
+let backgroundTaskSource = source("Agent/Chat/AIChatViewModel+BackgroundTask.swift")
+let agentLoopSource = source("Agent/Chat/AIChatViewModel+AgentLoop.swift")
+let pbxprojSource = source("Minis.xcodeproj/project.pbxproj")
+
+if schedulerSource.isEmpty || registrySource.isEmpty {
+    print("❌ cannot read shipping scheduler/registry sources"); exit(1)
+}
+
+// ---------------------------------------------------------------------------
+// Harness: shipping actor + shipping registry, compiled and executed.
+// ---------------------------------------------------------------------------
+
+let harness = #"""
+import Foundation
+
+var fails = 0
+func expect(_ label: String, _ condition: Bool) {
+    print(condition ? "RESULT pass \(label)" : "RESULT fail \(label)")
+    if !condition { fails += 1 }
+}
+func sleepMs(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+struct Boom: Error {}
+
+// 1. Quota: one lease active, the next waits for release.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .terminal)
+    let first = await s.acquire(.terminal)
+    expect("first lease granted", first != nil)
+    var snap = await s.snapshot()
+    expect("one active terminal lease", snap.active[.terminal] == 1 && snap.waiting[.terminal] == nil)
+    let waiter = Task { await s.acquire(.terminal) }
+    await sleepMs(40)
+    snap = await s.snapshot()
+    expect("second requester waits (not granted, not cancelled)", snap.active[.terminal] == 1 && snap.waiting[.terminal] == 1)
+    await s.release(first)
+    let second = await waiter.value
+    expect("release wakes the waiter", second != nil)
+    await s.release(second)
+    snap = await s.snapshot()
+    expect("idle again", snap.active[.terminal] == nil && snap.waiting[.terminal] == nil)
+}
+
+// 2. Cancellation while waiting: waiter removed, slot never consumed/lost.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .fileDecode)
+    let held = await s.acquire(.fileDecode)
+    let cancelled = Task { await s.acquire(.fileDecode) }
+    await sleepMs(40)
+    cancelled.cancel()
+    let cancelledLease = await cancelled.value
+    expect("cancelled waiter returns nil", cancelledLease == nil)
+    await sleepMs(40)
+    var snap = await s.snapshot()
+    expect("cancelled waiter removed from queue", snap.waiting[.fileDecode] == nil && snap.active[.fileDecode] == 1)
+    let next = Task { await s.acquire(.fileDecode) }
+    await sleepMs(40)
+    await s.release(held)
+    let nextLease = await next.value
+    expect("slot is not lost after cancellation", nextLease != nil)
+    snap = await s.snapshot()
+    expect("only one active after the next grant", snap.active[.fileDecode] == 1)
+    await s.release(nextLease)
+    snap = await s.snapshot()
+    expect("cancelled waiter never received a lease to release", snap.active[.fileDecode] == nil)
+}
+
+// 3. Cancelled before acquire: nil immediately, nothing enqueued/active.
+do {
+    let s = HeavyResourceScheduler()
+    let task = Task { () -> HeavyResourceScheduler.Lease? in
+        while !Task.isCancelled { await sleepMs(5) }
+        return await s.acquire(.network)
+    }
+    task.cancel()
+    let lease = await task.value
+    expect("cancelled-before-acquire returns nil", lease == nil)
+    let snap = await s.snapshot()
+    expect("nothing enqueued or active", snap.active[.network] == nil && snap.waiting[.network] == nil)
+}
+
+// 4. Pause blocks grants; unpause pumps every queued waiter; cancelled while
+//    paused is skipped and does not consume the slot.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .terminal)
+    await s.setPaused(true)
+    let waiter = Task { await s.acquire(.terminal) }
+    await sleepMs(40)
+    var snap = await s.snapshot()
+    expect("paused: requester waits, nothing granted", snap.paused && snap.waiting[.terminal] == 1 && snap.active[.terminal] == nil)
+    await s.setPaused(false)
+    let lease = await waiter.value
+    expect("unpause pumps the queued waiter", lease != nil)
+    await s.release(lease)
+    snap = await s.snapshot()
+    expect("idle after paused grant released", snap.active[.terminal] == nil)
+
+    await s.setPaused(true)
+    let first = Task { await s.acquire(.terminal) }
+    let second = Task { await s.acquire(.terminal) }
+    await sleepMs(40)
+    first.cancel()
+    let firstLease = await first.value
+    expect("waiter cancelled while paused returns nil", firstLease == nil)
+    await s.setPaused(false)
+    let secondLease = await second.value
+    expect("next waiter is granted after unpause", secondLease != nil)
+    snap = await s.snapshot()
+    expect("cancelled-while-paused waiter consumed no slot", snap.active[.terminal] == 1 && snap.waiting[.terminal] == nil)
+    await s.release(secondLease)
+}
+
+// 5. release is idempotent and cannot free another holder's slot.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(2, for: .fileDecode)
+    let a = await s.acquire(.fileDecode)
+    let aCopy = a
+    await s.release(a)
+    await s.release(aCopy)
+    await s.release(aCopy)
+    var snap = await s.snapshot()
+    expect("double release never drives active below zero", snap.active[.fileDecode] == nil)
+    let x = await s.acquire(.fileDecode)
+    let y = await s.acquire(.fileDecode)
+    await s.release(x)
+    await s.release(x)
+    let third = Task { await s.acquire(.fileDecode) }
+    await sleepMs(40)
+    snap = await s.snapshot()
+    expect("duplicate release did not free y's slot", snap.active[.fileDecode] == 1 && snap.waiting[.fileDecode] == 1)
+    await s.release(y)
+    let z = await third.value
+    expect("real release grants the waiter", z != nil)
+    await s.release(z)
+    await s.release(nil)
+    // A lease from a different scheduler is not honoured by this one.
+    let other = HeavyResourceScheduler()
+    let foreign = await other.acquire(.fileDecode)
+    let stillHeld = await s.acquire(.fileDecode)
+    await s.release(foreign)
+    snap = await s.snapshot()
+    expect("foreign lease release is a no-op here", snap.active[.fileDecode] == 1)
+    await s.release(stillHeld)
+    await other.release(foreign)
+}
+
+// 6. Priority + FIFO tie-break.
+actor OrderLog {
+    private var items: [String] = []
+    func add(_ value: String) { items.append(value) }
+    func all() -> [String] { items }
+}
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .network)
+    let hold = await s.acquire(.network)
+    let log = OrderLog()
+    let low = Task {
+        if let lease = await s.acquire(.network, priority: 0) {
+            await log.add("low-old")
+            await s.release(lease)
+        }
+    }
+    await sleepMs(40)
+    let high = Task {
+        if let lease = await s.acquire(.network, priority: 5) {
+            await log.add("high")
+            await s.release(lease)
+        }
+    }
+    await sleepMs(40)
+    let low2 = Task {
+        if let lease = await s.acquire(.network, priority: 0) {
+            await log.add("low-new")
+            await s.release(lease)
+        }
+    }
+    await sleepMs(40)
+    await s.release(hold)
+    var order: [String] = []
+    for _ in 0..<200 {
+        order = await log.all()
+        if order.count == 3 { break }
+        await sleepMs(10)
+    }
+    expect("priority first, then FIFO among equal priority", order == ["high", "low-old", "low-new"])
+    _ = await low.value
+    _ = await high.value
+    _ = await low2.value
+}
+
+// 7. withLease: releases on throw, on success, and skips operation when the
+//    task is cancelled before a lease is granted.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .fileDecode)
+    var caughtBoom = false
+    do {
+        _ = try await s.withLease(.fileDecode) { () async throws -> Int in throw Boom() }
+    } catch is Boom {
+        caughtBoom = true
+    } catch {
+        caughtBoom = false
+    }
+    expect("withLease rethrows the operation error", caughtBoom)
+    var snap = await s.snapshot()
+    expect("lease released after throwing operation", snap.active[.fileDecode] == nil)
+    let value = try? await s.withLease(.fileDecode) { 42 }
+    expect("withLease returns the operation value", value == 42)
+    snap = await s.snapshot()
+    expect("lease released after success", snap.active[.fileDecode] == nil)
+    let cancelledTask = Task { () -> String in
+        while !Task.isCancelled { await sleepMs(5) }
+        do {
+            _ = try await s.withLease(.fileDecode) { 1 }
+            return "ran"
+        } catch is CancellationError {
+            return "cancelled"
+        } catch {
+            return "other"
+        }
+    }
+    cancelledTask.cancel()
+    let outcome = await cancelledTask.value
+    expect("withLease throws CancellationError without running the operation", outcome == "cancelled")
+    snap = await s.snapshot()
+    expect("no slot consumed by the cancelled withLease", snap.active[.fileDecode] == nil)
+}
+
+// 8. CommandTaskRegistry: per-job isolation, PID ownership, late callbacks.
+do {
+    let r = CommandTaskRegistry(retentionLimit: 8)
+    let t0 = Date(timeIntervalSince1970: 1000)
+    let a = r.begin(jobId: "jobA", sessionId: "S1", at: t0)
+    let b = r.begin(jobId: "jobB", sessionId: "S1", at: t0.addingTimeInterval(1))
+    expect("two jobs coexist in one session", r.activeSnapshots(sessionId: "S1").count == 2)
+    expect("spawn A accepted", r.recordSpawn(a, pid: 101) == .accepted)
+    expect("spawn B accepted", r.recordSpawn(b, pid: 202) == .accepted)
+    expect("livePIDs lists both jobs", r.livePIDs(sessionId: "S1") == [101, 202])
+    expect("latestActive projects the newest running job", r.latestActive(sessionId: "S1")?.pid == 202)
+    expect("finish A accepted", r.finish(a, state: .completed, exitCode: 0, at: t0.addingTimeInterval(2)))
+    let sa = r.snapshot(for: a)
+    let sb = r.snapshot(for: b)
+    expect("A completed; B still running with its own PID", sa?.state == .completed && sa?.pid == 101 && sb?.state == .running && sb?.pid == 202)
+    expect("another job's finish does not touch B", r.snapshot(jobId: "jobB")?.state == .running)
+    expect("late duplicate finish for A ignored", r.finish(a, state: .failed, at: t0.addingTimeInterval(3)) == false)
+    expect("A stays completed", r.snapshot(for: a)?.state == .completed)
+    expect("livePIDs now only B", r.livePIDs(sessionId: "S1") == [202])
+
+    // A late generation-B run: old key callbacks must be rejected.
+    let bOld = b
+    let bNew = r.begin(jobId: "jobB", sessionId: "S1", at: t0.addingTimeInterval(4))
+    expect("new generation supersedes the old one", bNew.generation == bOld.generation + 1)
+    expect("old B entry closed as cancelled", r.snapshot(for: bOld)?.state == .cancelled)
+    expect("stale spawn ignored (no kill decision)", r.recordSpawn(bOld, pid: 999) == .ignored)
+    expect("stale finish ignored", r.finish(bOld, state: .completed, exitCode: 1) == false)
+    expect("current B untouched by stale callbacks", r.snapshot(for: bNew)?.state == .running && r.snapshot(for: bNew)?.pid == 0)
+    expect("current-generation spawn accepted", r.recordSpawn(bNew, pid: 303) == .accepted)
+
+    // Stop targets only this job's PID.
+    let targets = r.requestStop(jobId: "jobB", at: t0.addingTimeInterval(5))
+    expect("requestStop returns only B's live PID", targets == [CommandProcessTarget(jobId: "jobB", pid: 303)])
+    expect("B is cancelled", r.snapshot(jobId: "jobB")?.state == .cancelled)
+    expect("late finish after stop ignored", r.finish(bNew, state: .completed, exitCode: 0) == false)
+    expect("no other job was touched", r.snapshot(for: a)?.state == .completed)
+    expect("stop is idempotent (second request empty)", r.requestStop(jobId: "jobB").isEmpty)
+
+    // Stop before spawn: the late PID is not adopted and is flagged for kill.
+    let c = r.begin(jobId: "jobC", sessionId: "S1", at: t0.addingTimeInterval(6))
+    expect("stop before spawn returns no PID", r.requestStop(jobId: "jobC").isEmpty)
+    expect("spawn after stop is killImmediately", r.recordSpawn(c, pid: 404) == .killImmediately)
+    expect("cancelled C adopts no PID", r.snapshot(for: c)?.pid == 0 && r.snapshot(for: c)?.state == .cancelled)
+    expect("repeat spawn-after-stop is also killImmediately (PID never adopted)", r.recordSpawn(c, pid: 404) == .killImmediately)
+
+    // Session scoping: sibling workspaces/agents are separate.
+    let d = r.begin(jobId: "jobD", sessionId: "S2", at: t0.addingTimeInterval(7))
+    expect("spawn D accepted", r.recordSpawn(d, pid: 505) == .accepted)
+    expect("livePIDs respects the issuing session", r.livePIDs(sessionId: "S2") == [505] && r.livePIDs(sessionId: "S1").isEmpty)
+    let e = r.begin(jobId: "jobE", sessionId: "S1", at: t0.addingTimeInterval(8))
+    expect("spawn E accepted", r.recordSpawn(e, pid: 606) == .accepted)
+    let stopped = r.requestStopAll(sessionId: "S1")
+    expect("requestStopAll only touches its session", stopped == 1 && r.snapshot(for: e)?.state == .cancelled && r.snapshot(for: d)?.state == .running)
+    expect("other session's live PID survives", r.livePIDs(sessionId: "S2") == [505])
+
+    // clearPID (timeout / abandon reported pid 0) keeps the task running.
+    expect("clearPID drops the live PID", r.clearPID(d) == true)
+    expect("task still running after clearPID", r.snapshot(for: d)?.state == .running && r.snapshot(for: d)?.pid == 0)
+    expect("clearPID again is a no-op", r.clearPID(d) == false)
+
+    // ownsPID lets the legacy slot clear only PIDs this registry reported.
+    let f = r.begin(jobId: "jobF", sessionId: "S1")
+    expect("spawn F accepted", r.recordSpawn(f, pid: 707) == .accepted)
+    _ = r.finish(f, state: .completed, exitCode: 3)
+    expect("finished snapshot keeps exit code", r.snapshot(for: f)?.exitCode == 3)
+    expect("ownsPID remembers a finished PID for its own session only", r.ownsPID(707, sessionId: "S1") && !r.ownsPID(707, sessionId: "S2"))
+    expect("ownsPID rejects unknown PIDs", !r.ownsPID(9999, sessionId: "S1"))
+
+    // Zero / negative PIDs are never adopted.
+    let g = r.begin(jobId: "jobG", sessionId: "S1")
+    expect("pid 0 ignored", r.recordSpawn(g, pid: 0) == .ignored && r.snapshot(for: g)?.pid == 0)
+    _ = r.finish(g, state: .failed)
+    expect("unknown key ignored", r.finish(CommandTaskKey(jobId: "nope", generation: 1), state: .completed) == false)
+
+    // Retention bounds terminal history but never evicts running work.
+    let rr = CommandTaskRegistry(retentionLimit: 3)
+    let live = rr.begin(jobId: "live", sessionId: "S")
+    _ = rr.recordSpawn(live, pid: 808)
+    for i in 0..<6 {
+        let k = rr.begin(jobId: "r\(i)", sessionId: "S")
+        _ = rr.finish(k, state: .completed, exitCode: 0)
+    }
+    let snaps = rr.snapshots()
+    expect("terminal history bounded by retention limit", snaps.count <= 4 && snaps.filter { $0.state == .completed }.count <= 3)
+    expect("running task is never pruned", snaps.contains { $0.jobId == "live" && $0.state == .running && $0.pid == 808 })
+}
+
+print(fails == 0 ? "HARNESS_OK" : "HARNESS_FAILURES=\(fails)")
+exit(fails == 0 ? 0 : 1)
+"""#
+
+let temporary = FileManager.default.temporaryDirectory
+    .appendingPathComponent("r181-e3e4-\(UUID().uuidString)")
+try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: temporary) }
+
+let schedulerURL = temporary.appendingPathComponent("HeavyResourceScheduler.swift")
+let registryURL = temporary.appendingPathComponent("CommandTaskRegistry.swift")
+let mainURL = temporary.appendingPathComponent("main.swift")
+let binaryURL = temporary.appendingPathComponent("harness")
+try schedulerSource.write(to: schedulerURL, atomically: true, encoding: .utf8)
+try registrySource.write(to: registryURL, atomically: true, encoding: .utf8)
+try harness.write(to: mainURL, atomically: true, encoding: .utf8)
+
+print("1. HeavyResourceScheduler + CommandTaskRegistry — shipping code, executed")
+let compile = run("/usr/bin/xcrun", ["swiftc", "-suppress-warnings",
+                                     schedulerURL.path, registryURL.path, mainURL.path,
+                                     "-o", binaryURL.path])
+if compile.0 != 0 {
+    print("❌ harness compile failed\n\(compile.1)")
+    failures += 1
+} else {
+    let execution = run(binaryURL.path, [])
+    var ok = execution.0 == 0
+    for line in execution.1.split(separator: "\n") {
+        if line.hasPrefix("RESULT pass ") {
+            check("harness: \(line.dropFirst(12))", true)
+        } else if line.hasPrefix("RESULT fail ") {
+            check("harness: \(line.dropFirst(12))", false)
+            ok = false
+        } else if line.hasPrefix("HARNESS_FAILURES") || line.hasPrefix("error:") || line.hasPrefix("Fatal") {
+            print("  ℹ️ \(line)")
+        }
+    }
+    if !ok { print("  ❌ harness exited \(execution.0)\n\(execution.1)") }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wiring and registration contracts.
+// ---------------------------------------------------------------------------
+
+print("\n2. E3 real wiring sites")
+check("ThumbnailCache gates decode with the shared fileDecode lease",
+      thumbnailSource.contains("HeavyResourceScheduler.shared.withLease(.fileDecode)")
+      && thumbnailSource.contains("self.finishDecode(path: path, key: key"))
+      && thumbnailSource.contains("operation.addExecutionBlock"))
+check("read_image runs read+decode+gate off-main under the fileDecode lease",
+      concurrentToolsSource.contains("HeavyResourceScheduler.shared.withLease(.fileDecode) {\n                    Self.loadReadImageInference(at: resolvedURL)")
+      && concurrentToolsSource.contains("nonisolated static func loadReadImageInference(at fileURL: URL)")
+      && concurrentToolsSource.contains("static func readImageInference(fileData: Data, image uiImage: UIImage)"))
+check("read_image no longer reads/decodes on the main actor before the lease",
+      !concurrentToolsSource.contains("let dataOK = (try? Data(contentsOf: resolvedURL)) != nil")
+      && !concurrentToolsSource.contains("let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap"))
+check("thumbnail decode lease is limited to the synchronous decode (no await inside)",
+      !thumbnailSource.contains("withLease(.fileDecode) {\n                    await"))
+check("network quota is NOT wired (E3 is partial; no URLSession call sites)",
+      !concurrentToolsSource.contains("withLease(.network")
+      && !thumbnailSource.contains("withLease(.network"))
+
+print("\n3. E4 per-job state wiring")
+check("shell tool publishes its tool-use id as the job id (task-local)",
+      concurrentToolsSource.contains("ShellToolTaskContext.$jobId.withValue(tu.id)")
+      && concurrentToolsSource.contains("try await executeCommand(command, timeout: timeout, lineCallback:"))
+check("runRaw begins a registry entry under the VM's own session id",
+      ishCommandSource.contains("let taskKey = CommandTaskRegistry.shared.begin(jobId: commandJobId, sessionId: self.sessionId)"))
+check("pidCallback records spawn per job and kills a spawn-after-stop PID only",
+      ishCommandSource.contains("var disposition = CommandTaskRegistry.shared.recordSpawn(taskKey, pid: pid)")
+      && ishCommandSource.contains("if disposition == .accepted, Task.isCancelled {")
+      && ishCommandSource.contains("if disposition == .killImmediately {")
+      && ishCommandSource.contains("ISHShellExecutor.killProcessGroup(pid)"))
+check("runRaw finishes only its own entry on both success and throw",
+      ishCommandSource.contains("CommandTaskRegistry.shared.finish(taskKey,\n            state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)")
+      && ishCommandSource.contains("CommandTaskRegistry.shared.finish(taskKey, state: cancelled ? .cancelled : .failed)"))
+check("legacy runningCommandPid slot is projected from per-job live snapshots",
+      concurrentToolsSource.contains("CommandTaskRegistry.shared.livePIDs(sessionId: sessionId)")
+      && concurrentToolsSource.contains("func syncRunningCommandSlot()")
+      && ishCommandSource.contains("self?.syncRunningCommandSlot()"))
+check("single-tool stop cancels the task and signals only that job's PID",
+      agentLoopSource.contains("_ = AIChatViewModel.stopShellJob(tu.id)")
+      && concurrentToolsSource.contains("nonisolated static func stopShellJob(_ jobId: String) -> Int")
+      && concurrentToolsSource.contains("let targets = CommandTaskRegistry.shared.requestStop(jobId: jobId)"))
+check("batch stop still clears the legacy slot and closes registry entries for this VM",
+      backgroundTaskSource.contains("CommandTaskRegistry.shared.requestStopAll(sessionId: sessionId)")
+      && backgroundTaskSource.contains("runningCommandPids.removeAll()")
+      && backgroundTaskSource.contains("ISHExecutionCoordinator.stopAllNonisolated(sessionId: sid, ownerId: sessionId)"))
+check("legacy guarded batch-stop predicates kept verbatim",
+      backgroundTaskSource.contains("guard !runningCommandPids.isEmpty || shellRunning || toolDelayWaitActive || browserLoading else {")
+      && backgroundTaskSource.contains("if !runningCommandPids.isEmpty || shellRunning {"))
+check("device-shell path keeps the legacy slot untouched by registry sync",
+      concurrentToolsSource.contains("registry.ownsPID(runningCommandPid, sessionId: sessionId)")
+      && ishCommandSource.contains("if runningCommandPid == handle.currentPid {"))
+
+print("\n4. Project registration")
+check("CommandTaskRegistry.swift is registered in app Sources, file refs and group",
+      pbxprojSource.contains("E5AJR0006 /* CommandTaskRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0016 /* CommandTaskRegistry.swift */; };")
+      && pbxprojSource.contains("E5AJR0016 /* CommandTaskRegistry.swift */ = {isa = PBXFileReference;")
+      && pbxprojSource.contains("E5AJR0016 /* CommandTaskRegistry.swift */,")
+      && pbxprojSource.contains("E5AJR0006 /* CommandTaskRegistry.swift in Sources */,"))
+check("HeavyResourceScheduler registration is intact",
+      pbxprojSource.contains("E5AJR0005 /* HeavyResourceScheduler.swift in Sources */")
+      && pbxprojSource.contains("E5AJR0015 /* HeavyResourceScheduler.swift */"))
+
+print("\n\(failures == 0 ? "✅ ALL PASSED" : "❌ \(failures) FAILURE(S)")")
+exit(failures == 0 ? 0 : 1)

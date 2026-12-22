@@ -250,8 +250,26 @@ final class ThumbnailCache {
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak self, weak operation] in
             guard let self, let operation, !operation.isCancelled else { return }
-            let decoded = self.decode(path: path, maxSize: maxSize)
-            self.finishDecode(path: path, key: key, image: decoded.image, version: decoded.version)
+            // R18.1 E3: thumbnail decode is one of the app's heavy file-decode
+            // jobs and now takes the shared `.fileDecode` lease (quota 2,
+            // shared with read_image's off-main decode in
+            // AIChatViewModel+ConcurrentTools). The OperationQueue still bounds
+            // how many operations exist; this worker thread waits on `done`
+            // while the detached task waits for the lease. The lease is held
+            // only around the synchronous decode (no user input, no child
+            // task), and no lease holder ever waits on this OperationQueue, so
+            // the wait cannot deadlock. A cancelled operation skips the decode
+            // after the lease arrives.
+            let done = DispatchSemaphore(value: 0)
+            Task.detached(priority: .userInitiated) {
+                defer { done.signal() }
+                _ = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                    guard !operation.isCancelled else { return }
+                    let decoded = self.decode(path: path, maxSize: maxSize)
+                    self.finishDecode(path: path, key: key, image: decoded.image, version: decoded.version)
+                }
+            }
+            done.wait()
         }
         loadQueue.addOperation(operation)
         return request

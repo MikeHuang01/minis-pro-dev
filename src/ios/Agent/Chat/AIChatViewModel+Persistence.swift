@@ -343,6 +343,25 @@ extension AIChatViewModel {
         let resolver = await ChatStore.shared.mediaFileURLResolver()
         logger.info("[SessionLoad] \(sessionId) — Phase 1 DB load: \(String(format: "%.1f", dbElapsed))ms (\(rawMessages.count) messages)")
 
+        // R18 P2: capture this load's identity, then run the expensive
+        // RawMessage → model/display conversion OFF the main actor. The model
+        // history is still built from every row; only the conversion thread
+        // changes. `preparedDisplayHistoryIfStillCurrent` re-checks generation,
+        // session id, body-free fingerprint and running flags after the await,
+        // and returns nil when the snapshot must not be committed.
+        let displayGeneration = DisplayHistoryLoadTracker.shared.begin(for: self)
+        let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
+        let mediaBaseURL = ChatStore.shared.minisBaseURL
+        guard let preparedDisplay = await preparedDisplayHistoryIfStillCurrent(
+            rawMessages: rawMessages,
+            showThinking: showThinking,
+            mediaBaseURL: mediaBaseURL,
+            generation: displayGeneration,
+            sessionId: sessionId,
+            loadedFingerprint: loadedFingerprint,
+            reason: "loadSession"
+        ) else { return }
+
         // Phase 2: Build UI messages and agent history
         let buildStart = CFAbsoluteTimeGetCurrent()
         let phase2aStart = CFAbsoluteTimeGetCurrent()
@@ -352,15 +371,14 @@ extension AIChatViewModel {
         // The current merged assistant ChatMessage (accumulates blocks across loop iterations)
         var currentAssistant: ChatMessage? = nil
 
-        // Determine whether thinking blocks should be shown based on session config
-        let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
-
-        for raw in rawMessages {
+        // `showThinking` was resolved before the off-main preparation (P2).
+        for (rawIndex, raw) in rawMessages.enumerated() {
             // Always rebuild agent history (every message matters for API context).
             // Phase B: stamp the DB row id into dbMessageId so compact can resolve
             // boundaries by id after restore.
-            var agentMsg = raw.toAgentMessage(mediaResolver: resolver)
-            agentMsg.dbMessageId = raw.id
+            // R18 P2: prepared off-main from the SAME full raw array; the
+            // model history is every row, with dbMessageId already stamped.
+            let agentMsg = preparedDisplay.agentMessages[rawIndex]
             loadedHistory.append(agentMsg)
 
             // [T-bridge-message-ui-leak] The #579 role-alternation bridge is
@@ -393,7 +411,8 @@ extension AIChatViewModel {
                     // existing assistant message AND extend the source-sort
                     // range so compact-marker resolution can map raw[i] back
                     // to this merged UI row even when i is mid-stream.
-                    let continuation = raw.toChatMessage(mediaResolver: resolver, showThinking: showThinking)
+                    guard let continuationDraft = preparedDisplay.displayDrafts[rawIndex] else { continue }
+                    let continuation = continuationDraft.materialize()
                     // [T-log-noise-privacy 2026-07-18] info → debug: fires once
                     // per raw assistant row on EVERY session load.
                     //
@@ -455,7 +474,8 @@ extension AIChatViewModel {
                     assistant.lastSourceSortOrder = raw.sortOrder
                 } else {
                     // First assistant message in this turn
-                    let msg = raw.toChatMessage(mediaResolver: resolver, showThinking: showThinking)
+                    guard let firstDraft = preparedDisplay.displayDrafts[rawIndex] else { continue }
+                    let msg = firstDraft.materialize()
                     msg.sourceSortOrder = raw.sortOrder
                     msg.lastSourceSortOrder = raw.sortOrder
                     currentAssistant = msg
@@ -480,7 +500,8 @@ extension AIChatViewModel {
             // agent loop) is not `isToolResultOnly`, so it lands here, and its
             // results used to reach no card: every call it answered reloaded
             // as "cancelled" with no output.
-            let msg = raw.toChatMessage(mediaResolver: resolver, showThinking: showThinking)
+            guard let userDraft = preparedDisplay.displayDrafts[rawIndex] else { continue }
+            let msg = userDraft.materialize()
             if msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                msg.attachments.isEmpty,
                msg.blocks.isEmpty {

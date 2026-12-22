@@ -1073,6 +1073,10 @@ extension AIChatViewModel {
             // ends even when the process is stuck in host I/O.
             logger.info("⏹️ stopCurrentCommand — signalled \(killed) shell command(s) sid=\(self.sessionId?.prefix(8) ?? "nil"); abandon after \(ISHExecutionCoordinator.stopAbandonGrace)s if still running")
         }
+        // R18.1 E4: close this VM's task-registry entries too, so a stopped
+        // job's snapshot is terminal immediately (a late finish from the
+        // unwinding process is then ignored by the generation/state gate).
+        CommandTaskRegistry.shared.requestStopAll(sessionId: sessionId)
         runningCommandPids.removeAll()
         commandStartTime = nil
     }

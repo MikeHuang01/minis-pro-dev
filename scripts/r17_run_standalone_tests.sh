@@ -158,6 +158,25 @@ fi
 rm -rf "$r18_display_tmp"
 echo "::endgroup::"
 
+# R18.1 P2: compile the shipping Foundation-only display-history policy.
+if [ -f src/ios/Agent/Chat/DisplayHistoryPolicy.swift ]; then
+  echo "::group::R18DisplayHistoryPolicyTests"
+  r18_history_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/Chat/DisplayHistoryPolicy.swift "$r18_history_tmp/DisplayHistoryPolicy.swift"
+    cp src/ios/MinisTests/Standalone/R18DisplayHistoryPolicyTests.swift "$r18_history_tmp/main.swift"
+    swiftc "$r18_history_tmp/DisplayHistoryPolicy.swift" "$r18_history_tmp/main.swift" -o "$r18_history_tmp/r18-history"
+    "$r18_history_tmp/r18-history"
+  ) 2>&1 | tee test-logs/R18DisplayHistoryPolicyTests.log; then
+    echo "PASS R18DisplayHistoryPolicyTests"
+  else
+    echo "::error::R18DisplayHistoryPolicyTests failed"
+    failed=1
+  fi
+  rm -rf "$r18_history_tmp"
+  echo "::endgroup::"
+fi
+
 if [ -f src/ios/MinisTests/Standalone/R17DataPolicyTests.swift ]; then
   run_swift R17DataPolicyTests
 fi
@@ -206,7 +225,7 @@ fi
 
 # R18 C1/P5–P6 executable harnesses (shipping Foundation-only helpers and
 # source contracts; the cache harness also compiles the coordinator slice).
-for name in R18CachePolicyTests AppLoggerNoiseAndPrivacyTests ExternalURLOpenRouterTests; do
+for name in R18CachePolicyTests AppLoggerNoiseAndPrivacyTests ExternalURLOpenRouterTests R181E3E4TaskSchedulerTests; do
   if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
     run_swift "$name"
   fi

@@ -194,7 +194,11 @@ emit(decl(AG, "    private var isClaude: Bool")); emit(decl(AG, "    func conver
 let ct = src(CT), bum = src(BUM)
 for (file, text, call) in [(CT, ct, "let inference = Self.browserUseInferenceImage(data)"),
                            (CT, ct, "let linuxPath = Self.writeBrowserScreenshotCopy(data, sessionId: sessionId)"),
-                           (CT, ct, "let inference = Self.readImageInference(fileData: fileData, image: uiImage)"),
+                           // R18.1 E3: read_image now does read + decode + gate
+                           // off-main under the fileDecode lease via this seam
+                           // (the MainActor `readImageInference` below is kept
+                           // as the shared gate logic).
+                           (CT, ct, "Self.loadReadImageInference(at: resolvedURL)"),
                            (CT, ct, "let ref = await Self.saveBrowserSnapshotMedia("),
                            (CT, ct, "let ref = await Self.saveReadImageSnapshotMedia("),
                            (BUM, bum, "guard let jpegData = Self.screenshotJPEGData(image) else {"),

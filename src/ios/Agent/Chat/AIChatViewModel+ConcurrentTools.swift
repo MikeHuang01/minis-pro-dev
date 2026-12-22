@@ -82,18 +82,54 @@ extension AIChatViewModel {
 
     /// Set-typed view of currently-running shell PIDs.
     ///
-    /// Backed by the singular `runningCommandPid: Int32` slot on
-    /// AIChatViewModel so `AIChatViewModel+ISHCommand`'s pidCallback
-    /// (which assigns `runningCommandPid = pid`) keeps working
-    /// unchanged. The stop button enumerates this Set to kill every
-    /// in-flight shell across a concurrent batch. When per-task PID
-    /// tracking lands this can be promoted to true Set storage with
-    /// per-task insert/remove.
+    /// R18.1 E4: backed by `CommandTaskRegistry`'s per-job snapshots for this
+    /// VM's session, so concurrent `shell_execute` calls each keep their own
+    /// PID. Falls back to the legacy singular `runningCommandPid` slot for
+    /// paths that still write it directly (the `.device` shell, batch-stop
+    /// clears). The setter keeps the old single-slot contract so existing
+    /// callers (`runningCommandPids.removeAll()`) keep working.
     ///
     /// [T-ios-concurrent-toolcall-dup-id]
     var runningCommandPids: Set<Int32> {
-        get { runningCommandPid > 0 ? [runningCommandPid] : [] }
+        get {
+            let live = CommandTaskRegistry.shared.livePIDs(sessionId: sessionId)
+            if !live.isEmpty { return Set(live) }
+            return runningCommandPid > 0 ? [runningCommandPid] : []
+        }
         set { runningCommandPid = newValue.first ?? 0 }
+    }
+
+    /// Mirror the registry's live tasks for this VM onto the legacy
+    /// `runningCommandPid` / `commandStartTime` published slots. Main actor
+    /// only (the VM is @MainActor). Only clears the slot when it is empty or
+    /// its PID was reported by the registry, so a concurrent `.device` shell
+    /// that still sets the legacy slot directly is not clobbered.
+    func syncRunningCommandSlot() {
+        let registry = CommandTaskRegistry.shared
+        if let latest = registry.latestActive(sessionId: sessionId) {
+            if runningCommandPid != latest.pid { runningCommandPid = latest.pid }
+            commandStartTime = latest.startedAt
+        } else if runningCommandPid == 0 || registry.ownsPID(runningCommandPid, sessionId: sessionId) {
+            if runningCommandPid != 0 { runningCommandPid = 0 }
+            commandStartTime = nil
+        }
+    }
+
+    /// R18.1 E4: stop exactly the shell work one tool call started. Marks only
+    /// that job's current entry cancelled and signals only its PID(s) on the
+    /// existing serial kill queue (never on the caller's thread). Used by the
+    /// single-tool stop path in `ForegroundToolRegistry`; does not affect
+    /// sibling jobs. The batch Stop button keeps using
+    /// `ISHExecutionCoordinator.stopAllNonisolated`.
+    @discardableResult
+    nonisolated static func stopShellJob(_ jobId: String) -> Int {
+        let targets = CommandTaskRegistry.shared.requestStop(jobId: jobId)
+        for target in targets {
+            ISHExecutionCoordinator.killQueue.async {
+                ISHShellExecutor.killProcessGroup(target.pid)
+            }
+        }
+        return targets.count
     }
 
     /// Tiny actor wrapping the per-turn image budget so concurrent tool
@@ -674,7 +710,13 @@ extension AIChatViewModel {
                     "[ToolExec] STARTING shell_execute id=\(tu.id.prefix(20)) sid=\(sessionId?.prefix(8) ?? "nil") timeout=\(timeout)s command=\"\(command.prefix(500))\""
                 )
                 #endif
-                result = try await executeCommand(command, timeout: timeout, lineCallback: { [weak self] line in
+                // R18.1 E4: tag this tool call's shell execution with its
+                // tool-use id. `runRaw` reads `ShellToolTaskContext.jobId` and
+                // records the PID/completion under that job in
+                // `CommandTaskRegistry`, so concurrent siblings in one session
+                // no longer overwrite or clear each other's state.
+                result = try await ShellToolTaskContext.$jobId.withValue(tu.id) {
+                try await executeCommand(command, timeout: timeout, lineCallback: { [weak self] line in
                     guard let self else { return }
                     let (cleanedLine, capturedURLs) = MinisURLMarker.extract(from: line)
                     if !capturedURLs.isEmpty {
@@ -705,6 +747,7 @@ extension AIChatViewModel {
                         self.messages[msgIdx].blocks[blockIdx].progress = p
                     }
                 })
+                }
                 flushLines()
             } catch {
                 result = CommandResult(output: "Error: \(error.localizedDescription)", exitCode: -1)
@@ -938,17 +981,28 @@ extension AIChatViewModel {
             // [T-r18-c1-log-privacy] Path shape only (length / extension /
             // scheme kind); never the model-supplied path or full URL.
             ctLogger.info("[read_image] path \(AppLogger.pathSummary(pathArg)) resolved=\(resolvedURL != nil) resolvedExt=\(resolvedURL?.pathExtension.lowercased() ?? "-") exists=\(resolvedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) callId=\(tu.id.prefix(12))")
+            // R18.1 E3: the file read + UIImage decode + ModelImageGate
+            // downsample/re-encode is heavy and used to run on the main actor
+            // (the diagnostic probe even read the file twice more). It now
+            // runs as one off-main unit under the shared `.fileDecode` lease
+            // (quota 2, shared with ThumbnailCache decodes); only bytes and
+            // dimensions cross back. A cancelled/failed load returns nil and
+            // takes the existing failure path below. No lease is held while
+            // waiting for the vision-group model or any user input.
+            var loadedInference: ReadImageInference?
             if let resolvedURL {
-                let dataOK = (try? Data(contentsOf: resolvedURL)) != nil
-                let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap { UIImage(data: $0) } != nil
-                ctLogger.info("[read_image] dataReadable=\(dataOK) uiImageDecodable=\(uiOK) fileSize=\((try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size]) ?? "?")")
+                let loadStart = CFAbsoluteTimeGetCurrent()
+                loadedInference = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                    Self.loadReadImageInference(at: resolvedURL)
+                }
+                let loadMs = Int((CFAbsoluteTimeGetCurrent() - loadStart) * 1000)
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size]) ?? "?"
+                ctLogger.info("[read_image] dataReadable=\(loadedInference != nil) fileSize=\(fileSize) gatedMs=\(loadMs) callId=\(tu.id.prefix(12))")
             }
 
-            if let fileURL = resolvedURL,
-               let fileData = try? Data(contentsOf: fileURL),
-               let uiImage = UIImage(data: fileData) {
-                let originalSize = fileData.count
-                let inference = Self.readImageInference(fileData: fileData, image: uiImage)
+            if let fileURL = resolvedURL, let inference = loadedInference {
+                let originalSize = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size]) as? Int)
+                    ?? inference.data.count
                 let originalW = inference.originalW
                 let originalH = inference.originalH
                 let inferenceData = inference.data
@@ -1544,6 +1598,34 @@ extension AIChatViewModel {
         guard let data = gated.data, let mime = gated.mimeType else {
             // Not usable as an image for the model; the request gate turns it
             // into a visible placeholder.
+            return ReadImageInference(data: fileData, mimeType: "image/jpeg",
+                                      originalW: originalW, originalH: originalH,
+                                      resizedW: originalW, resizedH: originalH)
+        }
+        return ReadImageInference(data: data, mimeType: mime,
+                                  originalW: originalW, originalH: originalH,
+                                  resizedW: gated.width, resizedH: gated.height)
+    }
+
+    /// R18.1 E3: the heavy half of `read_image` as one off-main unit — read
+    /// the file, decode the `UIImage`, then run the same `ModelImageGate`
+    /// step as `readImageInference(fileData:image:)`. This helper is
+    /// `nonisolated` so it can run inside `HeavyResourceScheduler`'s
+    /// `.fileDecode` lease instead of on the main actor; it uses only
+    /// nonisolated building blocks (`ModelImageGate` is NSCache + its own
+    /// lock, and the two budget helpers below are nonisolated). The
+    /// MainActor-isolated `readImageInference` declaration is unchanged for
+    /// existing callers/tests. Returns nil when the file is unreadable or not
+    /// a decodable image.
+    nonisolated static func loadReadImageInference(at fileURL: URL) -> ReadImageInference? {
+        guard let fileData = try? Data(contentsOf: fileURL),
+              let uiImage = UIImage(data: fileData) else { return nil }
+        let originalW = uiImage.cgImage.map { $0.width } ?? Int(uiImage.size.width)
+        let originalH = uiImage.cgImage.map { $0.height } ?? Int(uiImage.size.height)
+        let gated = ModelImageGate.prepare(fileData, maxBytes: rawBytesForBase64Budget(kPerImageMaxBytes))
+        guard let data = gated.data, let mime = gated.mimeType else {
+            // Not usable as an image for the model; the request gate turns it
+            // into a visible placeholder (same fallback as readImageInference).
             return ReadImageInference(data: fileData, mimeType: "image/jpeg",
                                       originalW: originalW, originalH: originalH,
                                       resizedW: originalW, resizedH: originalH)

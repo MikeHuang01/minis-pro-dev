@@ -312,6 +312,16 @@ extension AIChatViewModel {
                         lineCallback: @escaping (String) -> Void,
                         partialCallback: @escaping (String) -> Void = { _ in }) async throws -> CommandResult {
         let effectiveTimeout = timeout
+        // R18.1 E4: one `CommandTaskRegistry` entry per shell job, keyed by
+        // the tool-use id that `executeSingleToolUse` publishes through
+        // `ShellToolTaskContext.jobId` for the duration of the call. A direct
+        // `executeCommand` caller outside that scope gets a private id, so it
+        // is still tracked and still isolated from every other command.
+        // The entry is filed under this VM's own `sessionId` (the issuer),
+        // NOT the `sid` workspace key above, which a helper agent shares with
+        // its parent: parent and child tasks never share registry entries.
+        let commandJobId = ShellToolTaskContext.jobId ?? "shell:\(UUID().uuidString)"
+        let taskKey = CommandTaskRegistry.shared.begin(jobId: commandJobId, sessionId: self.sessionId)
 
         let cmdIdx = await ShellCommandRingBuffer.shared.didStart(command: command, sessionId: sid)
 
@@ -352,21 +362,56 @@ extension AIChatViewModel {
                     MainActor.assumeIsolated { partialCallback(partial) }
                 },
                 pidCallback: { [weak self] pid in
+                    // R18.1 E4: record the PID under THIS job only, generation
+                    // checked. A spawn that lands after the job was already
+                    // stop-requested is not adopted; kill exactly that PID.
+                    // A non-positive value means the coordinator has dropped
+                    // the process (timeout / stop-abandon): drop the PID only.
+                    if pid <= 0 {
+                        CommandTaskRegistry.shared.clearPID(taskKey)
+                        Task { @MainActor in self?.syncRunningCommandSlot() }
+                        return
+                    }
+                    var disposition = CommandTaskRegistry.shared.recordSpawn(taskKey, pid: pid)
+                    if disposition == .accepted, Task.isCancelled {
+                        // The single-tool stop cancelled this task in the
+                        // narrow window between spawn registration and this
+                        // callback. Close THIS entry and kill only its PID.
+                        _ = CommandTaskRegistry.shared.requestStop(jobId: commandJobId)
+                        disposition = .killImmediately
+                    }
+                    if disposition == .killImmediately {
+                        ISHExecutionCoordinator.killQueue.async {
+                            ISHShellExecutor.killProcessGroup(pid)
+                        }
+                    }
+                    guard disposition == .accepted else { return }
                     // Unlike lineCallback, pidCallback is invoked from the
                     // coordinator actor context (not the main queue), so we
                     // can't MainActor.assumeIsolated here. It only fires 1-2
                     // times per command so a Task hop is fine.
                     Task { @MainActor in
-                        self?.runningCommandPid = pid
-                        self?.commandStartTime = pid > 0 ? Date() : nil
+                        // Project the registry's live tasks for this session
+                        // onto the legacy single slot. A finishing sibling
+                        // therefore cannot clear a still-running command.
+                        self?.syncRunningCommandSlot()
                     }
                 }
             )
         } catch {
+            // R18.1 E4: close only this job's entry. A late finish from a
+            // superseded generation (or a second finish) is ignored by the
+            // registry, so it cannot overwrite another run's state.
+            let cancelled = Task.isCancelled || (error is CancellationError)
+            CommandTaskRegistry.shared.finish(taskKey, state: cancelled ? .cancelled : .failed)
+            syncRunningCommandSlot()
             await ShellCommandRingBuffer.shared.didAbort(index: cmdIdx)
             throw error
         }
 
+        CommandTaskRegistry.shared.finish(taskKey,
+            state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)
+        syncRunningCommandSlot()
         await ShellCommandRingBuffer.shared.didExit(index: cmdIdx, exitCode: result.exitCode)
 
         // Fold carriage-return sequences: simulate terminal line-overwrite behaviour.

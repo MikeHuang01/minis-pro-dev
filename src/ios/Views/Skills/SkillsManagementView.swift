@@ -1039,6 +1039,7 @@ private struct SkillFileDetailView: View {
     @ObservedObject private var store = SkillStore.shared
     @State private var content: String = ""
     @State private var hasChanges = false
+    @State private var didLoad = false
     @State private var saveError: String?
 
     private var fileName: String {
@@ -1046,10 +1047,8 @@ private struct SkillFileDetailView: View {
     }
 
     var body: some View {
-        TextEditor(text: $content)
-            .font(.system(.caption, design: .monospaced))
+        SkillFileEditorView(text: $content, hasChanges: $hasChanges)
             .padding(.horizontal, 8)
-            .onChange(of: content) { _ in hasChanges = true }
             .overlay(Group {
                 if let saveError {
                     Text(saveError)
@@ -1070,6 +1069,10 @@ private struct SkillFileDetailView: View {
                 }
             }
             .onAppear {
+                // Programmatic initial load must not count as an edit. UIKit
+                // wrapper suppresses delegate callbacks during setText.
+                guard !didLoad else { return }
+                didLoad = true
                 content = store.readSkillFile(skillId, relativePath: relativePath) ?? ""
             }
     }

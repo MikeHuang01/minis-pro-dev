@@ -133,7 +133,11 @@ check("detail file rows keep pushing SkillFileDetailView inside the sheet's stac
 let fileDetail = section(skills, from: "private struct SkillFileDetailView: View {", to: "// MARK: - Minis Skills Browser") ?? ""
 check("SkillFileDetailView notifies the detail after a successful save",
       fileDetail.contains("var onSaved: () -> Void = {}")
-      && fileDetail.contains("            saveError = nil\n            onSaved()\n        } catch {"))
+       && fileDetail.contains("            saveError = nil\n            onSaved()\n        } catch {"))
+check("file editor uses UIKit wrapper without SwiftUI TextEditor/onChange feedback",
+      fileDetail.contains("SkillFileEditorView(text: $content, hasChanges: $hasChanges)")
+      && !fileDetail.contains("TextEditor(text: $content)")
+      && !fileDetail.contains(".onChange(of: content)"))
 check("detail Done delegates to route pop while retaining standalone dismiss fallback",
       detail.contains("if let onDone { onDone() }")
       && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))

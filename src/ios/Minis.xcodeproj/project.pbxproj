@@ -170,6 +170,7 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 		E5ACB0002 /* AgentCallbackCellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5ACB0012 /* AgentCallbackCellView.swift */; };
 		E5AJR0001 /* AgentJobRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0011 /* AgentJobRegistry.swift */; };
 		E5AJR0005 /* HeavyResourceScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0015 /* HeavyResourceScheduler.swift */; };
+		E5AJR0006 /* CommandTaskRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0016 /* CommandTaskRegistry.swift */; };
 		E5AJR0002 /* HelperRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0012 /* HelperRunner.swift */; };
 		E5AJR0003 /* ModelTierResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0013 /* ModelTierResolver.swift */; };
 		E5AJR0004 /* HelperSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJR0014 /* HelperSheet.swift */; };
@@ -406,6 +407,7 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 		E5N0000012F3B941A00049557 /* SkillStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000112F3B941A00049557 /* SkillStore.swift */; };
 		E5N0000022F3B941A00049557 /* SessionSkillsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000122F3B941A00049557 /* SessionSkillsView.swift */; };
 		E5N0000032F3B941A00049557 /* SkillsManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000132F3B941A00049557 /* SkillsManagementView.swift */; };
+		E5N0000072F3B941A00049557 /* SkillFileEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000172F3B941A00049557 /* SkillFileEditorView.swift */; };
 		E5N0000042F3B941A00049557 /* MemoryManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000142F3B941A00049557 /* MemoryManagementView.swift */; };
 		E5N0000052F3B941A00049557 /* SessionMemoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000152F3B941A00049557 /* SessionMemoryView.swift */; };
 		E5N0000062F3B941A00049557 /* AlarmListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000162F3B941A00049557 /* AlarmListView.swift */; };
@@ -569,6 +571,10 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 		A18P3POLICYB000000000001 /* RichTextWarmupPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P3POLICY0000000000001 /* RichTextWarmupPolicy.swift */; };
 		A18P3COORDB0000000000001 /* AIChatViewModel+RichTextWarmup.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P3COORD00000000000001 /* AIChatViewModel+RichTextWarmup.swift */; };
 		A18P4POLICYB000000000001 /* StreamingDisplayPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P4POLICY0000000000001 /* StreamingDisplayPolicy.swift */; };
+		A18P2POLICYB000000000001 /* DisplayHistoryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P2POLICY0000000000001 /* DisplayHistoryPolicy.swift */; };
+		A18P2DRAFTB0000000000001 /* DisplayHistoryDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P2DRAFT00000000000001 /* DisplayHistoryDraft.swift */; };
+		A18P2PREPARB000000000001 /* DisplayHistoryPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P2PREPAR0000000000001 /* DisplayHistoryPreparation.swift */; };
+		A18P2COORDB0000000000001 /* AIChatViewModel+DisplayHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P2COORD00000000000001 /* AIChatViewModel+DisplayHistory.swift */; };
 		A18P4COORDB0000000000001 /* AIChatViewModel+StreamingDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18P4COORD00000000000001 /* AIChatViewModel+StreamingDisplay.swift */; };
 		E5W000001 /* PortableRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5W000011 /* PortableRecord.swift */; };
 		E5W000002 /* Syncable.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5W000012 /* Syncable.swift */; };
@@ -1018,6 +1024,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 		E5ACB0012 /* AgentCallbackCellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentCallbackCellView.swift; sourceTree = "<group>"; };
 		E5AJR0011 /* AgentJobRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentJobRegistry.swift; sourceTree = "<group>"; };
 		E5AJR0015 /* HeavyResourceScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeavyResourceScheduler.swift; sourceTree = "<group>"; };
+		E5AJR0016 /* CommandTaskRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandTaskRegistry.swift; sourceTree = "<group>"; };
 		E5AJR0012 /* HelperRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelperRunner.swift; sourceTree = "<group>"; };
 		E5AJR0013 /* ModelTierResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelTierResolver.swift; sourceTree = "<group>"; };
 		E5AJR0014 /* HelperSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelperSheet.swift; sourceTree = "<group>"; };
@@ -1305,6 +1312,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 		E5N0000112F3B941A00049557 /* SkillStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillStore.swift; sourceTree = "<group>"; };
 		E5N0000122F3B941A00049557 /* SessionSkillsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionSkillsView.swift; sourceTree = "<group>"; };
 		E5N0000132F3B941A00049557 /* SkillsManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillsManagementView.swift; sourceTree = "<group>"; };
+		E5N0000172F3B941A00049557 /* SkillFileEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillFileEditorView.swift; sourceTree = "<group>"; };
 		E5N0000142F3B941A00049557 /* MemoryManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryManagementView.swift; sourceTree = "<group>"; };
 		E5N0000152F3B941A00049557 /* SessionMemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMemoryView.swift; sourceTree = "<group>"; };
 		E5N0000162F3B941A00049557 /* AlarmListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlarmListView.swift; sourceTree = "<group>"; };
@@ -1466,6 +1474,10 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 		A18P3POLICY0000000000001 /* RichTextWarmupPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichTextWarmupPolicy.swift; sourceTree = "<group>"; };
 		A18P3COORD00000000000001 /* AIChatViewModel+RichTextWarmup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+RichTextWarmup.swift"; sourceTree = "<group>"; };
 		A18P4POLICY0000000000001 /* StreamingDisplayPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingDisplayPolicy.swift; sourceTree = "<group>"; };
+		A18P2POLICY0000000000001 /* DisplayHistoryPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DisplayHistoryPolicy.swift"; sourceTree = "<group>"; };
+		A18P2DRAFT00000000000001 /* DisplayHistoryDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DisplayHistoryDraft.swift"; sourceTree = "<group>"; };
+		A18P2PREPAR0000000000001 /* DisplayHistoryPreparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DisplayHistoryPreparation.swift"; sourceTree = "<group>"; };
+		A18P2COORD00000000000001 /* AIChatViewModel+DisplayHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+DisplayHistory.swift"; sourceTree = "<group>"; };
 		A18P4COORD00000000000001 /* AIChatViewModel+StreamingDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+StreamingDisplay.swift"; sourceTree = "<group>"; };
 		E5W000011 /* PortableRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PortableRecord.swift; sourceTree = "<group>"; };
 		E5W000012 /* Syncable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Syncable.swift; sourceTree = "<group>"; };
@@ -2149,6 +2161,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			children = (
 				E5AJR0011 /* AgentJobRegistry.swift */,
 				E5AJR0015 /* HeavyResourceScheduler.swift */,
+				E5AJR0016 /* CommandTaskRegistry.swift */,
 				E5AJR0012 /* HelperRunner.swift */,
 				E5SAT0011 /* SubAgentTermination.swift */,
 				E5ACB0011 /* AgentCallback.swift */,
@@ -2581,6 +2594,10 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				A18P3POLICY0000000000001 /* RichTextWarmupPolicy.swift */,
 				A18P3COORD00000000000001 /* AIChatViewModel+RichTextWarmup.swift */,
 				A18P4POLICY0000000000001 /* StreamingDisplayPolicy.swift */,
+				A18P2POLICY0000000000001 /* DisplayHistoryPolicy.swift */,
+				A18P2DRAFT00000000000001 /* DisplayHistoryDraft.swift */,
+				A18P2PREPAR0000000000001 /* DisplayHistoryPreparation.swift */,
+				A18P2COORD00000000000001 /* AIChatViewModel+DisplayHistory.swift */,
 				A18P4COORD00000000000001 /* AIChatViewModel+StreamingDisplay.swift */,
 				E5VMSPL004R /* AIChatViewModel+Speech.swift */,
 				E5VMSPL005R /* AIChatViewModel+AutoPlayAudio.swift */,
@@ -2937,6 +2954,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = PBXGroup;
 			children = (
 				E5N0000132F3B941A00049557 /* SkillsManagementView.swift */,
+				E5N0000172F3B941A00049557 /* SkillFileEditorView.swift */,
 			);
 			path = Skills;
 			sourceTree = "<group>";
@@ -3432,6 +3450,10 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				A18P3POLICYB000000000001 /* RichTextWarmupPolicy.swift in Sources */,
 				A18P3COORDB0000000000001 /* AIChatViewModel+RichTextWarmup.swift in Sources */,
 				A18P4POLICYB000000000001 /* StreamingDisplayPolicy.swift in Sources */,
+				A18P2POLICYB000000000001 /* DisplayHistoryPolicy.swift in Sources */,
+				A18P2DRAFTB0000000000001 /* DisplayHistoryDraft.swift in Sources */,
+				A18P2PREPARB000000000001 /* DisplayHistoryPreparation.swift in Sources */,
+				A18P2COORDB0000000000001 /* AIChatViewModel+DisplayHistory.swift in Sources */,
 				A18P4COORDB0000000000001 /* AIChatViewModel+StreamingDisplay.swift in Sources */,
 				E5VMSPL004B /* AIChatViewModel+Speech.swift in Sources */,
 				E5VMSPL005B /* AIChatViewModel+AutoPlayAudio.swift in Sources */,
@@ -3450,6 +3472,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				E5PPR0001 /* AIChatViewModel+ProgrammaticPrompt.swift in Sources */,
 				E5AJR0001 /* AgentJobRegistry.swift in Sources */,
 				E5AJR0005 /* HeavyResourceScheduler.swift in Sources */,
+				E5AJR0006 /* CommandTaskRegistry.swift in Sources */,
 				E5AJR0002 /* HelperRunner.swift in Sources */,
 				E5SAT0001 /* SubAgentTermination.swift in Sources */,
 				E5AJR0003 /* ModelTierResolver.swift in Sources */,
@@ -3762,6 +3785,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				F1CPSHEETB /* CopilotDeviceLoginSheet.swift in Sources */,
 				E5N0000022F3B941A00049557 /* SessionSkillsView.swift in Sources */,
 				E5N0000032F3B941A00049557 /* SkillsManagementView.swift in Sources */,
+				E5N0000072F3B941A00049557 /* SkillFileEditorView.swift in Sources */,
 				F1VMCPB1 /* MCPIntegrationsView.swift in Sources */,
 				F1VMCPB2 /* MCPFormSheet.swift in Sources */,
 				F1VMCPB3 /* MCPJSONImportSheet.swift in Sources */,

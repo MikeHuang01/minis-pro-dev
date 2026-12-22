@@ -168,7 +168,25 @@ check("the Skills detail no longer creates a nested sheet presenter",
       && !skillsRoot.contains(".sheet(item: $selectedSkillForDetail"))
 check("only explicit import/browser actions add presentations to Skills",
       skillsRoot.contains(".sheet(isPresented: $showImportSheet)")
-      && skillsRoot.contains(".fullScreenCover(isPresented: $showSkillsBrowser, onDismiss: {"))
+       && skillsRoot.contains(".fullScreenCover(isPresented: $showSkillsBrowser, onDismiss: {"))
+
+print("\n[5] File editor feedback-loop invariants")
+let editor = source("Views/Skills/SkillFileEditorView.swift")
+let fileDetail = section(skills, from: "private struct SkillFileDetailView: View {", to: "// MARK: - Minis Skills Browser") ?? ""
+check("SkillFileDetailView delegates editing to UIKit UITextView wrapper",
+      fileDetail.contains("SkillFileEditorView(text: $content, hasChanges: $hasChanges)")
+      && editor.contains("struct SkillFileEditorView: UIViewRepresentable")
+      && editor.contains("UITextViewDelegate"))
+check("programmatic text loads cannot mark hasChanges",
+      editor.contains("var isUpdating = false")
+      && editor.contains("guard !isUpdating else { return }")
+      && editor.contains("context.coordinator.isUpdating = true")
+      && editor.contains("context.coordinator.isUpdating = false"))
+check("editor removed SwiftUI content onChange feedback path",
+      !fileDetail.contains(".onChange(of: content)") && !fileDetail.contains("TextEditor(text: $content)"))
+check("editor remains in the existing navigation route without nested stack",
+      !editor.contains("NavigationStack") && !editor.contains("NavigationView")
+      && skills.contains("NavigationLink {\n                            SkillFileDetailView"))
 
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

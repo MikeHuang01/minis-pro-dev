@@ -2222,7 +2222,13 @@ extension AIChatViewModel {
                             ForegroundToolRegistry.insert(tu.id,
                                                           title: (tu.args["tool_title"] as? String) ?? (tu.args["command"] as? String) ?? tu.name,
                                                           sessionId: toolSid,
-                                                          cancel: { toolTask.cancel() })
+                                                          cancel: {
+                                                              // R18.1 E4: single-tool stop cancels
+                                                              // this task AND signals only this
+                                                              // job's PID (never a sibling's).
+                                                              toolTask.cancel()
+                                                              _ = AIChatViewModel.stopShellJob(tu.id)
+                                                          })
                             let outcome = await withTaskCancellationHandler {
                                 await toolTask.value
                             } onCancel: {

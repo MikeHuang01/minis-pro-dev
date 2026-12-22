@@ -74,7 +74,7 @@ final class R18StreamingFidelityTests: XCTestCase {
         XCTAssertEqual(first, .firstSegment)
         XCTAssertLessThan(flushes, raw.count / 4, "coalescing must greatly reduce UI commits")
         XCTAssertEqual(committed, raw)
-        XCTAssertEqual(committed.utf8, raw.utf8)
+        XCTAssertTrue(committed.utf8.elementsEqual(raw.utf8), "final stream must be byte-identical to the raw text")
     }
 
     func testThinkingForcedBoundariesEmitExactTail() {
@@ -179,7 +179,7 @@ final class R18StreamingFidelityTests: XCTestCase {
         let batched = run(smooth: false)
         XCTAssertEqual(smooth, raw)
         XCTAssertEqual(batched, raw)
-        XCTAssertEqual(smooth.utf8, raw.utf8)
+        XCTAssertTrue(smooth.utf8.elementsEqual(raw.utf8), "smooth final stream must be byte-identical to the raw text")
         // Full-snapshot parses are identical for both modes.
         XCTAssertEqual(MarkdownContent(prepareMarkdownForRender(smooth)), MarkdownContent(prepareMarkdownForRender(raw)))
     }

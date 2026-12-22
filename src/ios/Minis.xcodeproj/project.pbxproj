@@ -1558,10 +1558,10 @@
 		E12FCFD690EB65794943FFCE /* BonjourOffload.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "BonjourOffload.h"; path = "NativeOffloads/BonjourOffload.h"; sourceTree = "<group>"; };
 		E12FBDA80C1EEFC7BE5E151B /* BonjourOffload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = "BonjourOffload.m"; path = "NativeOffloads/BonjourOffload.m"; sourceTree = "<group>"; };
 		E12F35003BA2C9F2D0A26F0A /* WebSearchPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebSearchPolicy.swift"; path = "Agent/WebSearch/WebSearchPolicy.swift"; sourceTree = "<group>"; };
-		D45F996F7EC37DFB886123AF /* BackupMessageRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BackupMessageRecord.swift"; path = "Agent/Backup/BackupMessageRecord.swift"; sourceTree = "<group>"; };
-		D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BackupJSONLStreamReader.swift"; path = "Agent/Backup/BackupJSONLStreamReader.swift"; sourceTree = "<group>"; };
-		D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BackupImporter+ChatMessages.swift"; path = "Agent/Backup/BackupImporter+ChatMessages.swift"; sourceTree = "<group>"; };
-		D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ChatStore+BackupFidelity.swift"; path = "Agent/Chat/ChatStore+BackupFidelity.swift"; sourceTree = "<group>"; };
+		D45F996F7EC37DFB886123AF /* BackupMessageRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupMessageRecord.swift; sourceTree = "<group>"; };
+		D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupJSONLStreamReader.swift; sourceTree = "<group>"; };
+		D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BackupImporter+ChatMessages.swift"; sourceTree = "<group>"; };
+		D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+BackupFidelity.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -2058,7 +2058,6 @@
 				E5400003B /* DebugRPCPerfTrace.swift */,
 				E5400001D /* StreamingHangLogger.swift */,
 				E54300030 /* TestData */,
-				D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */,
 			);
 			path = Debug;
 			sourceTree = "<group>";
@@ -2592,6 +2591,7 @@
 				E5CSSPL007R /* ChatStore+SessionDeletion.swift */,
 				E5CSSPL008R /* ChatStore+StoredPreview.swift */,
 				E5CSSPL009R /* ChatStore+Messages.swift */,
+				D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */,
 				E5CSSPL010R /* ChatStore+Media.swift */,
 				E5CSSPL011R /* ChatStore+CompactMarkers.swift */,
 				E5CSSPL012R /* ChatStore+Tombstones.swift */,

@@ -78,6 +78,25 @@ fi
 rm -rf "$r16_sources_tmp"
 echo "::endgroup::"
 
+# R17 D5: compile the shipping Foundation-only JSONL stream reader with a
+# standalone executable harness. Exercises 100 shards, split UTF-8, CRLF,
+# unterminated tail, bad/oversized lines, missing streams and batch caps.
+echo "::group::R17BackupStreamPolicyTests"
+r17_stream_tmp="$(mktemp -d)"
+if (
+  cp src/ios/Agent/Backup/BackupJSONLStreamReader.swift "$r17_stream_tmp/BackupJSONLStreamReader.swift"
+  cp src/ios/MinisTests/Standalone/R17BackupStreamPolicyTests.swift "$r17_stream_tmp/main.swift"
+  swiftc "$r17_stream_tmp/BackupJSONLStreamReader.swift" "$r17_stream_tmp/main.swift" -o "$r17_stream_tmp/r17-backup-stream"
+  "$r17_stream_tmp/r17-backup-stream"
+) 2>&1 | tee test-logs/R17BackupStreamPolicyTests.log; then
+  echo "PASS R17BackupStreamPolicyTests"
+else
+  echo "::error::R17BackupStreamPolicyTests failed"
+  failed=1
+fi
+rm -rf "$r17_stream_tmp"
+echo "::endgroup::"
+
 for name in RuntimeJITCapability SessionTelemetry ComposerThinkingControl AgentLoopPauseRecovery
 do
   run_swift "${name}Tests"

@@ -1,0 +1,15 @@
+== Xcode ==
+Xcode 26.3
+Build version 17C529
+== SDK ==
+26.2
+== Swift ==
+Apple Swift version 6.2.4 (swiftlang-6.2.4.1.4 clang-1700.6.4.2)
+Target: arm64-apple-macosx15.0
+== Runner ==
+ProductName:		macOS
+ProductVersion:		15.8.3
+BuildVersion:		24H241
+arm64
+Filesystem        Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk2s1s1   320Gi    10Gi    44Gi    20%    426k  464M    0%   /

@@ -1,0 +1,67 @@
+{
+  "aotSectionBytes": 115241820,
+  "archiveEntries": 301,
+  "bonjourServiceCount": 29,
+  "build": "9",
+  "bundle": "com.openminis.app",
+  "bundleName": "Minis Pro",
+  "bytes": 116156187,
+  "commandCount": 60,
+  "context": {
+    "repository": "MikeHuang01/minis-pro-dev",
+    "runAttempt": "1",
+    "runId": "51043814754",
+    "runnerOS": "macOS",
+    "sourceSha": "28115fd3a9402d37de8540e1b3152abe47cc3860",
+    "workflowRef": "MikeHuang01/minis-pro-dev/.github/workflows/r17-build.yml@refs/heads/r17/dev"
+  },
+  "dsymInsideArchive": [],
+  "extensions": [
+    {
+      "build": "9",
+      "bundle": "com.openminis.app.AgentWidget",
+      "minimumOS": "16.2",
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex",
+      "version": "1.8.1"
+    },
+    {
+      "build": "9",
+      "bundle": "com.openminis.app.FileProvider",
+      "minimumOS": "16.0",
+      "path": "Payload/Minis.app/PlugIns/MinisFileProvider.appex",
+      "version": "1.8.1"
+    },
+    {
+      "build": "9",
+      "bundle": "com.openminis.app.ShareExtension",
+      "minimumOS": "14.0",
+      "path": "Payload/Minis.app/PlugIns/MinisShare.appex",
+      "version": "1.8.1"
+    }
+  ],
+  "localizedResourceCount": 129,
+  "mainBinaryBytes": 261988688,
+  "mainBuildInfo": [
+    {
+      "minos": "14.0.0",
+      "platform": 2,
+      "sdk": "26.2.0"
+    }
+  ],
+  "minimumOS": "14.0",
+  "name": "MinisPro-TrollStore.tipa",
+  "rootfs": "Payload/Minis.app/alpine-rootfs.zip",
+  "rootfsBytes": 3984116,
+  "sectionCount": 70,
+  "sha256": "2587002a63f2240fbb6d93a8fcf7d097eb808f07875de5d68bcb9b3f369983e9",
+  "shellFrameworks": [
+    "awk",
+    "files",
+    "ios_system",
+    "shell",
+    "tar",
+    "text"
+  ],
+  "uncompressedEntryBytes": 335034595,
+  "version": "1.8.1"
+}

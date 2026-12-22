@@ -107,16 +107,19 @@ check("Anthropic beta retry sends the merged beta header on the retry request on
       nativeSearchBody.contains("var retryRequest = prepared.request")
       && nativeSearchBody.contains("WebSearchPolicy.anthropicBetaHeaderValue(existing: existingBeta)")
       && nativeSearchBody.contains("forHTTPHeaderField: WebSearchPolicy.anthropicBetaHeaderName"))
+let nativeSearchCode = nativeSearchBody.components(separatedBy: "\n")
+    .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+    .joined(separator: "\n")
 check("Anthropic beta retry performs exactly one retry request and no loop",
       nativeSearchBody.components(separatedBy: "perform(retryRequest, session: session)").count - 1 == 1
-      && !nativeSearchBody.contains("while "))
+      && !nativeSearchCode.contains("while "))
 check("Anthropic normal request body carries no anthropic-beta header",
       !anthropicBody.contains("WebSearchPolicy.anthropicBetaHeaderName")
       && !anthropicBody.contains("forHTTPHeaderField: \"anthropic-beta\"")
       && !anthropicBody.contains("setValue(\"web-search-2025-03-05\""))
 check("Final HTTP status after any retry keeps bounded secret-redacted detail",
       nativeSearchBody.contains("WebSearchPolicy.errorDetail(from: data, secrets: prepared.secrets)")
-      && nativeSearchBody.contains("return Result(output: \"Error: \\(adapter) Web Search returned HTTP \\(http.statusCode)\\(suffix).\", success: false)"))
+      && nativeSearchBody.contains("return .failure(\"Error: \\(adapter) Web Search returned HTTP \\(http.statusCode)\\(suffix).\")"))
 check("Anthropic retry preserves the first error detail if the retry body is empty",
       nativeSearchBody.contains("firstErrorDetail = WebSearchPolicy.errorDetail(from: data, secrets: prepared.secrets)")
       && nativeSearchBody.contains("let detail = retryDetail.isEmpty ? (firstErrorDetail ?? \"\") : retryDetail"))
@@ -142,7 +145,7 @@ check("Native request checks official-host mismatch before credential resolution
       mismatchPos != nil && credentialPos != nil && mismatchPos!.lowerBound < credentialPos!.lowerBound
       && buildBody.contains("throw NativeSearchError(message: mismatch)"))
 check("Search loop records failed native mismatch results and continues to the next candidate",
-      service.components(separatedBy: "errors.append(message)").count - 1 == 2
+      service.components(separatedBy: "errors.append(message)").count - 1 == 4
       && !service.contains("errors.append(result.output)")
       && service.contains("return Result(output: \"Error: all Web Search sources failed. \" + errors.joined(separator: \" | \"), success: false)"))
 

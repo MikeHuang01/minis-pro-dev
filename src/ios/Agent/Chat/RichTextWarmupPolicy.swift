@@ -272,9 +272,18 @@ struct RichTextWarmupPolicy {
         bytesInSlice += step.stepUTF8Bytes
         completedSteps += 1
         switch selection.phase {
-        case .visible: consumeHead(&visible, step: step)
-        case .adjacent: consumeHead(&adjacent, step: step)
-        case .idle: consumeHead(&idle, step: step)
+        case .visible:
+            var queue = visible
+            consumeHead(&queue, step: step)
+            visible = queue
+        case .adjacent:
+            var queue = adjacent
+            consumeHead(&queue, step: step)
+            adjacent = queue
+        case .idle:
+            var queue = idle
+            consumeHead(&queue, step: step)
+            idle = queue
         }
     }
 

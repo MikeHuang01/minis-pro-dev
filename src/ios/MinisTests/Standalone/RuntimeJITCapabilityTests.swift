@@ -148,7 +148,7 @@ let capability = source("Views/Settings/RuntimeJITCapability.swift")
 let settingsTools = source("Views/Settings/ToolsSettingsView.swift")
 let rootfsPage = source("Views/Rootfs/RootfsManagementView.swift")
 let entitlements = source("Minis-TrollStore.entitlements")
-let workflow = repoSource(".github/workflows/r17-build.yml")
+let workflow = repoSource(".github/workflows/r18-build.yml")
 let project = source("Minis.xcodeproj/project.pbxproj")
 
 check("kernel boots the engine from the existing acceleration mode key",

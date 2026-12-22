@@ -170,10 +170,13 @@ check("the list refreshes once per appearance via the async path",
       && list.contains("guard !didRunInitialRefresh else { return }")
       && list.contains("store.reload(reason: \"list.appear\")"))
 check("the view never calls the removed synchronous reload", !listCode.contains("store.reload()"))
-let sheet = between(list, ".sheet(item: $selectedSkillForDetail", ".fullScreenCover")
-check("dismissing the detail sheet no longer reloads the list",
-      sheet.contains("onDismiss: { selectedSkillForDetail = nil }")
-      && !sheet.contains("store.reload"))
+check("detail is pushed via the outer Settings stack, not a nested sheet",
+      !list.contains("selectedSkillForDetail")
+      && list.contains("var onOpenSkill: ((String) -> Void)? = nil")
+      && list.contains("if let onOpenSkill { onOpenSkill(skill.id) }"))
+check("returning to the list cannot trigger a modal-dismiss reload",
+      list.contains("guard !didRunInitialRefresh else { return }")
+      && !between(list, "ForEach(filteredSkills) { skill in", ".onDelete { offsets in").contains("store.reload"))
 check("the skills browser still refreshes asynchronously on dismissal",
       list.contains("store.reload(reason: \"browser.dismiss\")"))
 check("row tap breadcrumbs use only a hash of the skill id",
@@ -181,7 +184,7 @@ check("row tap breadcrumbs use only a hash of the skill id",
       && listCode.contains("detail: \"id=\\(CrashBreadcrumbs.hash8(skill.id))\"")
       && !listCode.contains("skills.row.tap\\(skill.name)"))
 
-let detail = between(views, "private struct SkillDetailView: View {", "// MARK: - Skill File Detail View")
+let detail = between(views, "struct SkillDetailView: View {", "// MARK: - Skill File Detail View")
 let body = between(detail, "    var body: some View {", "    private func usageFrequencyLabel(")
 check("detail holds one snapshot value instead of four independent fields",
       detail.contains("@State private var snapshot: SkillDetailSnapshot = .empty")
@@ -220,7 +223,7 @@ let row = between(list, "ForEach(filteredSkills) { skill in", ".onDelete { offse
 let rowCode = codeLines(row)
 check("row detail is still a Button selecting the outer navigation route",
       row.contains("Button {")
-      && row.contains("onOpenSkill?(skill.id)")
+      && row.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
       && row.contains("} label: {")
       && !rowCode.contains("NavigationLink"))
 check("the enable Toggle stays a sibling and writes through the store",
@@ -229,8 +232,9 @@ check("the enable Toggle stays a sibling and writes through the store",
 check("file rows still push and refresh the parent snapshot after saving",
       body.contains("SkillFileDetailView(skillId: skillId, relativePath: relativePath) {")
       && body.contains("refreshUpdatedAgo()\n                                reloadDetailSnapshot()"))
-check("the detail sheet still has its own Done button",
-      detail.contains("Button(AppLocalized(\"Done\")) { presentationMode.wrappedValue.dismiss() }"))
+check("the pushed detail still has its own Done action that pops the route",
+      detail.contains("if let onDone { onDone() }")
+      && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))
 
 print("\n[6] Circuit breaker predicate")
 func tripped(_ storageReady: Bool, _ total: Int, _ missing: Int) -> Bool {

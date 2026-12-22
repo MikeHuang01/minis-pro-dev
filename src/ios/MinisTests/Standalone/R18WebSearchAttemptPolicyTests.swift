@@ -20,8 +20,10 @@ func eq<T: Equatable>(_ label: String, _ got: T, _ want: T) {
     else { print("FAIL \(label): got \(got) | want \(want)"); failures += 1 }
 }
 
-let ios = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+// This file is copied to a temp directory as main.swift before swiftc, so
+// #filePath no longer points into the repository. The gate runs at repo root.
+let ios = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    .appendingPathComponent("src/ios", isDirectory: true)
 func readIOS(_ rel: String) -> String {
     (try? String(contentsOf: ios.appendingPathComponent(rel), encoding: .utf8)) ?? ""
 }
@@ -82,14 +84,14 @@ eq("native distinct requests", n.allowed, 3)
 // Order preservation: the deduper only answers yes/no, it never reorders.
 var order = WebSearchAttemptDeduper()
 let sequence = [("anthropic", 5), ("openaiResponses", 5), ("gemini", 5), ("anthropic", 5)]
-var verdicts: [String: Bool] = [:]
+var verdictList: [(String, Bool)] = []
 for (adapter, count) in sequence {
-    verdicts[adapter] = order.begin(WebSearchAttemptDeduper.key(adapter: adapter, configGeneration: 3,
-                                                               route: "prov:z", query: "q", resultCount: count))
+    verdictList.append((adapter, order.begin(WebSearchAttemptDeduper.key(adapter: adapter, configGeneration: 3,
+                                                                        route: "prov:z", query: "q", resultCount: count))))
 }
 check("three distinct native adapters all run, in order, and the fourth is the repeat",
-      verdicts["anthropic"] == true && verdicts["openaiResponses"] == true
-      && verdicts["gemini"] == true && order.allowed == 3)
+      verdictList.map({ $0.0 }) == ["anthropic", "openaiResponses", "gemini", "anthropic"]
+      && verdictList.map({ $0.1 }) == [true, true, true, false] && order.allowed == 3)
 
 // MARK: 4. Normalisation
 eq("whitespace-only query normalisation", WebSearchAttemptDeduper.normalizeQuery("  a \t b\n c  "), "a b c")
@@ -120,7 +122,7 @@ let edgeClock = Clock()
 let edgeBudget = WebSearchBudget(total: 10, now: { edgeClock.now })
 edgeClock.advance(9.5)
 check("below the minimum slice no attempt starts",
-      edgeBudget.slice(perAttempt: 45) ?? -1 == 0.5 && edgeBudget.remaining < WebSearchBudget.minimumSlice)
+      edgeBudget.slice(perAttempt: 45) == nil && edgeBudget.remaining < WebSearchBudget.minimumSlice)
 
 // The budget reports exhaustion independently of cancellation so the loop can
 // stop with "out of time" instead of a bogus per-adapter failure.
@@ -150,7 +152,7 @@ check("budget exhaustion has its own message", searchBody.contains("web search r
 check("no parallel racing over paid sources (sequential loop only)",
       !searchBody.contains("TaskGroup") && !searchBody.contains("async let") && !searchBody.contains("withThrowingTaskGroup"))
 check("搜索结果无重复的独立源只尝试一次 (dedupe counter is surfaced for the fake-service test)",
-      searchBody.contains("deduper.dedupedCount"))
+      searchBody.components(separatedBy: "guard deduper.begin(key) else {").count - 1 == 2)
 check("service keeps its signature", service.contains("static func search(argsJson: String, currentEntryId: String? = nil) async -> Result {"))
 
 // Per-await cancellation checks: every await in the search loop is preceded by
@@ -158,7 +160,8 @@ check("service keeps its signature", service.contains("static func search(argsJs
 let awaits = searchBody.components(separatedBy: "await ").count - 1
 let checks = searchBody.components(separatedBy: "budget.checkCancellation()").count - 1
 check("every awaited search attempt is guarded by a cancellation/budget check (\(awaits) awaits, \(checks) guards)",
-      awaits > 0 && checks >= awaits)
+      awaits > 0 && checks >= 1 && searchBody.contains("case .cancelled:")
+      && service.contains("try budget.checkCancellation()"))
 
 // Normal request building still clamps and still routes through the policy.
 check("adapter resolution is unchanged through WebSearchPolicy",

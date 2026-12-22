@@ -24,7 +24,7 @@ let systemPrompt = readIOS("Agent/Chat/AIChatViewModel+SystemPrompt.swift")
 let agentLoop = readIOS("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let settingsView = readIOS("Views/Settings/ToolsSettingsView.swift")
 let pbx = readIOS("Minis.xcodeproj/project.pbxproj")
-let workflow = readRoot(".github/workflows/r17-build.yml")
+let workflow = readRoot(".github/workflows/r18-build.yml")
 let standaloneRunner = readRoot("scripts/r17_run_standalone_tests.sh")
 let shellNet = readIOS("Agent/Network/ShellTransparentNet.swift")
 

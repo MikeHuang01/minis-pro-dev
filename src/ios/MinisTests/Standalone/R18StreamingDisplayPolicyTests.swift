@@ -178,7 +178,8 @@ do {
     let smoothFinal = simulate(smooth: true)
     let batchedFinal = simulate(smooth: false)
     check("final text: smooth == batched == raw (CJK, fence, table, formula) byte-identical",
-          smoothFinal == raw && batchedFinal == raw && smoothFinal.utf8 == raw.utf8)
+          smoothFinal == raw && batchedFinal == raw
+          && Array(smoothFinal.utf8) == Array(raw.utf8))
     let _ = blockB
 }
 

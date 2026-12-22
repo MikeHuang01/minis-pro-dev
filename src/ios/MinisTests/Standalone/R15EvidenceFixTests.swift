@@ -80,7 +80,7 @@ check("MinisDebugLogReader is in the sources phase", readIOS("Minis.xcodeproj/pr
 // artifacts-only builder, a separate approval-gated releaser and an explicit
 // regression-gate script.  These assertions follow that split without dropping
 // the underlying coverage.
-let workflow = readRoot(".github/workflows/r17-build.yml")
+let workflow = readRoot(".github/workflows/r18-build.yml")
 let runner = readRoot("scripts/r17_run_standalone_tests.sh")
 let releaseWorkflow = readRoot(".github/workflows/release.yml")
 let historicalR16 = readRoot("docs/history/R16-build-r4.yml.txt")

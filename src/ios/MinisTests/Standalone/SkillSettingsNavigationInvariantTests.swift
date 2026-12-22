@@ -164,7 +164,7 @@ check("the Settings Skills root List is not wrapped in another NavigationStack/V
       && !skillsRootBody.contains("CompatNavigationStack"))
 check("the Skills detail no longer creates a nested sheet presenter",
       skillsRoot.contains("var onOpenSkill: ((String) -> Void)? = nil")
-      && skillsRoot.contains("if let onOpenSkill {\n                            onOpenSkill(skill.id)")
+      && skillsRoot.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
       && !skillsRoot.contains(".sheet(item: $selectedSkillForDetail"))
 check("only explicit import/browser actions add presentations to Skills",
       skillsRoot.contains(".sheet(isPresented: $showImportSheet)")

@@ -42,13 +42,14 @@ check("SkillsManagementView.swift was found", !skills.isEmpty)
 let root = section(skills, from: "struct SkillsManagementView: View {", to: "private func forceSyncAllSkills()") ?? ""
 let row = section(root, from: "ForEach(filteredSkills) { skill in", to: ".onDelete { offsets in") ?? ""
 check("the Skills row source was found", !row.isEmpty)
-check("SkillsManagementView holds the tapped skill in state for a lazy sheet",
-      root.contains("@State private var selectedSkillForDetail: Skill?"))
+check("SkillsManagementView uses the enclosing route callback and holds no modal selection state",
+      root.contains("var onOpenSkill: ((String) -> Void)? = nil")
+      && !root.contains("selectedSkillForDetail"))
 check("the skill row no longer pushes a closure NavigationLink destination",
       !row.contains("NavigationLink {") && !row.contains("NavigationLink(destination:"))
-check("the row's detail opener is a plain Button that selects the skill",
+check("the row's detail opener is a plain Button that routes the skill id",
       row.contains("Button {")
-      && row.contains("selectedSkillForDetail = skill")
+      && row.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
       && row.contains("} label: {")
       && row.contains(".buttonStyle(.plain)"))
 check("the row keeps the name, source badge, 2-line description and the Toggle",
@@ -60,7 +61,7 @@ check("the Toggle is a sibling after the Button (not inside its label) and still
       row.contains("                    .buttonStyle(.plain)\n                    Toggle(AppLocalized(\"\"), isOn: Binding(\n                        get: { skill.isEnabled },\n                        set: { store.setEnabled(skill.id, enabled: $0) }\n                    ))\n                    .labelsHidden()"))
 check("the disclosure chevron stays for sighted users, is hidden from VoiceOver and opens the detail",
       row.contains("Image(systemName: CompatSymbol.resolve(\"chevron.right\"))")
-      && row.contains(".onTapGesture { selectedSkillForDetail = skill }")
+      && row.contains(".onTapGesture { onOpenSkill?(skill.id) }")
       && row.contains(".accessibilityHidden(true)"))
 check("the source URL context menu and swipe-to-delete stay on the row",
       row.contains(".modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {")
@@ -79,7 +80,7 @@ check("the skills browser still refreshes the list on dismissal, via the async p
 
 // MARK: 2. SkillDetailView body reads snapshots only
 
-let detail = section(skills, from: "private struct SkillDetailView: View {", to: "// MARK: - Skill File Detail View") ?? ""
+let detail = section(skills, from: "struct SkillDetailView: View {", to: "// MARK: - Skill File Detail View") ?? ""
 let detailBody = section(detail, from: "    var body: some View {", to: "    private func usageFrequencyLabel(") ?? ""
 check("SkillDetailView source and body were found", !detail.isEmpty && !detailBody.isEmpty)
 // [R16-skills-detail-snapshot] R16 replaced the four separate @State fields

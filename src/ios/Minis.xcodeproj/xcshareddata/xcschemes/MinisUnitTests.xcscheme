@@ -20,6 +20,20 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "E51000040"
+               BuildableName = "Minis.app"
+               BlueprintName = "Minis"
+               ReferencedContainer = "container:Minis.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "E5TH00070"
                BuildableName = "MinisTestHost.app"
                BlueprintName = "MinisTestHost"

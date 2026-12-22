@@ -17,6 +17,9 @@ func check(_ label: String, _ ok: Bool) {
 }
 let bg = readIOS("Agent/Chat/AIChatViewModel+BackgroundTask.swift")
 let timer = between(bg, "func startBackgroundStatusTimer()", "func stopBackgroundStatusTimer()")
+let timerCode = timer.components(separatedBy: "\n")
+    .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+    .joined(separator: "\n")
 let end = between(bg, "guard let grant = backgroundTaskSlot.current,", "let remaining = UIApplication.shared.backgroundTimeRemaining")
 let lifecycle = readIOS("Agent/Chat/ChatLifecycleSupport.swift")
 let app = readIOS("MinisApp.swift")
@@ -24,10 +27,10 @@ let hangLogger = readIOS("Debug/StreamingHangLogger.swift")
 let viewModel = readIOS("Agent/Chat/AIChatViewModel.swift")
 
 check("timer is created unscheduled and registered exactly once in common modes",
-      timer.contains("Timer(timeInterval: 5.0, repeats: true)")
-      && timer.contains("RunLoop.main.add(timer, forMode: .common)")
-      && !timer.contains("scheduledTimer")
-      && !timer.contains("RunLoop.current.add"))
+      timerCode.contains("Timer(timeInterval: 5.0, repeats: true)")
+      && timerCode.contains("RunLoop.main.add(timer, forMode: .common)")
+      && !timerCode.contains("scheduledTimer")
+      && !timerCode.contains("RunLoop.current.add"))
 check("each new OS background grant re-arms one-shot state and replaces any old timer",
       timer.contains("stopBackgroundStatusTimer()")
       && timer.contains("backgroundStatusWarningSent = false")

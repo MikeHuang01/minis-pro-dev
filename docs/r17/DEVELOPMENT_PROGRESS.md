@@ -2,7 +2,7 @@
 
 > 维护规则：每个版本开始时更新本表；只有源码、代码审查、自动化测试、CI 产物、包体对比、安装说明和回退方式都完成后，才可把该版本标为“待机主验收”。**“CI 通过/静态检查通过”不等于真机验证通过。**
 >
-> 当前在制版本：**R18**（合并 R17.1 真机反馈修复）。R17 1.8.1 (9) 已于 2026-12-22 由机主真机测试：仅反馈设置反复关闭/重进与 Skills 详情进入/返回会卡死，其它未发现问题；该卡死定位与修复、D5 剩余类别流式化、L2 XCTest 尝试与 R18 工作流一起推进。**R18 仍有未完成工单，是候选交付，不是全部优化关闭；R18 真机确认前不进入 R19。**
+> 当前在制版本：**R18.1（1.8.3 build 11）**，合并 R17.1/R18 反馈修复与剩余工单。机主测试 R18.0 后确认其它正常，仅新增 Skills 详情点文件 `SKILL.md` 卡死；诊断同时显示一次 KaTeX 后台 warmup attach 的 9.8s hang。两者均已源码修复并集成 R18.1，收口报告见 `docs/r18/R18.1_CANDIDATE_REPORT.md`。R18.1 最终 Xcode/Actions 构建目前被 GitHub-hosted runner 无法启动（runner_id=0/steps=0，疑似免费 macOS 分钟或 spending limit）阻塞，**尚无新可安装 TIPA，不进入 R19**。
 
 ## 1. 基线、规则与当前状态
 
@@ -110,4 +110,10 @@
 - D1 独立“保存失败点击重试保存”UI 未实现。
 - 真实 XCTest/L2：多轮尝试修复 scheme module/Frameworks/LAME/FFmpeg/相称 Debug API 后仍未全绿，不能标完成；实际通过的是 source standalone/策略门、生产构建、TIPA 静态审计。
 - R18 真机安装/升级/卡死复测、备份往返、启动/内存/CPU/发热/耗电/帧率均未由机主验证；不以构建时间或包体差值冒充运行性能。
+
+### R18.1（1.8.3 / 11）追加状态（2026-12-23）
+
+- 已源码修复新两处回归：SkillFileDetailView 的 SwiftUI TextEditor/onChange 状态反馈循环改为 UIKit SkillFileEditorView；KaTeX 后台 warmup 禁用，仅真实公式按需延后创建（不 attach 空后台 WebView）。
+- 已收口：D1 本地重试保存 UI；P2 展示草稿/模型历史离主线程准备与代际提交门（无 UI 分页，按工单安全降级）；E1 Marketplace 首次选中懒加载；E2 BackgroundTask 定时器状态驱动/前台立即取消/详情门控/单次到期警告与摘要、StreamingHangLogger 根所有权幂等；E3 fileDecode 真实接入与取消安全调度；E4 per-job registry/真实 shell 接线；N2 影子估算/费用 snapshot 未知价；N3 单飞/尝试成功分离/退避/持久跨启动窗口；修正 L2 DebugJSONRPC/目标依赖/simulator boot/async XCTest 及 P2 Draft 可变编译错。
+- L2 与 R18.1 最终 source-tests 尚待 runner 恢复后验证；目前不能把新增 harness、完整 Xcode 编译或真机结果标为通过。详见 `docs/r18/R18.1_CANDIDATE_REPORT.md`。
 - 后续每轮记录：提交 SHA、CI run/结论、代码审查发现、真机反馈、是否进入下一版本。

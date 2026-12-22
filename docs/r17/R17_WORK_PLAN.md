@@ -7,7 +7,7 @@
 - 删除/移出 active：`.github/workflows/build-r4.yml`、`.github/workflows/r10-record-aot.yml`（原件保存在 `docs/history/`，仅作历史证据，不会被执行）。
 - 新增：`.github/workflows/r17-build.yml`（唯一候选构建入口，只上传 artifact，无发布步骤、无写权限）、`.github/workflows/release.yml`（独立手动审批发布，当前不派发）。
 - 新增：`scripts/r17_prepare_aot.py`、`scripts/r17_package_audit.py`、`scripts/r17_run_standalone_tests.sh`、`scripts/r17_tests.py`、`scripts/r17_verify_release.py`、`tools/r17/package_report.py`。
-- 固定输入：以 4 个按字节连续分片 `ci-inputs/aojit-images.zip.part-aa`…`part-ad` 存入仓库（避免单次 Git 大二进制推送被网络重置；不改变归档原始字节），CI 按该顺序拼回 `out/aojit-images.zip` 后由 `r17_prepare_aot.py` 校验完整 SHA-256；总计 55,632,003 B，SHA-256 `2d81ceb78185cdc42b6f831bac55c54bc22f3b958a9f2c80eff092787cfded6a`，来自已验证 R16 `aojit-images` artifact `17385839112`，run `50673946693`，25 镜像 / ABI `c7e70f43` / JIT code version 11。
+- 固定输入：以 8 个按字节连续分片 `ci-inputs/aojit-images.zip.part-aa`…`part-ah` 存入仓库（每片约 6.63 MiB，避免单次 Git/API 大二进制上传被网络或网关拒绝；不改变归档原始字节），CI 按通配排序拼回 `out/aojit-images.zip` 后由 `r17_prepare_aot.py` 校验完整 SHA-256；总计 55,632,003 B，SHA-256 `2d81ceb78185cdc42b6f831bac55c54bc22f3b958a9f2c80eff092787cfded6a`，来自已验证 R16 `aojit-images` artifact `17385839112`，run `50673946693`，25 镜像 / ABI `c7e70f43` / JIT code version 11。
 - 版本标识：主工程与扩展由 `1.8.0 (8)` 提升为 `1.8.1 (9)`，bundle ID 不变，便于覆盖安装区分；这是 R17 候选的版本标识，不代表已发布。
 - 更新源码契约测试只改原测试对旧单体 workflow 的路径/硬编码 R16 发布说明依赖，改为验证新的测试入口、只读构建和独立审批发布；R16 历史发布说明仍可从归档读取。未削弱行为断言。
 

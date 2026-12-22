@@ -29,9 +29,15 @@ func checkEq<T: Equatable>(_ l: String, _ a: T, _ b: T) {
 
 let modelsRefreshWindow: TimeInterval = 6 * 60 * 60
 
-/// The NEW gate. `lastRefresh == nil` (first launch) must fire.
+/// The rolling success window (shipping `ModelRefreshPolicy` also applies a
+/// 15m failure backoff and ignores future-dated stamps; this mirror pins the
+/// success-window arithmetic the old harness exercised).
+/// `lastRefresh == nil` (first launch) must fire.
 func shouldSkip(lastRefresh: Date?, now: Date) -> Bool {
-    if let lastRefresh, now.timeIntervalSince(lastRefresh) < modelsRefreshWindow { return true }
+    if let lastRefresh {
+        let age = now.timeIntervalSince(lastRefresh)
+        if age >= 0 && age < modelsRefreshWindow { return true }
+    }
     return false
 }
 
@@ -132,11 +138,11 @@ do {
     checkEq("fires once a provider exists", h.fired.count, 1)
 }
 
-print("\n[4d] Clock skew — a last-refresh date in the FUTURE still skips (negative interval < window)")
+print("\n[4d] Clock skew — a future-dated stamp cannot block a refresh indefinitely")
 do {
-    // Not a behaviour we want forever, but it is what ships: a future date is
-    // treated like a very recent one. Pinned so a change is deliberate.
-    check("future date → skip", shouldSkip(lastRefresh: at(12), now: at(11)))
+    // ModelRefreshPolicy requires a non-negative age for both the success
+    // window and the failure backoff, so a future date is ignored.
+    check("future date → fire", shouldSkip(lastRefresh: at(12), now: at(11)), false)
 }
 
 print("\n[5] Shipping source matches these assumptions")
@@ -151,21 +157,36 @@ if store.isEmpty || app.isEmpty {
     print("  ⏭  source not readable from this sandbox")
 } else {
     check("window constant is 6h", store.contains("static let modelsRefreshWindow: TimeInterval = 6 * 60 * 60"))
-    check("gate compares a rolling interval against the window",
-          store.contains("if let lastRefresh, Date().timeIntervalSince(lastRefresh) < Self.modelsRefreshWindow {"))
+    check("gate compares a rolling success window and a separate failure backoff",
+          store.contains("if age >= 0 && age < successWindow { return false }")
+          && store.contains("if age >= 0 && age < failureBackoff { return false }")
+          && store.contains("successWindow: Self.modelsRefreshWindow,")
+          && store.contains("failureBackoff: Self.modelRefreshFailureBackoff"))
     // The old gate must be gone from this function.
     if let r = store.range(of: "func refreshAllModelsIfNeeded()") {
         let body = String(store[r.lowerBound...].prefix(2600))
         // The word survives in a comment that records the old behaviour; the
         // CALL must not.
         check("no calendar-day check in the gate", body.contains("calendar.isDateInToday("), false)
-        check("date is stamped before the fetches are kicked off",
-              body.contains("UserDefaults.standard.set(Date(), forKey: key)")
-              && body.range(of: "UserDefaults.standard.set(Date(), forKey: key)")!.lowerBound
-                 < body.range(of: "await autoRefreshModels(for: instance)")!.lowerBound)
+        check("no dead Calendar or UserDefaults day stamp remains in the function",
+              !body.contains("Calendar.current")
+              && !body.contains("lastModelsRefreshDate")
+              && !body.contains("UserDefaults.standard.set(Date(), forKey: key)"))
+        let bodyText = body.contains("await autoRefreshModels(for: instance)")
+            ? body : String(store[r.lowerBound...].prefix(4200))
+        check("one automatic worker starts before it awaits the per-instance checks",
+              bodyText.contains("automaticModelRefreshRunning = true")
+              && bodyText.range(of: "automaticModelRefreshRunning = true")!.lowerBound
+                 < bodyText.range(of: "await autoRefreshModels(for: instance)")!.lowerBound)
         check("skips when there are no enabled instances", body.contains("guard !enabledInstances.isEmpty else"))
     } else {
         check("refreshAllModelsIfNeeded exists", false)
+    }
+    if let a = store.range(of: "modelRefreshAttemptAt[instance.id] = Date()"),
+       let b = store.range(of: "let task = Task { @MainActor in") {
+        check("attempt is stamped before the fetch task starts", a.lowerBound < b.lowerBound)
+    } else {
+        check("attempt stamp is wired before the flight task", false)
     }
     let callSites = app.components(separatedBy: "ProviderConfigStore.shared.refreshAllModelsIfNeeded()").count - 1
     checkEq("MinisApp calls the gate from two places (launch + foreground)", callSites, 2)

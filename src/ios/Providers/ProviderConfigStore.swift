@@ -189,7 +189,14 @@ final class ProviderConfigStore: ObservableObject {
 
     @Published private(set) var config: ProviderConfig {
         // [T-composer-typing-lag] Any change to the config drops the entry index.
-        didSet { entryIndex = nil }
+        didSet {
+            entryIndex = nil
+            for (id, flight) in modelRefreshFlights {
+                if !config.instances.contains(where: { $0.id == id && $0.isEnabled }) {
+                    flight.task.cancel()
+                }
+            }
+        }
     }
 
     /// [T-composer-typing-lag] Positions in `config.modelEntries` by each
@@ -231,6 +238,25 @@ final class ProviderConfigStore: ObservableObject {
     /// An L1 cache key component: any config mutation invalidates cached
     /// resolveCurrentEntry results. [T-new-session-hang-credential-cache]
     private(set) var configRevision: UInt = 0
+
+    /// Per-instance refresh state. A flight is reusable only for the exact
+    /// config/auth epoch that created it; credential rotation must not inherit
+    /// a response fetched with the previous credentials.
+    private struct ModelRefreshFlight {
+        let id: UUID
+        let configRevision: UInt
+        let authRevision: UInt
+        let task: Task<ModelRefreshOutcome, Never>
+    }
+    private var modelRefreshFlights: [String: ModelRefreshFlight] = [:]
+    private var modelRefreshAttemptAt: [String: Date] = [:]
+    private var modelRefreshSuccessAt: [String: Date] = [:]
+    private var automaticModelRefreshRunning = false
+    private static let modelRefreshFailureBackoff: TimeInterval = 15 * 60
+
+    func modelRefreshDates(for instanceId: String) -> (lastAttemptAt: Date?, lastSuccessAt: Date?) {
+        (modelRefreshAttemptAt[instanceId], modelRefreshSuccessAt[instanceId])
+    }
 
     private let fileURL: URL
 
@@ -2942,6 +2968,35 @@ final class ProviderConfigStore: ObservableObject {
     ///   touches the stored list.
     @discardableResult
     func refreshModels(for instance: ProviderInstance, caller: String = "refreshModels(manual)") async -> ModelRefreshOutcome {
+        guard config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {
+            return ModelRefreshOutcome(source: .kept,
+                diff: ModelListDiff(total: config.modelEntries.filter { $0.providerInstanceId == instance.id }.count),
+                vendorError: "provider disabled or removed")
+        }
+        let revision = configRevision
+        let auth = authRevision
+        if let flight = modelRefreshFlights[instance.id],
+           flight.configRevision == revision, flight.authRevision == auth {
+            return await flight.task.value
+        }
+        modelRefreshFlights[instance.id]?.task.cancel()
+        let id = UUID()
+        modelRefreshAttemptAt[instance.id] = Date()
+        let task = Task { @MainActor in
+            await self.performModelRefresh(for: instance, caller: caller,
+                                           revision: revision, auth: auth)
+        }
+        modelRefreshFlights[instance.id] = ModelRefreshFlight(
+            id: id, configRevision: revision, authRevision: auth, task: task)
+        let outcome = await task.value
+        if modelRefreshFlights[instance.id]?.id == id {
+            modelRefreshFlights.removeValue(forKey: instance.id)
+        }
+        return outcome
+    }
+
+    private func performModelRefresh(for instance: ProviderInstance, caller: String,
+                                     revision: UInt, auth: UInt) async -> ModelRefreshOutcome {
         // [T-mimo-shadow-voice] No longer skipped for "voice-only" providers.
         // Refresh ALWAYS runs the real /models fetch so a mixed vendor (e.g.
         // MiMo: text chat + voice on one host) gets its text models; audio-modality
@@ -2951,7 +3006,17 @@ final class ProviderConfigStore: ObservableObject {
         let outcome: ModelRefreshOutcome
         do {
             let result = try await Self.fetchModelsWithFallback(instance, forceRefresh: true)
+            // A disabled/deleted instance or rotated config must not be
+            // resurrected by a late response. Never mutate entries on failure.
+            guard !Task.isCancelled, configRevision == revision, authRevision == auth,
+                  config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {
+                throw CancellationError()
+            }
             let diff = replaceEntries(for: instance.id, models: result.models, caller: caller)
+            // Fallback data is usable, but it is not a fresh vendor response.
+            if result.vendorError == nil {
+                modelRefreshSuccessAt[instance.id] = Date()
+            }
             for w in result.warnings { logger.warning("⚠️ \(w)") }
             outcome = ModelRefreshOutcome(source: ModelRefreshSource(fetchSource: result.source),
                                           diff: diff, vendorError: result.vendorError)
@@ -2987,6 +3052,11 @@ final class ProviderConfigStore: ObservableObject {
 
     /// Auto-refresh: fetch models for a single instance, skipping if user has custom models.
     private func autoRefreshModels(for instance: ProviderInstance) async {
+        guard ModelRefreshPolicy.shouldAttempt(now: Date(),
+            lastAttemptAt: modelRefreshAttemptAt[instance.id],
+            lastSuccessAt: modelRefreshSuccessAt[instance.id],
+            successWindow: Self.modelsRefreshWindow,
+            failureBackoff: Self.modelRefreshFailureBackoff) else { return }
         // [T-mimo-shadow-voice] No longer skipped for "voice-only" providers —
         // audio-modality template seed entries survive replaceEntries.
         let hasCustomModels = config.modelEntries.contains { $0.providerInstanceId == instance.id && $0.isCustom }
@@ -3072,7 +3142,7 @@ final class ProviderConfigStore: ObservableObject {
     }
 
     /// Refresh models for all enabled provider instances.
-    /// Called on first daily launch to keep model lists up-to-date.
+    /// Called on launch and foreground resume; per-instance success window.
     /// Skips instances where the user has manually added custom models.
     /// [T-copilot-models-refresh-window] Minimum interval between automatic
     /// all-provider model-list refreshes.
@@ -3091,10 +3161,6 @@ final class ProviderConfigStore: ObservableObject {
     static let modelAbsenceGracePeriod: TimeInterval = 7 * 24 * 60 * 60
 
     func refreshAllModelsIfNeeded() {
-        let key = "lastModelsRefreshDate"
-        let lastRefresh = UserDefaults.standard.object(forKey: key) as? Date
-        let calendar = Calendar.current
-        let lastStr = lastRefresh.map { ISO8601DateFormatter().string(from: $0) } ?? "nil"
 
         // [T-copilot-models-refresh-window] Was "once per calendar day"
         // (`isDateInToday`). Field case 2026-09-19: GitHub enabled gpt-6-astra
@@ -3107,7 +3173,6 @@ final class ProviderConfigStore: ObservableObject {
         // resume, so a model granted while the app was open shows up on the
         // next return to the app. Cost: at most four /models calls per
         // provider per day of continuous use.
-        _ = calendar
         // [T-codex-client-0159] A new Codex client version can change what the
         // Codex catalogue offers (the 0.159.0 bump is for gpt-6.1-sol), so the
         // first launch after an update refreshes once without waiting out the
@@ -3118,9 +3183,9 @@ final class ProviderConfigStore: ObservableObject {
         if versionChanged {
             logger.info("[ModelList] refreshAllModelsIfNeeded: Codex client version changed → \(OpenAIProvider.codexClientVersion), refreshing now")
         }
-        if !versionChanged, let lastRefresh, Date().timeIntervalSince(lastRefresh) < Self.modelsRefreshWindow {
-            logger.info("[ModelList] refreshAllModelsIfNeeded: SKIP — refreshed \(Int(Date().timeIntervalSince(lastRefresh)))s ago (window \(Int(Self.modelsRefreshWindow))s, lastRefresh=\(lastStr))")
-            return
+        if versionChanged {
+            modelRefreshSuccessAt.removeAll()
+            modelRefreshAttemptAt.removeAll()
         }
 
         let enabledInstances = config.instances.filter(\.isEnabled)
@@ -3129,12 +3194,15 @@ final class ProviderConfigStore: ObservableObject {
             return
         }
 
-        logger.info("[ModelList] refreshAllModelsIfNeeded: FIRE — lastRefresh=\(lastStr) instanceCount=\(enabledInstances.count) instances=[\(enabledInstances.map { $0.label }.joined(separator: ","))]")
-        UserDefaults.standard.set(Date(), forKey: key)
         UserDefaults.standard.set(OpenAIProvider.codexClientVersion, forKey: versionKey)
 
-        for instance in enabledInstances {
-            Task {
+        // One automatic worker: no unbounded provider fan-out at foreground.
+        guard !automaticModelRefreshRunning else { return }
+        automaticModelRefreshRunning = true
+        Task {
+            defer { automaticModelRefreshRunning = false }
+            for instance in enabledInstances {
+                guard !Task.isCancelled else { break }
                 await autoRefreshModels(for: instance)
             }
         }
@@ -4038,6 +4106,26 @@ enum ProviderKeychainHelper {
         notifyAuthChanged(instanceId: instanceId)
     }
 }
+
+// BEGIN ModelRefreshPolicy
+/// Pure Foundation gate, with caller-injected clock. Attempts never make old
+/// data fresh; a failed attempt only delays the next automatic retry. Manual
+/// refresh bypasses this policy, but still joins the same in-flight worker.
+enum ModelRefreshPolicy {
+    static func shouldAttempt(now: Date, lastAttemptAt: Date?, lastSuccessAt: Date?,
+                              successWindow: TimeInterval, failureBackoff: TimeInterval) -> Bool {
+        if let success = lastSuccessAt {
+            let age = now.timeIntervalSince(success)
+            if age >= 0 && age < successWindow { return false }
+        }
+        if let attempt = lastAttemptAt {
+            let age = now.timeIntervalSince(attempt)
+            if age >= 0 && age < failureBackoff { return false }
+        }
+        return true
+    }
+}
+// END ModelRefreshPolicy
 
 // BEGIN ModelRefreshOutcome
 /// [T-ios-model-refresh-visible] Where a refreshed model list came from.

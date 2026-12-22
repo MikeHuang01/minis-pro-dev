@@ -29,6 +29,8 @@ struct TokenUsageSheet: View {
         CompatNavigationStack {
             List {
                 let s = vm.sessionTokenStats
+                let cost = UsageCostSnapshot(basis: .reportedSession, input: s.input,
+                    cacheRead: s.cacheRead, cacheWrite: s.cacheWrite, output: s.output)
 
                 // [T-context-breakdown]
                 ContextBreakdownSection(vm: vm)
@@ -54,9 +56,13 @@ struct TokenUsageSheet: View {
                 }
 
                 Section(header: Text(LKey("Tokens (Session Total)"))) {
-                    let inputTotal = s.input + s.cacheRead + s.cacheWrite
+                    let inputTotal = cost.totalInput
                     StatRow(label: "Input (incl. cache)", value: formatted(inputTotal), icon: "arrow.down.circle")
                     StatRow(label: "Output", value: formatted(s.output), icon: "arrow.up.circle")
+                    // Session usage can span providers/models. Until rates and
+                    // independent search are attributed per request, unknown is
+                    // safer than pricing everything with the current model.
+                    StatRow(label: "Cost (reported session)", value: cost.cost(prices: nil).map { String(format: "%.4f", $0) } ?? "—", icon: "creditcard")
                 }
 
                 Section(header: Text(LKey("Cache (Session Total)"))) {

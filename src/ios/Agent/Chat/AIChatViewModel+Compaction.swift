@@ -1972,6 +1972,20 @@ extension AIChatViewModel {
         framed as "what was discussed / what was done", NOT as an ongoing goal or todo list.
         """
 
+        // [T-N2-compaction-shadow] Compare against the legacy rule without
+        // changing its gate or output budget. The exact rendered message and
+        // system prompt are measured; no request text or credentials are logged.
+        #if DEBUG
+        let shadow = CompactionEstimatePolicy.snapshot(
+            modelId: entry.model.id,
+            systemPrompt: systemPrompt,
+            renderedUserMessage: compactUserMessage,
+            legacyTokens: conversationText.count / 4 + 800,
+            outputReserve: compactOutputReserve,
+            contextWindow: contextWindow > 0 ? contextWindow : nil)
+        logger.debug("[Compact] N2 shadow model=\(shadow.modelId) estimated=\(shadow.inputTokens) legacy=\(shadow.legacyTokens) delta=\(shadow.deltaFromLegacy) reserve=\(shadow.outputReserve) window=\(shadow.contextWindow.map(String.init) ?? "unknown") fits=\(shadow.fitsKnownWindow.map(String.init) ?? "unknown")")
+        #endif
+
         let stream = try await provider.streamMessage(
             messages: [LLMMessage(role: .user, content: compactUserMessage)],
             systemPrompt: systemPrompt,

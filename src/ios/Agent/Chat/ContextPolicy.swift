@@ -1,5 +1,88 @@
 import Foundation
 
+/// Shadow-only comparison for compaction preflight. It deliberately does not
+/// participate in the request decision until real-provider calibration exists.
+struct CompactionEstimateSnapshot: Equatable {
+    let modelId: String
+    let inputTokens: Int
+    let legacyTokens: Int
+    let outputReserve: Int
+    let contextWindow: Int?
+
+    var deltaFromLegacy: Int { inputTokens - legacyTokens }
+    var fitsKnownWindow: Bool? {
+        guard let contextWindow, contextWindow > 0 else { return nil }
+        return inputTokens + outputReserve <= contextWindow
+    }
+}
+
+enum CompactionEstimatePolicy {
+    /// Count the rendered summary instruction and conversation as one wire
+    /// message, then system instruction and message framing separately.
+    static func snapshot(modelId: String, systemPrompt: String, renderedUserMessage: String,
+                         legacyTokens: Int, outputReserve: Int, contextWindow: Int?) -> CompactionEstimateSnapshot {
+        let input = ContextSizeMeter.estimateWireTokens(systemPrompt)
+            + 2 * ContextSizeMeter.perMessageOverhead
+            + ContextSizeMeter.estimateWireTokens(renderedUserMessage)
+        return CompactionEstimateSnapshot(modelId: modelId, inputTokens: input,
+            legacyTokens: legacyTokens, outputReserve: max(0, outputReserve),
+            contextWindow: (contextWindow ?? 0) > 0 ? contextWindow : nil)
+    }
+}
+
+/// Read-only presentation of the already-normalized usage buckets. Input here
+/// excludes cache; reasoning is a subset of output, never an extra charge.
+/// Rates must be attributed to the actual provider/model and pricing version;
+/// a session spanning models must not use the currently selected model's rate.
+struct UsageCostSnapshot {
+    enum Basis { case reportedSession, estimatedNextRequest }
+    let basis: Basis
+    let input: Int
+    let cacheRead: Int
+    let cacheWrite: Int
+    let output: Int
+    var reasoning: Int? = nil
+    var independentSearchRequests: Int? = nil
+    var totalInput: Int { input + cacheRead + cacheWrite }
+
+    struct Prices {
+        let currency: String
+        let version: String
+        let inputPerMillion: Double?
+        let cacheReadPerMillion: Double?
+        let cacheWritePerMillion: Double?
+        let outputPerMillion: Double?
+        let independentSearchPerRequest: Double?
+    }
+
+    /// nil means unknown, not free. Missing rates only matter for used buckets.
+    func cost(prices: Prices?) -> Double? {
+        guard let prices, !prices.currency.isEmpty, !prices.version.isEmpty else { return nil }
+        var total = 0.0
+        let buckets: [(count: Int, rate: Double?)] = [
+            (input, prices.inputPerMillion),
+            (cacheRead, prices.cacheReadPerMillion),
+            (cacheWrite, prices.cacheWritePerMillion),
+            (output, prices.outputPerMillion)
+        ]
+        for (count, rate) in buckets {
+            guard count >= 0 else { return nil }
+            if count > 0 {
+                guard let rate, rate.isFinite, rate >= 0 else { return nil }
+                total += Double(count) * rate / 1_000_000
+            }
+        }
+        // Search usage is not yet collected by the session usage model. Do not
+        // assert a complete session bill when that attribution is unavailable.
+        guard let searches = independentSearchRequests, searches >= 0 else { return nil }
+        if searches > 0 {
+            guard let rate = prices.independentSearchPerRequest, rate.isFinite, rate >= 0 else { return nil }
+            total += Double(searches) * rate
+        }
+        return total.isFinite ? total : nil
+    }
+}
+
 /// Determines offload / compact / exhausted thresholds based on model context window size.
 ///
 /// Tiers:

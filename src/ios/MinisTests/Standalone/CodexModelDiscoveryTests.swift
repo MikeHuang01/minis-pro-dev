@@ -410,7 +410,8 @@ if api.isEmpty {
     let store = source("Providers/ProviderConfigStore.swift")
     check("an app update with a new client version refreshes once without waiting out the window",
           store.contains("let versionChanged = UserDefaults.standard.string(forKey: versionKey) != OpenAIProvider.codexClientVersion")
-          && store.contains("if !versionChanged, let lastRefresh, Date().timeIntervalSince(lastRefresh) < Self.modelsRefreshWindow {")
+          && store.contains("if versionChanged {\n            modelRefreshSuccessAt.removeAll()\n            modelRefreshAttemptAt.removeAll()\n        }")
+          && !store.contains("if !versionChanged, let lastRefresh")
           && store.contains("UserDefaults.standard.set(OpenAIProvider.codexClientVersion, forKey: versionKey)"))
     check("the union'd list is what gets cached under BOTH keys", {
         guard let r = api.range(of: "let models = appendBuiltInImageModels(to: discovered)") else { return false }

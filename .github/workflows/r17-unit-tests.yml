@@ -79,6 +79,7 @@ jobs:
         run: |
           set -e
           find deps/lame-3.100 deps/ffmpeg-patch -type f \( -name configure -o -name '*.sh' \) -exec chmod +x {} + 2>/dev/null || true
+          chmod -R u+x deps/lame-3.100
           if [ ! -x deps/lame-3.100/configure ]; then chmod +x deps/lame-3.100/configure; fi
           bash ./deps/build_lame.sh --simulator
           bash ./deps/build_ffmpeg.sh --simulator

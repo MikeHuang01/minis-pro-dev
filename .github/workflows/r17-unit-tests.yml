@@ -130,7 +130,7 @@ jobs:
             -only-testing:MinisTests/BackupMessageRoundTripTests \
             -only-testing:MinisTests/R17MessageWriteReliabilityTests \
             CODE_SIGNING_ALLOWED=NO \
-            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            IPHONEOS_DEPLOYMENT_TARGET=16.2 \
             test 2>&1 | tee xcodebuild-unit-tests.log
 
       - name: Upload simulator test logs and xcresult

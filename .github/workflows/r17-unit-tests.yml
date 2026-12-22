@@ -79,7 +79,7 @@ jobs:
           PATH: /opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
         run: |
           set -e
-          ./deps/build_ish.sh release --simulator
+          bash ./deps/build_ish.sh release --simulator
           ls -lh deps/libs/iphonesimulator
           test -f deps/libs/iphonesimulator/libish.a
           test -f deps/libs/iphonesimulator/libish_aot.a

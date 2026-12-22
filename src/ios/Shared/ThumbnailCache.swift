@@ -235,14 +235,14 @@ final class ThumbnailCache {
 
         guard joined.isLeader else {
             // A decode is already running for this key: wait for its result.
-            coordinator.addWaiter(key: key, ticket: joined.ticket) { image in
+            coordinator.addWaiter(key, ticket: joined.ticket) { image in
                 request.markFinished()
                 completion(image)
             }
             return request
         }
 
-        coordinator.attachLeaderDelivery(key: key, ticket: joined.ticket) { image in
+        coordinator.attachLeaderDelivery(key, ticket: joined.ticket) { image in
             request.markFinished()
             completion(image)
         }
@@ -264,10 +264,10 @@ final class ThumbnailCache {
             // The file vanished (or the stat failed) while decoding: hand the
             // result to the waiters but never let it validate against a version
             // it cannot be matched to later.
-            coordinator.finish(key: key, payload: image) { _ in }
+            coordinator.finish(key, payload: image) { _ in }
             return
         }
-        coordinator.finish(key: key, payload: image) { [weak self] payload in
+        coordinator.finish(key, payload: image) { [weak self] payload in
             self?.store(image: payload, key: key, path: path, version: version)
         }
     }

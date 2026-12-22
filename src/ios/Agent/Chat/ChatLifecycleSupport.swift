@@ -664,7 +664,7 @@ final class ViewModelCache {
         if SessionActivityTracker.shared.activeSessions.contains(sessionId) { flags.insert(.running) }
         if AgentJobRegistry.shared.hasActiveChildren(parent: sessionId) { flags.insert(.resumableBackground) }
         if UserAskCenter.shared.hasPendingAsk(inSession: sessionId) { flags.insert(.awaitingAnswer) }
-        if vm.hasUnsentDraft { flags.insert(.unsentDraft) }
+        if vm.hasUnsentDraft { flags.insert(.unsavedDraft) }
         return flags
     }
 
@@ -1248,4 +1248,3 @@ final class ViewModelCache {
         logger.info("[MoveTo] Discarded pending transfer for target=\(transfer.targetId) reason=\(reason)")
     }
 }
-

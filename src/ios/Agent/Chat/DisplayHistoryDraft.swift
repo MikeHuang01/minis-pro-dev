@@ -10,9 +10,9 @@ import Foundation
 
 /// Value-only twin of `AssistantBlock` for the persisted (non-streaming) path.
 struct AssistantBlockDraft: Sendable {
-    let kind: AssistantBlockKind
-    let content: String
-    let toolStatus: ToolBlockStatus?
+    var kind: AssistantBlockKind
+    var content: String
+    var toolStatus: ToolBlockStatus?
     let toolUseId: String?
     var toolSummary: String?
     var toolInputArgs: String?

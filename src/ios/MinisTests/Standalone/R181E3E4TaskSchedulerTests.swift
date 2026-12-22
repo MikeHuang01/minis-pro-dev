@@ -177,14 +177,21 @@ do {
     let y = await s.acquire(.fileDecode)
     await s.release(x)
     await s.release(x)
+    snap = await s.snapshot()
+    expect("duplicate release leaves the other holder's slot active", snap.active[.fileDecode] == 1 && snap.waiting[.fileDecode] == nil)
     let third = Task { await s.acquire(.fileDecode) }
     await sleepMs(40)
     snap = await s.snapshot()
-    expect("duplicate release did not free y's slot", snap.active[.fileDecode] == 1 && snap.waiting[.fileDecode] == 1)
+    // The one legitimate release freed exactly one slot, so the waiter is
+    // granted and the two active holders are y plus the waiter. A duplicate
+    // release must not have opened a third slot.
+    expect("one released slot is reused without freeing y's slot", snap.active[.fileDecode] == 2 && snap.waiting[.fileDecode] == nil)
     await s.release(y)
     let z = await third.value
-    expect("real release grants the waiter", z != nil)
+    expect("waiter received a real lease", z != nil)
     await s.release(z)
+    snap = await s.snapshot()
+    expect("both real releases return the resource to idle", snap.active[.fileDecode] == nil)
     await s.release(nil)
     // A lease from a different scheduler is not honoured by this one.
     let other = HeavyResourceScheduler()

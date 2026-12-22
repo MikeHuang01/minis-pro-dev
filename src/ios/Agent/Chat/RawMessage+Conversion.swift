@@ -237,7 +237,7 @@ extension RawMessage {
                     // comes from <user-attached-files> XML which has the correct paths.
                     // Old sessions stored both YAML/XML + mediaRef (with different filenames), causing duplicates.
                 } else {
-                    let block = AssistantBlockDraft(kind: .text, content: "")
+                    var block = AssistantBlockDraft(kind: .text, content: "")
                     block.imageFilePath = fileURL.path
                     blocks.append(block)
                 }
@@ -296,7 +296,7 @@ extension RawMessage {
                 // .running / .streaming after all messages are processed — those are
                 // orphaned tool_uses (app killed / run cancelled before the result
                 // was persisted) and are marked .cancelled.
-                let block = AssistantBlockDraft(kind: kind, content: content, toolStatus: .running, toolUseId: tu.toolUseId)
+                var block = AssistantBlockDraft(kind: kind, content: content, toolStatus: .running, toolUseId: tu.toolUseId)
                 block.toolSummary = tu.description
                 block.toolInputArgs = tu.input
                 // Restore browserURL: use arg URL or inherit from last browser block
@@ -340,7 +340,7 @@ extension RawMessage {
             blocks.insert(AssistantBlockDraft(kind: .thinking, content: rc), at: 0)
         }
 
-        let msg = ChatMessageDraft(role: uiRole, content: textContent, blocks: blocks)
+        var msg = ChatMessageDraft(role: uiRole, content: textContent, blocks: blocks)
         // Deduplicate attachments by path
         var seenPaths = Set<String>()
         msg.attachments = userAttachments.filter { seenPaths.insert($0.path).inserted }

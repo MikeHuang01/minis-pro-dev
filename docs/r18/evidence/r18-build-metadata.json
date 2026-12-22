@@ -1,0 +1,18 @@
+{
+  "aojit_abi": "c7e70f43",
+  "aojit_images": 25,
+  "build": "10",
+  "go": "go1.25.5",
+  "note": "CI/static build metadata only; not an on-device acceptance record.",
+  "ref": "refs/heads/r18/dev",
+  "repository": "MikeHuang01/minis-pro-dev",
+  "run_attempt": "1",
+  "run_id": "51071868086",
+  "runner_arch": "arm64",
+  "runner_image": "macos15",
+  "sdk": "26.2",
+  "source_sha": "315d65ae0123349118a530e358a387715c27d625",
+  "version": "1.8.2",
+  "workflow_ref": "MikeHuang01/minis-pro-dev/.github/workflows/r18-build.yml@refs/heads/r18/dev",
+  "xcode_build": "Xcode 26.3"
+}

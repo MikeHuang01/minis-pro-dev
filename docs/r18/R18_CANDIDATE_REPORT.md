@@ -1,6 +1,6 @@
 # Minis Pro R18 候选交付报告（含 R17.1 反馈修复）
 
-> 状态：**候选构建流程进行中/以最终结果为准；并非 R18 全部工单完成。** 本文如实区分已集成、已自动验证与未完成项，不把 R18 说成完整关闭。
+> 状态：**R18 候选 TIPA 已由 GitHub Actions 成功构建，最终 source-tests/build 全绿，等待机主真机反馈；但 R18 工单尚未全部完成。** 本文如实区分已集成、已自动验证与未完成项，不把 R18 说成完整关闭。
 >
 > 版本：**R18 = 1.8.2 (10)**；R17 候选为 1.8.1 (9)。本次将机主 R17 真机反馈的设置/Skills 卡死修复与 R17 剩余项并入同一 R18 源树构建。
 
@@ -44,21 +44,23 @@ R17 未闭环项处理：
 
 ## 3. 与上一版（R17 1.8.1(9)）对比
 
-待最终 R18 TIPA 下载后填写精确字节/hash；此时不虚构任何数值。
+以下为实际下载 TIPA 后复算，口径与 R17→R16 对比一致；运行性能数值见文末待真机项。
 
 | 指标 | R17 1.8.1(9) | R18 1.8.2(10) | 变化 |
 |---|---:|---:|---:|
-| TIPA 字节 | 116,156,187 | {{R18_BYTES}} | {{R18_DELTA}} |
-| 展开文件字节 | 335,034,595 | {{R18_ENTRY_BYTES}} | {{R18_ENTRY_DELTA}} |
-| AOJIT 段字节 | 115,241,820 | {{R18_AOT}} | 应为 0/保持 25 镜像 |
+| TIPA 字节 | 116,156,187 | **116,467,192** | **+311,005 B（+0.26775%）** |
+| 展开文件字节 | 335,034,595 | **335,883,682** | **+849,087 B（+0.25343%）** |
+| AOJIT 段字节 | 115,241,820 | **115,241,820** | **0 B（25 镜像保持，ABI c7e70f43）** |
+| unsigned IPA 字节 | 112,780,050 | **113,080,203** | +300,153 B（+0.26614%） |
 | 冷启动 / 热启动 / 设置首开 / Skills 详情往返 / 内存 footprint / CPU / 发热 / 耗电 / 帧率 | 未采集 | 未采集 | **全部待机主真机验证，不能声称收益** |
 
 ## 4. 验证记录与限制
 
-- R18 最终构建 run：`{{R18_RUN_URL}}`（{{R18_RUN_RESULT}}）。
+- **交付二进制来源 run**：`51071868086`（`success`；代码提交远端 `315d65ae0123349118a530e358a387715c27d625`，本地 `fcca1c1`）：Source contracts + Build 全部成功；TIPA 116,467,192 B，SHA-256 `b5187d10a57cdcd6e2ae52722eb80256fa2dcc6c432f5e6499c32906b8a2ce4b`；unsigned IPA 113,080,203 B，SHA-256 `5271158725257d1a3da971382ecb49f559d93cceecc309297c3405cf22afb74f`；包体对比与审计 JSON 在同目录 `evidence/`。
+- **最终校验 run**：`51077249538`（`success`；远端 `7a5936f9e7c57c589db2bbc63906380bd59f61fb`，与本地最终源树一致）：仅比交付构建提交多测试/文档/发布门脚本变更，生产源码相同；source-tests 于 14:06:40Z 通过，Build 于 14:19:36Z 成功。最终 source-tests 全 PASS 的 7 个 R18 新 harness 为：SessionRefreshGate、RichTextWarmupPolicy、StreamingDisplayPolicy、WebSearchAttemptPolicy、CachePolicy、AppLoggerNoiseAndPrivacy、ExternalURLOpenRouter。
 - Source-tests 真实执行的新策略 harness：`R18SessionRefreshGateTests`、`R18RichTextWarmupPolicyTests`、`R18StreamingDisplayPolicyTests`、`R18WebSearchAttemptPolicyTests`、`R18CachePolicyTests`、`AppLoggerNoiseAndPrivacyTests`、`ExternalURLOpenRouterTests`；此前失败项（Swift exclusivity、String.UTF8View 比较、搜索 harness 路径与预期、阈值边界、旧 schema 命名）已修正或记录，不能把未跑过的列出为通过。
 - L2 Simulator SQLite XCTest：已实际构建 simulator deps / app module 并运行多轮尝试；但旧 Debug-only 文件存在 iOS15+ API 约束与测试宿主问题，最终仍未得到全量通过结果。该层不能标“已完成”。
-- 最终 TIPA 静态审计：待最终 TIPA 生成后填。未经真机安裝，不称升级兼容/性能已验证。
+- 交付 TIPA 静态审计通过：301 条目 CRC、三扩展均 1.8.2 (10)、六框架、60 命令、29 项 Bonjour、129 本地化文件、rootfs 3,984,116 B、AOJIT 段 115,241,820 B、无 dSYM 混入安装包；主程序 262,837,776 B。未经真机安装，不称升级兼容/性能已验证。
 - **已知未完成工单：P2（消息历史/展示分离/分页）、N2、N3、E1/E2 剩余项、E3 真实接线、E4 多任务；D1 UI 重试；R17 XCTest/残留 D2 边界。** 因此本版是 R18 候选，不是“完整 R18 全部完成”。
 
 ## 5. 回退

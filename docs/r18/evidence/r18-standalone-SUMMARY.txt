@@ -1,0 +1,3 @@
+Standalone gate aggregate result: PASS
+Timestamp (UTC): 2026-12-22T14:06:37Z
+Note: source contracts and pure-logic checks only; no device claim.

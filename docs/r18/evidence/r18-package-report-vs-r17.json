@@ -1,0 +1,2034 @@
+{
+  "name": "MinisPro-TrollStore.tipa",
+  "sha256": "b5187d10a57cdcd6e2ae52722eb80256fa2dcc6c432f5e6499c32906b8a2ce4b",
+  "bytes": 116467192,
+  "bundle": "com.openminis.app",
+  "version": "1.8.2",
+  "build": "10",
+  "minimumOS": "14.0",
+  "entry_bytes": 335883682,
+  "compressed_entry_bytes": 116364840,
+  "zip_overhead_bytes": 102352,
+  "app_bytes": 335883682,
+  "test_resource_candidates": [
+    "Payload/Minis.app/bashism_test_vectors.json",
+    "Payload/Minis.app/test-data-health.json",
+    "Payload/Minis.app/travel-planning-session.json"
+  ],
+  "groups": {
+    "assets": {
+      "raw": 6585992,
+      "compressed": 6483009,
+      "files": 1
+    },
+    "extension/AgentWidgetExtension.appex": {
+      "raw": 5590494,
+      "compressed": 2008315,
+      "files": 40
+    },
+    "extension/MinisFileProvider.appex": {
+      "raw": 175929,
+      "compressed": 54145,
+      "files": 2
+    },
+    "extension/MinisShare.appex": {
+      "raw": 157582,
+      "compressed": 48782,
+      "files": 5
+    },
+    "framework/FFmpeg.framework": {
+      "raw": 325709,
+      "compressed": 126883,
+      "files": 3
+    },
+    "framework/awk.framework": {
+      "raw": 189578,
+      "compressed": 58667,
+      "files": 4
+    },
+    "framework/files.framework": {
+      "raw": 341840,
+      "compressed": 143311,
+      "files": 4
+    },
+    "framework/ios_system.framework": {
+      "raw": 182230,
+      "compressed": 55575,
+      "files": 4
+    },
+    "framework/libavcodec.framework": {
+      "raw": 8024765,
+      "compressed": 4402088,
+      "files": 3
+    },
+    "framework/libavfilter.framework": {
+      "raw": 2477294,
+      "compressed": 1100162,
+      "files": 3
+    },
+    "framework/libavformat.framework": {
+      "raw": 1878498,
+      "compressed": 920979,
+      "files": 3
+    },
+    "framework/libavutil.framework": {
+      "raw": 551896,
+      "compressed": 215020,
+      "files": 3
+    },
+    "framework/libswift_Concurrency.dylib": {
+      "raw": 7723792,
+      "compressed": 2521475,
+      "files": 1
+    },
+    "framework/libswresample.framework": {
+      "raw": 107958,
+      "compressed": 33969,
+      "files": 3
+    },
+    "framework/libswscale.framework": {
+      "raw": 341799,
+      "compressed": 128672,
+      "files": 3
+    },
+    "framework/shell.framework": {
+      "raw": 435642,
+      "compressed": 148674,
+      "files": 9
+    },
+    "framework/tar.framework": {
+      "raw": 293802,
+      "compressed": 121944,
+      "files": 4
+    },
+    "framework/text.framework": {
+      "raw": 290165,
+      "compressed": 112783,
+      "files": 4
+    },
+    "localization": {
+      "raw": 5497132,
+      "compressed": 2008045,
+      "files": 93
+    },
+    "main_including_aot": {
+      "raw": 262837776,
+      "compressed": 76552604,
+      "files": 1
+    },
+    "other_app_files": {
+      "raw": 27889693,
+      "compressed": 15135622,
+      "files": 107
+    },
+    "rootfs": {
+      "raw": 3984116,
+      "compressed": 3984116,
+      "files": 1
+    }
+  },
+  "entries": [
+    {
+      "path": "Payload/Minis.app/Minis",
+      "group": "main_including_aot",
+      "raw": 262837776,
+      "compressed": 76552604
+    },
+    {
+      "path": "Payload/Minis.app/Assets.car",
+      "group": "assets",
+      "raw": 6585992,
+      "compressed": 6483009
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavcodec.framework/libavcodec",
+      "group": "framework/libavcodec.framework",
+      "raw": 8016576,
+      "compressed": 4399533
+    },
+    {
+      "path": "Payload/Minis.app/alpine-rootfs.zip",
+      "group": "rootfs",
+      "raw": 3984116,
+      "compressed": 3984116
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswift_Concurrency.dylib",
+      "group": "framework/libswift_Concurrency.dylib",
+      "raw": 7723792,
+      "compressed": 2521475
+    },
+    {
+      "path": "Payload/Minis.app/jieba.dict.utf8",
+      "group": "other_app_files",
+      "raw": 5071207,
+      "compressed": 1906319
+    },
+    {
+      "path": "Payload/Minis.app/AlternateIcons/AppIcon-LegacyDark.png",
+      "group": "other_app_files",
+      "raw": 1587636,
+      "compressed": 1587372
+    },
+    {
+      "path": "Payload/Minis.app/AlternateIcons/AppIcon-Light.png",
+      "group": "other_app_files",
+      "raw": 1395293,
+      "compressed": 1395239
+    },
+    {
+      "path": "Payload/Minis.app/AlternateIcons/AppIcon-LegacyLight.png",
+      "group": "other_app_files",
+      "raw": 1347555,
+      "compressed": 1342519
+    },
+    {
+      "path": "Payload/Minis.app/AlternateIcons/AppIcon-Dark.png",
+      "group": "other_app_files",
+      "raw": 1216455,
+      "compressed": 1216106
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavfilter.framework/libavfilter",
+      "group": "framework/libavfilter.framework",
+      "raw": 2473488,
+      "compressed": 1099005
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavformat.framework/libavformat",
+      "group": "framework/libavformat.framework",
+      "raw": 1874928,
+      "compressed": 919896
+    },
+    {
+      "path": "Payload/Minis.app/cl100k_base.tiktoken",
+      "group": "other_app_files",
+      "raw": 1681126,
+      "compressed": 776771
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/Garamond-Math.otf",
+      "group": "other_app_files",
+      "raw": 823988,
+      "compressed": 549747
+    },
+    {
+      "path": "Payload/Minis.app/models-dev-api.json",
+      "group": "other_app_files",
+      "raw": 5233322,
+      "compressed": 534443
+    },
+    {
+      "path": "Payload/Minis.app/AOJITRestore/busybox-1.37.0-r8.apk",
+      "group": "other_app_files",
+      "raw": 524683,
+      "compressed": 523599
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/latinmodern-math.otf",
+      "group": "other_app_files",
+      "raw": 733736,
+      "compressed": 487547
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/LibertinusMath-Regular.otf",
+      "group": "other_app_files",
+      "raw": 588848,
+      "compressed": 454727
+    },
+    {
+      "path": "Payload/Minis.app/AOJITRestore/musl-1.2.5-r8.apk",
+      "group": "other_app_files",
+      "raw": 417350,
+      "compressed": 416298
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/xits-math.otf",
+      "group": "other_app_files",
+      "raw": 538696,
+      "compressed": 363572
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/NotoSansMath-Regular.otf",
+      "group": "other_app_files",
+      "raw": 498408,
+      "compressed": 362080
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/texgyretermes-math.otf",
+      "group": "other_app_files",
+      "raw": 532404,
+      "compressed": 349741
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/KpMath-Light.otf",
+      "group": "other_app_files",
+      "raw": 451008,
+      "compressed": 328738
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/Euler-Math.otf",
+      "group": "other_app_files",
+      "raw": 428792,
+      "compressed": 317401
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/Asana-Math.otf",
+      "group": "other_app_files",
+      "raw": 433528,
+      "compressed": 308531
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/LeteSansMath.otf",
+      "group": "other_app_files",
+      "raw": 440268,
+      "compressed": 301956
+    },
+    {
+      "path": "Payload/Minis.app/minis-pro-contributor.jpg",
+      "group": "other_app_files",
+      "raw": 303754,
+      "compressed": 295368
+    },
+    {
+      "path": "Payload/Minis.app/hmm_model.utf8",
+      "group": "other_app_files",
+      "raw": 519739,
+      "compressed": 216480
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavutil.framework/libavutil",
+      "group": "framework/libavutil.framework",
+      "raw": 528192,
+      "compressed": 207578
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/KpMath-Sans.otf",
+      "group": "other_app_files",
+      "raw": 293084,
+      "compressed": 201390
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/zh-Hans.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 395433,
+      "compressed": 172619
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hans.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 395433,
+      "compressed": 172619
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/zh-Hant.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 356290,
+      "compressed": 156747
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hant.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 356290,
+      "compressed": 156747
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/files.framework/files",
+      "group": "framework/files.framework",
+      "raw": 340512,
+      "compressed": 142400
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/shell",
+      "group": "framework/shell.framework",
+      "raw": 402752,
+      "compressed": 142272
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswscale.framework/libswscale",
+      "group": "framework/libswscale.framework",
+      "raw": 338448,
+      "compressed": 127659
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/tar.framework/tar",
+      "group": "framework/tar.framework",
+      "raw": 292496,
+      "compressed": 121038
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/FiraMath-Regular.otf",
+      "group": "other_app_files",
+      "raw": 179840,
+      "compressed": 120271
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/FFmpeg.framework/FFmpeg",
+      "group": "framework/FFmpeg.framework",
+      "raw": 290128,
+      "compressed": 116527
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/text.framework/text",
+      "group": "framework/text.framework",
+      "raw": 288848,
+      "compressed": 111873
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/hr.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 327216,
+      "compressed": 110326
+    },
+    {
+      "path": "Payload/Minis.app/hr.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 327216,
+      "compressed": 110326
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/fr.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 334917,
+      "compressed": 108275
+    },
+    {
+      "path": "Payload/Minis.app/fr.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 334917,
+      "compressed": 108275
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/de.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 316631,
+      "compressed": 107176
+    },
+    {
+      "path": "Payload/Minis.app/de.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 316631,
+      "compressed": 107176
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/es.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 319341,
+      "compressed": 105065
+    },
+    {
+      "path": "Payload/Minis.app/es.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 319341,
+      "compressed": 105065
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ru.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 327571,
+      "compressed": 104615
+    },
+    {
+      "path": "Payload/Minis.app/ru.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 327571,
+      "compressed": 104615
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ro.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 320200,
+      "compressed": 103219
+    },
+    {
+      "path": "Payload/Minis.app/ro.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 320200,
+      "compressed": 103219
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/pl.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 309817,
+      "compressed": 103027
+    },
+    {
+      "path": "Payload/Minis.app/pl.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 309817,
+      "compressed": 103027
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/pt-BR.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 307393,
+      "compressed": 102462
+    },
+    {
+      "path": "Payload/Minis.app/pt-BR.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 307393,
+      "compressed": 102462
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/tr.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 311197,
+      "compressed": 101333
+    },
+    {
+      "path": "Payload/Minis.app/tr.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 311197,
+      "compressed": 101333
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ja.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 246434,
+      "compressed": 98180
+    },
+    {
+      "path": "Payload/Minis.app/ja.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 246434,
+      "compressed": 98180
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/fil.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 257396,
+      "compressed": 97375
+    },
+    {
+      "path": "Payload/Minis.app/fil.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 257396,
+      "compressed": 97375
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ms.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 251346,
+      "compressed": 96548
+    },
+    {
+      "path": "Payload/Minis.app/ms.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 251346,
+      "compressed": 96548
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/th.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 293075,
+      "compressed": 96498
+    },
+    {
+      "path": "Payload/Minis.app/th.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 293075,
+      "compressed": 96498
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/id.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 249990,
+      "compressed": 96328
+    },
+    {
+      "path": "Payload/Minis.app/id.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 249990,
+      "compressed": 96328
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ko.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 237787,
+      "compressed": 95495
+    },
+    {
+      "path": "Payload/Minis.app/ko.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 237787,
+      "compressed": 95495
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/en.lproj/Localizable.strings",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 229117,
+      "compressed": 87758
+    },
+    {
+      "path": "Payload/Minis.app/en.lproj/Localizable.strings",
+      "group": "localization",
+      "raw": 229117,
+      "compressed": 87758
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/katex.min.js",
+      "group": "other_app_files",
+      "raw": 276574,
+      "compressed": 76284
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/AgentWidgetExtension",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 190944,
+      "compressed": 59734
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/awk.framework/awk",
+      "group": "framework/awk.framework",
+      "raw": 188272,
+      "compressed": 57759
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisFileProvider.appex/MinisFileProvider",
+      "group": "extension/MinisFileProvider.appex",
+      "raw": 174784,
+      "compressed": 53412
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/ios_system.framework/ios_system",
+      "group": "framework/ios_system.framework",
+      "raw": 176752,
+      "compressed": 53407
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisShare.appex/MinisShare",
+      "group": "extension/MinisShare.appex",
+      "raw": 153872,
+      "compressed": 46454
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/latinmodern-math.plist",
+      "group": "other_app_files",
+      "raw": 65067,
+      "compressed": 38646
+    },
+    {
+      "path": "Payload/Minis.app/AOJITRestore/musl-utils-1.2.5-r8.apk",
+      "group": "other_app_files",
+      "raw": 39137,
+      "compressed": 38149
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_AMS-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 63632,
+      "compressed": 34620
+    },
+    {
+      "path": "Payload/Minis.app/AppIcon76x76@2x~ipad.png",
+      "group": "other_app_files",
+      "raw": 33653,
+      "compressed": 33564
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/texgyretermes-math.plist",
+      "group": "other_app_files",
+      "raw": 58011,
+      "compressed": 33374
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswresample.framework/libswresample",
+      "group": "framework/libswresample.framework",
+      "raw": 104592,
+      "compressed": 32953
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Main-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 53580,
+      "compressed": 31587
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Main-Bold.ttf",
+      "group": "other_app_files",
+      "raw": 51336,
+      "compressed": 30647
+    },
+    {
+      "path": "Payload/Minis.app/AppIcon60x60@2x.png",
+      "group": "other_app_files",
+      "raw": 22176,
+      "compressed": 22107
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Main-Italic.ttf",
+      "group": "other_app_files",
+      "raw": 33580,
+      "compressed": 20057
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/NotoSansMath-Regular.plist",
+      "group": "other_app_files",
+      "raw": 225479,
+      "compressed": 19880
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Main-BoldItalic.ttf",
+      "group": "other_app_files",
+      "raw": 32968,
+      "compressed": 19726
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/Garamond-Math.plist",
+      "group": "other_app_files",
+      "raw": 192517,
+      "compressed": 19256
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Math-Italic.ttf",
+      "group": "other_app_files",
+      "raw": 31308,
+      "compressed": 19108
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Math-BoldItalic.ttf",
+      "group": "other_app_files",
+      "raw": 31196,
+      "compressed": 18966
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Typewriter-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 27556,
+      "compressed": 16261
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/xits-math.plist",
+      "group": "other_app_files",
+      "raw": 152248,
+      "compressed": 14646
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_SansSerif-Bold.ttf",
+      "group": "other_app_files",
+      "raw": 24504,
+      "compressed": 14578
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_SansSerif-Italic.ttf",
+      "group": "other_app_files",
+      "raw": 22364,
+      "compressed": 14251
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/KpMath-Light.plist",
+      "group": "other_app_files",
+      "raw": 153377,
+      "compressed": 13995
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Fraktur-Bold.ttf",
+      "group": "other_app_files",
+      "raw": 19584,
+      "compressed": 13310
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Fraktur-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 19572,
+      "compressed": 13236
+    },
+    {
+      "path": "Payload/Minis.app/travel-planning-session.json",
+      "group": "other_app_files",
+      "raw": 40477,
+      "compressed": 12796
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_SansSerif-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 19436,
+      "compressed": 12341
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/LeteSansMath.plist",
+      "group": "other_app_files",
+      "raw": 131044,
+      "compressed": 12147
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/LibertinusMath-Regular.plist",
+      "group": "other_app_files",
+      "raw": 99401,
+      "compressed": 10941
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Script-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 16648,
+      "compressed": 10677
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/Asana-Math.plist",
+      "group": "other_app_files",
+      "raw": 99277,
+      "compressed": 10530
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/FFmpeg.framework/_CodeSignature/CodeResources",
+      "group": "framework/FFmpeg.framework",
+      "raw": 34720,
+      "compressed": 10017
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/KpMath-Sans.plist",
+      "group": "other_app_files",
+      "raw": 105024,
+      "compressed": 10007
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/daemon.py",
+      "group": "other_app_files",
+      "raw": 31138,
+      "compressed": 9514
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/main.py",
+      "group": "other_app_files",
+      "raw": 28647,
+      "compressed": 8931
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/mhchem.min.js",
+      "group": "other_app_files",
+      "raw": 33712,
+      "compressed": 8405
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Caligraphic-Bold.ttf",
+      "group": "other_app_files",
+      "raw": 12368,
+      "compressed": 7712
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Caligraphic-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 12344,
+      "compressed": 7662
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/FiraMath-Regular.plist",
+      "group": "other_app_files",
+      "raw": 74123,
+      "compressed": 7163
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavutil.framework/_CodeSignature/CodeResources",
+      "group": "framework/libavutil.framework",
+      "raw": 22834,
+      "compressed": 7098
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Size1-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 12228,
+      "compressed": 6377
+    },
+    {
+      "path": "Payload/Minis.app/test-data-health.json",
+      "group": "other_app_files",
+      "raw": 15719,
+      "compressed": 6155
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Size2-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 11508,
+      "compressed": 6074
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/transport/http.py",
+      "group": "other_app_files",
+      "raw": 17228,
+      "compressed": 5992
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Size4-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 10364,
+      "compressed": 5914
+    },
+    {
+      "path": "Payload/Minis.app/AOJITRestore/ssl_client-1.37.0-r8.apk",
+      "group": "other_app_files",
+      "raw": 5010,
+      "compressed": 4865
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/Euler-Math.plist",
+      "group": "other_app_files",
+      "raw": 50321,
+      "compressed": 4704
+    },
+    {
+      "path": "Payload/Minis.app/Metadata.appintents/extract.actionsdata",
+      "group": "other_app_files",
+      "raw": 42053,
+      "compressed": 4414
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/fonts/KaTeX_Size3-Regular.ttf",
+      "group": "other_app_files",
+      "raw": 7588,
+      "compressed": 4256
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/katex.min.css",
+      "group": "other_app_files",
+      "raw": 21238,
+      "compressed": 3371
+    },
+    {
+      "path": "Payload/Minis.app/th.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3332,
+      "compressed": 3332
+    },
+    {
+      "path": "Payload/Minis.app/ru.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3316,
+      "compressed": 3316
+    },
+    {
+      "path": "Payload/Minis.app/RootfsPatch.bundle/files/lib/wasm-polyfill.js",
+      "group": "other_app_files",
+      "raw": 11421,
+      "compressed": 3277
+    },
+    {
+      "path": "Payload/Minis.app/Info.plist",
+      "group": "other_app_files",
+      "raw": 15979,
+      "compressed": 3232
+    },
+    {
+      "path": "Payload/Minis.app/ja.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3113,
+      "compressed": 3113
+    },
+    {
+      "path": "Payload/Minis.app/pt-BR.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3052,
+      "compressed": 3052
+    },
+    {
+      "path": "Payload/Minis.app/de.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3012,
+      "compressed": 3012
+    },
+    {
+      "path": "Payload/Minis.app/fr.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3010,
+      "compressed": 3010
+    },
+    {
+      "path": "Payload/Minis.app/es.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3006,
+      "compressed": 3006
+    },
+    {
+      "path": "Payload/Minis.app/ko.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 3001,
+      "compressed": 3001
+    },
+    {
+      "path": "Payload/Minis.app/ms.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 2988,
+      "compressed": 2988
+    },
+    {
+      "path": "Payload/Minis.app/en.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 2892,
+      "compressed": 2892
+    },
+    {
+      "path": "Payload/Minis.app/RootfsPatch.bundle/files/lib/fetch-polyfill.js",
+      "group": "other_app_files",
+      "raw": 7713,
+      "compressed": 2769
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/utils/config.py",
+      "group": "other_app_files",
+      "raw": 7048,
+      "compressed": 2729
+    },
+    {
+      "path": "Payload/Minis.app/tr.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 2716,
+      "compressed": 2716
+    },
+    {
+      "path": "Payload/Minis.app/bashism_rules.json",
+      "group": "other_app_files",
+      "raw": 7167,
+      "compressed": 2563
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Headers/shell-Swift.h",
+      "group": "framework/shell.framework",
+      "raw": 13214,
+      "compressed": 2546
+    },
+    {
+      "path": "Payload/Minis.app/Launch Screen.storyboardc/01J-lp-oVM-view-Ze5-6b-2t3.nib",
+      "group": "other_app_files",
+      "raw": 4748,
+      "compressed": 2330
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/OFL.txt",
+      "group": "other_app_files",
+      "raw": 5104,
+      "compressed": 2214
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavcodec.framework/_CodeSignature/CodeResources",
+      "group": "framework/libavcodec.framework",
+      "raw": 7316,
+      "compressed": 2210
+    },
+    {
+      "path": "Payload/Minis.app/bashism_test_vectors.json",
+      "group": "other_app_files",
+      "raw": 6098,
+      "compressed": 2011
+    },
+    {
+      "path": "Payload/Minis.app/KaTeX/katex-render.html",
+      "group": "other_app_files",
+      "raw": 4151,
+      "compressed": 1983
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/transport/stdio.py",
+      "group": "other_app_files",
+      "raw": 5259,
+      "compressed": 1890
+    },
+    {
+      "path": "Payload/Minis.app/husk-jit.js",
+      "group": "other_app_files",
+      "raw": 6652,
+      "compressed": 1845
+    },
+    {
+      "path": "Payload/Minis.app/AOJITRestore/restore.sh",
+      "group": "other_app_files",
+      "raw": 3836,
+      "compressed": 1712
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/math_table_to_plist.py",
+      "group": "other_app_files",
+      "raw": 7145,
+      "compressed": 1671
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Modules/shell.swiftmodule/arm64-apple-ios.abi.json",
+      "group": "framework/shell.framework",
+      "raw": 15525,
+      "compressed": 1581
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/ios_system.framework/Headers/ios_system.h",
+      "group": "framework/ios_system.framework",
+      "raw": 4628,
+      "compressed": 1545
+    },
+    {
+      "path": "Payload/Minis.app/zh_background_wordfreq.txt",
+      "group": "other_app_files",
+      "raw": 2180,
+      "compressed": 1482
+    },
+    {
+      "path": "Payload/Minis.app/AOJITRestore/busybox-binsh-1.37.0-r8.apk",
+      "group": "other_app_files",
+      "raw": 1478,
+      "compressed": 1478
+    },
+    {
+      "path": "Payload/Minis.app/fr.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 4289,
+      "compressed": 1315
+    },
+    {
+      "path": "Payload/Minis.app/ru.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 4270,
+      "compressed": 1309
+    },
+    {
+      "path": "Payload/Minis.app/pl.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 4212,
+      "compressed": 1308
+    },
+    {
+      "path": "Payload/Minis.app/commandDictionary.plist",
+      "group": "other_app_files",
+      "raw": 11225,
+      "compressed": 1301
+    },
+    {
+      "path": "Payload/Minis.app/es.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 3621,
+      "compressed": 1301
+    },
+    {
+      "path": "Payload/Minis.app/pt-BR.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 3657,
+      "compressed": 1281
+    },
+    {
+      "path": "Payload/Minis.app/de.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 3170,
+      "compressed": 1279
+    },
+    {
+      "path": "Payload/Minis.app/hr.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 3945,
+      "compressed": 1271
+    },
+    {
+      "path": "Payload/Minis.app/tr.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 4400,
+      "compressed": 1260
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/minis-open",
+      "group": "other_app_files",
+      "raw": 3239,
+      "compressed": 1237
+    },
+    {
+      "path": "Payload/Minis.app/ro.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 4268,
+      "compressed": 1225
+    },
+    {
+      "path": "Payload/Minis.app/th.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 3418,
+      "compressed": 1203
+    },
+    {
+      "path": "Payload/Minis.app/ja.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 2482,
+      "compressed": 1114
+    },
+    {
+      "path": "Payload/Minis.app/ko.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 2574,
+      "compressed": 1098
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/utils/deps.py",
+      "group": "other_app_files",
+      "raw": 2470,
+      "compressed": 1089
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/minis-mcp-cli",
+      "group": "other_app_files",
+      "raw": 1905,
+      "compressed": 1021
+    },
+    {
+      "path": "Payload/Minis.app/fil.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 2591,
+      "compressed": 1017
+    },
+    {
+      "path": "Payload/Minis.app/id.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 2407,
+      "compressed": 997
+    },
+    {
+      "path": "Payload/Minis.app/ms.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 2438,
+      "compressed": 986
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hant.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 1874,
+      "compressed": 986
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hans.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 1874,
+      "compressed": 980
+    },
+    {
+      "path": "Payload/Minis.app/en.lproj/InfoPlist.strings",
+      "group": "localization",
+      "raw": 2303,
+      "compressed": 949
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavfilter.framework/_CodeSignature/CodeResources",
+      "group": "framework/libavfilter.framework",
+      "raw": 2930,
+      "compressed": 811
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisShare.appex/Info.plist",
+      "group": "extension/MinisShare.appex",
+      "raw": 1269,
+      "compressed": 788
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hant.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 784,
+      "compressed": 781
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hans.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 784,
+      "compressed": 770
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisShare.appex/MainInterface.storyboardc/j1y-V4-xli-view-wbc-yd-hQf.nib",
+      "group": "extension/MinisShare.appex",
+      "raw": 1216,
+      "compressed": 759
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavformat.framework/_CodeSignature/CodeResources",
+      "group": "framework/libavformat.framework",
+      "raw": 2694,
+      "compressed": 738
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisFileProvider.appex/Info.plist",
+      "group": "extension/MinisFileProvider.appex",
+      "raw": 1145,
+      "compressed": 733
+    },
+    {
+      "path": "Payload/Minis.app/id.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 739,
+      "compressed": 714
+    },
+    {
+      "path": "Payload/Minis.app/pl.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 739,
+      "compressed": 714
+    },
+    {
+      "path": "Payload/Minis.app/fil.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 740,
+      "compressed": 712
+    },
+    {
+      "path": "Payload/Minis.app/hr.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 737,
+      "compressed": 712
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/GUST-FONT-LICENSE.txt",
+      "group": "other_app_files",
+      "raw": 1456,
+      "compressed": 710
+    },
+    {
+      "path": "Payload/Minis.app/ro.lproj/nlu.appintents/nlu.lzfse",
+      "group": "localization",
+      "raw": 736,
+      "compressed": 710
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswresample.framework/_CodeSignature/CodeResources",
+      "group": "framework/libswresample.framework",
+      "raw": 2484,
+      "compressed": 668
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswscale.framework/_CodeSignature/CodeResources",
+      "group": "framework/libswscale.framework",
+      "raw": 2478,
+      "compressed": 667
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/Metadata.appintents/extract.actionsdata",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 1560,
+      "compressed": 651
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisShare.appex/MainInterface.storyboardc/UIViewController-j1y-V4-xli.nib",
+      "group": "extension/MinisShare.appex",
+      "raw": 967,
+      "compressed": 632
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/Info.plist",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 906,
+      "compressed": 631
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/mathFonts.bundle/LICENSE",
+      "group": "other_app_files",
+      "raw": 1075,
+      "compressed": 631
+    },
+    {
+      "path": "Payload/Minis.app/Launch Screen.storyboardc/UIViewController-01J-lp-oVM.nib",
+      "group": "other_app_files",
+      "raw": 924,
+      "compressed": 605
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/files.framework/Info.plist",
+      "group": "framework/files.framework",
+      "raw": 752,
+      "compressed": 549
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Info.plist",
+      "group": "framework/shell.framework",
+      "raw": 752,
+      "compressed": 549
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/awk.framework/Info.plist",
+      "group": "framework/awk.framework",
+      "raw": 748,
+      "compressed": 548
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/text.framework/Info.plist",
+      "group": "framework/text.framework",
+      "raw": 750,
+      "compressed": 548
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/tar.framework/Info.plist",
+      "group": "framework/tar.framework",
+      "raw": 748,
+      "compressed": 547
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/ios_system.framework/Info.plist",
+      "group": "framework/ios_system.framework",
+      "raw": 749,
+      "compressed": 543
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hans.lproj/AppShortcuts.strings",
+      "group": "localization",
+      "raw": 1462,
+      "compressed": 530
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hant.lproj/AppShortcuts.strings",
+      "group": "localization",
+      "raw": 1464,
+      "compressed": 529
+    },
+    {
+      "path": "Payload/Minis.app/SwiftMath_SwiftMath.bundle/Info.plist",
+      "group": "other_app_files",
+      "raw": 683,
+      "compressed": 505
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Modules/shell.swiftmodule/arm64-apple-ios.private.swiftinterface",
+      "group": "framework/shell.framework",
+      "raw": 1183,
+      "compressed": 501
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Modules/shell.swiftmodule/arm64-apple-ios.swiftinterface",
+      "group": "framework/shell.framework",
+      "raw": 1183,
+      "compressed": 501
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/etc/profile.d/minis.sh",
+      "group": "other_app_files",
+      "raw": 672,
+      "compressed": 423
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswresample.framework/Info.plist",
+      "group": "framework/libswresample.framework",
+      "raw": 882,
+      "compressed": 348
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavfilter.framework/Info.plist",
+      "group": "framework/libavfilter.framework",
+      "raw": 876,
+      "compressed": 346
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libswscale.framework/Info.plist",
+      "group": "framework/libswscale.framework",
+      "raw": 873,
+      "compressed": 346
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavcodec.framework/Info.plist",
+      "group": "framework/libavcodec.framework",
+      "raw": 873,
+      "compressed": 345
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavformat.framework/Info.plist",
+      "group": "framework/libavformat.framework",
+      "raw": 876,
+      "compressed": 345
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/libavutil.framework/Info.plist",
+      "group": "framework/libavutil.framework",
+      "raw": 870,
+      "compressed": 344
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Modules/shell.swiftmodule/arm64-apple-ios.swiftdoc",
+      "group": "framework/shell.framework",
+      "raw": 408,
+      "compressed": 344
+    },
+    {
+      "path": "Payload/Minis.app/PrivacyInfo.xcprivacy",
+      "group": "other_app_files",
+      "raw": 1246,
+      "compressed": 341
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/FFmpeg.framework/Info.plist",
+      "group": "framework/FFmpeg.framework",
+      "raw": 861,
+      "compressed": 339
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/text.framework/Headers/text.h",
+      "group": "framework/text.framework",
+      "raw": 478,
+      "compressed": 289
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/awk.framework/Headers/awk.h",
+      "group": "framework/awk.framework",
+      "raw": 471,
+      "compressed": 288
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/files.framework/Headers/files.h",
+      "group": "framework/files.framework",
+      "raw": 485,
+      "compressed": 288
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Headers/shell.h",
+      "group": "framework/shell.framework",
+      "raw": 485,
+      "compressed": 288
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ro.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 522,
+      "compressed": 288
+    },
+    {
+      "path": "Payload/Minis.app/ro.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 522,
+      "compressed": 288
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/tar.framework/Headers/tar.h",
+      "group": "framework/tar.framework",
+      "raw": 471,
+      "compressed": 287
+    },
+    {
+      "path": "Payload/Minis.app/en.lproj/AppShortcuts.strings",
+      "group": "localization",
+      "raw": 666,
+      "compressed": 282
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ru.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 406,
+      "compressed": 280
+    },
+    {
+      "path": "Payload/Minis.app/ru.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 406,
+      "compressed": 280
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/pl.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 438,
+      "compressed": 277
+    },
+    {
+      "path": "Payload/Minis.app/pl.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 438,
+      "compressed": 277
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/pt-BR.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 404,
+      "compressed": 266
+    },
+    {
+      "path": "Payload/Minis.app/pt-BR.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 404,
+      "compressed": 266
+    },
+    {
+      "path": "Payload/Minis.app/RootfsPatch.bundle/manifest.plist",
+      "group": "other_app_files",
+      "raw": 668,
+      "compressed": 263
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/fr.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 335,
+      "compressed": 256
+    },
+    {
+      "path": "Payload/Minis.app/fr.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 335,
+      "compressed": 256
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/es.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 338,
+      "compressed": 245
+    },
+    {
+      "path": "Payload/Minis.app/es.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 338,
+      "compressed": 245
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/hr.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 338,
+      "compressed": 244
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/tr.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 318,
+      "compressed": 244
+    },
+    {
+      "path": "Payload/Minis.app/hr.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 338,
+      "compressed": 244
+    },
+    {
+      "path": "Payload/Minis.app/tr.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 318,
+      "compressed": 244
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/th.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 295,
+      "compressed": 227
+    },
+    {
+      "path": "Payload/Minis.app/th.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 295,
+      "compressed": 227
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ja.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 283,
+      "compressed": 221
+    },
+    {
+      "path": "Payload/Minis.app/ja.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 283,
+      "compressed": 221
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/fil.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 287,
+      "compressed": 220
+    },
+    {
+      "path": "Payload/Minis.app/fil.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 287,
+      "compressed": 220
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ko.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 279,
+      "compressed": 218
+    },
+    {
+      "path": "Payload/Minis.app/ko.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 279,
+      "compressed": 218
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/de.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 279,
+      "compressed": 212
+    },
+    {
+      "path": "Payload/Minis.app/de.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 279,
+      "compressed": 212
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/id.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 278,
+      "compressed": 210
+    },
+    {
+      "path": "Payload/Minis.app/id.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 278,
+      "compressed": 210
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/ms.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 274,
+      "compressed": 206
+    },
+    {
+      "path": "Payload/Minis.app/ms.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 274,
+      "compressed": 206
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/zh-Hans.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 265,
+      "compressed": 203
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/zh-Hant.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 265,
+      "compressed": 203
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hans.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 265,
+      "compressed": 203
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hant.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 265,
+      "compressed": 203
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/en.lproj/Localizable.stringsdict",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 277,
+      "compressed": 190
+    },
+    {
+      "path": "Payload/Minis.app/en.lproj/Localizable.stringsdict",
+      "group": "localization",
+      "raw": 277,
+      "compressed": 190
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/xdg-open",
+      "group": "other_app_files",
+      "raw": 188,
+      "compressed": 153
+    },
+    {
+      "path": "Payload/Minis.app/Launch Screen.storyboardc/Info.plist",
+      "group": "other_app_files",
+      "raw": 258,
+      "compressed": 149
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/MinisShare.appex/MainInterface.storyboardc/Info.plist",
+      "group": "extension/MinisShare.appex",
+      "raw": 258,
+      "compressed": 149
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/root/.ashrc",
+      "group": "other_app_files",
+      "raw": 107,
+      "compressed": 98
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/shell.framework/Modules/module.modulemap",
+      "group": "framework/shell.framework",
+      "raw": 140,
+      "compressed": 92
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/gnome-open",
+      "group": "other_app_files",
+      "raw": 93,
+      "compressed": 82
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/kde-open",
+      "group": "other_app_files",
+      "raw": 93,
+      "compressed": 82
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/sensible-browser",
+      "group": "other_app_files",
+      "raw": 93,
+      "compressed": 82
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/www-browser",
+      "group": "other_app_files",
+      "raw": 93,
+      "compressed": 82
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/bin/x-www-browser",
+      "group": "other_app_files",
+      "raw": 93,
+      "compressed": 82
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/ios_system.framework/Modules/module.modulemap",
+      "group": "framework/ios_system.framework",
+      "raw": 101,
+      "compressed": 80
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/files.framework/Modules/module.modulemap",
+      "group": "framework/files.framework",
+      "raw": 91,
+      "compressed": 74
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/text.framework/Modules/module.modulemap",
+      "group": "framework/text.framework",
+      "raw": 89,
+      "compressed": 73
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/awk.framework/Modules/module.modulemap",
+      "group": "framework/awk.framework",
+      "raw": 87,
+      "compressed": 72
+    },
+    {
+      "path": "Payload/Minis.app/Frameworks/tar.framework/Modules/module.modulemap",
+      "group": "framework/tar.framework",
+      "raw": 87,
+      "compressed": 72
+    },
+    {
+      "path": "Payload/Minis.app/Metadata.appintents/version.json",
+      "group": "other_app_files",
+      "raw": 52,
+      "compressed": 43
+    },
+    {
+      "path": "Payload/Minis.app/PlugIns/AgentWidgetExtension.appex/Metadata.appintents/version.json",
+      "group": "extension/AgentWidgetExtension.appex",
+      "raw": 52,
+      "compressed": 43
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/etc/pip/pip.conf",
+      "group": "other_app_files",
+      "raw": 38,
+      "compressed": 38
+    },
+    {
+      "path": "Payload/Minis.app/PkgInfo",
+      "group": "other_app_files",
+      "raw": 8,
+      "compressed": 8
+    },
+    {
+      "path": "Payload/Minis.app/de.lproj/nlu.appintents/375d580cb829a04b6009a1db157cf152.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/en.lproj/nlu.appintents/bbab1a420121e913980872b310fd54a0.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/es.lproj/nlu.appintents/55216cf6b31e1b4e2771700592c6d0a6.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/fil.lproj/nlu.appintents/9ce7d42ecb2e2f9d1ff1bcbd1defe46e.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/fr.lproj/nlu.appintents/915c2532108dcf288d3177f230d6f817.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/hr.lproj/nlu.appintents/151996d529763fdff275dedc6101af19.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/id.lproj/nlu.appintents/dc49290e881b86bdd87c503bd846fce3.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/ja.lproj/nlu.appintents/713a0fedcf4f436ff882e967da492295.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/ko.lproj/nlu.appintents/763603b76d6c39211a068aba0da043a8.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/ms.lproj/nlu.appintents/ff5ab737af68d8339e275193ef7701e7.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/pl.lproj/nlu.appintents/a55311813b727b38400de94b1e275288.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/pt-BR.lproj/nlu.appintents/e6d52592ebbf4ce1c8e0784ab69b8fef.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/ro.lproj/nlu.appintents/888ba10c848b4028c04561c5d62554de.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/ru.lproj/nlu.appintents/219ab3b334cbfaddc6b9942ced40effb.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/th.lproj/nlu.appintents/5c65b13a5c650588a4af72577373bede.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/tr.lproj/nlu.appintents/a7946e919298f26e07d64cef48195233.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hans.lproj/nlu.appintents/d4c0ea792a6345b9d37a0bcd4b9c152f.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/zh-Hant.lproj/nlu.appintents/33aadfd889da1a1e2519054abb7df7b0.version",
+      "group": "localization",
+      "raw": 1,
+      "compressed": 1
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/transport/__init__.py",
+      "group": "other_app_files",
+      "raw": 0,
+      "compressed": 0
+    },
+    {
+      "path": "Payload/Minis.app/default_mount/usr/local/lib/minis-mcp-cli/utils/__init__.py",
+      "group": "other_app_files",
+      "raw": 0,
+      "compressed": 0
+    }
+  ],
+  "baseline_sha256": "2587002a63f2240fbb6d93a8fcf7d097eb808f07875de5d68bcb9b3f369983e9",
+  "changes_bytes": {
+    "bytes": 311005,
+    "entry_bytes": 849087,
+    "app_bytes": 849087
+  },
+  "group_changes": {
+    "assets": {
+      "raw": 0,
+      "compressed": 1
+    },
+    "extension/AgentWidgetExtension.appex": {
+      "raw": 1,
+      "compressed": -1
+    },
+    "extension/MinisFileProvider.appex": {
+      "raw": 1,
+      "compressed": 0
+    },
+    "extension/MinisShare.appex": {
+      "raw": 1,
+      "compressed": -1
+    },
+    "framework/FFmpeg.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/awk.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/files.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/ios_system.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libavcodec.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libavfilter.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libavformat.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libavutil.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libswift_Concurrency.dylib": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libswresample.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/libswscale.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/shell.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/tar.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "framework/text.framework": {
+      "raw": 0,
+      "compressed": 0
+    },
+    "localization": {
+      "raw": -5,
+      "compressed": -4
+    },
+    "main_including_aot": {
+      "raw": 849088,
+      "compressed": 311007
+    },
+    "other_app_files": {
+      "raw": 1,
+      "compressed": 3
+    },
+    "rootfs": {
+      "raw": 0,
+      "compressed": 0
+    }
+  }
+}

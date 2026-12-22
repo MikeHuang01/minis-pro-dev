@@ -135,7 +135,9 @@ final class BackupJSONLStreamReader<T: Codable> {
         /// buffer small and the syscall count sane.
         var chunkBytes: Int = 64 * 1024
 
-        static let `default` = Limits()
+        // Computed, not stored: Swift does not allow static stored properties
+        // on a type nested inside a generic type.
+        static var `default`: Limits { Limits() }
     }
 
     /// Envelope header + payload. `t` is the writer's record type

@@ -55,9 +55,10 @@ do {
         let tail = c.forceFlush(trigger, now: 0.02)
         check("thinking: forced \(trigger) emits exact tail", tail == "tail-中文" && !c.hasPending)
     }
-    var sizeC = ThinkingDeltaCoalescer(timeThreshold: 10, utf16Threshold: 8)
-    _ = sizeC.append("a", now: 0); _ = sizeC.forceFlush(.firstSegment, now: 0)
-    check("thinking: utf16 size threshold triggers", sizeC.append("1234567", now: 0.01) == .size)
+      var sizeC = ThinkingDeltaCoalescer(timeThreshold: 10, utf16Threshold: 8)
+      _ = sizeC.append("a", now: 0); _ = sizeC.forceFlush(.firstSegment, now: 0)
+      // The policy flushes once the pending UTF-16 count reaches the threshold.
+      check("thinking: utf16 size threshold triggers", sizeC.append("12345678", now: 0.01) == .size)
     var timeC = ThinkingDeltaCoalescer(timeThreshold: 0.25, utf16Threshold: 10_000)
     _ = timeC.append("a", now: 0); _ = timeC.forceFlush(.firstSegment, now: 0)
     check("thinking: time threshold triggers on schedule", timeC.append("b", now: 0.26) == .time)

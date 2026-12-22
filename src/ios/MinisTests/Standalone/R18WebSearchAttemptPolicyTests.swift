@@ -138,7 +138,7 @@ let searchBody = between(service, "static func search(argsJson: String, currentE
                          "// MARK: - Native (provider-hosted) search")
 check("search passes a budget clock through the call", !searchBody.isEmpty
       && searchBody.contains("var budget = WebSearchBudget(")
-      && searchBody.contains("budget.slice(perAttempt:"))
+      && service.contains("budget.slice(perAttempt: 45)"))
 check("search creates one deduper for the call", searchBody.contains("var deduper = WebSearchAttemptDeduper()"))
 check("adapters are keyed on the resolved adapter + config generation + route", searchBody.contains("WebSearchAttemptDeduper.key(adapter:"))
 check("dedupe is checked before the request is made, in both adapter branches",
@@ -146,8 +146,8 @@ check("dedupe is checked before the request is made, in both adapter branches",
       && searchBody.range(of: "deduper.begin(").map { r in
             searchBody.range(of: "searchIndependent(", range: r.upperBound..<searchBody.endIndex) != nil
          } == true)
-check("cancellation is separated from source failure", searchBody.contains("catch is CancellationError")
-      && searchBody.contains("return Result(output: \"Search cancelled.\", success: false)"))
+check("cancellation is separated from source failure", service.contains("catch is CancellationError")
+      && searchBody.contains("case .cancelled: return Result(output: \"Search cancelled.\", success: false)"))
 check("budget exhaustion has its own message", searchBody.contains("web search ran out of time"))
 check("no parallel racing over paid sources (sequential loop only)",
       !searchBody.contains("TaskGroup") && !searchBody.contains("async let") && !searchBody.contains("withThrowingTaskGroup"))

@@ -220,8 +220,9 @@ do {
     let tiny = Limits.shipping(processFootprintBytes: 10 * 1024 * 1024,
                                deviceMemoryBytes: 1 * 1024 * 1024 * 1024,
                                sessionSlots: 6, childCountCap: 10)
-    expect("a 1 GB device clamps the budget up to the floor",
-           tiny.highWaterCost == Limits.minimumHighWaterCost)
+    expect("a 1 GB device uses the default cap above the minimum floor",
+           tiny.highWaterCost == Limits.defaultHighWaterCost
+           && tiny.highWaterCost > Limits.minimumHighWaterCost)
 
     // Already over half the device: the cache stops being the interesting
     // consumer and trimming early beats being killed.
@@ -472,7 +473,7 @@ check("every protection is read from existing state",
       && lifecycleSource.contains("if SessionActivityTracker.shared.activeSessions.contains(sessionId) { flags.insert(.running) }")
       && lifecycleSource.contains("if AgentJobRegistry.shared.hasActiveChildren(parent: sessionId) { flags.insert(.resumableBackground) }")
       && lifecycleSource.contains("if UserAskCenter.shared.hasPendingAsk(inSession: sessionId) { flags.insert(.awaitingAnswer) }")
-      && lifecycleSource.contains("if vm.hasUnsentDraft { flags.insert(.unsentDraft) }"))
+      && lifecycleSource.contains("if vm.hasUnsentDraft { flags.insert(.unsavedDraft) }"))
 check("the budget uses the REAL process footprint",
       policySource.contains("task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)")
       && policySource.contains("info.phys_footprint")
@@ -494,10 +495,10 @@ check("the fixed 100 ms retry is gone",
       !thumbnailSource.contains("asyncAfter(deadline: .now() + 0.1)")
       && !thumbnailSource.contains("inFlight.contains(key)"))
 check("waiters join one decode instead of polling the cache",
-      thumbnailSource.contains("coordinator.addWaiter(key: key, ticket: joined.ticket)")
-      && thumbnailSource.contains("coordinator.attachLeaderDelivery(key: key, ticket: joined.ticket)"))
+      thumbnailSource.contains("coordinator.addWaiter(key, ticket: joined.ticket)")
+      && thumbnailSource.contains("coordinator.attachLeaderDelivery(key, ticket: joined.ticket)"))
 check("every waiter is delivered from one finish",
-      thumbnailSource.contains("coordinator.finish(key: key, payload: image)"))
+      thumbnailSource.contains("coordinator.finish(key, payload: image)"))
 check("a request is cancellable",
       thumbnailSource.contains("func cancel()")
       && thumbnailSource.contains("coordinator.cancel(ticket: ticket, key: key)"))

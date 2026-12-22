@@ -1901,6 +1901,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var foregroundObserver: NSObjectProtocol?
     /// Timer that logs tool execution status while the app is backgrounded.
     var backgroundStatusTimer: Timer?
+    /// One-shot state for the background status timer: the near-deadline
+    /// warning is emitted at most once, and periodic status is detail-only.
+    var backgroundStatusWarningSent = false
+    var backgroundStatusDetailLastLogAt: TimeInterval = 0
     let defaultCommandTimeout: TimeInterval = 900 // 15 minutes
     /// PID of the currently running shell command (0 = none).
     @Published var runningCommandPid: Int32 = 0

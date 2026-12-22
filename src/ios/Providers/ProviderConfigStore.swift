@@ -253,9 +253,48 @@ final class ProviderConfigStore: ObservableObject {
     private var modelRefreshSuccessAt: [String: Date] = [:]
     private var automaticModelRefreshRunning = false
     private static let modelRefreshFailureBackoff: TimeInterval = 15 * 60
+    private static let modelRefreshAttemptDefaultsPrefix = "modelRefresh.attempt.v1."
+    private static let modelRefreshSuccessDefaultsPrefix = "modelRefresh.success.v1."
+
+    private func persistedModelRefreshDate(prefix: String, instanceId: String) -> Date? {
+        guard let stamp = UserDefaults.standard.object(forKey: prefix + instanceId) as? Double,
+              stamp.isFinite, stamp > 0 else { return nil }
+        return Date(timeIntervalSince1970: stamp)
+    }
+
+    private func lastModelRefreshAttempt(for instanceId: String) -> Date? {
+        modelRefreshAttemptAt[instanceId]
+            ?? persistedModelRefreshDate(prefix: Self.modelRefreshAttemptDefaultsPrefix, instanceId: instanceId)
+    }
+
+    private func lastModelRefreshSuccess(for instanceId: String) -> Date? {
+        modelRefreshSuccessAt[instanceId]
+            ?? persistedModelRefreshDate(prefix: Self.modelRefreshSuccessDefaultsPrefix, instanceId: instanceId)
+    }
+
+    private func recordModelRefreshAttempt(for instanceId: String, at date: Date = Date()) {
+        modelRefreshAttemptAt[instanceId] = date
+        UserDefaults.standard.set(date.timeIntervalSince1970,
+                                  forKey: Self.modelRefreshAttemptDefaultsPrefix + instanceId)
+    }
+
+    private func recordModelRefreshSuccess(for instanceId: String, at date: Date = Date()) {
+        modelRefreshSuccessAt[instanceId] = date
+        UserDefaults.standard.set(date.timeIntervalSince1970,
+                                  forKey: Self.modelRefreshSuccessDefaultsPrefix + instanceId)
+    }
+
+    private func clearPersistedModelRefreshDates() {
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix(Self.modelRefreshAttemptDefaultsPrefix)
+            || key.hasPrefix(Self.modelRefreshSuccessDefaultsPrefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
 
     func modelRefreshDates(for instanceId: String) -> (lastAttemptAt: Date?, lastSuccessAt: Date?) {
-        (modelRefreshAttemptAt[instanceId], modelRefreshSuccessAt[instanceId])
+        (lastModelRefreshAttempt(for: instanceId), lastModelRefreshSuccess(for: instanceId))
     }
 
     private let fileURL: URL
@@ -2981,7 +3020,7 @@ final class ProviderConfigStore: ObservableObject {
         }
         modelRefreshFlights[instance.id]?.task.cancel()
         let id = UUID()
-        modelRefreshAttemptAt[instance.id] = Date()
+        recordModelRefreshAttempt(for: instance.id)
         let task = Task { @MainActor in
             await self.performModelRefresh(for: instance, caller: caller,
                                            revision: revision, auth: auth)
@@ -3015,7 +3054,7 @@ final class ProviderConfigStore: ObservableObject {
             let diff = replaceEntries(for: instance.id, models: result.models, caller: caller)
             // Fallback data is usable, but it is not a fresh vendor response.
             if result.vendorError == nil {
-                modelRefreshSuccessAt[instance.id] = Date()
+                recordModelRefreshSuccess(for: instance.id)
             }
             for w in result.warnings { logger.warning("⚠️ \(w)") }
             outcome = ModelRefreshOutcome(source: ModelRefreshSource(fetchSource: result.source),
@@ -3053,8 +3092,8 @@ final class ProviderConfigStore: ObservableObject {
     /// Auto-refresh: fetch models for a single instance, skipping if user has custom models.
     private func autoRefreshModels(for instance: ProviderInstance) async {
         guard ModelRefreshPolicy.shouldAttempt(now: Date(),
-            lastAttemptAt: modelRefreshAttemptAt[instance.id],
-            lastSuccessAt: modelRefreshSuccessAt[instance.id],
+            lastAttemptAt: lastModelRefreshAttempt(for: instance.id),
+            lastSuccessAt: lastModelRefreshSuccess(for: instance.id),
             successWindow: Self.modelsRefreshWindow,
             failureBackoff: Self.modelRefreshFailureBackoff) else { return }
         // [T-mimo-shadow-voice] No longer skipped for "voice-only" providers —
@@ -3186,6 +3225,7 @@ final class ProviderConfigStore: ObservableObject {
         if versionChanged {
             modelRefreshSuccessAt.removeAll()
             modelRefreshAttemptAt.removeAll()
+            clearPersistedModelRefreshDates()
         }
 
         let enabledInstances = config.instances.filter(\.isEnabled)

@@ -182,7 +182,7 @@ if store.isEmpty || app.isEmpty {
     } else {
         check("refreshAllModelsIfNeeded exists", false)
     }
-    if let a = store.range(of: "modelRefreshAttemptAt[instance.id] = Date()"),
+    if let a = store.range(of: "recordModelRefreshAttempt(for: instance.id)"),
        let b = store.range(of: "let task = Task { @MainActor in") {
         check("attempt is stamped before the fetch task starts", a.lowerBound < b.lowerBound)
     } else {

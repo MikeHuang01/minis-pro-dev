@@ -10,6 +10,9 @@ final class StreamingHangLogger {
     private let logger = AppLogger(category: "HangDetector")
     private let queue = DispatchQueue(label: "com.openminis.app.StreamingHangLogger")
     private var refCount: Int = 0
+    /// Process-lifetime root ownership. SwiftUI may call the root's onAppear
+    /// again after a hierarchy rebuild; only the first call may acquire.
+    private var processRootAcquired = false
     private var flushTimer: DispatchSourceTimer?
 
     // [T-diag-log-noise] Retuned 2026-08-11. This is a backstop monitor, not a
@@ -51,13 +54,28 @@ final class StreamingHangLogger {
 
     func acquire(reason: String) {
         queue.async {
-            self.refCount += 1
-            if self.refCount == 1 {
-                let started = HangDetector.start(withThresholdMs: self.thresholdMs)
-                self.resetWindow(at: ProcessInfo.processInfo.systemUptime)
-                self.logger.info("[StreamHang] start reason=\(reason) started=\(started) thresholdMs=\(HangDetector.thresholdMs)")
-                self.startFlushTimerLocked()
-            }
+            self.acquireLocked(reason: reason)
+        }
+    }
+
+    /// One-time per-process owner for the always-on launch monitor. Repeated
+    /// root onAppear calls are idempotent and never inflate the refcount.
+    /// Streaming continues to use paired acquire/release leases.
+    func acquireProcessRootOnce(reason: String) {
+        queue.async {
+            guard !self.processRootAcquired else { return }
+            self.processRootAcquired = true
+            self.acquireLocked(reason: reason)
+        }
+    }
+
+    private func acquireLocked(reason: String) {
+        self.refCount += 1
+        if self.refCount == 1 {
+            let started = HangDetector.start(withThresholdMs: self.thresholdMs)
+            self.resetWindow(at: ProcessInfo.processInfo.systemUptime)
+            self.logger.info("[StreamHang] start reason=\(reason) started=\(started) thresholdMs=\(HangDetector.thresholdMs)")
+            self.startFlushTimerLocked()
         }
     }
 

@@ -335,6 +335,9 @@ extension AIChatViewModel {
 
         guard let grant = backgroundTaskSlot.current,
               backgroundTaskSlot.releaseIfCurrent(grant) else { return }
+        let endRemaining = UIApplication.shared.backgroundTimeRemaining
+        let endRemainingStr = endRemaining > 99999 ? "unlimited" : String(format: "%.1fs", endRemaining)
+        logger.info("[Background] ⏱ status ended remaining: \(endRemainingStr) | \(backgroundToolStatusSummary())")
         stopBackgroundStatusTimer()
         let remaining = UIApplication.shared.backgroundTimeRemaining
         let remainingStr = remaining > 99999 ? "unlimited" : String(format: "%.1fs", remaining)
@@ -545,31 +548,44 @@ extension AIChatViewModel {
     /// Only emits logs when the app is actually in the background.
     func startBackgroundStatusTimer() {
         stopBackgroundStatusTimer()
-        let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] timer in
+        backgroundStatusWarningSent = false
+        backgroundStatusDetailLastLogAt = 0
+        // Build unscheduled, then register exactly once in common modes. The
+        // old scheduledTimer + RunLoop.add double-registered the same timer.
+        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            // Only log when actually in background
-            guard UIApplication.shared.applicationState != .active else { return }
+            // State-driven lifetime: there is no background work to report in
+            // the foreground, so cancel immediately instead of waking every 5s.
+            guard UIApplication.shared.applicationState == .background else {
+                self.stopBackgroundStatusTimer()
+                return
+            }
             let remaining = UIApplication.shared.backgroundTimeRemaining
             guard remaining < 99999 else {
                 // Background task ended — stop timer
-                timer.invalidate()
-                self.backgroundStatusTimer = nil
+                self.stopBackgroundStatusTimer()
                 return
             }
             let remainingStr = String(format: "%.1fs", remaining)
-            let status = self.backgroundToolStatusSummary()
-            // Escalate to WARN once we're inside the last 15s — past this
-            // point iOS is liable to suspend the process at any moment, so
-            // any subsequent log noise is ranked accordingly. Below 60s
-            // we keep the existing 5s cadence; we don't need finer
-            // granularity until we're closer to expiry.
-            if remaining < 15 {
+            // Periodic per-5s status is an opt-in detailed diagnostic. Default
+            // mode only keeps one warning near expiry plus the end summary.
+            if AppLogger.isDetailEnabled() {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.backgroundStatusDetailLastLogAt >= 4.5 {
+                    self.backgroundStatusDetailLastLogAt = now
+                    let status = self.backgroundToolStatusSummary()
+                    logger.info("[Background] ⏱ remaining: \(remainingStr) | \(status)")
+                }
+            }
+            // One-shot warning inside the last 15s. Re-arming happens only
+            // when a new OS background grant starts, never on every tick.
+            if remaining < 15, !self.backgroundStatusWarningSent {
+                self.backgroundStatusWarningSent = true
+                let status = self.backgroundToolStatusSummary()
                 logger.warning("[Background] ⏱ remaining: \(remainingStr) (CRITICAL <15s) | \(status)")
-            } else {
-                logger.info("[Background] ⏱ remaining: \(remainingStr) | \(status)")
             }
         }
-        RunLoop.current.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .common)
         backgroundStatusTimer = timer
     }
 

@@ -63,9 +63,11 @@ check("cancelled, disabled or config/auth-rotated results never replace entries"
       storeSource.contains("guard !Task.isCancelled, configRevision == revision, authRevision == auth,")
       && storeSource.contains("config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {"))
 check("attempt time is stamped before the task; only a vendor response counts as success",
-      storeSource.contains("modelRefreshAttemptAt[instance.id] = Date()")
+      storeSource.contains("recordModelRefreshAttempt(for: instance.id)")
       && storeSource.contains("if result.vendorError == nil {")
-      && storeSource.contains("modelRefreshSuccessAt[instance.id] = Date()"))
+      && storeSource.contains("recordModelRefreshSuccess(for: instance.id)")
+      && storeSource.contains("modelRefreshAttemptDefaultsPrefix")
+      && storeSource.contains("modelRefreshSuccessDefaultsPrefix"))
 check("automatic refreshes use one worker and the pure rolling/backoff gate",
       storeSource.contains("guard !automaticModelRefreshRunning else { return }")
       && storeSource.contains("guard ModelRefreshPolicy.shouldAttempt(now: Date(),")

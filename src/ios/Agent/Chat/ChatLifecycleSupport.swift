@@ -1168,6 +1168,15 @@ final class ViewModelCache {
         }
     }
 
+    /// Cancel every cached VM's background status timer immediately when the
+    /// scene becomes active. The timer also self-cancels on its next tick as a
+    /// backstop, but foreground return should not wait up to five seconds.
+    func stopAllBackgroundStatusTimers() {
+        for (_, vm) in cache {
+            if vm.backgroundStatusTimer != nil { vm.stopBackgroundStatusTimer() }
+        }
+    }
+
     // MARK: - Pending Transfer
 
     /// Stash for input content being moved to another session.

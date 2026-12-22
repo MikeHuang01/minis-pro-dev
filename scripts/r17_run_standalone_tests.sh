@@ -257,7 +257,7 @@ fi
 # source contracts; the cache harness also compiles the coordinator slice).
 # R18 N2/N3 compiles and executes the shipping estimate/usage/refresh policies.
 # R18.1 E3/E4 compiles and executes the scheduler/registry plus wiring checks.
-for name in R18CachePolicyTests R18N2N3PolicyTests AppLoggerNoiseAndPrivacyTests ExternalURLOpenRouterTests R181E3E4TaskSchedulerTests; do
+for name in R18CachePolicyTests R18N2N3PolicyTests R18BackgroundStatusPolicyTests AppLoggerNoiseAndPrivacyTests ExternalURLOpenRouterTests R181E3E4TaskSchedulerTests; do
   if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
     run_swift "$name"
   fi

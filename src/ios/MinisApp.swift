@@ -380,7 +380,7 @@ struct MinisApp: App {
                     // Acquired once at launch, never released; HangDetector
                     // itself is cheap (100ms poll on a background thread,
                     // observer write on each runloop hop).
-                    StreamingHangLogger.shared.acquire(reason: "app-launch always-on")
+                    StreamingHangLogger.shared.acquireProcessRootOnce(reason: "app-launch always-on")
                     // [T-ios-backup-shared-leak] One-shot migration: an earlier
                     // build delivered backup packages into shared/Backups/,
                     // which is bind-mounted into the guest at /var/minis/shared
@@ -549,6 +549,9 @@ struct MinisApp: App {
             Task { @MainActor in
                 await Task.yield()
 
+                // E2: background status timers are only valid while an OS
+                // background grant is active. Cancel all cached VMs on return.
+                ViewModelCache.shared.stopAllBackgroundStatusTimers()
                 ViewModelCache.shared.resumeAllStreamingUI()
 
                 SessionLockStore.shared.evaluateAppLock()

@@ -308575,6 +308575,535 @@
           }
         }
       }
+    },
+    "Approved flat v3 environment is missing its iPhoneOS16.4 SDK or v2/build-tipa.py." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Approved flat v3 environment is missing its iPhoneOS16.4 SDK or v2/build-tipa.py."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已批准的扁平 v3 环境缺少 iPhoneOS16.4 SDK 或 v2/build-tipa.py。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已批准的扁平 v3 環境缺少 iPhoneOS16.4 SDK 或 v2/build-tipa.py。"
+          }
+        }
+      }
+    },
+    "Could not safely inspect the inner MinisDev.tar." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not safely inspect the inner MinisDev.tar."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法安全检查内层 MinisDev.tar。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法安全檢查內層 MinisDev.tar。"
+          }
+        }
+      }
+    },
+    "Could not safely stage the approved legacy wrapper." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not safely stage the approved legacy wrapper."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法安全暂存已批准的旧版包装包。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法安全暫存已批准的舊版包裝包。"
+          }
+        }
+      }
+    },
+    "Could not verify the ZIP payload digest." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not verify the ZIP payload digest."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法校验 ZIP 载荷文件的摘要。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法校驗 ZIP 載荷檔案的摘要。"
+          }
+        }
+      }
+    },
+    "Could not verify the selected archive digest." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not verify the selected archive digest."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法校验所选归档的摘要。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法校驗所選歸檔的摘要。"
+          }
+        }
+      }
+    },
+    "Deployment finished, but its receipt did not verify as managed; review the RootFS state before use." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deployment finished, but its receipt did not verify as managed; review the RootFS state before use."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部署已结束，但回执未通过受管校验；使用前请检查 RootFS 状态。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部署已結束，但回執未通過受管校驗；使用前請檢查 RootFS 狀態。"
+          }
+        }
+      }
+    },
+    "Inner archive listing was incomplete; refusing extraction." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inner archive listing was incomplete; refusing extraction."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内层归档列表不完整，拒绝解压。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內層歸檔列表不完整，拒絕解壓。"
+          }
+        }
+      }
+    },
+    "Inner archive must contain exactly one safe MinisDev/ tree." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inner archive must contain exactly one safe MinisDev/ tree."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内层归档必须恰好包含一个安全的 MinisDev/ 目录树。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內層歸檔必須恰好包含一個安全的 MinisDev/ 目錄樹。"
+          }
+        }
+      }
+    },
+    "Legacy archive listing was incomplete; refusing extraction." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy archive listing was incomplete; refusing extraction."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版归档列表不完整，拒绝解压。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版歸檔列表不完整，拒絕解壓。"
+          }
+        }
+      }
+    },
+    "Legacy inner tar is not a regular file." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy inner tar is not a regular file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版内层 tar 不是普通文件。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版內層 tar 不是一般檔案。"
+          }
+        }
+      }
+    },
+    "Legacy kit SHA256SUMS contains a directory entry." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy kit SHA256SUMS contains a directory entry."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版工具包的 SHA256SUMS 包含目录条目。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版工具包的 SHA256SUMS 包含目錄項目。"
+          }
+        }
+      }
+    },
+    "Legacy kit SHA256SUMS contains an unsafe member path." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy kit SHA256SUMS contains an unsafe member path."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版工具包的 SHA256SUMS 包含不安全的成员路径。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版工具包的 SHA256SUMS 包含不安全的成員路徑。"
+          }
+        }
+      }
+    },
+    "Legacy kit SHA256SUMS does not uniquely cover all archive files and the approved inner tar." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy kit SHA256SUMS does not uniquely cover all archive files and the approved inner tar."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版工具包的 SHA256SUMS 未唯一覆盖全部归档文件及已批准的内层 tar。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版工具包的 SHA256SUMS 未唯一涵蓋全部歸檔檔案及已批准的內層 tar。"
+          }
+        }
+      }
+    },
+    "Legacy kit archive paths or required checksum members are invalid." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy kit archive paths or required checksum members are invalid."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版工具包归档路径或必需的校验成员无效。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版工具包歸檔路徑或必需的校驗成員無效。"
+          }
+        }
+      }
+    },
+    "Legacy kit member did not match SHA256SUMS." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy kit member did not match SHA256SUMS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版工具包成员与 SHA256SUMS 不匹配。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版工具包成員與 SHA256SUMS 不符。"
+          }
+        }
+      }
+    },
+    "Legacy wrapper expanded contents exceed the safe staging limit." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legacy wrapper expanded contents exceed the safe staging limit."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版包装包解压后的内容超过安全暂存上限。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版包裝包解壓後的內容超過安全暫存上限。"
+          }
+        }
+      }
+    },
+    "Only the approved legacy and flat v3 MinisDev archives can be deployed." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only the approved legacy and flat v3 MinisDev archives can be deployed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只能部署已批准的旧版和扁平 v3 MinisDev 归档。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只能部署已批准的舊版和扁平 v3 MinisDev 歸檔。"
+          }
+        }
+      }
+    },
+    "Selected gzip archive does not match the approved legacy MinisDev kit digest, size, or format." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selected gzip archive does not match the approved legacy MinisDev kit digest, size, or format."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选 gzip 归档不符合已批准的旧版 MinisDev 工具包摘要、大小或格式。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所選 gzip 歸檔不符合已批准的舊版 MinisDev 工具包摘要、大小或格式。"
+          }
+        }
+      }
+    },
+    "The ZIP payload digest is not approved." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The ZIP payload digest is not approved."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该 ZIP 载荷文件摘要未获批准。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "該 ZIP 載荷檔案摘要未獲批准。"
+          }
+        }
+      }
+    },
+    "This archive format has no approved MinisDev installer route." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This archive format has no approved MinisDev installer route."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此归档格式没有已批准的 MinisDev 安装路径。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此歸檔格式沒有已批准的 MinisDev 安裝路徑。"
+          }
+        }
+      }
+    },
+    "This generic archive digest is not approved for MinisDev deployment." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This generic archive digest is not approved for MinisDev deployment."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此通用归档摘要未获准用于 MinisDev 部署。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此通用歸檔摘要未獲准用於 MinisDev 部署。"
+          }
+        }
+      }
+    },
+    "This gzip archive is not an approved MinisDev build archive." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This gzip archive is not an approved MinisDev build archive."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 gzip 归档不是已批准的 MinisDev 构建归档。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 gzip 歸檔不是已批准的 MinisDev 構建歸檔。"
+          }
+        }
+      }
+    },
+    "ZIP must contain exactly one safe MinisDevOfflineKit.tar.gz file." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ZIP must contain exactly one safe MinisDevOfflineKit.tar.gz file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ZIP 必须恰好包含一个安全的 MinisDevOfflineKit.tar.gz 文件。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ZIP 必須恰好包含一個安全的 MinisDevOfflineKit.tar.gz 檔案。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

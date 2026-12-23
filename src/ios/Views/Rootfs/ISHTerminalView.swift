@@ -245,9 +245,10 @@ class ISHTerminalViewModel: ObservableObject {
         // feed the whole pending buffer in one main-queue turn: large output
         // must yield to touch/keyboard events while preserving byte order.
         let pendingLock = NSLock()
-        var pendingData = Data()
         var drainScheduled = false
         let backpressure = TerminalOutputBackpressure()
+        let outputBuffer = TerminalOutputStagingBuffer(memoryLimit: backpressure.highWatermark,
+                                                       sliceBytes: backpressure.sliceBytes)
         func scheduleDrain() {
             pendingLock.lock()
             guard !drainScheduled else { pendingLock.unlock(); return }
@@ -255,13 +256,17 @@ class ISHTerminalViewModel: ObservableObject {
             pendingLock.unlock()
             DispatchQueue.main.async {
                 pendingLock.lock()
-                let (slice, rest) = backpressure.nextSlice(from: pendingData)
-                pendingData = rest
-                if pendingData.isEmpty { drainScheduled = false }
+                let slice = outputBuffer.nextSlice()
+                let readFailed = outputBuffer.didLastReadFail
+                if outputBuffer.bufferedByteCount == 0 || readFailed { drainScheduled = false }
                 pendingLock.unlock()
+                if readFailed {
+                    logger.error("[Terminal] output spill read failed; queued bytes retained for retry")
+                    return
+                }
                 if !slice.isEmpty { emulator.feed(slice) }
                 pendingLock.lock()
-                let more = !pendingData.isEmpty
+                let more = outputBuffer.bufferedByteCount > 0
                 if more { drainScheduled = false }
                 pendingLock.unlock()
                 if more { scheduleDrain() }
@@ -269,11 +274,13 @@ class ISHTerminalViewModel: ObservableObject {
         }
         ISHKernel.shared.outputCallback = { (data: Data) in
             pendingLock.lock()
-            pendingData.append(data)
-            // Keep temporary bursts bounded; do not block the kernel callback.
-            // Data remains queued and is drained in order on the main actor.
-            let shouldSchedule = backpressure.shouldSchedule(bufferedBytes: pendingData.count, drainScheduled: drainScheduled)
+            let spillFailed = outputBuffer.append(data)
+            let shouldSchedule = backpressure.shouldSchedule(
+                bufferedBytes: outputBuffer.bufferedByteCount, drainScheduled: drainScheduled)
             pendingLock.unlock()
+            if spillFailed {
+                logger.error("[Terminal] output spill failed; retaining queued bytes in fallback memory")
+            }
             if shouldSchedule { scheduleDrain() }
         }
         // Wire up the terminal → TTY response path so the emulator can reply

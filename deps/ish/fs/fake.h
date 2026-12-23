@@ -145,4 +145,56 @@ void fakefs_set_path_reverse_hook(fakefs_path_reverse_hook_t hook);
  */
 void fakefs_set_rootfs_data_path(const char *abs_host_path);
 
+/* ===== File deletion guard hook =====
+ *
+ * [FEAT-minis-fileguard] Host-provided veto for destructive path operations.
+ * When installed, fakefs consults it BEFORE it removes anything for:
+ *   - unlink  (op FAKEFS_GUARD_UNLINK)  — a file is about to be deleted
+ *   - rmdir   (op FAKEFS_GUARD_RMDIR)   — a directory is about to be deleted
+ *   - rename whose destination already exists
+ *             (op FAKEFS_GUARD_REPLACE) — one file is about to be replaced by
+ *                                         renaming another over it ("mv onto")
+ *
+ * It is NOT consulted for any in-place write (open O_TRUNC / O_WRONLY,
+ * truncate, cp over an existing file through write(), dd of=). Those change a
+ * file's contents without unlinking it and are out of scope by design — see
+ * concepts/file-protection.md. file_write / file_edit go through those paths.
+ *
+ * Contract:
+ *   - `guest_path` is the absolute guest path (leading slash, normalised) the
+ *     operation targets — the file/dir for UNLINK/RMDIR, the destination for
+ *     REPLACE.
+ *   - `host_abs` is the resolved host absolute path when the target is under a
+ *     bind mount or the path-translate hook; "" when it is a plain fakefs path
+ *     (then only `guest_path` is meaningful).
+ *   - `fs_context` is current->group->fs_context (opaque; the host assigns
+ *     meaning, e.g. which chat is asking). 0 when none.
+ *   - Return true to let the operation proceed, false to REFUSE it. A refusal
+ *     makes the syscall fail with EPERM (Operation not permitted) and nothing
+ *     is removed.
+ *
+ * SYNC / BLOCKING: the hook runs on the guest thread that issued the syscall,
+ * before anything is deleted, and it MAY BLOCK (the host waits for the user to
+ * answer a confirmation). While it blocks, the calling guest process is
+ * stopped — that is the point. It must not be called from a context that
+ * holds the fakefs db lock: fakefs invokes it before taking that lock and
+ * before the host unlink/rename. Pass NULL to detach.
+ *
+ * Perf: fakefs only calls the hook for paths under "/var/minis/" (the only
+ * place protected folders and external mounts live), so the common case — a
+ * package install unlinking thousands of files under /usr, /tmp, /root — pays
+ * a single strncmp and nothing else. */
+#define FAKEFS_GUARD_UNLINK  1
+#define FAKEFS_GUARD_RMDIR   2
+#define FAKEFS_GUARD_REPLACE 3
+
+typedef bool (*fakefs_file_guard_hook_t)(
+    const char *guest_path,
+    const char *host_abs,
+    int op,
+    bool is_dir,
+    uint64_t fs_context);
+
+void fakefs_set_file_guard_hook(fakefs_file_guard_hook_t hook);
+
 #endif

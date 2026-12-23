@@ -14,6 +14,52 @@ final class HeavyResourceSchedulerTests: XCTestCase {
         XCTAssertTrue(p.shouldResume(bufferedBytes: 4))
     }
 
+    func testTerminalStagingSpillsAndDrainsExactByteOrder() {
+        let staging = TerminalOutputStagingBuffer(memoryLimit: 4, sliceBytes: 3)
+        let input = Data((0..<37).map(UInt8.init))
+        XCTAssertFalse(staging.append(input))
+        XCTAssertEqual(staging.residentByteCount, 4)
+        XCTAssertGreaterThan(staging.spilledByteCount, 0)
+        var output = Data()
+        while staging.bufferedByteCount > 0 {
+            let slice = staging.nextSlice()
+            XCTAssertFalse(slice.isEmpty)
+            XCTAssertLessThanOrEqual(slice.count, 3)
+            output.append(slice)
+        }
+        XCTAssertEqual(output, input)
+        XCTAssertEqual(staging.spilledByteCount, 0)
+    }
+
+    func testTerminalStagingAppendsBehindExistingSpill() {
+        let staging = TerminalOutputStagingBuffer(memoryLimit: 2, sliceBytes: 2)
+        let first = Data([0x1b, 0x5b, 0x36, 0x6e]) // ESC[6n, keep control bytes opaque
+        let second = Data([0xf0, 0x9f, 0x8c, 0x9f]) // UTF-8 emoji bytes
+        XCTAssertFalse(staging.append(first))
+        XCTAssertFalse(staging.append(second))
+        var output = Data()
+        while staging.bufferedByteCount > 0 { output.append(staging.nextSlice()) }
+        XCTAssertEqual(output, first + second)
+    }
+
+    func testInsuranceNotificationJobMatchUsesBoundaryNotPrefix() {
+        XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc", jobId: "abc"))
+        XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc-123", jobId: "abc"))
+        XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc-manual-123", jobId: "abc"))
+        XCTAssertFalse(JobInsuranceNotification.belongsToJob("job-abc-next-123", jobId: "abc-next"))
+        XCTAssertFalse(JobInsuranceNotification.belongsToJob("job-abc-next-123", jobId: "abc"))
+    }
+
+    func testCheckpointEvictionSelectionUsesOldestTimestampAndStableTieBreak() {
+        let values = [
+            "z-new": "running|1|30",
+            "b-old": "suspended|1|10",
+            "a-old": "waiting|0|10",
+            "invalid": "failed|1|bad"
+        ]
+        XCTAssertEqual(TaskCheckpointStore.oldestTaskID(in: values), "a-old")
+    }
+
     func testSchedulerReleasesLease() async {
         let scheduler = HeavyResourceScheduler()
         await scheduler.setLimit(1, for: .terminal)

@@ -365,6 +365,13 @@ struct MinisApp: App {
                     // Populate ConfigRegistry once. Idempotent — every
                     // appearance after the first is a no-op.
                     ConfigRegistry.shared.registerBuiltinsIfNeeded()
+                    // Start the App Group chat-widget snapshot pipeline once;
+                    // it observes session changes, protected-data unlock and
+                    // foreground return, and defaults to privacy ON.
+                    WidgetSnapshotCoordinator.shared.start()
+                    // R19.2 N2: persist finished child-agent usage independently
+                    // of ViewModelCache lifetime. Idempotent observer install.
+                    UsageLedgerStore.shared.installObservers()
                     // Register notification delegate for shortcut task tap-to-open
                     ShortcutNotificationDelegate.shared.register()
                     // Register App Shortcuts with the system so Siri and Spotlight discover them
@@ -506,6 +513,14 @@ struct MinisApp: App {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            ShareContactDonationCenter.shared.donateIfEnabled()
+            // Observational only: reconcile expired ledger entries once on
+            // foreground return; UIKit's background-task expiry callback
+            // remains the authority for ending real leases.
+            let expiredLeases = BackgroundLeaseLedger.shared.reassess()
+            if !expiredLeases.isEmpty {
+                lifecycleLog.info("[Lifecycle] foreground found expired background leases: \(expiredLeases.joined(separator: ","))")
+            }
             // [T-jit-husk-parity] Includes the relaunch StikDebug does after it
             // attaches: take the JIT region while the debugger is still there.
             Task { @MainActor in JITBootstrap.claimIfPossible() }

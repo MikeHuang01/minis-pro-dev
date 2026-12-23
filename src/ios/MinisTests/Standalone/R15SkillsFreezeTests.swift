@@ -126,37 +126,69 @@ check("the file picker import/update path refreshes the snapshot",
 check("renaming refreshes the snapshot",
       detail.contains("store.renameSkill(skillId, newName: newName)\n        refreshUpdatedAgo()\n        reloadDetailSnapshot()"))
 
-// MARK: 3. File rows still push and refresh the parent snapshot after save
+// MARK: 3. File rows present an independent UIKit host and refresh the detail after save
+//
+// [R19.2-skill-file-host] R19 still pushed a UIViewControllerRepresentable
+// into the SwiftUI list; the device log reached skills.file.load.end(3896)
+// then grew 87→2340 MB before didAppear. R19.2 drops the SwiftUI destination
+// entirely: the row is a plain Button that asks UIKit to present a
+// full-screen UINavigationController. Editable TextKit is only created after
+// the user taps Edit, and only for bounded file sizes.
 
-check("detail file rows keep pushing SkillFileDetailView inside the sheet's stack and refresh the snapshot",
-      detail.contains("NavigationLink {\n                            SkillFileDetailView(skillId: skillId, relativePath: relativePath) {\n                                refreshUpdatedAgo()\n                                reloadDetailSnapshot()\n                            }\n                        } label: {"))
-let fileDetail = section(skills, from: "private struct SkillFileDetailView: View {", to: "// MARK: - Minis Skills Browser") ?? ""
+let fileRow = section(detail, from: "Section(header: Text(LKey(\"Files\"))) {", to: "if let updateError {") ?? ""
+check("the file row is a plain Button, not a NavigationLink destination in the List",
+      !fileRow.isEmpty
+      && fileRow.contains("Button {")
+      && fileRow.contains("SkillFileEditorPresenter.present(skillId: skillId,")
+      && !fileRow.contains("NavigationLink")
+      && !fileRow.contains("SkillFileDetailView"))
+check("the file row still refreshes the parent snapshot after a successful save",
+      fileRow.contains("relativePath: relativePath) {")
+      && fileRow.contains("refreshUpdatedAgo()")
+      && fileRow.contains("reloadDetailSnapshot()"))
 let fileEditor = readIOS("Views/Skills/SkillFileEditorView.swift")
-check("SkillFileDetailView notifies the detail after a successful save",
-      fileDetail.contains("var onSaved: () -> Void = {}")
-      && fileDetail.contains("SkillFileEditorView(skillId: skillId, relativePath: relativePath, onSaved: onSaved)")
-      && fileEditor.contains("try SkillStore.shared.writeSkillFile(skillId, relativePath: relativePath, content: content)")
-      && fileEditor.contains("            onSaved()\n        } catch {"))
-check("file editor owns text, dirty state, save and alerts entirely in UIKit",
-      fileEditor.contains("struct SkillFileEditorView: UIViewControllerRepresentable")
-      && fileEditor.contains("final class SkillFileEditorViewController: UIViewController, UITextViewDelegate")
+check("no SwiftUI representable / navigation wrapper remains around the file screen",
+      !fileEditor.contains("UIViewControllerRepresentable")
+      && !fileEditor.contains("struct SkillFileEditorView")
+      && !fileEditor.contains("NavigationStack")
+      && !fileEditor.contains("NavigationView"))
+check("UIKit host presents a full-screen UINavigationController itself",
+      fileEditor.contains("enum SkillFileEditorPresenter")
+      && fileEditor.contains("let nav = UINavigationController(rootViewController: preview)")
+      && fileEditor.contains("nav.modalPresentationStyle = .fullScreen")
+      && fileEditor.contains("top.present(nav, animated: true)"))
+check("the preview is read-only and paginated before any editable text view exists",
+      fileEditor.contains("final class SkillFilePreviewViewController: UIViewController")
+      && fileEditor.contains("private let contentLabel = UILabel()")
+      && fileEditor.contains("SkillFilePaginator.paginate(loaded)")
+      && fileEditor.contains("static let pageCharBudget = 2000")
+      && !fileEditor.contains("textView.text = loaded"))
+check("the controlled editor is created only from Edit and still writes through the store",
+      fileEditor.contains("final class SkillFileEditorViewController: UIViewController, UITextViewDelegate")
       && fileEditor.contains("private let textView = UITextView()")
       && fileEditor.contains("private let saveButton = UIButton(type: .system)")
+      && fileEditor.contains("try SkillStore.shared.writeSkillFile(skillId, relativePath: relativePath, content: content)")
       && fileEditor.contains("UIAlertController(title: AppLocalized(\"Error\")")
-      && !fileDetail.contains("@State")
-      && !fileDetail.contains("@ObservedObject")
-      && !fileDetail.contains("@Binding")
-      && !fileDetail.contains(".toolbar")
-      && !fileDetail.contains(".onAppear")
-      && !fileDetail.contains("TextEditor(text: $content)")
-      && !fileDetail.contains(".onChange(of: content)"))
+      && fileEditor.contains("guard isEditableSize else {"))
+check("dirty state gates Save and an unsaved edit is confirmed before leaving",
+      fileEditor.contains("let dirty = (textView.text ?? \"\") != baselineText")
+      && fileEditor.contains("saveButton.isHidden = !dirty")
+      && fileEditor.contains("saveButton.isEnabled = dirty && !isSaving")
+      && fileEditor.contains("AppLocalized(\"Unsaved changes\")"))
 check("file open/load/edit/save/disappear phases have local breadcrumbs",
       fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.load.start\"")
       && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.load.end\"")
       && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.didAppear\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.page\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.layout\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.memory\"")
       && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.edit.first\"")
       && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.saved\"")
       && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.disappear\""))
+check("diagnostics never log file content, only hashes and counts",
+      fileEditor.contains("chars=\\(stats.utf16Count) lines=\\(stats.lineCount) maxLine=\\(stats.maxLineLength)")
+      && !fileEditor.contains("detail: page.text")
+      && !fileEditor.contains("detail: loaded"))
 check("detail Done delegates to route pop while retaining standalone dismiss fallback",
       detail.contains("if let onDone { onDone() }")
       && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))

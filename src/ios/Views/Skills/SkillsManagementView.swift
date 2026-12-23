@@ -712,8 +712,19 @@ struct SkillDetailView: View {
                 // ── File list ─────────────────────────────────────────
                 Section(header: Text(LKey("Files"))) {
                     ForEach(snapshot.disk.files, id: \.self) { relativePath in
-                        NavigationLink {
-                            SkillFileDetailView(skillId: skillId, relativePath: relativePath) {
+                        // [R19.2-skill-file-host] Present the file screen as an
+                        // independent UIKit navigation controller in a
+                        // full-screen modal instead of pushing it inside this
+                        // SwiftUI list. A representable text view inside a
+                        // navigation/list destination was still measured by the
+                        // enclosing SwiftUI layout and crashed on SKILL.md (R19
+                        // device log: load.end(3896) → 87→2340 MB before
+                        // didAppear). Nothing editable lives in this tree now.
+                        Button {
+                            CrashBreadcrumbs.record("skills.file.open",
+                                                    detail: "id=\(CrashBreadcrumbs.hash8(skillId)) path=\(CrashBreadcrumbs.hash8(relativePath))")
+                            SkillFileEditorPresenter.present(skillId: skillId,
+                                                             relativePath: relativePath) {
                                 refreshUpdatedAgo()
                                 reloadDetailSnapshot()
                             }
@@ -726,6 +737,7 @@ struct SkillDetailView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -1027,26 +1039,12 @@ struct SkillDetailView: View {
 }
 
 // MARK: - Skill File Detail View
-
-private struct SkillFileDetailView: View {
-    let skillId: String
-    let relativePath: String
-    /// [T-skill-detail-freeze] Lets the parent detail refresh its snapshotted
-    /// file list / modification date after a save without relying on
-    /// `onAppear` firing again on pop.
-    var onSaved: () -> Void = {}
-
-    var body: some View {
-        // [R19-skill-file-uikit] Keep the destination free of editable
-        // SwiftUI state and of an observed store. The UIKit controller owns
-        // the text view, dirty state, Save button and error alert; SwiftUI
-        // only supplies the navigation title. This removes the R18.2
-        // AttributeGraph feedback loop that still hung on SKILL.md.
-        SkillFileEditorView(skillId: skillId, relativePath: relativePath, onSaved: onSaved)
-            .navigationTitle((relativePath as NSString).lastPathComponent)
-            .navigationBarTitleDisplayMode(.inline)
-    }
-}
+//
+// [R19.2-skill-file-host] The file screen no longer lives here as a SwiftUI
+// navigation destination. `SkillFileEditorPresenter` in
+// `Views/Skills/SkillFileEditorView.swift` presents it as an independent
+// full-screen `UINavigationController` (read-only paginated preview → on-demand
+// editor), so no editable TextKit view is ever measured inside this List.
 
 // MARK: - Minis Skills Browser
 

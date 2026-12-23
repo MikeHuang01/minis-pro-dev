@@ -116,12 +116,21 @@ struct mount *g_fakefs_mount = NULL;
 static _Atomic(fakefs_path_translate_hook_t) g_path_translate_hook = NULL;
 static _Atomic(fakefs_path_reverse_hook_t) g_path_reverse_hook = NULL;
 
+/* [FEAT-minis-fileguard] Host-provided veto for destructive path operations.
+ * NULL unless the host installs it at boot. Consulted only for paths under
+ * "/var/minis/" — see fakefs_file_guard_should_block() below. */
+static _Atomic(fakefs_file_guard_hook_t) g_file_guard_hook = NULL;
+
 void fakefs_set_path_translate_hook(fakefs_path_translate_hook_t hook) {
     atomic_store_explicit(&g_path_translate_hook, hook, memory_order_release);
 }
 
 void fakefs_set_path_reverse_hook(fakefs_path_reverse_hook_t hook) {
     atomic_store_explicit(&g_path_reverse_hook, hook, memory_order_release);
+}
+
+void fakefs_set_file_guard_hook(fakefs_file_guard_hook_t hook) {
+    atomic_store_explicit(&g_file_guard_hook, hook, memory_order_release);
 }
 
 /* Absolute host path of the fakefs `data/` directory, registered by the
@@ -336,6 +345,47 @@ static bool is_under_readonly_bind_mount(const char *path) {
             return true;
     }
     return false;
+}
+
+/* [FEAT-minis-fileguard] Ask the host whether a delete/replace may proceed.
+ * Called from fakefs_unlink / fakefs_rmdir / fakefs_rename(onto existing)
+ * BEFORE anything is removed and OUTSIDE the fakefs db lock. The host may
+ * block here while the user answers a confirmation; the guest thread that
+ * issued the syscall waits with it.
+ *
+ * Returns true when the operation is refused (block). Only paths under
+ * "/var/minis/" are ever handed to the host: protected folders and external
+ * mounts live there and nowhere else, so every other namespace (/usr, /tmp,
+ * /root, /etc, package installs …) skips the hook entirely with one strncmp.
+ *
+ * `path` is the guest path (the file/dir to remove, or the rename destination).
+ * `is_dir` is only a hint for the dialog. */
+static bool fakefs_file_guard_should_block(const char *path, int op, bool is_dir) {
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (hook == NULL || path == NULL)
+        return false;
+    char normalized[MAX_PATH];
+    const char *guest = path;
+    if (path[0] != '/') {
+        snprintf(normalized, sizeof(normalized), "/%s", path);
+        guest = normalized;
+    }
+    /* Only /var/minis/ (and exactly /var/minis) can hold a protected folder. */
+    if (strncmp(guest, "/var/minis", 10) != 0 ||
+        (guest[10] != '/' && guest[10] != '\0'))
+        return false;
+    /* Resolve to the host absolute path when this path is under a bind mount or
+     * the path-translate hook; otherwise pass "" and let the host decide from
+     * the guest path alone (host_path is NULL for plain fakefs pages). */
+    char host_abs[MAX_PATH];
+    host_abs[0] = '\0';
+    bool via = bind_mount_translate_path_ex(guest, host_abs, sizeof(host_abs), NULL);
+    if (!via)
+        host_abs[0] = '\0';
+    uint64_t fs_context = (current != NULL && current->group != NULL)
+        ? current->group->fs_context : 0;
+    /* true = allow, false = refuse → invert. */
+    return !hook(guest, host_abs, op, is_dir, fs_context);
 }
 
 /* Auto-create a meta.db entry for a path under a bind mount.
@@ -568,6 +618,11 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
     struct fakefs_db *fs = &mount->fakefs;
     if (is_under_readonly_bind_mount(path))
         return _EROFS;
+    /* [FEAT-minis-fileguard] A delete in a protected folder / protected
+     * external mount asks the user first. Runs before anything is removed and
+     * outside the db lock (the host may block while the dialog is up). */
+    if (fakefs_file_guard_should_block(path, FAKEFS_GUARD_UNLINK, false))
+        return _EPERM;
     char host_abs[PATH_MAX];
     bool via_hook = false;
     bool via_bind = bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook);
@@ -611,6 +666,9 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     struct fakefs_db *fs = &mount->fakefs;
     if (is_under_readonly_bind_mount(path))
         return _EROFS;
+    /* [FEAT-minis-fileguard] Directory delete in a protected folder. */
+    if (fakefs_file_guard_should_block(path, FAKEFS_GUARD_RMDIR, true))
+        return _EPERM;
     char host_abs[PATH_MAX];
     bool via_hook = false;
     bool via_bind = bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook);
@@ -651,6 +709,31 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
     bool dst_bind = bind_mount_translate_path_ex(dst, host_dst, sizeof(host_dst), &dst_hook);
     if (src_bind != dst_bind || src_hook != dst_hook)
         return _EXDEV;
+    /* [FEAT-minis-fileguard] Renaming ONTO an existing file replaces (deletes)
+     * that file's old contents — the second protected operation, "mv onto".
+     * Ask before anything happens, on BOTH the hook-routed (per-session
+     * workspace/offloads/…) and bind-mount paths. A rename onto itself (same
+     * inode) removes nothing and is not asked about. */
+    {
+        struct stat dst_sb;
+        int dst_rc = (dst_bind || dst_hook)
+            ? lstat(host_dst, &dst_sb)
+            : fstatat(mount->root_fd, fix_path(dst), &dst_sb, AT_SYMLINK_NOFOLLOW);
+        if (dst_rc == 0) {
+            bool same = false;
+            struct stat src_sb;
+            int src_rc = (src_bind || src_hook)
+                ? lstat(host_src, &src_sb)
+                : fstatat(mount->root_fd, fix_path(src), &src_sb, AT_SYMLINK_NOFOLLOW);
+            if (src_rc == 0 && src_sb.st_dev == dst_sb.st_dev && src_sb.st_ino == dst_sb.st_ino)
+                same = true;
+            if (!same) {
+                bool is_dir = (dst_sb.st_mode & S_IFMT) == S_IFDIR;
+                if (fakefs_file_guard_should_block(dst, FAKEFS_GUARD_REPLACE, is_dir))
+                    return _EPERM;
+            }
+        }
+    }
     if (src_hook) {
         if (rename(host_src, host_dst) < 0)
             return errno_map();

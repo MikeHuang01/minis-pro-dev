@@ -1,8 +1,13 @@
 import Foundation
 
-// R18 P2 (Foundation-only, compiled into the app and the standalone harness):
-// pure policies for committing a prepared display history and for a future
-// row window. Nothing here touches ChatMessage / UIKit / the database.
+// R18 P2 / R19.2 P2 (Foundation-only, compiled into the app and the standalone
+// harness): pure policies for committing a prepared display history, for the
+// in-memory row window, AND for the real database keyset page read added in
+// R19.2. Nothing here touches ChatMessage / UIKit / the database.
+//
+// R19.2: `DisplayHistoryCursor` + `DisplayHistoryPagePolicy` are the DB paging
+// half. They are deliberately Foundation-only so the standalone gate can
+// exercise every boundary decision without a simulator.
 
 /// Identity of ONE display-history preparation started for a session load.
 struct DisplayHistoryLoadToken: Equatable, Sendable {
@@ -112,5 +117,143 @@ struct DisplayHistoryPagePlan: Equatable, Sendable {
             }
         }
         return max(0, index)
+    }
+}
+
+// MARK: - R19.2 P2: real database keyset paging
+
+/// Stable keyset position of one persisted message row. Uniquely identifies a
+/// row in the canonical `(sort_order, created_at, id)` ordering.
+///
+/// A single-key (`sort_order`) cursor is NOT enough: `sort_order` can repeat
+/// between remote-merge races and `deleteMessagesAfter` documents that ties are
+/// tolerated by design. The triple matches the canonical ORDER BY used by
+/// `loadMessages`, `deleteMessagesAfter` and the repair paths, so a page read
+/// and a full read always agree on the row order.
+struct DisplayHistoryCursor: Equatable, Sendable, Codable {
+    let sortOrder: Int
+    let createdAt: Double
+    let id: String
+
+    init(sortOrder: Int, createdAt: Double, id: String) {
+        self.sortOrder = sortOrder
+        self.createdAt = createdAt
+        self.id = id
+    }
+}
+
+/// What the paging planner needs to know about one DB row WITHOUT its decoded
+/// body. `role` is the raw DB string so this file needs no model dependency.
+struct DisplayHistoryRowDescriptor: Equatable, Sendable {
+    let cursor: DisplayHistoryCursor
+    let role: String
+    /// `RawMessage.isInternalBridge` equivalent (role-alternation bridge row).
+    let isInternalBridge: Bool
+    /// `RawMessage.isToolResultOnly || isInternalResultCarrier` equivalent.
+    let isInvisibleCarrier: Bool
+}
+
+/// Pure paging maths for the real DB read. Every decision that could silently
+/// drop display history is made here and covered by
+/// `R19DisplayHistoryPagePolicyTests`.
+enum DisplayHistoryPagePolicy {
+    /// Default number of DB rows read for one display page. Sized to cover
+    /// several screens of tool-heavy turns; the turn-alignment walk may read
+    /// past it when one turn is longer than the page.
+    static let defaultPageRowBudget = 90
+
+    /// Hard ceiling on rows read while walking back to a turn boundary so one
+    /// page load can never become a full-table read. When hit, the page starts
+    /// at the oldest row read; the next page continues above it and alignment
+    /// is applied again there.
+    static let maxAlignmentLookbackRows = 600
+
+    /// Raw DB role strings that can begin a visible page.
+    static let visibleTurnRoles: Set<String> = ["user"]
+    /// Roles that are UI-only separators (never persisted as messages today,
+    /// but kept for completeness if a row carries them).
+    static let separatorRoles: Set<String> = ["compactDivider", "systemInfo"]
+
+    /// True when the row renders a visible turn boundary: a real user message,
+    /// a compact divider row, or a system-info row.
+    ///
+    /// Assistant rows and tool-result carriers belong to the turn opened by the
+    /// closest preceding user row, so they are NEVER a valid page start.
+    static func isTurnBoundary(_ row: DisplayHistoryRowDescriptor) -> Bool {
+        if row.isInternalBridge || row.isInvisibleCarrier { return false }
+        return visibleTurnRoles.contains(row.role) || separatorRoles.contains(row.role)
+    }
+
+    /// Turn-aligned start index into an ASCENDING descriptor array, used when
+    /// the caller already holds the complete array (loadSession's full read
+    /// path) and only needs to know where the display window begins.
+    ///
+    /// The walk never moves FORWARD past `requestedStart`, so the resulting
+    /// window is never smaller than asked for.
+    static func turnAlignedStartIndex(
+        in rows: [DisplayHistoryRowDescriptor],
+        requestedStart: Int
+    ) -> Int {
+        guard !rows.isEmpty else { return 0 }
+        var index = min(max(0, requestedStart), rows.count - 1)
+        while index > 0 {
+            if isTurnBoundary(rows[index]) { return index }
+            index -= 1
+        }
+        return 0
+    }
+
+    /// Index of the first row at/after `requestedStart` that is a visible user
+    /// turn (never a carrier), or `rows.count` when none exists. Lets a
+    /// prepended page end just before the current window's first turn instead
+    /// of duplicating a turn.
+    static func nextUserTurnIndex(
+        in rows: [DisplayHistoryRowDescriptor],
+        from requestedStart: Int
+    ) -> Int {
+        var index = min(max(0, requestedStart), rows.count)
+        while index < rows.count {
+            if rows[index].role == "user"
+                && !rows[index].isInternalBridge
+                && !rows[index].isInvisibleCarrier {
+                return index
+            }
+            index += 1
+        }
+        return rows.count
+    }
+
+    /// Number of rows a single page read should request from SQL, growing when
+    /// the caller knows the compact divider must be included with its anchor.
+    static func readBudget(pageRowBudget: Int, compactBoundaryDistance: Int?) -> Int {
+        let base = max(1, pageRowBudget)
+        guard let distance = compactBoundaryDistance, distance > 0 else { return base }
+        // The divider must be visible with its anchor turn: read one extra page
+        // above it when it is reasonably close, never unbounded.
+        if distance <= base * 4 { return min(maxAlignmentLookbackRows, distance + base) }
+        return base
+    }
+
+    /// Merge a newly-read OLDER page in front of the rows already on screen,
+    /// dropping any overlap and stopping at the current first user turn so a
+    /// turn is never rendered twice.
+    ///
+    /// Both arrays are ascending. Returns only the rows that should be
+    /// PREPENDED (oldest → newest), never the whole merged list.
+    static func rowsToPrepend(
+        olderPage: [DisplayHistoryRowDescriptor],
+        currentWindow: [DisplayHistoryRowDescriptor]
+    ) -> [DisplayHistoryRowDescriptor] {
+        guard !olderPage.isEmpty else { return [] }
+        guard let currentFirstTurn = currentWindow.firstIndex(where: { isTurnBoundary($0) }) else {
+            return olderPage
+        }
+        let currentFirstCursor = currentWindow[currentFirstTurn].cursor
+        // Cut the older page at the first row that is already covered by the
+        // current window (by cursor identity, not by index guesswork).
+        if let overlap = olderPage.firstIndex(where: { $0.cursor == currentFirstCursor }) {
+            return Array(olderPage[..<overlap])
+        }
+        return olderPage
     }
 }

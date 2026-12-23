@@ -6,6 +6,11 @@
 //
 //  Map of the AIChatView files: AIChatView/AIChatView.swift.
 //
+//  R19.2: every label / value goes through AppLocalized / LKey (zh-Hans + all
+//  other locales). The estimated cost now resolves its rates from
+//  PriceCatalogStore: user custom > live models.dev > built-in verified seed;
+//  unknown stays "—". The R19 cost formula (UsageCostSnapshot) is unchanged.
+//
 
 import AVFoundation
 import AVKit
@@ -23,7 +28,13 @@ import WebKit
 
 struct TokenUsageSheet: View {
     @ObservedObject var vm: AIChatViewModel
+    @ObservedObject private var priceStore: PriceCatalogStore
     @Environment(\.presentationMode) private var presentationMode
+
+    init(vm: AIChatViewModel) {
+        self.vm = vm
+        _priceStore = ObservedObject(wrappedValue: PriceCatalogStore.shared)
+    }
 
     var body: some View {
         CompatNavigationStack {
@@ -33,61 +44,88 @@ struct TokenUsageSheet: View {
                 let cost = UsageCostSnapshot(basis: .reportedSession, input: s.input,
                     cacheRead: s.cacheRead, cacheWrite: s.cacheWrite, output: s.output,
                     independentSearchRequests: searchAttribution?.independentRequests)
-                let currentModelId = vm.resolveCurrentEntry()?.model.id
+                let currentEntry = vm.resolveCurrentEntry()
+                let currentModelId = currentEntry?.model.id
                 let reportedModelIds = Set(vm.messages.compactMap { $0.usage?.calibrationModelId })
                 let sessionModelId = reportedModelIds.count == 1 ? reportedModelIds.first : currentModelId
                 let modelAttributionIsSafe = reportedModelIds.count == 1 && reportedModelIds.first == currentModelId
-                let prices = modelAttributionIsSafe ? OfflinePriceCatalog.prices(for: sessionModelId) : nil
+                // Read-only lookup of the provider instance behind the current
+                // (or reported) model — used only to pick the right price key.
+                let currentInstance: ProviderInstance? = currentEntry.flatMap {
+                    ProviderConfigStore.shared.instance(for: $0.providerInstanceId)
+                }
+                let resolvedPrice: ResolvedPriceQuote? = modelAttributionIsSafe
+                    ? priceStore.resolvePrice(modelId: sessionModelId, instance: currentInstance)
+                    : nil
+                let prices: UsageCostSnapshot.Prices? = resolvedPrice?.usagePrices()
 
                 // [T-context-breakdown]
                 ContextBreakdownSection(vm: vm)
 
                 Section(header: Text(LKey("Context"))) {
-                    StatRow(label: "Context Used", value: formatted(s.context), icon: "text.alignleft")
+                    StatRow(label: LKey("Context Used"), value: formatted(s.context), icon: "text.alignleft")
                     if let window = vm.currentModelContextWindow {
-                        StatRow(label: "Context Window", value: formatted(window), icon: "arrow.left.and.right")
+                        StatRow(label: LKey("Context Window"), value: formatted(window), icon: "arrow.left.and.right")
                     }
                     if let maxOut = vm.currentModelMaxOutputTokens {
-                        StatRow(label: "Max Output", value: formatted(maxOut), icon: "arrow.up.to.line")
+                        StatRow(label: LKey("Max Output"), value: formatted(maxOut), icon: "arrow.up.to.line")
                     }
                 }
 
                 if let thinkingInfo = vm.currentModelThinkingInfo {
                     Section(header: Text(LKey("Thinking"))) {
-                        StatRow(label: "Thinking", value: thinkingInfo.enabled ? "On" : "Off", icon: "lightbulb", customIcon: Image("ThinkingIcon"))
+                        StatRow(label: LKey("Thinking"),
+                                value: thinkingInfo.enabled ? AppLocalized("On") : AppLocalized("Off"),
+                                icon: "lightbulb", customIcon: Image("ThinkingIcon"))
                         if thinkingInfo.enabled {
-                            StatRow(label: "Level", value: thinkingInfo.level, icon: "slider.horizontal.3")
+                            StatRow(label: LKey("Level"), value: thinkingInfo.level, icon: "slider.horizontal.3")
                         }
-                        StatRow(label: "Supported", value: thinkingInfo.supported ? "Yes" : "No", icon: "checkmark.circle")
+                        StatRow(label: LKey("Supported"),
+                                value: thinkingInfo.supported ? AppLocalized("Yes") : AppLocalized("No"),
+                                icon: "checkmark.circle")
                     }
                 }
 
                 Section(header: Text(LKey("Tokens (Session Total)"))) {
                     let inputTotal = cost.totalInput
-                    StatRow(label: "Input (incl. cache)", value: formatted(inputTotal), icon: "arrow.down.circle")
-                    StatRow(label: "Output", value: formatted(s.output), icon: "arrow.up.circle")
-                    StatRow(label: "Cost (reported; estimated USD)", value: cost.cost(prices: prices).map { String(format: "%.4f", $0) } ?? "—", icon: "creditcard")
-                    if let prices {
-                        Text("Offline rate table \(prices.version); model \(sessionModelId ?? "unknown"). Input/cache/output are provider-reported. Missing cache-write or search price is unknown.")
-                            .font(.caption).foregroundColor(.secondary)
-                    } else {
-                        Text(modelAttributionIsSafe
-                             ? "No verified offline price for this model; cost is unknown, not zero."
-                             : "Session spans models or has incomplete model attribution; cost is unknown, not priced using the current model.")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
+                    StatRow(label: LKey("Input (incl. cache)"), value: formatted(inputTotal), icon: "arrow.down.circle")
+                    StatRow(label: LKey("Output"), value: formatted(s.output), icon: "arrow.up.circle")
+                    let costValue = cost.cost(prices: prices)
+                    let currency = resolvedPrice?.quote.currency ?? ""
+                    let costText = costValue.map { "\(PriceCatalogFormat.amount($0)) \(currency)" } ?? "—"
+                    StatRow(label: LKey("Cost (reported; estimated)"), value: costText, icon: "creditcard")
+                    priceNote(resolved: resolvedPrice,
+                              modelAttributionIsSafe: modelAttributionIsSafe)
                     if let searchAttribution {
-                        StatRow(label: "Independent searches", value: "\(searchAttribution.independentRequests) · budget \(searchAttribution.independentBudget) results", icon: "magnifyingglass")
-                        StatRow(label: "Search calls (all adapters)", value: "\(searchAttribution.totalRequests)", icon: "network")
+                        StatRow(label: LKey("Independent searches"),
+                                value: AppLocalized("\(searchAttribution.independentRequests) · budget \(searchAttribution.independentBudget) results"),
+                                icon: "magnifyingglass")
+                        StatRow(label: LKey("Search calls (all adapters)"),
+                                value: "\(searchAttribution.totalRequests)", icon: "network")
                     } else {
-                        StatRow(label: "Independent searches", value: "—", icon: "magnifyingglass")
+                        StatRow(label: LKey("Independent searches"), value: "—", icon: "magnifyingglass")
+                    }
+                    NavigationLink {
+                        PriceSettingsSheet(
+                            prefillProvider: currentInstance?.label ?? "",
+                            prefillModelId: sessionModelId ?? "",
+                            previewInstance: currentInstance,
+                            previewModelId: sessionModelId)
+                    } label: {
+                        Label {
+                            Text(LKey("Price settings"))
+                        } icon: {
+                            Image(systemName: "tag")
+                        }
                     }
                 }
 
                 Section(header: Text(LKey("Cache (Session Total)"))) {
-                    StatRow(label: "Cache Read", value: formatted(s.cacheRead), icon: "arrow.triangle.2.circlepath")
-                    StatRow(label: "Cache Write", value: formatted(s.cacheWrite), icon: "square.and.arrow.down")
-                    StatRow(label: "Cache classification", value: "Provider-reported buckets; next-request estimate separate", icon: "info.circle")
+                    StatRow(label: LKey("Cache Read"), value: formatted(s.cacheRead), icon: "arrow.triangle.2.circlepath")
+                    StatRow(label: LKey("Cache Write"), value: formatted(s.cacheWrite), icon: "square.and.arrow.down")
+                    StatRow(label: LKey("Cache classification"),
+                            value: AppLocalized("Provider-reported buckets; next-request estimate separate"),
+                            icon: "info.circle")
                     // [T-ios-token-usage-cache-hit-rate] Cache hit rate = cache read
                     // over total input (incl. cache) — the same denominator as the
                     // "Input (incl. cache)" row above (input + cacheRead + cacheWrite).
@@ -95,13 +133,13 @@ struct TokenUsageSheet: View {
                     let totalInput = s.input + s.cacheRead + s.cacheWrite
                     if totalInput > 0 && s.cacheRead > 0 {
                         let hitRate = Double(s.cacheRead) / Double(totalInput) * 100
-                        StatRow(label: "Cache Hit Rate", value: String(format: "%.1f%%", hitRate), icon: "percent")
+                        StatRow(label: LKey("Cache Hit Rate"), value: String(format: "%.1f%%", hitRate), icon: "percent")
                     }
                 }
 
                 Section(header: Text(LKey("Speed"))) {
                     let speed = vm.sessionOutputTokensPerSecond
-                    StatRow(label: "Output Speed", value: speed > 0 ? String(format: "%.1f tok/s", speed) : "—", icon: "speedometer")
+                    StatRow(label: LKey("Output Speed"), value: speed > 0 ? String(format: "%.1f tok/s", speed) : "—", icon: "speedometer")
                     // [T-ios-composer-telemetry-ttft] Same figure and unit the
                     // composer strip prints (SessionTelemetry.latency), but
                     // scoped to the latest user turn, not this session's
@@ -114,11 +152,11 @@ struct TokenUsageSheet: View {
                 }
 
                 Section(header: Text(LKey("Agent Loop"))) {
-                    StatRow(label: "Total Loops", value: "\(s.loopCount)", icon: "repeat")
+                    StatRow(label: LKey("Total Loops"), value: "\(s.loopCount)", icon: "repeat")
                     // [T-r15-token-sheet-compactions] Same number as the
                     // composer ring's compaction count, also available here for
                     // a quick glance at how often this session was compacted.
-                    StatRow(label: "Compactions", value: "\(vm.sessionCompactionCount)",
+                    StatRow(label: LKey("Compactions"), value: "\(vm.sessionCompactionCount)",
                             icon: "arrow.down.right.and.arrow.up.left")
                 }
             }
@@ -129,6 +167,37 @@ struct TokenUsageSheet: View {
                     Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
                 }
             }
+        }
+        .compatTask {
+            await priceStore.refreshOnAppear()
+        }
+    }
+
+    /// Explains where the estimate's rates came from, or why the cost is "—".
+    @ViewBuilder
+    private func priceNote(resolved: ResolvedPriceQuote?, modelAttributionIsSafe: Bool) -> some View {
+        if let resolved {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: PriceCatalogFormat.sourceLabel(resolved) + " · " + PriceCatalogFormat.quoteLine(resolved.quote))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if let at = resolved.updatedAt {
+                    Text(AppLocalized("Updated \(PriceCatalogFormat.timestamp(at))"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Text(LKey("Estimated from reported tokens at these per-1M-token rates. Missing rates or search prices stay unknown, not zero."))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(modelAttributionIsSafe
+                 ? AppLocalized("No published price for this model; cost is unknown, not zero. Add a custom price to estimate it.")
+                 : AppLocalized("Session spans models or has incomplete model attribution; cost is unknown, not priced using the current model."))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -159,8 +228,9 @@ private struct StatRow: View {
                 Label(label, systemImage: CompatSymbol.resolve(icon))
             }
             Spacer()
-            Text(value)
+            Text(verbatim: value)
                 .foregroundColor(.secondary)
+                .multilineTextAlignment(.trailing)
 
         }
     }
@@ -214,10 +284,10 @@ struct ContextBreakdownSection: View {
                 let usedFraction = min(1, Double(breakdown.used) / Double(breakdown.window))
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text(Self.compact(breakdown.used) + " / " + Self.compact(breakdown.window))
+                        Text(verbatim: Self.compact(breakdown.used) + " / " + Self.compact(breakdown.window))
                             .font(.subheadline)
                         Spacer()
-                        Text(String(format: "%.0f%%", usedFraction * 100))
+                        Text(verbatim: String(format: "%.0f%%", usedFraction * 100))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
@@ -237,10 +307,10 @@ struct ContextBreakdownSection: View {
                 ForEach(breakdown.items) { part in
                     HStack {
                         Circle().fill(part.color).frame(width: 8, height: 8)
-                        Text(part.title)
+                        Text(verbatim: part.title)
                         Spacer()
-                        Text(Self.compact(part.tokens)).foregroundColor(.secondary)
-                        Text(String(format: "%.1f%%", Double(part.tokens) * 100 / Double(breakdown.window)))
+                        Text(verbatim: Self.compact(part.tokens)).foregroundColor(.secondary)
+                        Text(verbatim: String(format: "%.1f%%", Double(part.tokens) * 100 / Double(breakdown.window)))
                             .foregroundColor(.secondary)
                             .frame(width: 56, alignment: .trailing)
                     }
@@ -250,8 +320,8 @@ struct ContextBreakdownSection: View {
                     Circle().fill(Color(UIColor.systemGray4)).frame(width: 8, height: 8)
                     Text(AppLocalized("Free space"))
                     Spacer()
-                    Text(Self.compact(max(0, breakdown.window - breakdown.used))).foregroundColor(.secondary)
-                    Text(String(format: "%.1f%%", (1 - usedFraction) * 100))
+                    Text(verbatim: Self.compact(max(0, breakdown.window - breakdown.used))).foregroundColor(.secondary)
+                    Text(verbatim: String(format: "%.1f%%", (1 - usedFraction) * 100))
                         .foregroundColor(.secondary)
                         .frame(width: 56, alignment: .trailing)
                 }

@@ -34,6 +34,7 @@ final class GeminiProvider: LLMProvider {
     /// [T-net-ios-phase3] Policy tag for Settings > Network ("prov:<instanceId>",
     /// set by LLMProviderFactory). "default" follows the default route.
     var networkTag = "default"
+    var providerInstanceId: String?
 
     private static let defaultBasePath = "https://generativelanguage.googleapis.com/v1beta"
     private let basePath: String
@@ -460,7 +461,7 @@ final class GeminiProvider: LLMProvider {
         // sortedKeys: stable byte-level prefix so server-side prompt caches
         // (Gemini implicit cache, disk-cached providers, etc.) can match across calls.
         request.httpBody = try JSONSerialization.data(withJSONObject: finalBody, options: [.sortedKeys])
-        return request
+        return try ProviderDefinitionRuntime.shared.prepare(request, providerId: providerInstanceId)
     }
 
     // MARK: - Cloud Code Assist Helpers

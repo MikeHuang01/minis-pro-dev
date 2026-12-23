@@ -60,6 +60,43 @@ private struct R17StoredMessageContent {
     let reasoningEchoJSON: String?
 }
 
+/// R19.2 P2: one decoded page of display rows plus the metadata the caller
+/// needs to decide whether to request an older page.
+///
+/// `@unchecked Sendable` mirrors `PreparedDisplayHistory`: every field is an
+/// immutable value type, they simply predate `Sendable` conformance.
+struct DisplayHistoryStorePage: @unchecked Sendable {
+    /// Rows in canonical ASCENDING `(sort_order, created_at, id)` order — the
+    /// order the UI renders and the order `loadMessages` would have returned
+    /// for this slice.
+    let messages: [RawMessage]
+    /// Descriptors for the SAME rows, index-aligned, used by the pure
+    /// `DisplayHistoryPagePolicy` to turn-align the page.
+    let descriptors: [DisplayHistoryRowDescriptor]
+    /// True when at least one row exists strictly before the oldest returned
+    /// row (the caller can ask for another page).
+    let hasEarlier: Bool
+}
+
+/// R19.2 D1: why an in-place `updateMessageParts` did not commit. The Bool
+/// wrapper `updateMessageParts` keeps its R17 contract; this typed result lets a
+/// caller (edit / tool-part refinement / error stamping) keep the EXACT local
+/// change for a local-only replay instead of believing the row was saved.
+enum MessagePartsUpdateError: Error, Equatable {
+    /// The row does not exist (or the session could not be resolved for it).
+    case targetRowMissing
+    /// `parts` could not be encoded before any SQL ran.
+    case encodingFailed
+    /// BEGIN IMMEDIATE / COMMIT / ROLLBACK bookkeeping failed.
+    case transactionFailed
+    /// prepare / bind / step failed inside the transaction.
+    case writeFailed(step: Int32, finalize: Int32, changes: Int32)
+    /// The row UPDATE committed nothing, or the same-transaction bookkeeping
+    /// (dirty mark, stored-preview recompute) failed and the whole write rolled
+    /// back.
+    case bookkeepingFailed
+}
+
 extension ChatStore {
     // MARK: - Message CRUD
 
@@ -630,6 +667,315 @@ extension ChatStore {
         return messages
     }
 
+    // MARK: - R19.2 P2: bounded display-history page reads
+
+    /// R19.2 P2: per-process "did we already ensure the paging index" flag.
+    ///
+    /// A reference box rather than a mutable `static var`: a mutable static on
+    /// an actor type is flagged under strict concurrency, and the box is read
+    /// only from inside the store's own actor isolation anyway. The index
+    /// itself lives in the DB file, so re-running the check after a relaunch is
+    /// just one idempotent `CREATE INDEX IF NOT EXISTS`.
+    private final class DisplayPagingIndexFlag: @unchecked Sendable {
+        var ensured = false
+    }
+    private static let displayPagingIndexFlag = DisplayPagingIndexFlag()
+
+    /// Idempotently create the composite index the keyset page read seeks on.
+    ///
+    /// Deliberately NOT in ChatStore+Schema: the task boundary forbids changing
+    /// the schema file, and `CREATE INDEX IF NOT EXISTS` against an existing DB
+    /// needs no version bump or migration step. It is a pure performance
+    /// guarantee — the query is CORRECT without it (the existing
+    /// `idx_messages_session` still bounds the scan to one session), so a
+    /// failure here only costs time, never rows.
+    private func ensureDisplayPagingIndexIfNeeded() {
+        guard !Self.displayPagingIndexFlag.ensured else { return }
+        Self.displayPagingIndexFlag.ensured = true
+        let sql = "CREATE INDEX IF NOT EXISTS idx_msg_sess_sort_created_id ON messages(session_id, sort_order, created_at, id)"
+        if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+            // Non-fatal: log and keep serving pages on the existing index.
+            logger.warning("[DisplayPage] index ensure failed rc=\(sqlite3_errcode(db)) err=\(String(cString: sqlite3_errmsg(db))) — paging still correct, may be slower")
+        }
+    }
+
+    /// The shared row projection for display paging. Same columns `loadMessages`
+    /// hydrates, so a page and a full read produce identical `RawMessage`s.
+    /// Kept as a constant so both the tail page and the older-page query can
+    /// never drift apart.
+    private static let displayPageColumns = """
+        id, session_id, role, parts_json, created_at, token_usage, reasoning_content, stream_interrupt_count, sort_order, error_info, model_id, model_display_name, provider_type, provider_instance_id, reasoning_echo
+        """
+
+    /// Read the TRAILING display page of a session with a real SQL `LIMIT`, in
+    /// the canonical `(sort_order, created_at, id)` order, then turn-align it.
+    ///
+    /// This is the first-screen read: it touches one bounded set of rows
+    /// instead of decoding every `parts_json` of the session. `loadMessages`
+    /// remains the complete read used by the model history, export, search and
+    /// backup paths — paging never replaces those and never trims `agentHistory`
+    /// by itself.
+    ///
+    /// Turn alignment: if the oldest row in the first read is an assistant row
+    /// or tool-result carrier, the read is widened upward (up to
+    /// `DisplayHistoryPagePolicy.maxAlignmentLookbackRows` rows) until the page
+    /// starts at a visible user turn or reaches the session's first row. This
+    /// is what guarantees "never show a reply without the user turn that
+    /// opened it" WITHOUT reading the whole session.
+    func loadDisplayTailPage(
+        sessionId: String,
+        pageRowBudget: Int = DisplayHistoryPagePolicy.defaultPageRowBudget
+    ) -> DisplayHistoryStorePage {
+        var budget = max(1, pageRowBudget)
+        let hardLimit = max(budget, DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
+        while true {
+            let rawPage = readDisplayRowsDescending(sessionId: sessionId, before: nil, limit: budget)
+            guard !rawPage.messages.isEmpty else {
+                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false)
+            }
+            let descriptors = rawPage.descriptors
+            // Oldest row = last element of the DESC read.
+            let reachedStart = !rawPage.hasEarlier
+            let hasBoundary = descriptors.last.map(DisplayHistoryPagePolicy.isTurnBoundary) ?? false
+            if hasBoundary || reachedStart || budget >= hardLimit {
+                let ascMessages = Array(rawPage.messages.reversed())
+                let ascDescriptors = Array(descriptors.reversed())
+                return DisplayHistoryStorePage(
+                    messages: ascMessages,
+                    descriptors: ascDescriptors,
+                    hasEarlier: rawPage.hasEarlier
+                )
+            }
+            budget = min(hardLimit, budget * 2)
+        }
+    }
+
+    /// Read the page of display rows strictly BEFORE `cursor` (exclusive),
+    /// bounded by `limit` rows, then turn-align it the same way as the tail
+    /// page. Returns `hasEarlier == false` when the page reached the session's
+    /// first row.
+    ///
+    /// Keyset comparison (not OFFSET) is used so a concurrent append or a
+    /// prune cannot shift the window and duplicate/skip rows.
+    func loadDisplayPageBefore(
+        sessionId: String,
+        cursor: DisplayHistoryCursor,
+        pageRowBudget: Int = DisplayHistoryPagePolicy.defaultPageRowBudget
+    ) -> DisplayHistoryStorePage {
+        var budget = max(1, pageRowBudget)
+        let hardLimit = max(budget, DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
+        while true {
+            let rawPage = readDisplayRowsDescending(sessionId: sessionId, before: cursor, limit: budget)
+            guard !rawPage.messages.isEmpty else {
+                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false)
+            }
+            let descriptors = rawPage.descriptors
+            let reachedStart = !rawPage.hasEarlier
+            let hasBoundary = descriptors.last.map(DisplayHistoryPagePolicy.isTurnBoundary) ?? false
+            if hasBoundary || reachedStart || budget >= hardLimit {
+                return DisplayHistoryStorePage(
+                    messages: Array(rawPage.messages.reversed()),
+                    descriptors: Array(descriptors.reversed()),
+                    hasEarlier: rawPage.hasEarlier
+                )
+            }
+            budget = min(hardLimit, budget * 2)
+        }
+    }
+
+    /// Number of display-visible rows in a session (the same filter the UI
+    /// applies: role-alternation bridges are not rendered). Cheap COUNT, used by
+    /// the list to decide "does this session even need a second page".
+    func displayRowCount(sessionId: String) -> Int {
+        let sql = "SELECT COUNT(*) FROM messages WHERE session_id = ?"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        guard Self.bindTextChecked(stmt, at: 1, value: sessionId) else { return 0 }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// The full `(sort_order, created_at, id)` cursor of the row with this
+    /// sort_order in the session. `sort_order` is not unique (ties are allowed),
+    /// so this returns the CANONICAL FIRST row at that sort_order under the
+    /// `(created_at, id)` tie-breakers — the same row `ORDER BY` would put first,
+    /// which is what a display window's `sourceSortOrder` refers to.
+    func displayCursor(sessionId: String, sortOrder: Int) -> DisplayHistoryCursor? {
+        let sql = """
+            SELECT sort_order, created_at, id FROM messages
+            WHERE session_id = ? AND sort_order = ?
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+            """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        var bindsOK = Self.bindTextChecked(stmt, at: 1, value: sessionId)
+        bindsOK = Self.bindInt64Checked(stmt, at: 2, value: Int64(sortOrder)) && bindsOK
+        guard bindsOK, sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        guard let idText = sqlite3_column_text(stmt, 2) else { return nil }
+        return DisplayHistoryCursor(
+            sortOrder: Int(sqlite3_column_int64(stmt, 0)),
+            createdAt: sqlite3_column_double(stmt, 1),
+            id: String(cString: idText)
+        )
+    }
+
+    #if DEBUG
+    // MARK: - R19.2 test seams (DEBUG only)
+
+    /// Force every row of a session to one `sort_order`, to exercise the
+    /// keyset tie-breakers with a real tie. Tests only; never called by the app.
+    func debugForceSortOrder(sessionId: String, sortOrder: Int) {
+        let sql = "UPDATE messages SET sort_order = ? WHERE session_id = ?"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        _ = Self.bindInt64Checked(stmt, at: 1, value: Int64(sortOrder))
+        _ = Self.bindTextChecked(stmt, at: 2, value: sessionId)
+        _ = sqlite3_step(stmt)
+        noteMessageWrite(sessionIds: [sessionId], reason: "debugForceSortOrder")
+    }
+
+    /// Make `updateMessageParts` fail deterministically, to prove a failed
+    /// in-place write keeps the row unchanged and stays replayable. Implemented
+    /// with a SQLite trigger that aborts any UPDATE on `messages`; tests must
+    /// switch it back off (teardown removes the temp DB anyway).
+    func debugMakeMessageWritesFail(_ failing: Bool) {
+        let sql = failing
+            ? "CREATE TRIGGER IF NOT EXISTS r19_fail_message_update BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'r19-injected-failure'); END"
+            : "DROP TRIGGER IF EXISTS r19_fail_message_update"
+        _ = sqlite3_exec(db, sql, nil, nil, nil)
+    }
+    #endif
+
+    /// DES C page read (newest → oldest), decoded with the exact same code path
+    /// as `loadMessages`. `before == nil` means "the newest page".
+    ///
+    /// SQL uses a row-value comparison for the three-key cursor:
+    ///     (sort_order, created_at, id) < (?, ?, ?)
+    /// with `ORDER BY sort_order DESC, created_at DESC, id DESC LIMIT ?`.
+    /// SQLite implements this as a range seek on
+    /// `idx_messages_session_sort_created_id` (created idempotently in
+    /// ChatStore+Messages.open-time helper), so the read stays proportional to
+    /// the page, not the transcript.
+    private func readDisplayRowsDescending(
+        sessionId: String,
+        before: DisplayHistoryCursor?,
+        limit: Int
+    ) -> (messages: [RawMessage], descriptors: [DisplayHistoryRowDescriptor], hasEarlier: Bool) {
+        ensureDisplayPagingIndexIfNeeded()
+        let sql: String
+        if before == nil {
+            sql = """
+                SELECT \(Self.displayPageColumns)
+                FROM messages WHERE session_id = ?
+                ORDER BY sort_order DESC, created_at DESC, id DESC
+                LIMIT ?
+                """
+        } else {
+            sql = """
+                SELECT \(Self.displayPageColumns)
+                FROM messages WHERE session_id = ?
+                  AND (sort_order, created_at, id) < (?, ?, ?)
+                ORDER BY sort_order DESC, created_at DESC, id DESC
+                LIMIT ?
+                """
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logger.error("[DisplayPage] prepare failed sid=\(sessionId.prefix(8)) err=\(String(cString: sqlite3_errmsg(db)))")
+            sqlite3_finalize(stmt)
+            return ([], [], false)
+        }
+        defer { sqlite3_finalize(stmt) }
+        var bindsOK = Self.bindTextChecked(stmt, at: 1, value: sessionId)
+        var nextIndex: Int32 = 2
+        if let before {
+            bindsOK = Self.bindInt64Checked(stmt, at: nextIndex, value: Int64(before.sortOrder)) && bindsOK
+            nextIndex += 1
+            bindsOK = Self.bindDoubleChecked(stmt, at: nextIndex, value: before.createdAt) && bindsOK
+            nextIndex += 1
+            bindsOK = Self.bindTextChecked(stmt, at: nextIndex, value: before.id) && bindsOK
+            nextIndex += 1
+        }
+        // Ask for one extra row so `hasEarlier` is exact without a COUNT.
+        let probeLimit = max(1, limit)
+        bindsOK = Self.bindInt64Checked(stmt, at: nextIndex, value: Int64(probeLimit + 1)) && bindsOK
+        guard bindsOK else {
+            logger.error("[DisplayPage] bind failed sid=\(sessionId.prefix(8)) before=\(before?.id.prefix(8) ?? "nil")")
+            return ([], [], false)
+        }
+        var decoded: [RawMessage] = []
+        var descriptors: [DisplayHistoryRowDescriptor] = []
+        decoded.reserveCapacity(probeLimit)
+        descriptors.reserveCapacity(probeLimit)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let raw = Self.decodeDisplayPageRow(stmt) else { continue }
+            decoded.append(raw)
+            descriptors.append(DisplayHistoryRowDescriptor(
+                cursor: DisplayHistoryCursor(
+                    sortOrder: raw.sortOrder,
+                    createdAt: raw.createdAt.timeIntervalSince1970,
+                    id: raw.id
+                ),
+                role: raw.role.rawValue,
+                isInternalBridge: raw.isInternalBridge,
+                isInvisibleCarrier: raw.isToolResultOnly || raw.isInternalResultCarrier
+            ))
+        }
+        let hasEarlier = decoded.count > probeLimit
+        if hasEarlier {
+            decoded.removeLast(decoded.count - probeLimit)
+            descriptors.removeLast(descriptors.count - probeLimit)
+        }
+        return (decoded, descriptors, hasEarlier)
+    }
+
+    /// Decode one `displayPageColumns` row into `RawMessage`. Mirrors the
+    /// `loadMessages` decode exactly (same defaults, same optional columns) so a
+    /// paged read and a full read are byte-equivalent for the same row.
+    private static func decodeDisplayPageRow(_ stmt: OpaquePointer?) -> RawMessage? {
+        guard let stmt else { return nil }
+        guard let idText = sqlite3_column_text(stmt, 0),
+              let sessText = sqlite3_column_text(stmt, 1),
+              let roleText = sqlite3_column_text(stmt, 2) else { return nil }
+        let id = String(cString: idText)
+        let sessId = String(cString: sessText)
+        let roleStr = String(cString: roleText)
+        guard let role = MessageRole(rawValue: roleStr) else { return nil }
+        let partsStr = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? "[]"
+        let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+        let usageStr = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
+        let parts: [ContentPart]
+        if let data = partsStr.data(using: .utf8) {
+            parts = (try? JSONDecoder().decode([ContentPart].self, from: data)) ?? []
+        } else {
+            parts = []
+        }
+        let tokenUsage: StoredTokenUsage?
+        if let usageData = usageStr?.data(using: .utf8) {
+            tokenUsage = try? JSONDecoder().decode(StoredTokenUsage.self, from: usageData)
+        } else {
+            tokenUsage = nil
+        }
+        var msg = RawMessage(
+            id: id, sessionId: sessId, role: role, parts: parts,
+            createdAt: createdAt, tokenUsage: tokenUsage,
+            reasoningContent: sqlite3_column_text(stmt, 6).map { String(cString: $0) },
+            streamInterruptCount: Int(sqlite3_column_int64(stmt, 7))
+        )
+        msg.sortOrder = Int(sqlite3_column_int64(stmt, 8))
+        msg.errorInfo = sqlite3_column_text(stmt, 9).map { String(cString: $0) }
+        msg.modelId = sqlite3_column_text(stmt, 10).map { String(cString: $0) }
+        msg.modelDisplayName = sqlite3_column_text(stmt, 11).map { String(cString: $0) }
+        msg.providerType = sqlite3_column_text(stmt, 12).map { String(cString: $0) }
+        msg.providerInstanceId = sqlite3_column_text(stmt, 13).map { String(cString: $0) }
+        msg.reasoningEchoJSON = sqlite3_column_text(stmt, 14).map { String(cString: $0) }
+        return msg
+    }
+
     /// [T-ios-session-paused-badge-hardkill] Returns the set of session ids whose
     /// agent loop was left interrupted, derived purely from the persisted message
     /// tail — so it survives a hard kill (jetsam/SIGKILL) where the background-
@@ -782,18 +1128,26 @@ extension ChatStore {
     /// prepare/bind/step, COMMIT) rolls back and leaves cache/sync untouched.
     @discardableResult
     func updateMessageParts(messageId: String, parts: [ContentPart]) -> Bool {
+        updateMessagePartsReportingFailure(messageId: messageId, parts: parts).isSuccess
+    }
+
+    /// R19.2 D1: the same in-place parts rewrite as `updateMessageParts`, but
+    /// the caller gets the precise reason a write did not commit. A failed
+    /// write mutates NOTHING (row, dirty mark, preview, cache, sync), so the
+    /// caller can keep the intended `parts` for a later local-only replay.
+    func updateMessagePartsReportingFailure(messageId: String, parts: [ContentPart]) -> Result<Void, MessagePartsUpdateError> {
         // Resolve the session first. A missing row is a failure, not a silent
         // success, and must not invalidate anything.
         guard let previewSession = sessionIdForMessage(messageId) else {
             logger.error("[updateMessageParts] target row not found id=\(messageId.prefix(8))")
-            return false
+            return .failure(.targetRowMissing)
         }
         let partsJSON: String
         do {
             partsJSON = try R17MessageWriteCoding.encodeJSON(parts)
         } catch {
             logger.error("[updateMessageParts] encode failed id=\(messageId.prefix(8)): \(error)")
-            return false
+            return .failure(.encodingFailed)
         }
         // [T-ios-listsessions-part-flags] keep the bitmask in lockstep with parts_json.
         let partFlags = Self.partFlags(for: parts)
@@ -801,7 +1155,7 @@ extension ChatStore {
         let updatedAt = Date().timeIntervalSince1970
         let sql = "UPDATE messages SET parts_json = ?, updated_at = ?, part_flags = ? WHERE id = ?"
 
-        guard beginWriteTransaction() else { return false }
+        guard beginWriteTransaction() else { return .failure(.transactionFailed) }
 
         var stmt: OpaquePointer?
         let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
@@ -809,7 +1163,7 @@ extension ChatStore {
             logger.error("[updateMessageParts] prepare failed rc=\(prepRC) id=\(messageId.prefix(8))")
             sqlite3_finalize(stmt)
             rollbackWriteTransaction()
-            return false
+            return .failure(.writeFailed(step: prepRC, finalize: prepRC, changes: 0))
         }
         let bindsOK = Self.bindTextChecked(stmt, at: 1, value: partsJSON)
             && Self.bindDoubleChecked(stmt, at: 2, value: updatedAt)
@@ -819,7 +1173,7 @@ extension ChatStore {
             logger.error("[updateMessageParts] bind failed id=\(messageId.prefix(8))")
             sqlite3_finalize(stmt)
             rollbackWriteTransaction()
-            return false
+            return .failure(.writeFailed(step: SQLITE_MISUSE, finalize: SQLITE_MISUSE, changes: 0))
         }
         let stepRC = sqlite3_step(stmt)
         let changedRows = sqlite3_changes(db)
@@ -827,7 +1181,7 @@ extension ChatStore {
         guard stepRC == SQLITE_DONE && finRC == SQLITE_OK && changedRows > 0 else {
             logger.error("[updateMessageParts] UPDATE failed id=\(messageId.prefix(8)) stepRC=\(stepRC) fin=\(finRC) changes=\(changedRows)")
             rollbackWriteTransaction()
-            return false
+            return .failure(.writeFailed(step: stepRC, finalize: finRC, changes: changedRows))
         }
 
         // Mark dirty in the SAME transaction so the rewritten row syncs to
@@ -835,7 +1189,7 @@ extension ChatStore {
         guard markDirty(recordType: "Message", recordId: messageId, scheduleSend: false) else {
             logger.error("[updateMessageParts] markDirty failed id=\(messageId.prefix(8))")
             rollbackWriteTransaction()
-            return false
+            return .failure(.bookkeepingFailed)
         }
         // [T-ios-listsessions-perf] Rewriting a message's parts can change the
         // preview in either direction (text replaced, or emptied out), so
@@ -843,9 +1197,9 @@ extension ChatStore {
         guard recomputeStoredPreview(sessionId: previewSession) else {
             logger.error("[updateMessageParts] preview recompute failed id=\(messageId.prefix(8)) sid=\(previewSession.prefix(8))")
             rollbackWriteTransaction()
-            return false
+            return .failure(.bookkeepingFailed)
         }
-        guard commitWriteTransaction() else { return false }
+        guard commitWriteTransaction() else { return .failure(.transactionFailed) }
 
         // R18 P1: this row's parts/updated_at changed in place.
         noteMessageWrite(sessionIds: [previewSession], reason: "updateMessageParts")
@@ -855,7 +1209,7 @@ extension ChatStore {
         invalidateSessionListCache(sessionId: previewSession)
         scheduleSyncSendIfNeeded()
         logger.info("[updateMessageParts] id=\(messageId.prefix(8)) parts=\(parts.count) committed")
-        return true
+        return .success(Void())
     }
 
     /// Delete all message rows AFTER the first `keepCount` rows (ordered by

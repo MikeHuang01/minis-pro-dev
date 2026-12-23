@@ -38,17 +38,34 @@ extension AIChatViewModel {
                 }
             }
         }
-        // Include actual usage from cached child sessions in the parent's
-        // session view. Child usage remains separately stored and is not added
-        // to provider-reported parent message rows.
+        // Include actual usage from child sessions in the parent's session
+        // view. Child usage remains separately stored and is not added to
+        // provider-reported parent message rows.
+        //
+        // [R19.2 N2] The in-memory loop below only sees children still resident
+        // in `ViewModelCache`; a finished child that was LRU-evicted (or lost
+        // on relaunch) used to make the parent's totals shrink. The persistent
+        // ledger supplies every other child run for this parent. Resident runs
+        // win (their counters are freshest) and are excluded from the ledger
+        // sum, so each run is counted exactly once. The ledger is scoped to
+        // this parent-child summary only: the global Usage page keeps reading
+        // every message row from SQLite and is not changed by it.
         if let sid = sessionId {
+            // Idempotent safeguard; MinisApp also installs the observers at launch.
+            UsageLedgerStore.shared.installObservers()
+            var residentRunSessions = Set<String>()
             for job in AgentJobRegistry.shared.list() where job.target.parentSessionId == sid {
                 guard let childId = job.runSessionId,
                       let child = ViewModelCache.shared.get(for: childId), child !== self else { continue }
                 let stats = child.sessionTokenStats
                 childInput += stats.input; childOutput += stats.output
                 childRead += stats.cacheRead; childWrite += stats.cacheWrite
+                residentRunSessions.insert(childId)
             }
+            let persisted = UsageLedgerStore.shared.totals(forParent: sid,
+                                                           excludingRunSessionIds: residentRunSessions)
+            childInput += persisted.input; childOutput += persisted.output
+            childRead += persisted.cacheRead; childWrite += persisted.cacheWrite
         }
         let assistantCount = messages.filter({ $0.role == .assistant }).count
         return (sessionInputTokens + childInput, sessionOutputTokens + childOutput,

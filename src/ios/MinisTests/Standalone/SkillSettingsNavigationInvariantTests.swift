@@ -172,24 +172,31 @@ check("only explicit import/browser actions add presentations to Skills",
 
 print("\n[5] File editor feedback-loop invariants")
 let editor = source("Views/Skills/SkillFileEditorView.swift")
-let fileDetail = section(skills, from: "private struct SkillFileDetailView: View {", to: "// MARK: - Minis Skills Browser") ?? ""
-check("SkillFileDetailView delegates the whole file screen to a UIKit controller",
-      fileDetail.contains("SkillFileEditorView(skillId: skillId, relativePath: relativePath, onSaved: onSaved)")
-      && editor.contains("struct SkillFileEditorView: UIViewControllerRepresentable")
-      && editor.contains("final class SkillFileEditorViewController: UIViewController, UITextViewDelegate"))
-check("editor has no SwiftUI text state, binding, toolbar or onChange feedback path",
-      !fileDetail.contains("@State") && !fileDetail.contains("@ObservedObject")
-      && !fileDetail.contains("@Binding") && !fileDetail.contains(".toolbar")
-      && !fileDetail.contains(".onChange(of: content)")
-      && !fileDetail.contains("TextEditor(text: $content)"))
-check("UIKit controller suppresses programmatic delegate callbacks and owns Save enablement",
+let fileRow = section(skills, from: "Section(header: Text(LKey(\"Files\"))) {", to: "if let updateError {") ?? ""
+check("the Settings file row asks UIKit to present the whole file screen itself",
+      fileRow.contains("Button {")
+      && fileRow.contains("SkillFileEditorPresenter.present(skillId: skillId,")
+      && !fileRow.contains("NavigationLink")
+      && !fileRow.contains("SkillFileDetailView"))
+check("no SwiftUI representable or SwiftUI text state remains around the file screen",
+      !editor.contains("UIViewControllerRepresentable")
+      && !editor.contains("struct SkillFileEditorView")
+      && !fileRow.contains("@State") && !fileRow.contains("@ObservedObject")
+      && !fileRow.contains("@Binding")
+      && !fileRow.contains("TextEditor(text: $content)")
+      && !fileRow.contains(".onChange(of: content)"))
+check("the file screen is a full-screen UIKit navigation controller with a bounded read-only preview",
+      editor.contains("nav.modalPresentationStyle = .fullScreen")
+      && editor.contains("UINavigationController(rootViewController: preview)")
+      && editor.contains("SkillFilePaginator.paginate(loaded)")
+      && editor.contains("static let pageCharBudget = 2000"))
+check("the editor owns dirty state and Save enablement and suppresses programmatic callbacks",
       editor.contains("applyingProgrammaticText = true")
       && editor.contains("guard !applyingProgrammaticText else { return }")
       && editor.contains("saveButton.isHidden = !dirty")
       && editor.contains("saveButton.isEnabled = dirty && !isSaving"))
-check("editor remains in the existing navigation route without nested stack",
-      !editor.contains("NavigationStack") && !editor.contains("NavigationView")
-      && skills.contains("NavigationLink {\n                            SkillFileDetailView"))
+check("neither the presenter nor the editor creates a nested SwiftUI navigation stack",
+      !editor.contains("NavigationStack") && !editor.contains("NavigationView"))
 
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

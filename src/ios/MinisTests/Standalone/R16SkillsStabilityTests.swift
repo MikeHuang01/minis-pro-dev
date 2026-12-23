@@ -230,8 +230,12 @@ check("row detail is still a Button selecting the outer navigation route",
 check("the enable Toggle stays a sibling and writes through the store",
       row.contains("Toggle(AppLocalized(\"\"), isOn: Binding(")
       && row.contains("set: { store.setEnabled(skill.id, enabled: $0) }"))
-check("file rows still push and refresh the parent snapshot after saving",
-      body.contains("SkillFileDetailView(skillId: skillId, relativePath: relativePath) {")
+// [R19.2-skill-file-host] R19.2 replaced the SwiftUI push with a plain Button
+// that has UIKit present the file screen full-screen; the saved callback still
+// refreshes the parent snapshot.
+check("file rows still present the file screen and refresh the parent snapshot after saving",
+      body.contains("SkillFileEditorPresenter.present(skillId: skillId,")
+      && body.contains("relativePath: relativePath) {")
       && body.contains("refreshUpdatedAgo()\n                                reloadDetailSnapshot()"))
 check("the pushed detail still has its own Done action that pops the route",
       detail.contains("if let onDone { onDone() }")

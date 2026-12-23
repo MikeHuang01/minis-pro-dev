@@ -20,58 +20,26 @@ import UniformTypeIdentifiers
 struct Compat14BorderedButtonStyle: PrimitiveButtonStyle {
     var tint: Color? = nil
 
-    @ViewBuilder
+    // [R19.2 C2] The deployment floor is iOS 16.0 (AgentWidget 16.2), so the
+    // old `#available(iOS 15.0, *)` else-branch and its hand-drawn
+    // Compat14BorderedButtonBody could only run on iOS 14/15. Removed as a
+    // proven iOS-14/15-only fallback; the native iOS 15+ style is unchanged.
     func makeBody(configuration: Configuration) -> some View {
-        if #available(iOS 15.0, *) {
-            Button { configuration.trigger() } label: { configuration.label }
-                .buttonStyle(.bordered)
-                .tint(tint)
-        } else {
-            Compat14BorderedButtonBody(configuration: configuration,
-                                       prominent: false,
-                                       tint: tint)
-        }
+        Button { configuration.trigger() } label: { configuration.label }
+            .buttonStyle(.bordered)
+            .tint(tint)
     }
 }
 
 struct Compat14BorderedProminentButtonStyle: PrimitiveButtonStyle {
     var tint: Color? = nil
 
-    @ViewBuilder
+    // [R19.2 C2] Same proof as above: this branch is always taken on the
+    // shipping iOS 16+ targets.
     func makeBody(configuration: Configuration) -> some View {
-        if #available(iOS 15.0, *) {
-            Button { configuration.trigger() } label: { configuration.label }
-                .buttonStyle(.borderedProminent)
-                .tint(tint)
-        } else {
-            Compat14BorderedButtonBody(configuration: configuration,
-                                       prominent: true,
-                                       tint: tint)
-        }
-    }
-}
-
-private struct Compat14BorderedButtonBody: View {
-    let configuration: PrimitiveButtonStyle.Configuration
-    let prominent: Bool
-    let tint: Color?
-
-    var body: some View {
-        let accent = tint ?? Color.accentColor
-        configuration.label
-            .font(.body)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .foregroundColor(prominent ? .white : accent)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(prominent ? accent : accent.opacity(0.12))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            // `PrimitiveButtonStyleConfiguration.isPressed` does not exist on
-            // this SDK, so the pressed-state dim is dropped; the tap target and
-            // colours are unchanged.
-            .onTapGesture { configuration.trigger() }
+        Button { configuration.trigger() } label: { configuration.label }
+            .buttonStyle(.borderedProminent)
+            .tint(tint)
     }
 }
 

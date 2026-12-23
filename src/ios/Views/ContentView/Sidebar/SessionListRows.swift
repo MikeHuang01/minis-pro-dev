@@ -213,9 +213,13 @@ extension ChatSession {
 /// highlight the hidden NavigationLink used to get. A custom style also keeps
 /// List from tinting the row's text with the accent colour.
 struct SessionRowPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(Rectangle())
-            .overlay(Color(.systemFill).opacity(configuration.isPressed ? 1 : 0).allowsHitTesting(false))
+            .overlay(Color.primary.opacity(configuration.isPressed ? (colorScheme == .dark ? 0.15 : 0.20) : 0).allowsHitTesting(false))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

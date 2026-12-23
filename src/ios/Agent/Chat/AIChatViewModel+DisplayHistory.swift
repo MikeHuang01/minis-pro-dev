@@ -98,4 +98,53 @@ extension AIChatViewModel {
         displayHistoryLogger.info("[SessionLoad][P2] prepared sid=\(sessionId.prefix(8)) rows=\(rawMessages.count) agent=\(prepared.agentMessages.count) displayDrafts=\(prepared.displayDrafts.count) offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
         return prepared
     }
+
+    // MARK: - R19.2 P2: DB-backed display pages
+
+    /// Read ONE older display page straight from SQLite (a real keyset `LIMIT`,
+    /// turn-aligned by the store) and return it as ready-to-insert
+    /// `ChatMessage`s for the list window.
+    ///
+    /// This is the DB half of "scroll up loads an earlier page". It reads only
+    /// the page it needs — never the whole session — and it runs the SAME
+    /// `buildDisplayMessages` merge pass loadSession uses, so a page built here
+    /// is equivalent to the same rows built by a full load.
+    ///
+    /// It NEVER touches `agentHistory`: the model transcript is loaded in full
+    /// by `loadSession`; paging is a display-only concern, so a caller that
+    /// prepends these messages to the render window cannot make the model lose
+    /// context.
+    func loadOlderDisplayPageFromDB(
+        before cursor: DisplayHistoryCursor,
+        pageRowBudget: Int = DisplayHistoryPagePolicy.defaultPageRowBudget
+    ) async -> (messages: [ChatMessage], hasEarlier: Bool, oldestCursor: DisplayHistoryCursor?)? {
+        guard let sid = sessionId, remoteDeviceId == nil else { return nil }
+        let page = await ChatStore.shared.loadDisplayPageBefore(
+            sessionId: sid, cursor: cursor, pageRowBudget: pageRowBudget
+        )
+        guard !page.messages.isEmpty else { return nil }
+        let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sid)?.thinkingLevel.isEnabled ?? false
+        let prepared = await DisplayHistoryPreparer.prepareOffMain(
+            rawMessages: page.messages, showThinking: showThinking, mediaBaseURL: ChatStore.shared.minisBaseURL
+        )
+        let resolver: (MediaRef) -> URL = { ref in
+            ChatStore.shared.minisBaseURL.appendingPathComponent(ref.relativePath)
+        }
+        let anchors = prepared.agentMessages.map { $0.anchorId }
+        let ui = Self.buildDisplayMessages(
+            rawMessages: page.messages,
+            displayDrafts: prepared.displayDrafts,
+            resolver: resolver,
+            anchorIdForRawIndex: { idx in idx >= 0 && idx < anchors.count ? anchors[idx] : nil }
+        )
+        return (ui, page.hasEarlier, page.descriptors.first?.cursor)
+    }
+
+    /// Resolve the DB cursor of the row that produced the OLDEST currently
+    /// displayed message, by matching its `sourceSortOrder`. Returns nil when it
+    /// cannot be resolved, in which case the caller keeps the in-memory plan.
+    func oldestDisplayCursorForCurrentWindow() async -> DisplayHistoryCursor? {
+        guard let sid = sessionId, let firstSortOrder = messages.first?.sourceSortOrder else { return nil }
+        return await ChatStore.shared.displayCursor(sessionId: sid, sortOrder: firstSortOrder)
+    }
 }

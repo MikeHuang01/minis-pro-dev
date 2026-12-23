@@ -987,6 +987,17 @@ actor ISHExecutionCoordinator {
         return externalMountSnapshotStorage
     }
 
+    /// [FEAT-minis-fileguard] Thread-safe read of the applied external-mount
+    /// table for the delete guard. The guard's C hook runs on iSH worker
+    /// threads, so it cannot touch the @MainActor MountedFoldersManager; this
+    /// static snapshot is written synchronously by pushExternalMountSnapshot()
+    /// and is safe to read from any thread.
+    nonisolated static func fileGuardMountSnapshot() -> [ExternalMountSpec] {
+        externalMountLock.lock()
+        defer { externalMountLock.unlock() }
+        return externalMountSnapshotStorage
+    }
+
     /// Tracks the set of external-folder linux paths currently bind-mounted so
     /// we can unbind stale ones when the user renames or removes a mount.
     private var externalMountLinuxPaths: Set<String> = []

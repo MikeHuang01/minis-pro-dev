@@ -112,6 +112,8 @@ struct EnhancedBackgroundSettingsView: View {
     @ObservedObject private var deepLink = DeepLinkCoordinator.shared
     @ObservedObject private var voiceCatalog = BackgroundVoiceCatalog.shared
     @AppStorage(AgentLiveActivityManager.popOnFinishKey) private var popOnFinish = false
+    @AppStorage(WidgetSnapshotStore.hideContentKey, store: WidgetSnapshotStore.sharedDefaults)
+    private var widgetHideContent = true
     // Owns the preview synthesizer and routes its audio-session intent through
     // AudioSessionCoordinator (a SwiftUI struct can't be an AVSpeechSynthesizer
     // delegate, so the lifecycle lives in this reference-type helper).
@@ -203,6 +205,15 @@ struct EnhancedBackgroundSettingsView: View {
                 Toggle(AppLocalized("Task Status Privacy"), isOn: $keepAlive.liveActivityPrivacyMode)
             } footer: {
                 Text(AppLocalized("Hide session content on the Lock Screen, in the Dynamic Island and in notifications. Only the number of completed tasks and the elapsed time are shown — no session titles, tool status or reply content."))
+            }
+
+            Section {
+                Toggle(AppLocalized("Hide Chat Content in Widgets"), isOn: $widgetHideContent)
+                    .onChange(of: widgetHideContent) { isHidden in
+                        WidgetSnapshotCoordinator.shared.privacyDidChange(isHidden: isHidden)
+                    }
+            } footer: {
+                Text(AppLocalized("Home Screen widgets show chat titles only, without message previews."))
             }
 
             Section {

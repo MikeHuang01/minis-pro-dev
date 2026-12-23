@@ -1137,6 +1137,72 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var isRetryingAnyPendingMessageSave: Bool {
         pendingMessageSaveFailures.contains(where: { $0.isRetrying })
     }
+
+    /// R19.2 D1: an IN-PLACE rewrite (`updateMessageParts`) that did not commit.
+    ///
+    /// Unlike `PendingMessageSaveFailure` (a whole new row that never landed),
+    /// this keeps the exact `parts` the caller intended to write over an
+    /// EXISTING row. Retrying replays only that local rewrite — it never calls
+    /// the model, never re-sends a request and never re-reads the transcript,
+    /// so a transient SQLite failure cannot turn into a duplicate turn or a
+    /// second API charge.
+    struct PendingMessagePartsUpdate {
+        let sessionId: String
+        let sessionGeneration: UInt64
+        /// The row whose parts must be rewritten.
+        let messageId: String
+        /// The complete parts array to persist, captured at failure time.
+        let parts: [ContentPart]
+        /// Where the change came from ("edit", "toolResult", "errorInfo", …) —
+        /// diagnostics only; it never changes the replay semantics.
+        let origin: String
+        var attempts: Int = 1
+        var isRetrying = false
+        /// Reuses the EXISTING localized key from `PendingMessageSaveFailure`
+        /// ("Message not saved — kept in chat") so this path needs no new
+        /// catalog entry and cannot render an untranslated placeholder.
+        var message: String = "Message not saved — kept in chat"
+    }
+    /// All in-place rewrites that failed for the CURRENT session generation,
+    /// in failure order. Coalesced per message id: only the newest intended
+    /// parts for one row matter, because `updateMessageParts` replaces the
+    /// whole parts array (older intents for the same row are strictly
+    /// superseded and cannot restore anything the newer one lost).
+    ///
+    /// Bounded by `pendingMessagePartsUpdateLimit`. This is a UI-visibility
+    /// safety net, not an unbounded log: when the cap is hit the OLDEST
+    /// distinct rows are dropped with an explicit warning so the newest
+    /// (most likely to matter to the user) survive.
+    @Published var pendingMessagePartsUpdates: [PendingMessagePartsUpdate] = []
+    static let pendingMessagePartsUpdateLimit = 24
+    var isRetryingAnyPendingMessagePartsUpdate: Bool {
+        pendingMessagePartsUpdates.contains(where: { $0.isRetrying })
+    }
+    /// The first retained in-place failure that belongs to the CURRENT session
+    /// and generation. The stored array is not cleared on a session switch (a
+    /// pinned CI contract fixes that `didSet` block), so the projection filters
+    /// instead: a stale entry from a previous session can never surface a
+    /// banner, and `retryPendingMessagePartsUpdate` independently refuses it.
+    var pendingMessagePartsUpdateForCurrentSession: PendingMessagePartsUpdate? {
+        guard let sid = sessionId else { return nil }
+        return pendingMessagePartsUpdates.first {
+            $0.sessionId == sid && $0.sessionGeneration == sessionGeneration
+        }
+    }
+    /// `true` when either kind of local save needs attention. The banner uses
+    /// this to avoid stacking two separate retry rows over the transcript.
+    var hasAnyPendingLocalSave: Bool {
+        !pendingMessageSaveFailures.isEmpty || !pendingMessagePartsUpdates.isEmpty
+    }
+    /// R19.2 P2: the `ChatMessage.id`s produced by the LAST `loadSession()`.
+    ///
+    /// `messages` is always the COMPLETE display transcript (search, export,
+    /// tool folding and the model all read it), so the list's window is a pure
+    /// render-time slice of this array. This set lets the coordinator prove a
+    /// row it is about to hide is genuinely part of the current load (not a
+    /// stale row from a previous session/load), which is what makes the
+    /// windowed snapshot safe instead of a silent truncation.
+    var loadedDisplayRowIds: Set<UUID> = []
     private(set) var sessionGeneration: UInt64 = 0
 
     /// [T-ios-retry-keyboard] Marks the in-flight turn as one the user started

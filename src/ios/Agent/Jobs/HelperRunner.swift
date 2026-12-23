@@ -1330,11 +1330,22 @@ extension AIChatViewModel {
                 // updateMessageParts now marks the Message dirty inside its own
                 // transaction; a second markDirty here would dirty a row whose
                 // UPDATE failed. Log success only when the rewrite committed.
-                let updated = await ChatStore.shared.updateMessageParts(messageId: raw.id, parts: parts)
-                if updated {
+                //
+                // R19.2 D1: on failure keep the EXACT parts for a local-only
+                // replay through the view model's banner. The block keeps its
+                // live text; only the stored row is behind, so a retry rewrites
+                // just this row and never re-runs the sub agent.
+                let result = await ChatStore.shared.updateMessagePartsReportingFailure(
+                    messageId: raw.id, parts: parts
+                )
+                switch result {
+                case .success:
                     logger.info("[delegate_task] persisted final result into message \(raw.id.prefix(8)) tool=\(toolUseId.prefix(12))")
-                } else {
-                    logger.error("[delegate_task] updateMessageParts FAILED for message \(raw.id.prefix(8)) tool=\(toolUseId.prefix(12)) — stored tool_result unchanged")
+                case .failure(let error):
+                    logger.error("[delegate_task] updateMessageParts FAILED for message \(raw.id.prefix(8)) tool=\(toolUseId.prefix(12)) — stored tool_result unchanged error=\(String(describing: error))")
+                    self.notePendingMessagePartsFailure(
+                        messageId: raw.id, parts: parts, origin: "delegateResult", error: error
+                    )
                 }
                 return
             }

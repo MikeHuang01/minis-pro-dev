@@ -243,6 +243,23 @@ struct ProviderInstanceDetailView: View {
             // (ProviderNetworkRouteSection lives in Agent/Network/NetworkSettingsView.swift.)
             ProviderNetworkRouteSection(instanceId: instance.id)
 
+            Section("AI 服务商定义文件") {
+                let runtime = ProviderDefinitionRuntime.shared
+                let associated = runtime.definitions.filter { $0.providerIds.contains(instance.id) }
+                if associated.isEmpty {
+                    NavigationLink("管理定义文件") { ProviderDefinitionViews() }
+                } else {
+                    ForEach(associated) { definition in
+                        HStack { Text(definition.name); Spacer(); Text("已关联").foregroundColor(.secondary).font(.caption) }
+                    }
+                    NavigationLink("管理定义文件") { ProviderDefinitionViews() }
+                }
+                Toggle("记录定义文件日志", isOn: Binding(get: { runtime.isLogging(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, logs: $0) }))
+                Toggle("记录定义文件追踪", isOn: Binding(get: { runtime.isTracing(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, trace: $0) }))
+            } footer: {
+                Text("定义文件仅在全局开关开启且已关联时运行。它可读取此服务商的 API 凭据。")
+            }
+
             // [T-mimo-shadow-voice] These LLM-config fields are gated by their own
             // providerType/capability checks (supportsCustomUserAgent, API-format
             // = OpenAI, supportsAzureMode, supportsImageEndpointSetting), so they

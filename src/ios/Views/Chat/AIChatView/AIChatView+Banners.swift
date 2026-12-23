@@ -111,6 +111,33 @@ extension AIChatView {
                 .padding(.vertical, 8)
                 .background(Color.orange.opacity(0.12))
             }
+            // R19.2 D1: an in-place edit / tool-part rewrite that did not
+            // commit. Retrying replays only that local row rewrite (never the
+            // model). Reuses the append-failure keys so no new catalog entry is
+            // needed. Only shown when no whole-row append failure is already
+            // dominating the banner stack (both kinds rarely fire together).
+            if vm.pendingMessageSaveFailure == nil,
+               let pendingEdit = vm.pendingMessagePartsUpdateForCurrentSession {
+                HStack(spacing: 8) {
+                    Image(systemName: CompatSymbol.resolve("externaldrive.badge.exclamationmark"))
+                        .foregroundColor(.orange)
+                    Text(LKey(pendingEdit.message))
+                        .font(.caption)
+                        .foregroundColor(ChatColors.secondaryText)
+                    Spacer()
+                    Button {
+                        Task { await vm.retryPendingMessagePartsUpdate() }
+                    } label: {
+                        Text(LKey("Retry Save"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .disabled(pendingEdit.isRetrying || vm.isRetryingAnyPendingMessagePartsUpdate)
+                    .accessibilityLabel(Text(LKey("Retry saving message")))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+            }
             // Transient notice (e.g. request-level image budget
             // elision). Auto-dismisses after ~4s.
             if let notice = vm.transientNotice {

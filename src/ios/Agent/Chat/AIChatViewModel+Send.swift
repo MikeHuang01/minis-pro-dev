@@ -815,6 +815,22 @@ extension AIChatViewModel {
     func resume() {
         settlePendingStop(before: "resume")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing, canResume else { return }
+        if let sid = sessionId, let decision = TaskCheckpointStore.resumeDecision(taskID: sid, foreground: true) {
+            switch decision {
+            case .terminal:
+                logger.info("[TaskCheckpoint] resume ignored for terminal checkpoint sid=\(sid.prefix(8))")
+                return
+            case .leaveSuspended:
+                logger.info("[TaskCheckpoint] resume deferred while not foreground sid=\(sid.prefix(8))")
+                return
+            case .askUser:
+                // Reaching resume() is itself the user's explicit activation
+                // of the existing Continue affordance; no automatic replay.
+                logger.info("[TaskCheckpoint] user confirmed non-idempotent resume sid=\(sid.prefix(8))")
+            case .continueIdempotent:
+                logger.info("[TaskCheckpoint] continuing idempotent foreground resume sid=\(sid.prefix(8))")
+            }
+        }
         // [T-ios-orphan-user-tail GH#262/#263] A tail of "user turn with no
         // reply at all" has no assistant row to resume INTO — the reply never
         // reached the store, so loadSession rebuilt the transcript ending on

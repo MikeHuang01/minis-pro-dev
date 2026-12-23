@@ -346,7 +346,7 @@ extension AIChatView {
             .clipShape(Capsule())
             .overlay(Capsule().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressHighlightButtonStyle(shape: Capsule()))
         .frame(maxWidth: 190, alignment: .leading)
         .accessibilityLabel(AppLocalized("Choose Model"))
         .accessibilityValue(Text(verbatim: name))
@@ -390,6 +390,7 @@ extension AIChatView {
                 .clipShape(Circle())
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
         }
+        .buttonStyle(PressHighlightButtonStyle(shape: Circle()))
     }
 
     /// "Exit Edit Mode" capsule shown while editing a past message.

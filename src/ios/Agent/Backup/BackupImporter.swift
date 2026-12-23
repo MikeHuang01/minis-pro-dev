@@ -140,7 +140,14 @@ actor BackupImporter {
                   options: Options = Options(),
                   progress: (@Sendable (String) -> Void)? = nil) async throws -> Report {
         try await BackupActivityLock.shared.withLock(.restore) {
-            try await importBody(from: packageURL, options: options, progress: progress)
+            // [R19.2 E3] Restore unpacks, verifies, decrypts and writes file
+            // trees — background-class fileDecode work. The passphrase and
+            // permissions are already decided in `options` before import() is
+            // called, so the lease never spans a user prompt. The background
+            // quota keeps one decode slot available for foreground rendering.
+            try await HeavyResourceScheduler.shared.withLease(.fileDecode, background: true) {
+                try await importBody(from: packageURL, options: options, progress: progress)
+            }
         }
     }
 

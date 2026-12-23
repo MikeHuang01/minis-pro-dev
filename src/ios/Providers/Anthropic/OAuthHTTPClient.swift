@@ -758,6 +758,16 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
 
         // [T-image-real-seams] Body patches: RequestBodyPatcher.applyOAuthBodyPatches.
         RequestBodyPatcher.applyOAuthBodyPatches(to: mutable)
+        do {
+            let prepared = try ProviderDefinitionRuntime.shared.prepare(mutable as URLRequest, providerId: quotaInstanceId)
+            mutable.url = prepared.url
+            mutable.httpMethod = prepared.httpMethod
+            mutable.allHTTPHeaderFields = prepared.allHTTPHeaderFields
+            mutable.httpBody = prepared.httpBody
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
         #if DEBUG
         AgentRequestTrace.shared.step("urlprotocol.afterPatchers", detail: "httpBody=\(mutable.httpBody?.count ?? -1)")
         #endif
@@ -1857,10 +1867,22 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
 
     override func startLoading() {
         let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+        let providerDefinitionId = mutable.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader).flatMap { $0.hasPrefix("prov:") ? String($0.dropFirst(5)) : nil }
         mutable.setValue(nil, forHTTPHeaderField: NetworkSessionFactory.tagHeader)  // [T-net-ios-phase3] never sent
         URLProtocol.setProperty(true, forKey: "EagerHandled", in: mutable)
         RequestBodyPatcher.materializeBodyStream(mutable)
         RequestBodyPatcher.applyKeyAuthBodyPatches(to: mutable)
+
+        do {
+            let prepared = try ProviderDefinitionRuntime.shared.prepare(mutable as URLRequest, providerId: providerDefinitionId)
+            mutable.url = prepared.url
+            mutable.httpMethod = prepared.httpMethod
+            mutable.allHTTPHeaderFields = prepared.allHTTPHeaderFields
+            mutable.httpBody = prepared.httpBody
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
 
         // Remove stale Content-Length — URLSession will recalculate from httpBody
         mutable.setValue(nil, forHTTPHeaderField: "Content-Length")

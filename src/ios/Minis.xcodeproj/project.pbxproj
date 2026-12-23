@@ -693,6 +693,23 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 		D45BC5538A498ECC13111029 /* BackupJSONLStreamReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */; };
 		D45B2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */; };
 		D45B3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */; };
+		B19264EFC1DAC573BF63F673 /* PriceCatalogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19264EFC1DAC573BF63F673 /* PriceCatalogStore.swift */; };
+		B19282582C74BD30088B4070 /* FileDeletionGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19282582C74BD30088B4070 /* FileDeletionGuard.swift */; };
+		B1924B6459385CD10F984D02 /* FileGuardBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1924B6459385CD10F984D02 /* FileGuardBridge.m */; };
+		B19232E52856E5AE68D8E3F6 /* FileGuardCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19232E52856E5AE68D8E3F6 /* FileGuardCore.swift */; };
+		B1924752F9F74FEF4F6C5867 /* FileGuardHook.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1924752F9F74FEF4F6C5867 /* FileGuardHook.swift */; };
+		B19296CFCE135FBF7D64EB41 /* FileGuardPromptPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19296CFCE135FBF7D64EB41 /* FileGuardPromptPresenter.swift */; };
+		B192A367285CB74CACF53B33 /* FileGuardSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192A367285CB74CACF53B33 /* FileGuardSettingsView.swift */; };
+		B1929A0B4BE81ADF181190AF /* ShareContactDonationCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1929A0B4BE81ADF181190AF /* ShareContactDonationCenter.swift */; };
+		B192568B68D8B2ABA75DD68E /* UsageLedgerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192568B68D8B2ABA75DD68E /* UsageLedgerStore.swift */; };
+		B192C6B0FBE1BF449D141A9D /* WidgetSnapshotWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192C6B0FBE1BF449D141A9D /* WidgetSnapshotWriter.swift */; };
+		B192FE4C170C336F16E889EC /* ChatsWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192FE4C170C336F16E889EC /* ChatsWidget.swift */; };
+		B192B25AF21F7AF22F5F9A87 /* ProviderDefinitionRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192B25AF21F7AF22F5F9A87 /* ProviderDefinitionRuntime.swift */; };
+		B192260AB3F9407DD3A509CF /* WidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192260AB3F9407DD3A509CF /* WidgetSnapshot.swift */; };
+		B192512AB906AD0BC0BB935A /* ProviderDefinitionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192512AB906AD0BC0BB935A /* ProviderDefinitionViews.swift */; };
+		B192DA387ACC6F9DC6F8686C /* PressHighlightButtonStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192DA387ACC6F9DC6F8686C /* PressHighlightButtonStyle.swift */; };
+		B192064FFE88071ED4913DBB /* WidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A192260AB3F9407DD3A509CF /* WidgetSnapshot.swift */; };
+		B19253DC1940A3189E99EFE3 /* LaunchTaskBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19253DC1940A3189E99EFE3 /* LaunchTaskBudget.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1600,6 +1617,22 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 		D45FC5538A498ECC13111029 /* BackupJSONLStreamReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupJSONLStreamReader.swift; sourceTree = "<group>"; };
 		D45F2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BackupImporter+ChatMessages.swift"; sourceTree = "<group>"; };
 		D45F3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+BackupFidelity.swift"; sourceTree = "<group>"; };
+		A19264EFC1DAC573BF63F673 /* PriceCatalogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/Chat/PriceCatalogStore.swift"; sourceTree = "<group>"; };
+		A19282582C74BD30088B4070 /* FileDeletionGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/FileGuard/FileDeletionGuard.swift"; sourceTree = "<group>"; };
+		A1924B6459385CD10F984D02 /* FileGuardBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Agent/FileGuard/FileGuardBridge.m"; sourceTree = "<group>"; };
+		A19232E52856E5AE68D8E3F6 /* FileGuardCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/FileGuard/FileGuardCore.swift"; sourceTree = "<group>"; };
+		A1924752F9F74FEF4F6C5867 /* FileGuardHook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/FileGuard/FileGuardHook.swift"; sourceTree = "<group>"; };
+		A19296CFCE135FBF7D64EB41 /* FileGuardPromptPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/FileGuard/FileGuardPromptPresenter.swift"; sourceTree = "<group>"; };
+		A192A367285CB74CACF53B33 /* FileGuardSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/FileGuard/FileGuardSettingsView.swift"; sourceTree = "<group>"; };
+		A1929A0B4BE81ADF181190AF /* ShareContactDonationCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/Session/ShareContactDonationCenter.swift"; sourceTree = "<group>"; };
+		A192568B68D8B2ABA75DD68E /* UsageLedgerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/Usage/UsageLedgerStore.swift"; sourceTree = "<group>"; };
+		A192C6B0FBE1BF449D141A9D /* WidgetSnapshotWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/WidgetSnapshotWriter.swift"; sourceTree = "<group>"; };
+		A192FE4C170C336F16E889EC /* ChatsWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AgentWidget/ChatsWidget.swift"; sourceTree = "<group>"; };
+		A192B25AF21F7AF22F5F9A87 /* ProviderDefinitionRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Providers/ProviderDefinitionRuntime.swift"; sourceTree = "<group>"; };
+		A192260AB3F9407DD3A509CF /* WidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Shared/WidgetSnapshot.swift"; sourceTree = "<group>"; };
+		A192512AB906AD0BC0BB935A /* ProviderDefinitionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Views/Providers/ProviderDefinitionViews.swift"; sourceTree = "<group>"; };
+		A192DA387ACC6F9DC6F8686C /* PressHighlightButtonStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Views/Shared/PressHighlightButtonStyle.swift"; sourceTree = "<group>"; };
+		A19253DC1940A3189E99EFE3 /* LaunchTaskBudget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Agent/Runtime/LaunchTaskBudget.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -1883,6 +1916,22 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 		E51000031 /* Minis */ = {
 			isa = PBXGroup;
 			children = (
+				A19253DC1940A3189E99EFE3 /* LaunchTaskBudget.swift */,
+				A192DA387ACC6F9DC6F8686C /* PressHighlightButtonStyle.swift */,
+				A192512AB906AD0BC0BB935A /* ProviderDefinitionViews.swift */,
+				A192260AB3F9407DD3A509CF /* WidgetSnapshot.swift */,
+				A192B25AF21F7AF22F5F9A87 /* ProviderDefinitionRuntime.swift */,
+				A192FE4C170C336F16E889EC /* ChatsWidget.swift */,
+				A192C6B0FBE1BF449D141A9D /* WidgetSnapshotWriter.swift */,
+				A192568B68D8B2ABA75DD68E /* UsageLedgerStore.swift */,
+				A1929A0B4BE81ADF181190AF /* ShareContactDonationCenter.swift */,
+				A192A367285CB74CACF53B33 /* FileGuardSettingsView.swift */,
+				A19296CFCE135FBF7D64EB41 /* FileGuardPromptPresenter.swift */,
+				A1924752F9F74FEF4F6C5867 /* FileGuardHook.swift */,
+				A19232E52856E5AE68D8E3F6 /* FileGuardCore.swift */,
+				A1924B6459385CD10F984D02 /* FileGuardBridge.m */,
+				A19282582C74BD30088B4070 /* FileDeletionGuard.swift */,
+				A19264EFC1DAC573BF63F673 /* PriceCatalogStore.swift */,
 				E51000011 /* MinisApp.swift */,
 				E5QA0102 /* AppDelegate.swift */,
 				E5E000018 /* Minis.entitlements */,
@@ -3956,6 +4005,21 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				D45BC5538A498ECC13111029 /* BackupJSONLStreamReader.swift in Sources */,
 				D45B2E6157F7AF255ED5699B /* BackupImporter+ChatMessages.swift in Sources */,
 				D45B3EA30BD7EA24A8D91986 /* ChatStore+BackupFidelity.swift in Sources */,
+				B19264EFC1DAC573BF63F673 /* PriceCatalogStore.swift in Sources */,
+				B19282582C74BD30088B4070 /* FileDeletionGuard.swift in Sources */,
+				B1924B6459385CD10F984D02 /* FileGuardBridge.m in Sources */,
+				B19232E52856E5AE68D8E3F6 /* FileGuardCore.swift in Sources */,
+				B1924752F9F74FEF4F6C5867 /* FileGuardHook.swift in Sources */,
+				B19296CFCE135FBF7D64EB41 /* FileGuardPromptPresenter.swift in Sources */,
+				B192A367285CB74CACF53B33 /* FileGuardSettingsView.swift in Sources */,
+				B1929A0B4BE81ADF181190AF /* ShareContactDonationCenter.swift in Sources */,
+				B192568B68D8B2ABA75DD68E /* UsageLedgerStore.swift in Sources */,
+				B192C6B0FBE1BF449D141A9D /* WidgetSnapshotWriter.swift in Sources */,
+				B192B25AF21F7AF22F5F9A87 /* ProviderDefinitionRuntime.swift in Sources */,
+				B192260AB3F9407DD3A509CF /* WidgetSnapshot.swift in Sources */,
+				B192512AB906AD0BC0BB935A /* ProviderDefinitionViews.swift in Sources */,
+				B192DA387ACC6F9DC6F8686C /* PressHighlightButtonStyle.swift in Sources */,
+				B19253DC1940A3189E99EFE3 /* LaunchTaskBudget.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3991,6 +4055,8 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				E5H000002 /* AgentLiveActivityWidget.swift in Sources */,
 				E5H000003 /* AgentActivityAttributes.swift in Sources */,
 				E5AT00003 /* AudioTogglePlaybackIntent.swift in Sources */,
+				B192FE4C170C336F16E889EC /* ChatsWidget.swift in Sources */,
+				B192064FFE88071ED4913DBB /* WidgetSnapshot.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -4079,7 +4145,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = (
@@ -4088,7 +4154,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				);
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -4103,12 +4169,12 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -4123,7 +4189,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = (
@@ -4150,7 +4216,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Frameworks",
 					"$(BUILT_PRODUCTS_DIR)/PackageFrameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Minis.debug.dylib",
@@ -4170,7 +4236,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -4193,7 +4259,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Frameworks",
 					"$(BUILT_PRODUCTS_DIR)/PackageFrameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(BUILT_PRODUCTS_DIR)/Minis.app/Minis.debug.dylib",
@@ -4346,7 +4412,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = Minis.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_ASSET_PATHS = "\"Preview Content\"";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -4379,7 +4445,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				ISH_LIBS_DIR = "$(SRCROOT)/../../deps/libs";
 				"ISH_LIBS_DIR[sdk=iphonesimulator*]" = "$(SRCROOT)/../../deps/libs/iphonesimulator";
 				LIBRARY_SEARCH_PATHS = "$(ISH_LIBS_DIR)";
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				OTHER_LDFLAGS = (
 					"-lish_emu",
 					"-lish",
@@ -4417,7 +4483,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = Minis.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_ASSET_PATHS = "\"Preview Content\"";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
@@ -4450,7 +4516,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				ISH_LIBS_DIR = "$(SRCROOT)/../../deps/libs";
 				"ISH_LIBS_DIR[sdk=iphonesimulator*]" = "$(SRCROOT)/../../deps/libs/iphonesimulator";
 				LIBRARY_SEARCH_PATHS = "$(ISH_LIBS_DIR)";
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				OTHER_LDFLAGS = (
 					"-lish_emu",
 					"-lish",
@@ -4484,7 +4550,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
@@ -4496,7 +4562,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4511,7 +4577,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
@@ -4523,7 +4589,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4538,7 +4604,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FileProvider/FileProvider.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FileProvider/Info.plist;
@@ -4550,7 +4616,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.FileProvider;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4565,7 +4631,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FileProvider/FileProvider.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FileProvider/Info.plist;
@@ -4577,7 +4643,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.app.FileProvider;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -4592,7 +4658,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = AgentWidget/AgentWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AgentWidget/Info.plist;
@@ -4604,7 +4670,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-weak_framework",
@@ -4624,7 +4690,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = AgentWidget/AgentWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AgentWidget/Info.plist;
@@ -4636,7 +4702,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-weak_framework",
@@ -4655,7 +4721,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -4666,7 +4732,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisTestHost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4680,7 +4746,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -4691,7 +4757,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.9.0;
+				MARKETING_VERSION = 1.10.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.MinisTestHost;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

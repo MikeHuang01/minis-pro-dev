@@ -28,6 +28,10 @@ let viewModel = readIOS("Agent/Chat/AIChatViewModel.swift")
 let runner = readIOS("Agent/Jobs/ScheduledJobRunner.swift")
 let bka = readIOS("Agent/Background/BackgroundKeepAliveManager.swift")
 let cache = readIOS("Agent/Background/CacheKeepAliveManager.swift")
+let terminal = readIOS("Views/Rootfs/ISHTerminalView.swift")
+let send = readIOS("Agent/Chat/AIChatViewModel+Send.swift")
+let composer = readIOS("Views/Chat/AIChatView/Composer/ComposerSurface.swift")
+let alwaysOn = readIOS("Views/Chat/AlwaysOnOverlay.swift")
 
 check("timer is created unscheduled and registered exactly once in common modes",
       timerCode.contains("Timer(timeInterval: 5.0, repeats: true)")
@@ -75,18 +79,43 @@ check("R19 E2 persists minimal task phases and makes idempotent resume decisions
       && bg.contains("TaskCheckpointStore.put(taskID: sid, phase: .suspended")
       && bg.contains("case .interrupted: canResume ? .needsConfirmation : .suspended"))
 check("scheduled insurance notifications dedup by job plus planned slot and isolate Run Now",
-      runner.contains("identifier(_ jobId: String, plannedAt: Date, manual: Bool = false)")
-      && runner.contains("plannedAt: date, manual: manual")
-      && runner.contains("cancel(jobId: job.id, plannedAt: plannedAt, manual: manual)"))
+       runner.contains("identifier(_ jobId: String, plannedAt: Date, manual: Bool = false)")
+       && runner.contains("plannedAt: date, manual: manual")
+       && runner.contains("cancel(jobId: job.id, plannedAt: plannedAt, manual: manual)"))
+check("job-wide insurance cancellation removes every exact-job slot without prefix collisions",
+       runner.contains("static func belongsToJob(_ notificationID: String, jobId: String) -> Bool")
+       && runner.contains("center.getPendingNotificationRequests")
+       && runner.contains("center.getDeliveredNotifications")
+       && runner.contains("filter { belongsToJob($0, jobId: jobId) }"))
+check("checkpoint eviction sorts by persisted timestamp, not task ID",
+       bka.contains("let oldest = values.keys.min")
+       && bka.contains("dropFirst(2).first")
+       && !bka.contains("values.keys.sorted().first"))
+check("checkpoint decision gates explicit resume in foreground",
+       send.contains("TaskCheckpointStore.resumeDecision(taskID: sid, foreground: true)")
+       && send.contains("case .terminal:")
+       && send.contains("case .askUser:")
+       && send.contains("user's explicit activation"))
 check("low power defers warmup and never cancels running work",
       bka.contains("enum LowPowerTierPolicy")
       && bka.contains("static func allowWarmup")
       && bka.contains("static func cancelRunningWork(_ tier: LowPowerTier) -> Bool { false }")
+      && bka.contains("if thermalState >= 3 { return .critical }")
+      && !bka.contains("batteryLevel < 0.10")
+      && composer.contains("allowDecorativeAnimation")
+      && alwaysOn.contains("allowDecorativeAnimation")
       && cache.contains("LowPowerTierPolicy.allowWarmup(tier)"))
 check("background lease recovery stays observational and separate from expiry",
-      bka.contains("struct BackgroundLeaseSnapshot")
-      && bka.contains("enum BackgroundLeaseRecovery")
-      && bka.contains("foreground &&"))
+       bka.contains("struct BackgroundLeaseSnapshot")
+       && bka.contains("enum BackgroundLeaseRecovery")
+       && bka.contains("foreground &&")
+       && app.contains("BackgroundLeaseLedger.shared.reassess()"))
+check("terminal burst drain is time-sliced and retains ordered bytes at high watermark",
+       terminal.contains("let backpressure = TerminalOutputBackpressure()")
+       && terminal.contains("let outputBuffer = TerminalOutputStagingBuffer")
+       && terminal.contains("outputBuffer.append(data)")
+       && terminal.contains("let slice = outputBuffer.nextSlice()")
+       && terminal.contains("output spill failed; retaining queued bytes"))
 
 if failures > 0 { print("R18BackgroundStatusPolicyTests FAILED (\(failures))"); exit(1) }
 print("R18BackgroundStatusPolicyTests passed")

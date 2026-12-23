@@ -131,7 +131,9 @@ extension AIChatView {
                 copySessionDataToClipboard()
                 #endif
             },
-            onShare: { openSharePicker(selecting: nil) },
+             onShare: { openSharePicker(selecting: nil) },
+             onExportJSON: { if let sid = vm.sessionId { NotificationCenter.default.post(name: .chatExportRequested, object: nil, userInfo: ["sessionId": sid, "format": "json"]) } },
+             onExportText: { if let sid = vm.sessionId { NotificationCenter.default.post(name: .chatExportRequested, object: nil, userInfo: ["sessionId": sid, "format": "text"]) } },
             // [T-in-chat-search]
             onSearchInChat: { vm.chatSearch.activate(prefill: nil) }
         )

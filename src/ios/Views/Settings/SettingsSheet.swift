@@ -46,6 +46,7 @@ private enum SettingsDestination: Hashable {
     case permissions
     case faceIDProtection
     case backupAndRestore
+    case fileDeletionProtection
     case cloudSync
     case environments
     // [T-mcp-oauth-deeplink]
@@ -300,6 +301,8 @@ struct SettingsSheet: View {
                 FaceIDProtectionSettingsView()
             case .backupAndRestore:
                 BackupAndRestoreView()
+            case .fileDeletionProtection:
+                FileGuardSettingsView()
             case .cloudSync:
                 if #available(iOS 17.0, *) {
                     CloudSyncSettingsV2View()
@@ -564,6 +567,13 @@ struct SettingsSheet: View {
                     // arrow.triangle.2.circlepath reads as a round trip
                     // rather than a one-way export.
                     SettingsRowIcon(symbol: "arrow.triangle.2.circlepath", size: 10.5, color: Color(UIColor.systemIndigo))
+                }
+            }
+            settingsNavigationRow(.fileDeletionProtection, id: "settings.storage.fileDeletionProtection") {
+                Label {
+                    Text("File Deletion Protection")
+                } icon: {
+                    SettingsRowIcon(symbol: "trash.slash", size: 10.5, color: .red)
                 }
             }
         }
@@ -885,13 +895,17 @@ struct SettingsSheet: View {
 /// Settings-only press feedback. The color depends solely on the transient
 /// button state and doesn't alter row geometry or persist as List selection.
 private struct SettingsNavigationRowButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(
                 configuration.isPressed
-                    ? Color.primary.opacity(0.07)
+                    ? Color.primary.opacity(colorScheme == .dark ? 0.15 : 0.20)
                     : Color.clear
             )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 

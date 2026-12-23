@@ -110,6 +110,13 @@ struct ProviderInstancesView: View {
                     .padding(.vertical, 20)
                 }
             }
+            Section {
+                NavigationLink {
+                    ProviderDefinitionViews()
+                } label: {
+                    Label("AI 服务商定义文件", systemImage: "curlybraces")
+                }
+            }
         }
         .compatInsetGroupedList()
         .navigationTitle(LKey("Providers"))

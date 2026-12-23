@@ -2342,10 +2342,23 @@ enum TaskCheckpointPolicy {
 
 enum TaskCheckpointStore {
     private static let key = "r19.e2.task.checkpoints"
+    static func oldestTaskID(in values: [String: String]) -> String? {
+        values.keys.min { lhs, rhs in
+            let lt = values[lhs].flatMap { $0.split(separator: "|").dropFirst(2).first }
+                .flatMap { Double(String($0)) } ?? .infinity
+            let rt = values[rhs].flatMap { $0.split(separator: "|").dropFirst(2).first }
+                .flatMap { Double(String($0)) } ?? .infinity
+            return lt == rt ? lhs < rhs : lt < rt
+        }
+    }
     static func put(taskID: String, phase: TaskCheckpointPhase, idempotent: Bool, defaults: UserDefaults = .standard) {
         var values = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
         values[taskID] = "\(phase.rawValue)|\(idempotent ? 1 : 0)|\(Date().timeIntervalSince1970)"
-        if values.count > 32 { values.removeValue(forKey: values.keys.sorted().first ?? taskID) }
+        if values.count > 32 {
+            // The timestamp is the third field in the persisted record. Evict
+            // the oldest checkpoint, not the lexicographically first task ID.
+            if let oldest = oldestTaskID(in: values) { values.removeValue(forKey: oldest) }
+        }
         defaults.set(values, forKey: key)
     }
     static func remove(taskID: String, defaults: UserDefaults = .standard) {
@@ -2366,7 +2379,10 @@ enum TaskCheckpointStore {
 enum LowPowerTier: Int { case normal, reduced, critical }
 enum LowPowerTierPolicy {
     static func tier(lowPower: Bool, thermalState: Int, batteryLevel: Float) -> LowPowerTier {
-        if thermalState >= 3 || (lowPower && batteryLevel >= 0 && batteryLevel < 0.10) { return .critical }
+        // Do not invent a critical threshold when the platform battery level
+        // is unavailable (-1 unless battery monitoring is explicitly enabled).
+        // Use Apple's reliable low-power and thermal signals instead.
+        if thermalState >= 3 { return .critical }
         return lowPower || thermalState >= 2 ? .reduced : .normal
     }
     static func allowWarmup(_ tier: LowPowerTier) -> Bool { tier == .normal }

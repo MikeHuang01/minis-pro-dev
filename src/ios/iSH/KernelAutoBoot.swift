@@ -106,6 +106,13 @@ enum KernelAutoBoot {
                         // NOT a RootfsManager method — qualify nothing.
                         installSessionFileChangeTracker(kernel: ISHKernel.shared)
                         MinisFsRouter.shared.installHook()
+                        // [FEAT-minis-fileguard] Install the delete guard before
+                        // any guest command can run: from here on, fakefs asks
+                        // before it unlinks/rmdirs/renames-over in a protected
+                        // folder. Rebuild the switch table first so the very
+                        // first delete already honours the user's settings.
+                        FileDeletionGuard.shared.reloadConfiguration()
+                        FileGuardBridge.installSafely()
                     }
                     RootfsManager.shared.applyDefaultMountOverlay()
                     let elapsed = (CFAbsoluteTimeGetCurrent() - bootStart) * 1000

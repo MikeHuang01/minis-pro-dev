@@ -83,6 +83,7 @@ extension AIChatViewModel {
         // is preserved inside SystemPromptBuilder.identityTemplate so we
         // don't regress model behavior that depended on it.
         (helperConfig != nil ? helperIdentitySection : SystemPromptBuilder.identitySection())
+            + Self.userCallPromptFragment()
             + "You should proactively use shell commands to accomplish the user's tasks — installing packages (apk add), "
             + "writing and running scripts, managing files, networking, and any other operations a Linux terminal can perform.\n\n"
             + "Available tools:\n"
@@ -309,6 +310,16 @@ extension AIChatViewModel {
             + "For follow-ups and recurring prompts that only need to fire while Minis stays open, run `minis-scheduled create …` via shell_execute (it is best effort and dies with the app process). "
             + "For recurring tasks that must fire even after the app is killed, tell the user to set up an automation in Apple Shortcuts — that is the only guaranteed way to trigger periodic execution on iOS. "
             + "(Waiting or polling WITHIN the current turn is different — that is what shell_execute `delay` chains are for, per the shell_execute notes above.)" : "")
+    }
+
+    /// Profile field intentionally limited to the user's preferred form of
+    /// address. Display name and avatar remain local-only and are never sent.
+    private static func userCallPromptFragment() -> String {
+        let profile = SoulStore.userProfile
+        let call = String((profile.userCall.isEmpty ? profile.userName : profile.userCall)
+            .filter { !$0.isNewline && !$0.isControl }.prefix(40))
+        guard !call.isEmpty else { return "" }
+        return "\n\nPreferred form of address for the user: \(call). Use it naturally when appropriate."
     }
 
     // MARK: - Dynamic half [T-sysprompt-split]

@@ -529,9 +529,21 @@ extension AIChatViewModel {
                 await ChatStore.shared.deleteMessagesAfter(sessionId: sessionId, keepCount: persistedKeepCount)
                 if let dbId {
                     let raw = await self.buildRawMessage(trimmedEntry)
-                    let updated = await ChatStore.shared.updateMessageParts(messageId: dbId, parts: raw?.parts ?? Self.contentPartsFallback(trimmedParts))
-                    if !updated {
-                        logger.error("[RerunToolBlock] updateMessageParts FAILED trimmedRow=\(dbId.prefix(8)) sid=\(sessionId.prefix(8)) — stored parts unchanged")
+                    let partsToPersist = raw?.parts ?? Self.contentPartsFallback(trimmedParts)
+                    let result = await ChatStore.shared.updateMessagePartsReportingFailure(
+                        messageId: dbId, parts: partsToPersist
+                    )
+                    switch result {
+                    case .success:
+                        break
+                    case .failure(let error):
+                        logger.error("[RerunToolBlock] updateMessageParts FAILED trimmedRow=\(dbId.prefix(8)) sid=\(sessionId.prefix(8)) — stored parts unchanged error=\(String(describing: error))")
+                        // R19.2 D1: retain the exact trimmed parts for a
+                        // local-only replay. The live transcript already shows
+                        // the cut; only the stored row lags.
+                        await self.notePendingMessagePartsFailure(
+                            messageId: dbId, parts: partsToPersist, origin: "rerunToolTrim", error: error
+                        )
                     }
                 }
             }

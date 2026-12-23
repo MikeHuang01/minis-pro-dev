@@ -40,6 +40,15 @@ struct SoulSettingsView: View {
     @State private var deleting: String?
     @State private var showDelete = false
     @State private var activeNames: [String] = []
+    @State private var shareSheetContact: Bool = SoulStore.userProfile.shareSheetContact
+    @State private var userName: String = SoulStore.userProfile.userName
+    @State private var userCall: String = SoulStore.userProfile.userCall
+    @State private var userIcon: String = SoulStore.userProfile.userIcon
+    @State private var showUserIconOptions = false
+    @State private var showUserEmojiPrompt = false
+    @State private var userEmojiDraft = ""
+    @State private var showUserPhotoPicker = false
+    @State private var userPhotoItem: CompatPhotoItem? = nil
     @State private var pendingDraftWork: DispatchWorkItem?
     /// Mirrors `SyncV2Bootstrap.isEnabled` so the Force iCloud Sync row
     /// shows / hides reactively when the user toggles iCloud sync in
@@ -105,6 +114,9 @@ struct SoulSettingsView: View {
             }
             .onAppear { if !didLoad { reload() } }
             .onChange(of: bodyText) { _ in scheduleDraftSave() }
+            .onChange(of: shareSheetContact) { value in SoulStore.updateUserProfile { $0.shareSheetContact = value } }
+            .onChange(of: userName) { value in SoulStore.updateUserProfile { $0.userName = String(value.filter { !$0.isNewline && !$0.isControl }.prefix(80)) } }
+            .onChange(of: userCall) { value in SoulStore.updateUserProfile { $0.userCall = String(value.filter { !$0.isNewline && !$0.isControl }.prefix(40)) } }
             .fileImporter(isPresented: $showImport, allowedContentTypes: [.plainText, .text, UTType(filenameExtension: "md") ?? .text]) { result in
                 switch result {
                 case .success(let url): importPersonality(from: url)
@@ -135,6 +147,32 @@ struct SoulSettingsView: View {
                         Text(opt.label).tag(opt.value)
                     }
                 }
+            }
+
+            Section(header: Text(AppLocalized("You"))) {
+                Toggle(AppLocalized("Show as a contact in the share sheet"), isOn: $shareSheetContact)
+                Text(AppLocalized("Your name and avatar appear at the top of the system share sheet. Sharing from there only fills the conversation; it is not sent until you tap Send. The system may briefly keep showing it after disabling."))
+                    .font(.footnote).foregroundColor(.secondary)
+                Button { showUserIconOptions = true } label: {
+                    HStack {
+                        if let image = SoulIconImage.decode(userIcon) { Image(uiImage: image).resizable().scaledToFill().frame(width: 42, height: 42).clipShape(Circle()) }
+                        else { Text(userIcon.isEmpty ? "👤" : userIcon).font(.system(size: 34)) }
+                        Text(userIcon.isEmpty ? AppLocalized("Avatar (not set)") : AppLocalized("Avatar"))
+                        Spacer(); Image(systemName: "chevron.right").foregroundColor(.secondary)
+                    }
+                }
+                .confirmationDialog(AppLocalized("Choose avatar"), isPresented: $showUserIconOptions) {
+                    Button(AppLocalized("Choose Emoji…")) { showUserEmojiPrompt = true }
+                    Button(AppLocalized("Choose Photo…")) { showUserPhotoPicker = true }
+                    if !userIcon.isEmpty { Button(AppLocalized("Remove Avatar"), role: .destructive) { userIcon = ""; SoulStore.updateUserProfile { $0.userIcon = "" } } }
+                    Button(AppLocalized("Cancel"), role: .cancel) {}
+                } message: { Text(AppLocalized("Any image is supported. You can choose a square crop; the avatar is shown as a circle.")) }
+                TextField(AppLocalized("Display name (optional)"), text: $userName)
+                    .multilineTextAlignment(.trailing)
+                TextField(AppLocalized("How should we address you? (optional)"), text: $userCall)
+                    .multilineTextAlignment(.trailing)
+                Text(AppLocalized("The way we address you is sent with each conversation to the selected model provider. Your avatar is stored only on this device, in iCloud/backup data, and is never sent to the model."))
+                    .font(.footnote).foregroundColor(.secondary)
             }
 
             Section {
@@ -211,6 +249,25 @@ struct SoulSettingsView: View {
             photoItem: $photoItem,
             iconError: $iconError
         ))
+        .sheet(isPresented: $showUserEmojiPrompt) {
+            SoulEmojiPickerSheet(draft: $userEmojiDraft) { chosen in
+                userIcon = chosen
+                SoulStore.updateUserProfile { $0.userIcon = chosen }
+            }
+        }
+        .compatPhotoPicker(isPresented: $showUserPhotoPicker, selection: $userPhotoItem, matching: .images, photoLibrary: .shared())
+        .onChange(of: userPhotoItem) { item in
+            guard let item else { return }
+            Task {
+                if let data = await item.loadData(), let image = UIImage(data: data), case .success(let encoded) = SoulIconImage.encode(image) {
+                    await MainActor.run {
+                        userIcon = encoded
+                        SoulStore.updateUserProfile { $0.userIcon = encoded }
+                        userPhotoItem = nil
+                    }
+                }
+            }
+        }
         .overlay(Group {
             if didJustSave {
                 Text(AppLocalized("Saved"))

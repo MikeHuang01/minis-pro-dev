@@ -150,6 +150,13 @@ struct ComposerContextGlow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathing = false
 
+    private var decorativeAnimationAllowed: Bool {
+        LowPowerTierPolicy.allowDecorativeAnimation(LowPowerTierPolicy.tier(
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermalState: ProcessInfo.processInfo.thermalState.rawValue,
+            batteryLevel: -1))
+    }
+
     /// Must match ComposerSurface's shape exactly: it is the stroke path and
     /// the clip that keeps the glow inside the wall.
     private var shape: RoundedRectangle {
@@ -195,10 +202,16 @@ struct ComposerContextGlow: View {
         .onAppear { updateBreathing() }
         .onChange(of: tier) { _ in updateBreathing() }
         .onChange(of: reduceMotion) { _ in updateBreathing() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            updateBreathing()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            updateBreathing()
+        }
     }
 
     private func updateBreathing() {
-        if tier == .critical && !reduceMotion {
+        if tier == .critical && !reduceMotion && decorativeAnimationAllowed {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 breathing = true
             }

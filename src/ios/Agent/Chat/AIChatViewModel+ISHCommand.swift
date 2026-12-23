@@ -39,6 +39,16 @@ extension AIChatViewModel {
         let effectiveTimeout = timeout
         logger.info("Executing command via coordinator (timeout: \(Int(effectiveTimeout))s): \(command)")
 
+        // [FEAT-minis-fileguard] Device / built-in shell routes do not go
+        // through iSH's fakefs, so the kernel hook (the real enforcement) never
+        // sees their `rm`/`rmdir`/`mv`. Gate those two routes with the
+        // conservative text pre-check instead. The default `.app`/`@linux`
+        // route deliberately does NOT pre-check — there the kernel hook is both
+        // stronger and free of false positives.
+        if let refusal = await fileGuardPrecheckIfNeeded(command) {
+            return refusal
+        }
+
         // [T-device-shell] Route by the user's runtime-environment choice BEFORE
         // any iSH-specific work (bashism detection, session guard, ring buffer):
         // a device command must not depend on the iSH kernel being booted, and
@@ -187,6 +197,70 @@ extension AIChatViewModel {
     /// guess from the output whether @device / @linux had taken effect.
     nonisolated static func tagged(_ result: CommandResult, side: String) -> CommandResult {
         CommandResult(output: "[ran on: \(side)]\n" + result.output, exitCode: result.exitCode)
+    }
+
+    // MARK: - [FEAT-minis-fileguard] Device-shell pre-check
+
+    /// True when this command will run in a shell the iSH kernel hook cannot
+    /// see (the device shell or the built-in ios_system shell). The default
+    /// `.app` / `@linux` route is enforced by fakefs and returns false here.
+    private func routesOutsideISHKernel(_ command: String) -> Bool {
+        let trimmed = command.drop(while: { $0 == " " || $0 == "\t" || $0 == "\n" })
+        if trimmed.hasPrefix("@linux ") || trimmed.hasPrefix("@linux\n") { return false }
+        if trimmed.hasPrefix("@device ") || trimmed.hasPrefix("@device\n") { return true }
+        switch AgentRunEnvironment.current {
+        case .app:
+            return false
+        case .device:
+            return true
+        case .hybrid:
+            // Hybrid may end in either place; the pre-check is cheap and
+            // fail-closed, and the iSH retry still has the kernel hook.
+            return true
+        }
+    }
+
+    /// Scan a device/builtin command and, when it would delete or rename over
+    /// something in a protected folder, ask the user exactly as the kernel hook
+    /// does. Returns a refusal result (the command never ran), or nil to go on.
+    ///
+    /// One question per command: the scan collects every protected target and
+    /// asks once. A refusal is EPERM-shaped so it reads like the kernel's.
+    private func fileGuardPrecheckIfNeeded(_ command: String) async -> CommandResult? {
+        guard routesOutsideISHKernel(command) else { return nil }
+        let guardInstance = FileDeletionGuard.shared
+        let config = guardInstance.currentConfiguration
+        guard !config.nothingProtected else { return nil }
+        let scan = FileGuardShellPrecheck.scan(command: command, config: config)
+        guard !scan.isEmpty else { return nil }
+        let folder = scan.folder ?? ""
+        let prompt = FileGuardPrompt(
+            id: UUID().uuidString,
+            folderName: FileGuardPromptName.forGuestPath(folder, config: config),
+            folderGuestPath: folder,
+            samplePaths: scan.protectedTargets,
+            waitingCount: scan.protectedTargets.count,
+            othersWaiting: 0,
+            operation: scan.operation,
+            sessionId: self.sessionId,
+            canStopCommand: false,
+            canAsk: true)
+        let verdict = await withCheckedContinuation { (continuation: CheckedContinuation<FileGuardVerdict, Never>) in
+            Task { @MainActor in
+                FileGuardPromptPresenter.shared.present(prompt) { continuation.resume(returning: $0) }
+            }
+        }
+        switch verdict {
+        case .allowOnce, .allowForCommand:
+            return nil
+        case .deny(let why):
+            let tally = FileGuardTally()
+            tally.record(folder: folder, refusal: why)
+            let note = tally.note() ?? "Operation not permitted"
+            return CommandResult(
+                output: "rm: \(scan.protectedTargets.joined(separator: ", ")): Operation not permitted\n\n" + note,
+                exitCode: 1)
+        }
     }
 
     /// [T-builtin-shell] One command through the bundled ios_system shell.
@@ -382,6 +456,14 @@ extension AIChatViewModel {
 
         let cmdIdx = await ShellCommandRingBuffer.shared.didStart(command: command, sessionId: sid)
 
+        // [FEAT-minis-fileguard] File this command under its fs_context so a
+        // delete the guard intercepts is filed as "this command" — one question
+        // per command and folder, not one per file — and so the refusal note
+        // can be attached to this command's output. Same token the coordinator
+        // stamps the guest task group with (MinisFsRouter.context(for:)).
+        let fsContext = MinisFsRouter.shared.context(for: sid)
+        FileDeletionGuard.shared.setCommand(commandJobId, forFsContext: fsContext)
+
         // [T-ios-shellring-counter-leak] Balance didStart on EVERY exit path.
         // The old code called didExit only on the normal-return path below, so a
         // throw (CancellationError / kernelNotBooted) or a cancelled enclosing
@@ -466,6 +548,7 @@ extension AIChatViewModel {
             CommandTaskRegistry.shared.finish(taskKey, state: cancelled ? .cancelled : .failed)
             syncRunningCommandSlot()
             await ShellCommandRingBuffer.shared.didAbort(index: cmdIdx)
+            FileDeletionGuard.shared.setCommand(nil, forFsContext: fsContext)
             throw error
         }
 
@@ -497,6 +580,14 @@ extension AIChatViewModel {
         // [T-device-shell] Shared with the device route (`clampToolOutput`) so both
         // environments truncate identically.
         output = Self.clampToolOutput(output)
+
+        // [FEAT-minis-fileguard] Clear the command registration, then append the
+        // refusal note (if a delete was refused) so the model reads the user's
+        // decision, not a permission error to work around.
+        FileDeletionGuard.shared.setCommand(nil, forFsContext: fsContext)
+        if let guardNote = FileDeletionGuard.shared.takeNote(commandId: commandJobId) {
+            output = output.isEmpty ? guardNote : output + "\n\n" + guardNote
+        }
 
         return CommandResult(output: output, exitCode: result.exitCode)
     }

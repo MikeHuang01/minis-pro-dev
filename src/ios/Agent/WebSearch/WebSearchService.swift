@@ -685,22 +685,29 @@ enum WebSearchService {
     /// completion-handler API instead. Stopping a chat turn also cancels the
     /// in-flight search request.
     private static func perform(_ request: URLRequest, session: URLSession) async throws -> (Data, URLResponse) {
-        let box = CancellationBox()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: request) { data, response, error in
-                    if let error = error { continuation.resume(throwing: error); return }
-                    guard let data = data, let response = response else {
-                        continuation.resume(throwing: URLError(.badServerResponse))
-                        return
+        // [R19.2 E3] Native and independent Web Search share this one HTTP
+        // exchange. Hold the network lease only around the request itself:
+        // credential resolution / OAuth refresh (buildNativeRequest) and
+        // response parsing run outside it, and a cancelled turn waiting for a
+        // slot throws CancellationError (the callers map it to `.cancelled`).
+        try await HeavyResourceScheduler.shared.withLease(.network) {
+            let box = CancellationBox()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let task = session.dataTask(with: request) { data, response, error in
+                        if let error = error { continuation.resume(throwing: error); return }
+                        guard let data = data, let response = response else {
+                            continuation.resume(throwing: URLError(.badServerResponse))
+                            return
+                        }
+                        continuation.resume(returning: (data, response))
                     }
-                    continuation.resume(returning: (data, response))
+                    box.set(task)
+                    task.resume()
                 }
-                box.set(task)
-                task.resume()
+            } onCancel: {
+                box.cancel()
             }
-        } onCancel: {
-            box.cancel()
         }
     }
 }

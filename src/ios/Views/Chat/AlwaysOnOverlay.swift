@@ -135,7 +135,12 @@ struct AlwaysOnOverlayView: View {
     }
 
     /// No pulse when motion is reduced or in Low Power Mode.
-    private var calm: Bool { reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var calm: Bool {
+        reduceMotion || !LowPowerTierPolicy.allowDecorativeAnimation(LowPowerTierPolicy.tier(
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermalState: ProcessInfo.processInfo.thermalState.rawValue,
+            batteryLevel: -1))
+    }
 
     var body: some View {
         GeometryReader { geo in

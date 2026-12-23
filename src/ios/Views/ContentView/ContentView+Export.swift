@@ -10,6 +10,10 @@
 
 import SwiftUI
 
+extension Notification.Name {
+    static let chatExportRequested = Notification.Name("MinisChatExportRequested")
+}
+
 extension ContentView {
     enum ExportFormat { case json, plainText }
 

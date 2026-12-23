@@ -25,6 +25,12 @@
 // ISH Shell Executor (pipe-based process execution)
 #import "ISHShellExecutor.h"
 
+// [FEAT-minis-fileguard] Installs the delete guard into the iSH fakefs layer
+// (deps/ish/fs/fake.c). FileGuardBridge.m owns the C trampoline and calls the
+// Swift `FileGuardHook` through Minis-Swift.h. Quoted include is resolved
+// relative to THIS file (src/ios/), so the header needs no PBX header-map entry.
+#import "Agent/FileGuard/FileGuardBridge.h"
+
 // Native Offloads (native offload handlers for iSH commands)
 #import "FFmpegOffload.h"
 #import "NativeOffloadUtils.h"

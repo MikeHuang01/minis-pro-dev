@@ -121,8 +121,15 @@ actor BackupExporter {
                 progress: (@Sendable (String) -> Void)? = nil,
                 progressDetailed: (@Sendable (String, Bool) -> Void)? = nil) async throws -> Summary {
         try await BackupActivityLock.shared.withLock(.export) {
-            try await exportBody(options: options, onBackupId: onBackupId,
-                                 progress: progress, progressDetailed: progressDetailed)
+            // [R19.2 E3] A backup walks every session tree and hashes/copies
+            // many files: background-class fileDecode work. Its default
+            // background quota leaves one decode slot for foreground image
+            // rendering. No user prompt runs inside exportBody — the lease is
+            // held only for the serialized export body itself.
+            try await HeavyResourceScheduler.shared.withLease(.fileDecode, background: true) {
+                try await exportBody(options: options, onBackupId: onBackupId,
+                                     progress: progress, progressDetailed: progressDetailed)
+            }
         }
     }
 

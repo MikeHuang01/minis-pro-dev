@@ -720,6 +720,19 @@ enum ScheduledJobRunner {
 enum JobInsuranceNotification {
     static func identifier(_ jobId: String) -> String { "job-\(jobId)" }
 
+    /// Match only IDs belonging to this exact job, never a longer ID which
+    /// happens to share its prefix (for example `abc` vs `abc-next`).
+    static func belongsToJob(_ notificationID: String, jobId: String) -> Bool {
+        let prefix = identifier(jobId)
+        guard notificationID.hasPrefix(prefix) else { return false }
+        if notificationID == prefix { return true } // legacy identifier
+        let suffix = notificationID.dropFirst(prefix.count)
+        guard suffix.first == "-" else { return false }
+        let slot = suffix.dropFirst()
+        let timestamp = slot.hasPrefix("manual-") ? slot.dropFirst("manual-".count) : slot[...]
+        return !timestamp.isEmpty && timestamp.allSatisfy(\.isNumber)
+    }
+
     /// A scheduled occurrence is keyed by its planned wall-clock slot. A manual
     /// Run Now uses a separate namespace so it cannot consume that slot's ID.
     static func identifier(_ jobId: String, plannedAt: Date, manual: Bool = false) -> String {
@@ -755,8 +768,15 @@ enum JobInsuranceNotification {
     /// past the deadline) is only removable from the delivered list.
     static func cancel(jobId: String) {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [identifier(jobId)])
-        center.removeDeliveredNotifications(withIdentifiers: [identifier(jobId)])
+        let legacyID = identifier(jobId)
+        center.getPendingNotificationRequests { requests in
+            let ids = requests.map(\.identifier).filter { belongsToJob($0, jobId: jobId) }
+            center.removePendingNotificationRequests(withIdentifiers: Array(Set(ids + [legacyID])))
+        }
+        center.getDeliveredNotifications { notifications in
+            let ids = notifications.map { $0.request.identifier }.filter { belongsToJob($0, jobId: jobId) }
+            center.removeDeliveredNotifications(withIdentifiers: Array(Set(ids + [legacyID])))
+        }
     }
 
     static func cancel(jobId: String, plannedAt: Date, manual: Bool = false) {

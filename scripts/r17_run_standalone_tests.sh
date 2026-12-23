@@ -264,6 +264,52 @@ for name in R18CachePolicyTests R18N2N3PolicyTests R18BackgroundStatusPolicyTest
   fi
 done
 
+# R19.2 executable policy/source-contract harnesses.
+for name in R19MessagePartsUpdateRetryTests R192SkillFilePagingTests R192UsageLedgerTests R192LaunchBudgetTests R192SchedulerFairnessTests UsageMetricsVectorTests PriceCatalogTests ContextUsageHintTests ProviderQuotaTests; do
+  if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
+    run_swift "$name"
+  fi
+done
+
+# FileGuardCore is Foundation-only shipping logic; compile it with its harness.
+if [ -f src/ios/Agent/FileGuard/FileGuardCore.swift ] && [ -f src/ios/MinisTests/Standalone/FileGuardCoreTests.swift ]; then
+  echo "::group::FileGuardCoreTests"
+  r192_fileguard_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/FileGuard/FileGuardCore.swift "$r192_fileguard_tmp/FileGuardCore.swift"
+    cp src/ios/MinisTests/Standalone/FileGuardCoreTests.swift "$r192_fileguard_tmp/main.swift"
+    swiftc "$r192_fileguard_tmp/FileGuardCore.swift" "$r192_fileguard_tmp/main.swift" -o "$r192_fileguard_tmp/fileguard-core"
+    "$r192_fileguard_tmp/fileguard-core"
+  ) 2>&1 | tee test-logs/FileGuardCoreTests.log; then
+    echo "PASS FileGuardCoreTests"
+  else
+    echo "::error::FileGuardCoreTests failed"
+    failed=1
+  fi
+  rm -rf "$r192_fileguard_tmp"
+  echo "::endgroup::"
+fi
+
+# R19.2 P2 DB keyset cursor policy: compile the shipping DisplayHistoryPolicy
+# together with the harness (same pattern as R18DisplayHistoryPolicyTests).
+if [ -f src/ios/Agent/Chat/DisplayHistoryPolicy.swift ] && [ -f src/ios/MinisTests/Standalone/R19DisplayHistoryPagePolicyTests.swift ]; then
+  echo "::group::R19DisplayHistoryPagePolicyTests"
+  r192_page_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/Chat/DisplayHistoryPolicy.swift "$r192_page_tmp/DisplayHistoryPolicy.swift"
+    cp src/ios/MinisTests/Standalone/R19DisplayHistoryPagePolicyTests.swift "$r192_page_tmp/main.swift"
+    swiftc "$r192_page_tmp/DisplayHistoryPolicy.swift" "$r192_page_tmp/main.swift" -o "$r192_page_tmp/display-page"
+    "$r192_page_tmp/display-page"
+  ) 2>&1 | tee test-logs/R19DisplayHistoryPagePolicyTests.log; then
+    echo "PASS R19DisplayHistoryPagePolicyTests"
+  else
+    echo "::error::R19DisplayHistoryPagePolicyTests failed"
+    failed=1
+  fi
+  rm -rf "$r192_page_tmp"
+  echo "::endgroup::"
+fi
+
 {
   echo "Standalone gate aggregate result: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL)"
   echo "Timestamp (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"

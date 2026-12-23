@@ -83,6 +83,12 @@ extension AIChatViewModel {
                         // before any session task is spawned so the first
                         // /var/minis/* access already routes correctly.
                         MinisFsRouter.shared.installHook()
+
+                        // [FEAT-minis-fileguard] Install the delete guard now
+                        // that fakefs exists. Build the switch table first so
+                        // the very first shell delete already honours it.
+                        FileDeletionGuard.shared.reloadConfiguration()
+                        FileGuardBridge.installSafely()
                     }
                     RootfsManager.shared.applyDefaultMountOverlay()
                     let totalElapsed = (CFAbsoluteTimeGetCurrent() - bootStart) * 1000

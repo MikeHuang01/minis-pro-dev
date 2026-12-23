@@ -1,0 +1,315 @@
+#!/usr/bin/env swift
+// R19.2 E3 scheduler fairness / cancellation / wait-policy executable harness.
+//
+// Compiles the SHIPPING `Agent/Jobs/HeavyResourceScheduler.swift` as-is
+// together with an embedded main.swift, then checks:
+//   - background quota (a background backup/restore lease cannot consume the
+//     slot reserved for foreground file decode),
+//   - foreground preferred over an equally-aged background waiter,
+//   - aging promotes an old background waiter past a fresh foreground one,
+//   - cancelling a background waiter returns nil and never leaks a slot,
+//   - withLease holds the lease only for the operation (other resources stay
+//     usable; cancellation releases on the way out),
+//   - raising the background limit is honoured and explicit priority still wins.
+// Also verifies the production call sites for WebSearch / Backup / Restore
+// leases by reading the owner files.
+//
+// Not a full app compile and not a device test.
+// Run: swift R192SchedulerFairnessTests.swift   (needs swiftc; macOS/Linux)
+
+import Foundation
+
+var failures = 0
+func check(_ label: String, _ condition: Bool) {
+    print(condition ? "  PASS \(label)" : "  FAIL \(label)")
+    if !condition { failures += 1 }
+}
+
+func source(_ relative: String) -> String {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    return (try? String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)) ?? ""
+}
+
+let schedulerSource = source("Agent/Jobs/HeavyResourceScheduler.swift")
+let webSearchSource = source("Agent/WebSearch/WebSearchService.swift")
+let backupExporterSource = source("Agent/Backup/BackupExporter.swift")
+let backupImporterSource = source("Agent/Backup/BackupImporter.swift")
+let openAISource = source("Providers/OpenAI/OpenAIProvider.swift")
+let anthropicAgentSource = source("Providers/Anthropic/AnthropicAgentProvider.swift")
+let geminiSource = source("Providers/Gemini/GeminiProvider.swift")
+
+check("HeavyResourceScheduler.swift readable", !schedulerSource.isEmpty)
+check("WebSearchService.swift readable", !webSearchSource.isEmpty)
+check("BackupExporter.swift readable", !backupExporterSource.isEmpty)
+check("BackupImporter.swift readable", !backupImporterSource.isEmpty)
+
+print("\n[1] E3 wiring — additional heavy consumers use the shared scheduler")
+let webSearchPerformWrapped = webSearchSource.contains("HeavyResourceScheduler.shared.withLease(.network) {")
+    && webSearchSource.contains("private static func perform(_ request: URLRequest, session: URLSession) async throws -> (Data, URLResponse) {")
+check("WebSearch HTTP exchange holds a network lease", webSearchPerformWrapped)
+let exportWrapped = backupExporterSource.contains("HeavyResourceScheduler.shared.withLease(.fileDecode, background: true) {")
+let importWrapped = backupImporterSource.contains("HeavyResourceScheduler.shared.withLease(.fileDecode, background: true) {")
+check("Backup export and restore hold background fileDecode leases", exportWrapped && importWrapped)
+let providersWrapped = openAISource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && anthropicAgentSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && geminiSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+check("existing provider network leases are still present", providersWrapped)
+
+print("\n[2] Shipping scheduler compiles and passes executable checks")
+let temporary = FileManager.default.temporaryDirectory
+    .appendingPathComponent("r192-scheduler-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: temporary) }
+let schedulerURL = temporary.appendingPathComponent("HeavyResourceScheduler.swift")
+let mainURL = temporary.appendingPathComponent("main.swift")
+let executableURL = temporary.appendingPathComponent("r192-scheduler")
+
+let harness = #"""
+import Foundation
+
+var fails = 0
+func expect(_ label: String, _ condition: Bool) {
+    print(condition ? "RESULT pass \(label)" : "RESULT fail \(label)")
+    if !condition { fails += 1 }
+}
+func sleepMs(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+
+// 1. Background quota reserves a slot for foreground fileDecode.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(2, for: .fileDecode)
+    let bg1 = await s.acquire(.fileDecode, background: true)
+    expect("first background lease granted", bg1 != nil)
+    let bg2 = Task { await s.acquire(.fileDecode, background: true) }
+    await sleepMs(40)
+    var snap = await s.snapshot()
+    expect("second background waits while the background quota (1) is full",
+           snap.active[.fileDecode] == 1 && snap.waiting[.fileDecode] == 1 && snap.backgroundActive[.fileDecode] == 1)
+    let fg = Task { await s.acquire(.fileDecode) }
+    await sleepMs(40)
+    snap = await s.snapshot()
+    let fgLease = await fg.value
+    expect("foreground gets the reserved slot while background is saturated",
+           fgLease != nil && snap.active[.fileDecode] == 2)
+    await s.release(fgLease)
+    await sleepMs(30)
+    snap = await s.snapshot()
+    expect("releasing the foreground slot does not hand it to queued background",
+           snap.active[.fileDecode] == 1 && snap.waiting[.fileDecode] == 1)
+    await s.release(bg1)
+    let bg2Lease = await bg2.value
+    expect("releasing the background holder grants the waiting background", bg2Lease != nil)
+    await s.release(bg2Lease)
+    snap = await s.snapshot()
+    expect("idle again", snap.active[.fileDecode] == nil && snap.backgroundActive[.fileDecode] == nil)
+}
+
+// 2. Foreground is preferred over an equally-aged background waiter.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .network)
+    let holder = await s.acquire(.network)
+    let bg = Task { await s.acquire(.network, background: true) }
+    await sleepMs(40)
+    let fg = Task { await s.acquire(.network) }
+    await sleepMs(40)
+    await s.release(holder)
+    await sleepMs(50)
+    let snap = await s.snapshot()
+    expect("foreground wins the released single slot ahead of an earlier background waiter",
+           snap.active[.network] == 1 && snap.backgroundActive[.network] == nil && snap.waiting[.network] == 1)
+    let first = await fg.value
+    await s.release(first)
+    let second = await bg.value
+    await s.release(second)
+    let done = await s.snapshot()
+    expect("background still gets the slot afterwards", second != nil && done.active[.network] == nil)
+}
+
+// 3. Aging promotes an old background waiter past a fresh foreground one.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .network)
+    let holder = await s.acquire(.network)
+    let bg = Task { await s.acquire(.network, background: true) }
+    await sleepMs(40)
+    await sleepMs(5_200)
+    let fg = Task { await s.acquire(.network) }
+    await sleepMs(40)
+    await s.release(holder)
+    await sleepMs(50)
+    let snap = await s.snapshot()
+    let firstWasBackground = snap.backgroundActive[.network] == 1
+    expect("aged background waiter overtakes a fresh foreground waiter", firstWasBackground)
+    let bgLease = await bg.value
+    await s.release(bgLease)
+    let fgLease = await fg.value
+    await s.release(fgLease)
+    let done = await s.snapshot()
+    expect("both waiters finish after promotion",
+           fgLease != nil && bgLease != nil && done.active[.network] == nil)
+}
+
+// 4. Cancelling a queued background waiter consumes no slot and wakes nobody wrongly.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(1, for: .fileDecode)
+    let holder = await s.acquire(.fileDecode)
+    let bg = Task { await s.acquire(.fileDecode, background: true) }
+    await sleepMs(40)
+    bg.cancel()
+    let cancelled = await bg.value
+    await sleepMs(40)
+    var snap = await s.snapshot()
+    expect("cancelled background waiter returns nil and leaves the queue",
+           cancelled == nil && snap.waiting[.fileDecode] == nil && snap.active[.fileDecode] == 1)
+    await s.release(holder)
+    snap = await s.snapshot()
+    expect("no ghost background active count", snap.active[.fileDecode] == nil && snap.backgroundActive[.fileDecode] == nil)
+}
+
+// 5. withLease holds only for the operation; other resources stay usable and
+//    cancellation releases on exit.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(2, for: .fileDecode)
+    await s.setLimit(1, for: .network)
+    let started = Task {
+        try? await s.withLease(.fileDecode, background: true) {
+            await sleepMs(220)
+            return 7
+        }
+    }
+    await sleepMs(40)
+    var snap = await s.snapshot()
+    expect("background withLease occupies one fileDecode slot while operating", snap.active[.fileDecode] == 1)
+    let foregroundOtherResource = await s.acquire(.network)
+    expect("an in-flight fileDecode operation does not hold the network resource", foregroundOtherResource != nil)
+    await s.release(foregroundOtherResource)
+    let foregroundSameResource = Task { await s.acquire(.fileDecode) }
+    await sleepMs(30)
+    snap = await s.snapshot()
+    expect("foreground can decode while the background backup lease is held",
+           snap.active[.fileDecode] == 2 && snap.backgroundActive[.fileDecode] == 1)
+    let fgLease = await foregroundSameResource.value
+    await s.release(fgLease)
+    _ = await started.value
+    await sleepMs(30)
+    snap = await s.snapshot()
+    expect("lease released after the operation returns", snap.active[.fileDecode] == nil)
+
+    let cancelled = Task {
+        try? await s.withLease(.fileDecode) {
+            await sleepMs(300)
+            return 1
+        }
+    }
+    await sleepMs(40)
+    cancelled.cancel()
+    _ = await cancelled.value
+    await sleepMs(30)
+    snap = await s.snapshot()
+    expect("cancelling withLease releases the slot when its operation exits", snap.active[.fileDecode] == nil)
+}
+
+// 6. Explicit priority still wins over the foreground bonus, and raising the
+//    background quota allows concurrent background leases.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(2, for: .fileDecode)
+    await s.setBackgroundLimit(2, for: .fileDecode)
+    let a = await s.acquire(.fileDecode, background: true)
+    let b = await s.acquire(.fileDecode, background: true)
+    expect("raised background quota permits two concurrent background leases", a != nil && b != nil)
+    await s.release(a); await s.release(b)
+    await s.setLimit(1, for: .network)
+    let holder = await s.acquire(.network)
+    let low = Task { await s.acquire(.network, priority: 0) }
+    await sleepMs(40)
+    let high = Task { await s.acquire(.network, priority: 50) }
+    await sleepMs(40)
+    await s.release(holder)
+    let first = await high.value
+    expect("higher explicit priority wins the slot", first != nil)
+    await s.release(first)
+    let second = await low.value
+    await s.release(second)
+}
+
+// 7. No deadlock: mixed background/foreground callers all finish.
+do {
+    let s = HeavyResourceScheduler()
+    await s.setLimit(3, for: .network)
+    await s.setLimit(2, for: .fileDecode)
+    let results = await withTaskGroup(of: Bool.self) { group -> [Bool] in
+        for i in 0..<10 {
+            group.addTask {
+                let resource: HeavyResourceScheduler.Resource = i % 2 == 0 ? .network : .fileDecode
+                let value: Int? = try? await s.withLease(resource, background: i % 3 == 0) {
+                    await sleepMs(15)
+                    return i
+                }
+                return value == i
+            }
+        }
+        var out: [Bool] = []
+        for await ok in group { out.append(ok) }
+        return out
+    }
+    let snap = await s.snapshot()
+    expect("all mixed callers complete under quota", results.count == 10 && results.allSatisfy { $0 })
+    expect("no resource leaked after the mixed workload", snap.active.isEmpty && snap.waiting.isEmpty)
+}
+
+if fails > 0 { exit(1) }
+print("PASS: \(fails == 0 ? "all executable scheduler checks" : "failed")")
+"""#
+
+do {
+    try schedulerSource.write(to: schedulerURL, atomically: true, encoding: .utf8)
+    try harness.write(to: mainURL, atomically: true, encoding: .utf8)
+} catch {
+    check("write scheduler harness: \(error)", false)
+    exit(1)
+}
+
+func run(_ executable: String, _ arguments: [String]) -> (Int32, String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    do { try process.run() } catch { return (-1, "\(error)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+// `/usr/bin/env swiftc` is not a real path on all CI images; invoke env via PATH lookup.
+let compile = Process()
+compile.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+compile.arguments = ["swiftc", schedulerURL.path, mainURL.path, "-o", executableURL.path]
+let compilePipe = Pipe()
+compile.standardOutput = compilePipe
+compile.standardError = compilePipe
+do {
+    try compile.run()
+    compile.waitUntilExit()
+    let compileLog = String(decoding: compilePipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    check("shipping scheduler + harness compile", compile.terminationStatus == 0)
+    if compile.terminationStatus != 0 { print(compileLog) }
+} catch {
+    check("launch swiftc: \(error)", false)
+    exit(1)
+}
+
+if compile.terminationStatus == 0 {
+    let (status, log) = run(executableURL.path, [])
+    if status != 0 || log.contains("RESULT fail") { print(log) }
+    check("shipping scheduler executable checks pass", status == 0 && !log.contains("RESULT fail"))
+}
+
+print("\n\(failures == 0 ? "R192SchedulerFairnessTests passed" : "R192SchedulerFairnessTests FAILED (\(failures))")")
+exit(failures == 0 ? 0 : 1)

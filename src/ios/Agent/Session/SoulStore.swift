@@ -2,6 +2,15 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// Device-local user profile used by Soul prompts and the share-sheet contact.
+/// Deliberately separate from SOUL.md and iCloud sync.
+struct SoulUserProfile: Equatable {
+    var shareSheetContact: Bool
+    var userName: String
+    var userCall: String
+    var userIcon: String
+}
+
 /// [T-soul-custom-icon] Encode/decode for the Soul identity icon when the
 /// user picks an image rather than an emoji.
 ///
@@ -677,6 +686,32 @@ enum SoulBodyLimitCheck: Equatable {
 /// directory as GLOBAL.md and daily logs.
 enum SoulStore {
 
+    private static let userDefaults: UserDefaults =
+        UserDefaults(suiteName: "group.com.openminis.app") ?? .standard
+    private static let userShareKey = "soul.shareSheetContact"
+    private static let userNameKey = "soul.userName"
+    private static let userCallKey = "soul.userCall"
+    private static let userIconKey = "soul.userIcon"
+
+    static var userProfile: SoulUserProfile {
+        get { SoulUserProfile(shareSheetContact: userDefaults.object(forKey: userShareKey) as? Bool ?? true,
+                              userName: userDefaults.string(forKey: userNameKey) ?? "",
+                              userCall: userDefaults.string(forKey: userCallKey) ?? "",
+                              userIcon: userDefaults.string(forKey: userIconKey) ?? "") }
+        set {
+            userDefaults.set(newValue.shareSheetContact, forKey: userShareKey)
+            userDefaults.set(newValue.userName, forKey: userNameKey)
+            userDefaults.set(newValue.userCall, forKey: userCallKey)
+            userDefaults.set(newValue.userIcon, forKey: userIconKey)
+            NotificationCenter.default.post(name: .soulUserProfileChanged, object: nil)
+            if newValue.shareSheetContact { ShareContactDonationCenter.shared.donateIfEnabled() }
+        }
+    }
+
+    static func updateUserProfile(_ mutate: (inout SoulUserProfile) -> Void) {
+        var p = userProfile; mutate(&p); userProfile = p
+    }
+
     static var fileURL: URL {
         AIChatViewModel.minisMemoryPersistentDir.appendingPathComponent("SOUL.md")
     }
@@ -1038,6 +1073,8 @@ extension Notification.Name {
     /// Posted on the main thread whenever SOUL.md has been (re-)written
     /// via SoulStore. Listeners refresh derived UI state.
     static let soulMdChanged = Notification.Name("MinisSoulMdChanged")
+    static let shareContactEnabledChanged = Notification.Name("ShareContactEnabledChanged")
+    static let soulUserProfileChanged = Notification.Name("MinisSoulUserProfileChanged")
 }
 
 // MARK: - Personality files

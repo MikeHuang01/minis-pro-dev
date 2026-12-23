@@ -706,9 +706,21 @@ extension UserAskCenter {
                                           mediaRef: tr.mediaRef, snapshot: tr.snapshot, pageURL: tr.pageURL,
                                           status: tr.status))
         }
-        let updated = await ChatStore.shared.updateMessageParts(messageId: m.id, parts: parts)
-        if !updated {
-            AppLogger(category: "UserAsk").error("[UserAsk] replaceToolResult FAILED sid=\(sessionId.prefix(8)) mid=\(m.id.prefix(8)) tool=\(toolUseId.prefix(12))")
+        let result = await ChatStore.shared.updateMessagePartsReportingFailure(messageId: m.id, parts: parts)
+        switch result {
+        case .success:
+            break
+        case .failure(let error):
+            AppLogger(category: "UserAsk").error("[UserAsk] replaceToolResult FAILED sid=\(sessionId.prefix(8)) mid=\(m.id.prefix(8)) tool=\(toolUseId.prefix(12)) error=\(String(describing: error))")
+            // R19.2 D1: hand the exact rewrite to the on-screen view model so it
+            // surfaces the retry banner instead of silently losing the answer.
+            // Only do so when that VM is bound to the same session.
+            let (vm, _) = ViewModelCache.shared.getOrCreate(for: sessionId)
+            if vm.sessionId == sessionId {
+                vm.notePendingMessagePartsFailure(
+                    messageId: m.id, parts: parts, origin: "userAskAnswer", error: error
+                )
+            }
         }
     }
 }

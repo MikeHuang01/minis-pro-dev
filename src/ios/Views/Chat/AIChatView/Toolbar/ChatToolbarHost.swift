@@ -543,6 +543,8 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     let onCopySessionData: () -> Void
     /// [T-multi-select-share] "Share…": pick messages to share as a long image or PDF.
     let onShare: () -> Void
+    let onExportJSON: () -> Void
+    let onExportText: () -> Void
     /// [T-in-chat-search] "Search in Chat": opens the search bar. A static item
     /// - the menu holds no search state, so it never needs rebuilding for it.
     let onSearchInChat: () -> Void
@@ -653,7 +655,11 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                      image: UIImage(systemName: CompatSymbol.resolve("square.and.pencil"))) { _ in coordinator.parent.onNewChat() },
             UIAction(title: AppLocalized("Share Chat…"),
                      image: UIImage(systemName: CompatSymbol.resolve("square.and.arrow.up")),
-                     attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onShare() },
+                      attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onShare() },
+            UIMenu(title: AppLocalized("Export"), image: UIImage(systemName: "square.and.arrow.down"), children: [
+                UIAction(title: "JSON", image: UIImage(systemName: "curlybraces"), attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onExportJSON() },
+                UIAction(title: AppLocalized("Plain text"), image: UIImage(systemName: "doc.plaintext"), attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onExportText() }
+            ]),
             UIAction(title: AppLocalized("Search in Chat"),
                      image: UIImage(systemName: CompatSymbol.resolve("magnifyingglass")),
                      attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onSearchInChat() },

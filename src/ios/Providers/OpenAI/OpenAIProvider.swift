@@ -1181,21 +1181,23 @@ final class OpenAIProvider: LLMProvider {
         stream: Bool
     ) async throws -> URLRequest {
         if usesChatCompletionsAPI {
-            return try await buildChatCompletionsRequest(
+            let request = try await buildChatCompletionsRequest(
                 systemPrompt: systemPrompt,
                 messages: messages,
                 tools: tools,
                 maxTokens: maxTokens,
                 stream: stream
             )
+            return try ProviderDefinitionRuntime.shared.prepare(request, providerId: providerInstanceId)
         } else {
-            return try await buildResponsesAPIRequest(
+            let request = try await buildResponsesAPIRequest(
                 systemPrompt: systemPrompt,
                 messages: messages,
                 tools: tools,
                 maxTokens: maxTokens,
                 stream: stream
             )
+            return try ProviderDefinitionRuntime.shared.prepare(request, providerId: providerInstanceId)
         }
     }
 

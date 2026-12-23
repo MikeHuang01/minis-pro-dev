@@ -28,7 +28,7 @@ struct ThinkingStrengthButton: View {
             Button(action: onOpen) {
                 capsule
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressHighlightButtonStyle(shape: Capsule()))
             .disabled(!supported)
             .accessibilityLabel(Text(LKey("Thinking Intensity")))
             .accessibilityValue(Text(verbatim: accessibilityValue))
@@ -39,7 +39,7 @@ struct ThinkingStrengthButton: View {
     /// The level remains readable, but enabling thinking must not turn this
     /// secondary toolbar control into a blue, selected-looking button.
     private var capsule: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             Image("ThinkingIcon")
                 .renderingMode(.template)
                 .resizable()
@@ -52,8 +52,8 @@ struct ThinkingStrengthButton: View {
                 .truncationMode(.tail)
         }
         .foregroundColor(supported ? ChatColors.secondaryText : ChatColors.tertiaryText)
-        .padding(.horizontal, 6)
-        .frame(height: 28)
+        .padding(.horizontal, 4)
+        .frame(height: 34)
         .frame(maxWidth: 72)
         .background(Capsule().fill(ChatColors.inputIconBg))
         .overlay(Capsule().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))

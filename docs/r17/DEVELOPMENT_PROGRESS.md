@@ -125,10 +125,10 @@
 - 构建环境说明：macOS 15 arm64 hosted runner 排队 15 分钟被取消（annotation: not acquired by Runner / capacity constraints），改为可选 `runner_label=macos-26`，仍强制同一 Xcode 26.3/SDK 26.2；并将 source gate 并入 build job 以减少 runner 获取次数。
 - L2 模拟器 XCTest 本次已实际启动（run `51142742769`），结果以 `R18.1_FINAL_BUILD_REPORT.md` 为准；真机验收前不标最终完成。
 
-### R18.2（1.8.4 / 12）最终构建记录（2026-12-23 17:30 +08）
+### R18.2（1.8.4 / 12）最终构建记录（2026-12-23 18:35 +08）
 - 真实 CI run `51288705180`（`r18-build.yml`，`r18.1/dev`，head `693b122a`）success；runner `1000000587`，`macos-26` arm64，Xcode 26.3/SDK 26.2/Swift 6.2.4/Go 1.25.5。
 - 产物：TIPA 116,538,439 B，SHA-256 `d0514f1d7e2ae6e88abcd7d99797eecb0472db869de416a11a7b433b9a879ce3`；unsigned IPA 113,149,931 B；dSYMs/logs/packages 均下载且 SHA-256 与 GitHub artifact digest 一致。
 - 包体：vs R17 +382,252 B（+0.32908%），vs R18.0 +71,247 B，vs R18.1 +24,910 B；AOJIT 段 115,241,820 B 与 rootfs 3,984,116 B 不变。
 - MinisDev：exact legacy/v3 digest 路由、legacy SHA256SUMS/inner tar 校验、generic allowlist receipt+结构校验、部署真实 state 检查、Agent 能力片段注入与 revision 冻结键；补齐 23 个本地化 key。
 - R17 D1：fresh SQLite createTables 建表后补列修复并加回归 XCTest；R18.1 UTF8View 测试编译错误改为 elementsEqual。
-- 模拟器 XCTest run `51295365829` 运行中/结果见最终报告；真机验收前不标最终完成。
+- 模拟器 XCTest：run `51295365829` 真实执行 51 tests/1 个测试隔离失败（dirty 残留），仅在冲突子用例前清理 dirty 后重跑 run `51306135736` **SUCCESS**：`Executed 51 tests, with 0 failures`、`** TEST SUCCEEDED **`；artifact `17653830684` 601,989 B digest `50a6db6d…58193` 已下载。真机验收前不标最终完成。

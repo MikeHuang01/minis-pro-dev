@@ -5,6 +5,293 @@ import WebKit
 
 private let storageLogger = AppLogger(category: "Storage")
 
+// MARK: - Storage usage details ([T-r19-storage-usage-preview])
+
+/// One row of the on-demand Space Usage Details sheet. Every byte in the app
+/// container belongs to exactly one kind: the scan deduplicates hard links by
+/// file identity and classifies referenced artifacts before their session
+/// folder, so a file is never counted twice.
+enum StorageUsageKind: String, CaseIterable, Equatable {
+    case logs, models, cache
+    case sessions, attachments, artifacts, files, rootfs, skills, temporary, backup, other
+
+    /// Existing keys in Localizable.xcstrings only — no new catalog entries.
+    var titleKey: String {
+        switch self {
+        case .logs: return "Logs"
+        case .models: return "Models"
+        case .cache: return "Cache"
+        case .sessions: return "Sessions"
+        case .attachments: return "Attachments"
+        case .artifacts: return "Artifacts"
+        case .files: return "Files"
+        case .rootfs: return "Shell Container"
+        case .skills: return "Skills"
+        case .temporary: return "Temporary Files"
+        case .backup: return "Backup"
+        case .other: return "Other"
+        }
+    }
+
+    /// What "Clear Logs & Caches" attempts to remove. Everything else is
+    /// protected: sessions, user files, rootfs/offline dependencies, skills,
+    /// temporary exports, backups/rollback state and the residual bucket stay.
+    var isCleanableByLogsAndCaches: Bool {
+        switch self {
+        case .logs, .models, .cache: return true
+        default: return false
+        }
+    }
+}
+
+struct StorageUsageLine: Identifiable, Equatable {
+    let kind: StorageUsageKind
+    var allocatedBytes: Int64
+    var logicalBytes: Int64
+    var fileCount: Int
+    var id: String { kind.rawValue }
+    var isCleanable: Bool { kind.isCleanableByLogsAndCaches }
+}
+
+/// What the confirmation alert shows before anything is deleted: the
+/// categories the clean-up will target (with their allocated bytes) and the
+/// protected categories it will not touch.
+struct StorageCleanupPreview: Equatable {
+    var cleanable: [StorageUsageLine]
+    var protected: [StorageUsageLine]
+    var targetBytes: Int64 { cleanable.reduce(0) { $0 + $1.allocatedBytes } }
+}
+
+/// Measured outcome of a clean-up: the allocated before/after difference of
+/// the logs + cache areas (never an estimate) plus any per-target failures.
+struct LogsCleanupResult: Equatable {
+    var beforeBytes: Int64
+    var afterBytes: Int64
+    var freedBytes: Int64
+    var failedLogs: Int
+    var failedCacheDirs: Int
+    var errorDetail: String?
+    var isFullySuccessful: Bool { failedLogs == 0 && failedCacheDirs == 0 }
+}
+
+/// Foundation-only scanner behind the Usage Details sheet and the clean-up
+/// preview. Pure functions so the rules can be tested without SwiftUI/WebKit.
+enum StorageUsageScanner {
+    enum Scope { case documents, library, temporary }
+
+    struct AreaUsage: Equatable {
+        var logs: Int64 = 0
+        var caches: Int64 = 0
+    }
+
+    static let resourceKeys: [URLResourceKey] = [
+        .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey,
+        .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+        .fileResourceIdentifierKey,
+    ]
+
+    static func allocated(_ values: URLResourceValues?) -> Int64 {
+        if let a = values?.totalFileAllocatedSize { return Int64(a) }
+        if let a = values?.fileAllocatedSize { return Int64(a) }
+        if let a = values?.fileSize { return Int64(a) }
+        return 0
+    }
+
+    static func classify(scope: Scope, rel: String, sessionIds: Set<String>,
+                         artifactHomePaths: Set<String>) -> StorageUsageKind {
+        switch scope {
+        case .temporary:
+            return .temporary
+        case .documents:
+            if rel == "alpine-rootfs" || rel.hasPrefix("alpine-rootfs/")
+                || rel.hasPrefix(".alpine-rootfs-broken-") {
+                return .rootfs
+            }
+            return .files
+        case .library:
+            if rel.hasPrefix("MinisChat/minis.db") { return .sessions }
+            if rel.hasPrefix("MinisChat/minis/") {
+                let rest = String(rel.dropFirst("MinisChat/minis/".count))
+                let parts = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+                let bucket = String(parts[0])
+                if bucket == "skills" { return .skills }
+                if bucket == "shared" || bucket == "memory" { return .files }
+                // A recorded artifact lives inside a session workspace; put it
+                // in its own row before the workspace rule catches it.
+                if artifactHomePaths.contains("Library/" + rel) { return .artifacts }
+                if bucket == "workspace" { return .files }
+                if bucket == "attachments" || bucket == "offloads" || bucket == "browser" {
+                    return .attachments
+                }
+                if parts.count >= 2,
+                   sessionIds.contains(bucket)
+                    || SessionStorageCleanup.isOrphanDirectoryName(bucket, knownSessionIds: sessionIds) {
+                    return .sessions
+                }
+                return .files
+            }
+            if rel.hasPrefix("Logs/") { return .logs }
+            if rel.hasPrefix("Caches/") {
+                // Composer draft attachments are referenced; never auto-delete.
+                if rel == "Caches/InputAttachments" || rel.hasPrefix("Caches/InputAttachments/") {
+                    return .attachments
+                }
+                // Model lists / models.dev: regenerable caches.
+                if rel.hasPrefix("Caches/com.openminis.app.") { return .models }
+                return .cache
+            }
+            if rel == "Application Support/artifacts.json" { return .artifacts }
+            if rel.hasPrefix("Application Support/RootfsBackups/")
+                || rel.hasPrefix("Application Support/BackupRestore/")
+                || rel.hasPrefix("Application Support/BackupHistory/") {
+                return .backup
+            }
+            return .other
+        }
+    }
+
+    /// Full container walk (Documents + Library + tmp), one row per kind.
+    static func scan(documents: URL, library: URL, temporary: URL,
+                     sessionIds: Set<String>, artifactHomePaths: Set<String> = []) -> [StorageUsageLine] {
+        let roots: [(url: URL, scope: Scope)] = [
+            (documents, .documents), (library, .library), (temporary, .temporary),
+        ]
+        let fm = FileManager.default
+        var lines: [StorageUsageKind: StorageUsageLine] = [:]
+        var seen = Set<String>()
+        for root in roots {
+            var stack: [(dir: URL, prefix: String)] = [(root.url, "")]
+            while let (dir, prefix) = stack.popLast() {
+                let kids = (try? fm.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: Self.resourceKeys, options: [])) ?? []
+                for kid in kids {
+                    let name = kid.lastPathComponent
+                    let rel = prefix.isEmpty ? name : prefix + "/" + name
+                    let values = try? kid.resourceValues(forKeys: Set(Self.resourceKeys))
+                    if values?.isDirectory == true, values?.isSymbolicLink != true {
+                        stack.append((kid, rel))
+                        continue
+                    }
+                    // File identity dedupe: hard links share the resource
+                    // identifier, so only the first path contributes bytes.
+                    let identity: String
+                    if let id = values?.fileResourceIdentifier {
+                        identity = String(describing: id)
+                    } else {
+                        identity = kid.standardizedFileURL.path
+                    }
+                    if !seen.insert(identity).inserted { continue }
+                    let kind = classify(scope: root.scope, rel: rel, sessionIds: sessionIds,
+                                        artifactHomePaths: artifactHomePaths)
+                    var line = lines[kind] ?? StorageUsageLine(kind: kind, allocatedBytes: 0,
+                                                               logicalBytes: 0, fileCount: 0)
+                    line.allocatedBytes += allocated(values)
+                    line.logicalBytes += Int64(values?.fileSize ?? 0)
+                    line.fileCount += 1
+                    lines[kind] = line
+                }
+            }
+        }
+        return StorageUsageKind.allCases.map { kind in
+            lines[kind] ?? StorageUsageLine(kind: kind, allocatedBytes: 0, logicalBytes: 0, fileCount: 0)
+        }
+    }
+
+    /// Allocated bytes of one file or directory subtree (no symlink following).
+    static func subtreeAllocated(_ root: URL) -> Int64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            return allocated(try? root.resourceValues(forKeys: Set(Self.resourceKeys)))
+        }
+        var total: Int64 = 0
+        var seen = Set<String>()
+        var stack: [URL] = [root]
+        while let dir = stack.popLast() {
+            let kids = (try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: Self.resourceKeys, options: [])) ?? []
+            for kid in kids {
+                let values = try? kid.resourceValues(forKeys: Set(Self.resourceKeys))
+                if values?.isDirectory == true, values?.isSymbolicLink != true {
+                    stack.append(kid)
+                    continue
+                }
+                let identity = values?.fileResourceIdentifier.map { String(describing: $0) }
+                    ?? kid.standardizedFileURL.path
+                if !seen.insert(identity).inserted { continue }
+                total += allocated(values)
+            }
+        }
+        return total
+    }
+
+    /// The logged areas measured before and after: Library/Logs plus every
+    /// place the URL/WebKit cache APIs can reclaim from (Caches and WebKit).
+    static func areaUsage(library: URL) -> AreaUsage {
+        var usage = AreaUsage()
+        usage.logs = subtreeAllocated(library.appendingPathComponent("Logs", isDirectory: true))
+        usage.caches = subtreeAllocated(library.appendingPathComponent("Caches", isDirectory: true))
+            + subtreeAllocated(library.appendingPathComponent("WebKit", isDirectory: true))
+        return usage
+    }
+
+    /// Exactly the files LoggingManager.deleteAllLogs() targets: visible
+    /// `.log` files directly in Library/Logs (running + crash logs).
+    static func logTargets(library: URL) -> [URL] {
+        let dir = library.appendingPathComponent("Logs", isDirectory: true)
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: Self.resourceKeys, options: [.skipsHiddenFiles])) ?? []
+        return urls.filter { $0.pathExtension == "log" }
+    }
+
+    static func logTargetsAllocated(library: URL) -> Int64 {
+        logTargets(library: library).reduce(0) {
+            $0 + allocated(try? $1.resourceValues(forKeys: Set(Self.resourceKeys)))
+        }
+    }
+
+    static func makeCleanupPreview(lines: [StorageUsageLine],
+                                   logTargetBytes: Int64) -> StorageCleanupPreview {
+        var cleanable: [StorageUsageLine] = []
+        var protected: [StorageUsageLine] = []
+        for line in lines {
+            if line.kind == .logs {
+                cleanable.append(StorageUsageLine(kind: .logs, allocatedBytes: logTargetBytes,
+                                                  logicalBytes: line.logicalBytes, fileCount: line.fileCount))
+            } else if line.isCleanable {
+                cleanable.append(line)
+            } else {
+                protected.append(line)
+            }
+        }
+        return StorageCleanupPreview(cleanable: cleanable, protected: protected)
+    }
+
+    /// Remove only the app's own regenerable model-list caches
+    /// (`Caches/com.openminis.app.*`), reporting failures instead of hiding
+    /// them behind `try?` like the previous implementation did.
+    static func removeOwnModelCaches(library: URL) -> (removed: Int, failed: Int, errorDetail: String?) {
+        let fm = FileManager.default
+        let caches = library.appendingPathComponent("Caches", isDirectory: true)
+        let children = (try? fm.contentsOfDirectory(at: caches, includingPropertiesForKeys: nil)) ?? []
+        var removed = 0
+        var failed = 0
+        var detail: String?
+        for url in children where url.lastPathComponent.hasPrefix("com.openminis.app.") {
+            guard fm.fileExists(atPath: url.path) else { continue }
+            do {
+                try fm.removeItem(at: url)
+                removed += 1
+            } catch {
+                failed += 1
+                if detail == nil { detail = error.localizedDescription }
+            }
+        }
+        return (removed, failed, detail)
+    }
+}
+
 class StorageManagementViewModel: ObservableObject {
     /// [T-child-delete-storage] A top-level session with its hidden agent
     /// children folded in (their ids, for cascading "clear files").
@@ -175,6 +462,75 @@ class StorageManagementViewModel: ObservableObject {
     }
 
     @Published var isClearingLogsAndCaches = false
+    /// [T-r19-storage-usage-preview] On-demand detail scan + preview state.
+    @Published private(set) var usageLines: [StorageUsageLine] = []
+    @Published private(set) var isScanningUsageDetails = false
+    @Published private(set) var isPreparingLogsCleanup = false
+
+    private var libraryURL: URL {
+        fm.urls(for: .libraryDirectory, in: .userDomainMask).first!
+    }
+    private var documentsURL: URL {
+        fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+    }
+
+    /// Artifacts recorded by the gallery, relative to the app home, so the
+    /// scanner can show them separately from the rest of a session workspace.
+    @MainActor
+    private func artifactHomePaths() -> Set<String> {
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL
+        let prefix = home.path.hasSuffix("/") ? home.path : home.path + "/"
+        var out = Set<String>()
+        for record in ArtifactStore.shared.records {
+            let path = record.hostURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if path.hasPrefix(prefix) { out.insert(String(path.dropFirst(prefix.count))) }
+        }
+        return out
+    }
+
+    /// On-demand background statistics for the Usage Details sheet. Never
+    /// blocks the overview scan and never deletes anything.
+    func loadUsageDetails() {
+        guard !isScanningUsageDetails else { return }
+        isScanningUsageDetails = true
+        let docs = documentsURL
+        let lib = libraryURL
+        let tmp = fm.temporaryDirectory
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let artifactPaths = self.artifactHomePaths()
+            let chatSessions = await ChatStore.shared.listSessions()
+            let sessionIds = Set(chatSessions.map(\.id))
+            let lines = await Task.detached(priority: .userInitiated) {
+                StorageUsageScanner.scan(documents: docs, library: lib, temporary: tmp,
+                                         sessionIds: sessionIds, artifactHomePaths: artifactPaths)
+            }.value
+            self.usageLines = lines
+            self.isScanningUsageDetails = false
+        }
+    }
+
+    /// Look, delete nothing: what the confirmation alert shows before the user
+    /// decides. The clean-up re-lists the targets when it actually runs.
+    @MainActor
+    func prepareLogsCleanupPreview() async -> StorageCleanupPreview? {
+        guard !isClearingLogsAndCaches, !isPreparingLogsCleanup else { return nil }
+        isPreparingLogsCleanup = true
+        defer { isPreparingLogsCleanup = false }
+        let docs = documentsURL
+        let lib = libraryURL
+        let tmp = fm.temporaryDirectory
+        let artifactPaths = artifactHomePaths()
+        return await Task.detached(priority: .userInitiated) { () -> StorageCleanupPreview in
+            let chatSessions = await ChatStore.shared.listSessions()
+            let sessionIds = Set(chatSessions.map(\.id))
+            let lines = StorageUsageScanner.scan(documents: docs, library: lib, temporary: tmp,
+                                                 sessionIds: sessionIds, artifactHomePaths: artifactPaths)
+            let logBytes = StorageUsageScanner.logTargetsAllocated(library: lib)
+            return StorageUsageScanner.makeCleanupPreview(lines: lines, logTargetBytes: logBytes)
+        }.value
+    }
 
     /// [T-storage-clear-logs-caches] "Logs & Caches" used to be display-only:
     /// users could see it grow but had nothing on this screen to reclaim it.
@@ -189,26 +545,57 @@ class StorageManagementViewModel: ObservableObject {
     ///     (cookies, local storage and logins are other data types and stay);
     ///   * the app's own regenerable caches (`com.openminis.app.*`: model
     ///     lists, models.dev), which are refetched on demand.
+    /// [T-r19-storage-usage-preview] Reports the measured allocated before/after
+    /// difference and any removal failures instead of silently swallowing them.
     @MainActor
-    func clearLogsAndCaches() async {
-        guard !isClearingLogsAndCaches else { return }
+    @discardableResult
+    func clearLogsAndCaches() async -> LogsCleanupResult {
+        guard !isClearingLogsAndCaches else {
+            return LogsCleanupResult(beforeBytes: 0, afterBytes: 0, freedBytes: 0,
+                                     failedLogs: 0, failedCacheDirs: 0, errorDetail: nil)
+        }
         isClearingLogsAndCaches = true
         defer { isClearingLogsAndCaches = false }
+
+        let lib = libraryURL
+        // Measure the allocated size of the affected areas BEFORE anything is
+        // removed, and the exact logs this run is about to target.
+        let before = await Task.detached(priority: .userInitiated) {
+            StorageUsageScanner.areaUsage(library: lib)
+        }.value
+        let logTargets = await Task.detached(priority: .userInitiated) {
+            StorageUsageScanner.logTargets(library: lib)
+        }.value
 
         LoggingManager.shared.deleteAllLogs()
         URLCache.shared.removeAllCachedResponses()
         await WKWebsiteDataStore.default().removeData(
             ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache],
             modifiedSince: .distantPast)
-        await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            let children = (try? fm.contentsOfDirectory(at: caches, includingPropertiesForKeys: nil)) ?? []
-            for url in children where url.lastPathComponent.hasPrefix("com.openminis.app.") {
-                try? fm.removeItem(at: url)
-            }
+        let cacheOutcome = await Task.detached(priority: .userInitiated) {
+            StorageUsageScanner.removeOwnModelCaches(library: lib)
         }.value
+
+        // Real freed space is the before/after allocated difference; files
+        // that were open and recreated are not claimed as freed.
+        let after = await Task.detached(priority: .userInitiated) {
+            StorageUsageScanner.areaUsage(library: lib)
+        }.value
+        let failedLogs = logTargets.reduce(0) { partial, url in
+            FileManager.default.fileExists(atPath: url.path) ? partial + 1 : partial
+        }
+        let logsFreed = max(0, before.logs - after.logs)
+        let cachesFreed = max(0, before.caches - after.caches)
+        let result = LogsCleanupResult(
+            beforeBytes: before.logs + before.caches,
+            afterBytes: after.logs + after.caches,
+            freedBytes: logsFreed + cachesFreed,
+            failedLogs: failedLogs,
+            failedCacheDirs: cacheOutcome.failed,
+            errorDetail: cacheOutcome.errorDetail)
+        storageLogger.info("📦 [Storage] logs & caches clean-up: freed \(logsFreed) log + \(cachesFreed) cache bytes (before \(result.beforeBytes), after \(result.afterBytes)), failed logs \(failedLogs), failed cache dirs \(cacheOutcome.failed)")
         load()
+        return result
     }
 
     /// [T-storage-session-cache] The page's `onAppear` entry: a full scan the
@@ -544,6 +931,10 @@ class StorageManagementViewModel: ObservableObject {
 struct StorageManagementView: View {
     @StateObject private var vm = StorageManagementViewModel()
     @State private var showClearLogsConfirmation = false
+    // [T-r19-storage-usage-preview]
+    @State private var showUsageDetails = false
+    @State private var logsCleanupPreview: StorageCleanupPreview?
+    @State private var logsCleanupResult: LogsCleanupResult?
     // [T-storage-session-cache] Multi-select on the Sessions list, Mail-style:
     // "Select" in the navigation bar, tap rows to tick them, act from the bar
     // at the bottom.
@@ -590,6 +981,19 @@ struct StorageManagementView: View {
 
                 }
             }
+            .compatAlert(logsCleanupResult.map(logsCleanupResultTitle) ?? "", isPresented: Binding(
+                get: { logsCleanupResult != nil },
+                set: { if !$0 { logsCleanupResult = nil } }
+            ), presenting: logsCleanupResult,
+                message: { result in logsCleanupResultMessage(result) }) { _ in
+
+                CompatAlertAction("OK", role: .cancel) {
+
+                }
+            }
+            .sheet(isPresented: $showUsageDetails) {
+                StorageUsageDetailSheet(vm: vm, isPresented: $showUsageDetails)
+            }
     }
 
     private var storageContent: some View {
@@ -615,22 +1019,47 @@ struct StorageManagementView: View {
                 Text(AppLocalized("Total is the app's full container size and should match the figure iOS Settings shows for Minis. \"Other\" covers everything not itemized above, so the categories always add up to the total."))
             }
 
+            // [T-r19-storage-usage-preview] On-demand breakdown: allocated vs
+            // logical bytes per category, cleanable vs protected.
+            Section {
+                Button {
+                    showUsageDetails = true
+                } label: {
+                    HStack {
+                        Label {
+                            Text(AppLocalized("Details"))
+                        } icon: {
+                            Image(systemName: CompatSymbol.resolve("info.circle"))
+                        }
+                        Spacer()
+                        Text(vm.format(vm.containerTotalSize))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            } header: {
+                Text(AppLocalized("Storage"))
+            }
+
             // [T-storage-clear-logs-caches]
             Section {
                 CompatRoleButton(.destructive) {
-                    showClearLogsConfirmation = true
+                    beginLogsCleanup()
                 } label: {
                     HStack {
                         if vm.isClearingLogsAndCaches {
                             ProgressView()
                                 .compatControlSize(.small)
                             Text("Clearing…")
+                        } else if vm.isPreparingLogsCleanup {
+                            ProgressView()
+                                .compatControlSize(.small)
+                            Text("Measuring…")
                         } else {
                             Label("Clear Logs & Caches", systemImage: CompatSymbol.resolve("trash"))
                         }
                     }
                 }
-                .disabled(vm.isClearingLogsAndCaches)
+                .disabled(vm.isClearingLogsAndCaches || vm.isPreparingLogsCleanup)
             } footer: {
                 Text("Deletes all logs, including crash reports, and cached data such as model lists and web page caches. Logs older than 15 days are also deleted automatically. Chats, files and settings are not affected.")
             }
@@ -709,16 +1138,76 @@ struct StorageManagementView: View {
             }
         }
         .compatAlert("Clear Logs & Caches?", isPresented: $showClearLogsConfirmation,
-            message: "Crash reports are deleted too, so send any you need first. Chats, files and settings are not affected.") {
+            message: logsCleanupConfirmationMessage) {
 
             CompatAlertAction("Clear", role: .destructive) {
-                Task { await vm.clearLogsAndCaches() }
+                runLogsCleanup()
 
             }
             CompatAlertAction("Cancel", role: .cancel) {
 
             }
         }
+    }
+
+    // MARK: Logs & caches preview / result ([T-r19-storage-usage-preview])
+
+    /// Look first, then ask: the preview measures what is on disk NOW and the
+    /// alert names the categories to clear plus the protected ones.
+    private func beginLogsCleanup() {
+        Task {
+            guard let preview = await vm.prepareLogsCleanupPreview() else { return }
+            logsCleanupPreview = preview
+            showClearLogsConfirmation = true
+        }
+    }
+
+    private var logsCleanupConfirmationMessage: String {
+        let explanation = AppLocalized("Crash reports are deleted too, so send any you need first. Chats, files and settings are not affected.")
+        guard let preview = logsCleanupPreview else { return explanation }
+        var rows: [String] = [explanation, ""]
+        for line in preview.cleanable {
+            let label = AppLocalized(Compat14LocalizationValue(line.kind.titleKey))
+            rows.append("\(label) · \(vm.format(line.allocatedBytes))")
+        }
+        rows.append("")
+        for line in preview.protected {
+            let label = AppLocalized(Compat14LocalizationValue(line.kind.titleKey))
+            rows.append("\(label) · \(vm.format(line.allocatedBytes))")
+        }
+        return rows.joined(separator: "\n")
+    }
+
+    private func runLogsCleanup() {
+        Task {
+            logsCleanupResult = await vm.clearLogsAndCaches()
+        }
+    }
+
+    private func logsCleanupResultTitle(_ result: LogsCleanupResult) -> String {
+        if !result.isFullySuccessful { return AppLocalized("Completed with issues") }
+        return result.freedBytes > 0 ? AppLocalized("Files Cleared") : AppLocalized("Nothing Was Cleaned")
+    }
+
+    private func logsCleanupResultMessage(_ result: LogsCleanupResult) -> String {
+        var parts: [String] = []
+        // Interpolated keys resolve the catalog's "%@" entries.
+        parts.append(AppLocalized("Freed \(vm.format(result.freedBytes))."))
+        parts.append(AppLocalized("Used \(vm.format(result.beforeBytes))"))
+        parts.append(AppLocalized("\(vm.format(result.afterBytes)) remaining"))
+        if !result.isFullySuccessful {
+            var failed: [String] = []
+            if result.failedLogs > 0 {
+                failed.append("\(result.failedLogs) \(AppLocalized("Log Files"))")
+            }
+            if result.failedCacheDirs > 0 {
+                failed.append("\(result.failedCacheDirs) \(AppLocalized("Models"))")
+            }
+            var line = "\(AppLocalized("Failed")): \(failed.joined(separator: ", "))"
+            if let detail = result.errorDetail, !detail.isEmpty { line += " — \(detail)" }
+            parts.append(line)
+        }
+        return parts.joined(separator: " ")
     }
 
     /// The overview rows that only exist when non-zero. Split out of `body`:
@@ -978,6 +1467,104 @@ struct StorageManagementView: View {
             Spacer()
             Text(value)
                 .foregroundColor(.secondary)
+        }
+    }
+}
+
+// MARK: - Storage Usage Details Sheet ([T-r19-storage-usage-preview])
+
+/// Read-only preview of where the container's bytes went. Rows show disk
+/// allocation ("Used") and logical content size ("Size") separately. The
+/// cleanable subset is repeated below the Overview so the user can see exactly
+/// what "Clear Logs & Caches" targets before confirming the alert.
+private struct StorageUsageDetailSheet: View {
+    @ObservedObject var vm: StorageManagementViewModel
+    @Binding var isPresented: Bool
+
+    private var totalAllocated: Int64 {
+        vm.usageLines.reduce(0) { $0 + $1.allocatedBytes }
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if vm.isScanningUsageDetails && vm.usageLines.isEmpty {
+                    Section {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                            Spacer()
+                        }
+                    } footer: {
+                        Text(AppLocalized("Measuring…"))
+                    }
+                } else {
+                    Section {
+                        ForEach(vm.usageLines) { line in
+                            usageRow(line, showLogical: true)
+                        }
+                        HStack {
+                            Text(AppLocalized("Total"))
+                                .bold()
+                            Spacer()
+                            Text(vm.format(totalAllocated))
+                                .bold()
+                        }
+                    } header: {
+                        Text(AppLocalized("Overview"))
+                    }
+
+                    Section {
+                        ForEach(vm.usageLines.filter { $0.isCleanable }) { line in
+                            usageRow(line, showLogical: false)
+                        }
+                    } header: {
+                        Text(AppLocalized("Logs & Caches"))
+                    } footer: {
+                        Text(AppLocalized("Deletes all logs, including crash reports, and cached data such as model lists and web page caches. Logs older than 15 days are also deleted automatically. Chats, files and settings are not affected."))
+                    }
+                }
+            }
+            .compatInsetGroupedList()
+            .navigationTitle(LKey("Details"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(AppLocalized("Refresh")) { vm.loadUsageDetails() }
+                        .disabled(vm.isScanningUsageDetails)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(AppLocalized("Done")) { isPresented = false }
+                }
+            }
+            .onAppear { vm.loadUsageDetails() }
+        }
+    }
+
+    private func usageRow(_ line: StorageUsageLine, showLogical: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(AppLocalized(Compat14LocalizationValue(line.kind.titleKey)))
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 2) {
+                HStack(spacing: 4) {
+                    if showLogical {
+                        Text(AppLocalized("Used"))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Text(vm.format(line.allocatedBytes))
+                }
+                if showLogical {
+                    HStack(spacing: 4) {
+                        Text(AppLocalized("Size"))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Text(vm.format(line.logicalBytes))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
         }
     }
 }

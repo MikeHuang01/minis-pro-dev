@@ -64,9 +64,10 @@ check("cancelled, disabled or config/auth-rotated results never replace entries"
       storeSource.contains("guard !Task.isCancelled, configRevision == revision, authRevision == auth,")
       && storeSource.contains("config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {"))
 check("attempt time is stamped before the task; only a vendor response counts as success",
-      storeSource.contains("recordModelRefreshAttempt(for: instance.id)")
+      storeSource.contains("recordModelRefreshAttempt(for: credentialScope)")
       && storeSource.contains("if result.vendorError == nil {")
-      && storeSource.contains("recordModelRefreshSuccess(for: instance.id)")
+      && storeSource.contains("recordModelRefreshSuccess(for: credentialScope)")
+      && storeSource.contains("recordModelRefreshFailure(for: credentialScope)")
        && storeSource.contains("modelRefreshAttemptDefaultsPrefix")
        && storeSource.contains("modelRefreshSuccessDefaultsPrefix")
        && storeSource.contains("modelRefreshFailureCountDefaultsPrefix")

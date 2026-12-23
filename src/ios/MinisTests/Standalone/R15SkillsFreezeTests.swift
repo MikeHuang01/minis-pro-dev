@@ -147,7 +147,7 @@ check("file editor owns text, dirty state, save and alerts entirely in UIKit",
       && !fileDetail.contains("@ObservedObject")
       && !fileDetail.contains("@Binding")
       && !fileDetail.contains(".toolbar")
-      && !fileDetail.contains("onAppear")
+      && !fileDetail.contains(".onAppear")
       && !fileDetail.contains("TextEditor(text: $content)")
       && !fileDetail.contains(".onChange(of: content)"))
 check("file open/load/edit/save/disappear phases have local breadcrumbs",

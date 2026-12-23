@@ -232,7 +232,13 @@ final class AnthropicAgentProvider: AgentProvider {
         var establishAttempt = 0
         while true {
             do {
-                stream = try await provider.service.streamMessage(parameter)
+                // R19 E3: each establishment attempt (including the transient
+                // network retries below) opens the stream under the shared
+                // `.network` quota. The backoff sleep and body consumption are
+                // outside the lease, so no quota is held while waiting.
+                stream = try await HeavyResourceScheduler.shared.withLease(.network) {
+                    try await provider.service.streamMessage(parameter)
+                }
                 if establishAttempt > 0 {
                     logger.info("streamMessage recovered after \(establishAttempt) network retry(ies)")
                 }
@@ -1176,7 +1182,9 @@ final class AnthropicAgentProvider: AgentProvider {
             tools: anthropicTools
         )
 
-        let response = try await provider.service.createMessage(parameter)
+        let response = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await provider.service.createMessage(parameter)
+        }
         let usage = response.usage.toLLMUsage()
 
         let responseText = response.content.compactMap { block -> String? in

@@ -518,6 +518,7 @@ final class AgentJobRegistry: ObservableObject {
     func remove(jobId: String) {
         jobs[jobId]?.task?.cancel()
         jobs[jobId] = nil
+        CommandTaskRegistry.shared.unlinkAgentJob(jobId: jobId)
         JobInsuranceNotification.cancel(jobId: jobId)
         jobsDidChange()
     }
@@ -560,6 +561,29 @@ final class AgentJobRegistry: ObservableObject {
     /// Every job, newest first.
     func list() -> [AgentJob] {
         jobs.values.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    /// R19 E4: read-only projection of agent jobs for the unified running-tasks
+    /// snapshot. With a session id, returns jobs parented to that session or
+    /// currently running inside it; `includeTerminal` also returns finished
+    /// runs retained in memory.
+    func runtimeSnapshots(sessionId: String? = nil, includeTerminal: Bool = false) -> [RuntimeTaskSnapshot] {
+        jobs.values.compactMap { job -> RuntimeTaskSnapshot? in
+            let live = job.state == .running || job.state == .pending
+            if !includeTerminal && !(live && !job.looksStuck) { return nil }
+            if let sessionId {
+                let related = job.target.parentSessionId == sessionId
+                    || job.runSessionId == sessionId
+                    || job.creatorSessionId == sessionId
+                if !related { return nil }
+            }
+            return RuntimeTaskSnapshot(
+                id: job.id, kind: .agent, title: job.title, state: job.state.rawValue,
+                sessionId: job.runSessionId ?? job.target.parentSessionId,
+                parentSessionId: job.target.parentSessionId, agentJobId: job.id,
+                pid: 0, startedAt: job.startedAt ?? job.createdAt, endedAt: job.finishedAt,
+                source: "agent", isActive: live && !job.looksStuck)
+        }.sorted { $0.startedAt < $1.startedAt }
     }
 
     func claimHelperResume(childSessionId: String) -> Bool {
@@ -674,7 +698,12 @@ final class AgentJobRegistry: ObservableObject {
     func markRunning(_ jobId: String, sessionId: String?) {
         guard let job = jobs[jobId] else { return }
         job.markRunning(sessionId: sessionId)
-        if let sid = sessionId { jobBySession[sid] = jobId }
+        if let sid = sessionId {
+            jobBySession[sid] = jobId
+            // R19 E4: shell tasks issued by this run session inherit the agent
+            // job id in their read-only snapshot, linking both registries.
+            CommandTaskRegistry.shared.linkAgentJob(jobId: jobId, runSessionId: sid)
+        }
         logger.info("[Jobs] RUNNING \(job.logLabel) session=\(sessionId?.prefix(8) ?? "nil") fired=\(job.firedCount)")
         jobsDidChange()
     }
@@ -715,6 +744,7 @@ final class AgentJobRegistry: ObservableObject {
             job.modelIdentity?.merge(vm.lastEffectiveModel)
         }
         if let sid = job.runSessionId { jobBySession[sid] = nil }
+        CommandTaskRegistry.shared.unlinkAgentJob(jobId: jobId)
         JobInsuranceNotification.cancel(jobId: jobId)
         logger.info("[Jobs] FINISH \(job.logLabel) elapsed=\(Int(job.elapsed ?? 0))s result=\(result?.count ?? 0)ch")
         // [T-browser-agent-isolation] Give the agent's browser tabs back to

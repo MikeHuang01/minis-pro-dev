@@ -662,7 +662,12 @@ final class OpenAIProvider: LLMProvider {
             stream: false
         )
 
-        let (data, response) = try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
+        // R19 E3: a non-streaming LLM call is a real heavy network request.
+        // Only the connect + response body (the actual request) holds the
+        // shared `.network` lease; token fetches happen in buildRequest above.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
+        }
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
 
         guard (200..<300).contains(statusCode) else {
@@ -733,7 +738,13 @@ final class OpenAIProvider: LLMProvider {
         let byteStream: Compat14AsyncBytes
         let response: URLResponse
         do {
-            (byteStream, response) = try await session.compat14Bytes(for: request)
+            // R19 E3: hold `.network` only while the stream is being opened
+            // (connect + wait for the response head). The returned byte stream
+            // is consumed after the lease is released, so a long generation
+            // never occupies a quota slot.
+            (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await session.compat14Bytes(for: request)
+            }
         } catch {
             session.finishTasksAndInvalidate()
             throw error
@@ -1098,8 +1109,15 @@ final class OpenAIProvider: LLMProvider {
         let byteStream: Compat14AsyncBytes
         let response: URLResponse
         do {
-            (byteStream, response) = try await session.compat14Bytes(for: request,
-                                                                    requestTimeout: streamOpenTimeout)
+            // R19 E3: main agent streaming transport. The `.network` lease
+            // covers only opening the stream (DNS/TLS/request upload/TTFB);
+            // streaming the body and the caller's retry/backoff happen after
+            // release. Cancellation while waiting for the lease throws
+            // CancellationError and is handled by the existing catch below.
+            (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await session.compat14Bytes(for: request,
+                                                requestTimeout: streamOpenTimeout)
+            }
         } catch {
             session.finishTasksAndInvalidate()
             throw error

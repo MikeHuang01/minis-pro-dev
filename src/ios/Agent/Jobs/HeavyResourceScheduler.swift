@@ -120,7 +120,7 @@ actor HeavyResourceScheduler {
     ///
     /// The operation must not wait on user input or on a child task that
     /// itself needs the same quota: the lease is held for the whole await.
-    func withLease<T: Sendable>(
+    func withLease<T>(
         _ resource: Resource,
         priority: Int = 0,
         operation: @Sendable () async throws -> T

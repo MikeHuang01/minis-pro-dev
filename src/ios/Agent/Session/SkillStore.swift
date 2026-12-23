@@ -1727,7 +1727,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             let dbPath = dbPath
             let skillsDir = skillsDir
             let rootfs = Self.rootfsSkillsDirURL
-            let result = await Task.detached(priority: .userInitiated) {
+            let result: SkillPreparation? = await Task.detached(priority: .userInitiated) { () -> SkillPreparation? in
                 guard let rows = SkillStore.readSkillRowSnapshots(dbPath: dbPath) else { return nil }
                 return SkillSnapshotWorker.prepare(rows: rows, skillsDir: skillsDir, rootfsSkillsDir: rootfs)
             }.value
@@ -2069,7 +2069,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// there is exactly one place that builds `skills` — and it publishes once.
     private func loadSkills() {
         let preparation = SkillSnapshotWorker.prepare(
-            rows: readSkillRowSnapshots(),
+            rows: readSkillRowSnapshotsFromOwnedHandle(),
             skillsDir: skillsDir,
             rootfsSkillsDir: Self.rootfsSkillsDirURL)
         applyPreparation(preparation)

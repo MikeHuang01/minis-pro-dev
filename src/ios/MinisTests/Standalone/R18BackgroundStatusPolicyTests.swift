@@ -25,6 +25,9 @@ let lifecycle = readIOS("Agent/Chat/ChatLifecycleSupport.swift")
 let app = readIOS("MinisApp.swift")
 let hangLogger = readIOS("Debug/StreamingHangLogger.swift")
 let viewModel = readIOS("Agent/Chat/AIChatViewModel.swift")
+let runner = readIOS("Agent/Jobs/ScheduledJobRunner.swift")
+let bka = readIOS("Agent/Background/BackgroundKeepAliveManager.swift")
+let cache = readIOS("Agent/Background/CacheKeepAliveManager.swift")
 
 check("timer is created unscheduled and registered exactly once in common modes",
       timerCode.contains("Timer(timeInterval: 5.0, repeats: true)")
@@ -62,7 +65,28 @@ check("root hang monitor ownership is acquired at most once per process, indepen
       && app.contains("StreamingHangLogger.shared.acquireProcessRootOnce(reason: \"app-launch always-on\")")
       && !app.contains("StreamingHangLogger.shared.acquire(reason:")
       && viewModel.contains("StreamingHangLogger.shared.acquire(reason: \"isProcessing=true")
-      && viewModel.contains("StreamingHangLogger.shared.release(reason: \"isProcessing=false"))
+       && viewModel.contains("StreamingHangLogger.shared.release(reason: \"isProcessing=false"))
+check("R19 E2 persists minimal task phases and makes idempotent resume decisions",
+      bka.contains("enum TaskCheckpointPhase: String")
+      && bka.contains("case running, waiting, suspended, needsConfirmation, failed, completed")
+      && bka.contains("enum TaskCheckpointPolicy")
+      && bka.contains("operationIsIdempotent")
+      && bg.contains("TaskCheckpointStore.put(taskID: sid, phase: .running")
+      && bg.contains("TaskCheckpointStore.put(taskID: sid, phase: .suspended")
+      && bg.contains("phase: canResume ? .needsConfirmation : .suspended"))
+check("scheduled insurance notifications dedup by job plus planned slot and isolate Run Now",
+      runner.contains("identifier(_ jobId: String, plannedAt: Date, manual: Bool = false)")
+      && runner.contains("plannedAt: date, manual: manual")
+      && runner.contains("cancel(jobId: job.id, plannedAt: plannedAt, manual: manual)"))
+check("low power defers warmup and never cancels running work",
+      bka.contains("enum LowPowerTierPolicy")
+      && bka.contains("static func allowWarmup")
+      && bka.contains("static func cancelRunningWork(_ tier: LowPowerTier) -> Bool { false }")
+      && cache.contains("LowPowerTierPolicy.allowWarmup(tier)"))
+check("background lease recovery stays observational and separate from expiry",
+      bka.contains("struct BackgroundLeaseSnapshot")
+      && bka.contains("enum BackgroundLeaseRecovery")
+      && bka.contains("foreground &&"))
 
 if failures > 0 { print("R18BackgroundStatusPolicyTests FAILED (\(failures))"); exit(1) }
 print("R18BackgroundStatusPolicyTests passed")

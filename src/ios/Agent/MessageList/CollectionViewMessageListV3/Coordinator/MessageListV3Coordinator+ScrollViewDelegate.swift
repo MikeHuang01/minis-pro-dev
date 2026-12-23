@@ -152,6 +152,39 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            if scrollView.contentOffset.y <= 24,
+               let vm, let current = displayHistoryPagePlan, current.hasEarlier,
+               !vm.isLoadingSession {
+                let rows = vm.messages.filter { !$0.isInternalBridge }.map { message -> DisplayHistoryRowKind in
+                    if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
+                    if message.role == .user { return .userTurn }
+                    if message.role == .systemInfo { return .systemInfo }
+                    return .assistant
+                }
+                let next = current.loadingEarlier(rows: rows, pageSize: displayHistoryPageSize)
+                if next.loadedStart < current.loadedStart {
+                    let cv = viewController?.collectionView
+                    let anchor = cv?.indexPathsForVisibleItems.sorted().first.flatMap { indexPath -> (MessageListItem, CGFloat)? in
+                        guard indexPath.item < previousSnapshotIds.count,
+                              let cell = cv?.cellForItem(at: indexPath) else { return nil }
+                        return (previousSnapshotIds[indexPath.item],
+                                cell.frame.minY - scrollView.contentOffset.y)
+                    }
+                    displayHistoryPagePlan = next
+                    applySnapshot(messages: vm.messages, caller: "displayHistoryEarlier")
+                    // Anchor by the exact diffable item (whole message, header,
+                    // assistant block, tool group or footer), not only whole
+                    // bubbles. New rows are inserted above, so the item's new
+                    // Y minus its old viewport offset keeps the reading spot.
+                    if let anchor, let newIndex = previousSnapshotIds.firstIndex(of: anchor.0) {
+                        DispatchQueue.main.async {
+                            cv?.layoutIfNeeded()
+                            guard let cell = cv?.cellForItem(at: IndexPath(item: newIndex, section: 0)) else { return }
+                            scrollView.contentOffset.y = cell.frame.minY - anchor.1
+                        }
+                    }
+                }
+            }
             // [T-scroll-sync-defer] Hold back sync refreshes while the user flings.
             if scrollView.isTracking || scrollView.isDecelerating {
                 ChatScrollActivity.noteMoving()

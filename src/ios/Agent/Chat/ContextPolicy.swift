@@ -83,6 +83,40 @@ struct UsageCostSnapshot {
     }
 }
 
+/// Versioned, offline pricing facts.  This table is deliberately conservative:
+/// an absent model (or a bucket whose rate is not published) remains unknown and
+/// is rendered as an em dash instead of being treated as free.  Values below are
+/// the peak-hour USD rates published by DeepSeek's API pricing page
+/// (accessed 2026-12-23), expressed per one million tokens. Peak rates are a
+/// conservative upper bound because the service also publishes off-peak rates.
+/// No network request is made at runtime.
+enum OfflinePriceCatalog {
+    static let version = "offline-public-prices-2026-12-23-peak-upper-bound"
+    static let source = "https://api-docs.deepseek.com/quick_start/pricing"
+
+    private static let deepSeekFlash = UsageCostSnapshot.Prices(
+        currency: "USD", version: version,
+        inputPerMillion: 0.30, cacheReadPerMillion: 0.006,
+        cacheWritePerMillion: nil, outputPerMillion: 1.20,
+        independentSearchPerRequest: nil)
+    private static let deepSeekV4Pro = UsageCostSnapshot.Prices(
+        currency: "USD", version: version,
+        inputPerMillion: 1.32, cacheReadPerMillion: 0.044,
+        cacheWritePerMillion: nil, outputPerMillion: 3.96,
+        independentSearchPerRequest: nil)
+
+    /// Exact model IDs only.  Aliases, relays and unknown snapshots must not
+    /// silently inherit a price from a similarly named model.
+    static func prices(for modelId: String?) -> UsageCostSnapshot.Prices? {
+        guard let id = modelId?.lowercased() else { return nil }
+        switch id {
+        case "deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp": return deepSeekFlash
+        case "deepseek-v4-pro": return deepSeekV4Pro
+        default: return nil
+        }
+    }
+}
+
 /// Determines offload / compact / exhausted thresholds based on model context window size.
 ///
 /// Tiers:

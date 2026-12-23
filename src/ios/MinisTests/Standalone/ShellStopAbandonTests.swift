@@ -37,7 +37,7 @@ let fake = (try? String(contentsOf: iosRoot.appendingPathComponent("../../deps/i
 
 print("▶️  1. Stop abandons a command that does not exit")
 check("every running command registers an abandon handle; completion and timeout unregister it",
-      coord.contains("Self.registerAbandon(myId, sessionId: sessionId, ownerId: ownerId, abandon)")
+       coord.contains("Self.registerAbandon(myId, sessionId: sessionId, ownerId: ownerId, jobId: jobId, abandon)")
       && coord.contains("guard claimResume() else { return }\n                timeoutWork?.cancel()\n                Self.unregisterAbandon(myId)")
       && coord.components(separatedBy: "Self.unregisterAbandon(myId)").count - 1 == 3)
 check("abandon resumes exactly once (claimResume), with the partial output and why it stopped",
@@ -58,7 +58,7 @@ check("timeout is scheduled off killQueue",
       coord.contains("DispatchQueue.global(qos: .utility).asyncAfter(\n                deadline: .now() + effectiveTimeout,\n                execute: work")
       && !coord.contains("Self.killQueue.asyncAfter"))
 let timeoutBody = coord.components(separatedBy: "// Timeout safety net").last ?? ""
-if let resume = timeoutBody.range(of: "continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1))"),
+if let resume = timeoutBody.range(of: "continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1, termination: .timedOut))"),
    let kill = timeoutBody.range(of: "ISHShellExecutor.killProcessGroup(pid)") {
     check("timeout hands back its result BEFORE the (possibly blocking) kill", resume.lowerBound < kill.lowerBound)
     check("…and the kill + finalize run on killQueue afterwards",

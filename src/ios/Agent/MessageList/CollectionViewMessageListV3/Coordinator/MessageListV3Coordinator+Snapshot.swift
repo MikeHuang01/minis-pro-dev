@@ -135,6 +135,29 @@ extension CollectionViewMessageListV3.Coordinator {
             let messages = rawMessages.contains(where: { $0.isInternalBridge })
                 ? rawMessages.filter { !$0.isInternalBridge }
                 : rawMessages
+            if displayHistoryPagePlan == nil || displayHistoryPageSessionId != vm.sessionId
+                || displayHistoryPagePlan?.totalRowCount != messages.count {
+                let rowKinds = messages.map { message -> DisplayHistoryRowKind in
+                    if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
+                    if message.role == .user { return .userTurn }
+                    if message.role == .systemInfo { return .systemInfo }
+                    return .assistant
+                }
+                let tail = DisplayHistoryPagePlan.initial(totalRowCount: messages.count,
+                                                          pageSize: displayHistoryPageSize)
+                // The first window is turn-aligned just like every earlier
+                // page: never open on an assistant reply whose user turn sits
+                // just above the trailing 60-row boundary.
+                let alignedStart = DisplayHistoryPagePlan.turnAlignedStart(
+                    tail.loadedStart, rows: rowKinds, limit: tail.loadedStart)
+                displayHistoryPagePlan = DisplayHistoryPagePlan(
+                    totalRowCount: tail.totalRowCount,
+                    loadedStart: alignedStart,
+                    loadedCount: tail.loadedEnd - alignedStart)
+                displayHistoryPageSessionId = vm.sessionId
+            }
+            let pagePlan = displayHistoryPagePlan ?? DisplayHistoryPagePlan.initial(totalRowCount: messages.count, pageSize: displayHistoryPageSize)
+            let displayMessages = Array(messages[pagePlan.loadedRange])
             // [T-subagent-callback-visible] Every sub agent callback renders,
             // progress and final alike.
             //
@@ -352,12 +375,12 @@ extension CollectionViewMessageListV3.Coordinator {
 
             // Rebuild O(1) lookup indices
             messageIndex.removeAll(keepingCapacity: true)
-            for (i, msg) in messages.enumerated() {
+            for (i, msg) in displayMessages.enumerated() {
                 messageIndex[msg.id] = i
             }
 
             // Clean up bridges
-            let currentIds = Set(messages.map(\.id))
+            let currentIds = Set(displayMessages.map(\.id))
             let removedIds = Set(cellBridges.keys).subtracting(currentIds)
             for id in removedIds { bridgeSheetSubs.removeValue(forKey: id) }
             cellBridges = cellBridges.filter { currentIds.contains($0.key) }
@@ -376,7 +399,7 @@ extension CollectionViewMessageListV3.Coordinator {
             // ordinary user turn mid-history is untouched.
             let orphanTailUserId: UUID? = {
                 guard vm.canResume, !vm.isProcessing,
-                      let last = messages.last, last.role == .user else { return nil }
+                      let last = displayMessages.last, last.role == .user else { return nil }
                 return last.id
             }()
             // [T-assistant-header-dedup] The avatar + name header opens a
@@ -389,7 +412,7 @@ extension CollectionViewMessageListV3.Coordinator {
             // The first message of a transcript gets a header (nothing to
             // compare against).
             var lastSpeakerWasUser = true
-            for message in messages {
+            for message in displayMessages {
                 switch message.role {
                 case .user, .compactDivider, .systemInfo:
                     newItems.append(.wholeMessage(message.id))
@@ -1022,7 +1045,7 @@ extension CollectionViewMessageListV3.Coordinator {
             // EMPTY (silent `guard ... else return`). Updated BEFORE the
             // skip-return below so it stays in lockstep with messageIndex.
             // [T-ios-blocks-lost-render]
-            snapshotMessages = messages
+            snapshotMessages = displayMessages
             // Skip diffable-data-source apply when items haven't changed —
             // avoids expensive UIKit cell creation/layout on redundant snapshots.
             if newItems == previousSnapshotIds {

@@ -5,9 +5,23 @@ import os.log
 private let logger = AppLogger(category: "ISHCoordinator")
 
 /// Result of a coordinated shell command execution.
+enum ISHCommandTermination: Sendable, Equatable {
+    case exited
+    case timedOut
+    case abandonedAfterStop
+    case spawnFailed
+}
+
 struct ISHCommandResult {
     let output: String
     let exitCode: Int
+    let termination: ISHCommandTermination
+
+    init(output: String, exitCode: Int, termination: ISHCommandTermination = .exited) {
+        self.output = output
+        self.exitCode = exitCode
+        self.termination = termination
+    }
 }
 
 /// Errors specific to the execution coordinator.
@@ -93,6 +107,9 @@ actor ISHExecutionCoordinator {
         /// under the parent's `sessionId` key — without an owner, a Stop in
         /// one agent killed every sibling's and the parent's shell too.
         let ownerId: String?
+        /// R19 E4: tool-use id of the shell job; lets the single-job stop path
+        /// arm the 3s abandon for exactly this command.
+        let jobId: String?
         var pid: Int32 = 0
         let startTime: Date
         var preempted: Bool = false
@@ -129,6 +146,7 @@ actor ISHExecutionCoordinator {
         command: String,
         timeout: TimeInterval?,
         ownerId: String? = nil,
+        jobId: String? = nil,
         lineCallback: @escaping (String) -> Void,
         partialCallback: @escaping (String) -> Void,
         pidCallback: @escaping (Int32) -> Void
@@ -140,7 +158,7 @@ actor ISHExecutionCoordinator {
         // Register ourselves in the in-flight table purely for
         // stop/preempt visibility — we do NOT wait for prior entries.
         let myId = UUID()
-        let head = InflightExec(id: myId, ownerId: ownerId, startTime: Date())
+        let head = InflightExec(id: myId, ownerId: ownerId, jobId: jobId, startTime: Date())
         perSessionInflight[sessionId, default: []].append(head)
         syncInflightPidSnapshot()
 
@@ -165,6 +183,7 @@ actor ISHExecutionCoordinator {
             sessionId: sessionId,
             myId: myId,
             ownerId: ownerId,
+            jobId: jobId,
             fsContext: fsContext,
             command: command,
             timeout: timeout,
@@ -320,6 +339,7 @@ actor ISHExecutionCoordinator {
         sessionId: String,
         myId: UUID,
         ownerId: String?,
+        jobId: String?,
         fsContext: UInt64,
         command: String,
         timeout: TimeInterval?,
@@ -491,7 +511,7 @@ actor ISHExecutionCoordinator {
                 }
 
                 logger.info("Command completed. Exit code: \(result.exitCode), output: \(output.count) chars")
-                continuation.resume(returning: ISHCommandResult(output: output, exitCode: Int(result.exitCode)))
+                continuation.resume(returning: ISHCommandResult(output: output, exitCode: Int(result.exitCode), termination: .exited))
             })
 
             if pid < 0 {
@@ -510,7 +530,7 @@ actor ISHExecutionCoordinator {
                     errorMsg = "Execution error (code: \(pid))"
                 }
                 logger.error("ISHShellExecutor failed: \(errorMsg)")
-                continuation.resume(returning: ISHCommandResult(output: "Error: \(errorMsg)", exitCode: -1))
+                continuation.resume(returning: ISHCommandResult(output: "Error: \(errorMsg)", exitCode: -1, termination: .spawnFailed))
                 return
             }
 
@@ -550,10 +570,10 @@ actor ISHExecutionCoordinator {
                 let notice = "[Stopped by user. The command did not exit within \(Int(Self.stopAbandonGrace))s of the stop signal - it is probably blocked in file I/O (for example an iCloud folder waiting to sync) - so Minis stopped waiting for it.]"
                 let output = outputEndingWith(notice, emptyNotice: notice)
                 logger.warning("[ShellStop] abandoned pid=\(pid) sid=\(sessionId.prefix(8)) — no exit \(Self.stopAbandonGrace)s after stop")
-                continuation.resume(returning: ISHCommandResult(output: output, exitCode: -1))
+                continuation.resume(returning: ISHCommandResult(output: output, exitCode: -1, termination: .abandonedAfterStop))
                 Self.killQueue.async { ISHShellExecutor.finalizeTimedOutPid(pid) }
             }
-            Self.registerAbandon(myId, sessionId: sessionId, ownerId: ownerId, abandon)
+            Self.registerAbandon(myId, sessionId: sessionId, ownerId: ownerId, jobId: jobId, abandon)
 
             // Timeout safety net
             let work = DispatchWorkItem { [weak self] in
@@ -573,7 +593,7 @@ actor ISHExecutionCoordinator {
                     notice + " — above is partial output captured before the timeout]",
                     emptyNotice: notice + " with no output captured]")
                 logger.warning("Command timed out after \(effectiveTimeout)s — killing process group pid=\(pid), preserving \(timedOutput.count) chars of output")
-                continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1))
+                continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1, termination: .timedOut))
                 Self.killQueue.async {
                     // [T-ish-thread-leak] Reap the WHOLE process group, not
                     // just the root pid: killProcessGroup sweeps pgid +
@@ -822,15 +842,17 @@ actor ISHExecutionCoordinator {
     private struct AbandonEntry {
         let sessionId: String
         let ownerId: String?
+        let jobId: String?
         let abandon: () -> Void
     }
     private static let abandonLock = NSLock()
     nonisolated(unsafe) private static var abandonHandlers: [UUID: AbandonEntry] = [:]
 
     nonisolated private static func registerAbandon(_ id: UUID, sessionId: String, ownerId: String?,
+                                                    jobId: String?,
                                                     _ abandon: @escaping () -> Void) {
         abandonLock.lock()
-        abandonHandlers[id] = AbandonEntry(sessionId: sessionId, ownerId: ownerId, abandon: abandon)
+        abandonHandlers[id] = AbandonEntry(sessionId: sessionId, ownerId: ownerId, jobId: jobId, abandon: abandon)
         abandonLock.unlock()
     }
 
@@ -849,6 +871,21 @@ actor ISHExecutionCoordinator {
         return abandonHandlers.values.filter { e in
             (sessionId == nil || e.sessionId == sessionId)
                 && (ownerId == nil || (e.ownerId ?? e.sessionId) == ownerId)
+        }
+    }
+
+    /// R19 E4: single-job abandon. Arm a grace timer for the command carrying
+    /// `jobId`; the lookup happens when the timer fires so a stop that lands
+    /// before `registerAbandon` still catches the entry. `abandon()` claims
+    /// the continuation exactly once, so a normal exit before the grace makes
+    /// this a no-op. Runs off killQueue so a wedged kill cannot delay it.
+    nonisolated static func armAbandon(jobId: String, after grace: TimeInterval = stopAbandonGrace) {
+        guard !jobId.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(0, grace)) {
+            abandonLock.lock()
+            let entries = abandonHandlers.values.filter { $0.jobId == jobId }
+            abandonLock.unlock()
+            for entry in entries { entry.abandon() }
         }
     }
 

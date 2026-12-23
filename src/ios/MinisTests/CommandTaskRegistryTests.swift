@@ -84,4 +84,57 @@ final class CommandTaskRegistryTests: XCTestCase {
         XCTAssertLessThanOrEqual(snapshots.count, 4)
         XCTAssertTrue(snapshots.contains { $0.jobId == "live" && $0.state == .running && $0.pid == 808 })
     }
+
+    func testSingleJobAbandonGraceAndHandlerIsolation() {
+        let registry = CommandTaskRegistry(retentionLimit: 8)
+        let t0 = Date(timeIntervalSince1970: 2_000)
+        let calls = LockedCalls()
+        let a = registry.begin(jobId: "A", sessionId: "S1", source: .device, at: t0)
+        let b = registry.begin(jobId: "B", sessionId: "S2", source: .builtin, at: t0)
+        registry.attachCancellation(a) { calls.add("A") }
+        registry.attachCancellation(b) { calls.add("B") }
+
+        XCTAssertTrue(registry.recordSpawn(a, pid: 101) == .accepted)
+        XCTAssertTrue(registry.recordSpawn(b, pid: 202) == .accepted)
+        XCTAssertEqual(registry.requestStop(jobId: "A", at: t0, grace: 3),
+                       [CommandProcessTarget(jobId: "A", pid: 101, source: .device)])
+        XCTAssertEqual(calls.values, ["A"])
+        XCTAssertEqual(registry.snapshot(for: b)?.state, .running)
+        XCTAssertEqual(registry.runtimeSnapshots(sessionId: "S1", at: t0).first?.state, "cancelled")
+        XCTAssertEqual(registry.reclaimExpired(at: t0.addingTimeInterval(4)), 1)
+        XCTAssertEqual(registry.snapshot(for: a)?.state, .abandoned)
+        XCTAssertEqual(registry.snapshot(for: b)?.state, .running)
+    }
+
+    func testTimeoutReclaimAndLateCallbacksCannotReplaceNewGeneration() {
+        let registry = CommandTaskRegistry(retentionLimit: 8)
+        let t0 = Date(timeIntervalSince1970: 3_000)
+        let old = registry.begin(jobId: "reused", sessionId: "S", timeout: 5, at: t0)
+        XCTAssertTrue(registry.recordSpawn(old, pid: 303) == .accepted)
+        XCTAssertEqual(registry.reclaimExpired(at: t0.addingTimeInterval(6)), 1)
+        XCTAssertEqual(registry.snapshot(for: old)?.state, .timedOut)
+
+        let current = registry.begin(jobId: "reused", sessionId: "S", at: t0.addingTimeInterval(7))
+        XCTAssertFalse(registry.finish(old, state: .completed, exitCode: 0))
+        XCTAssertEqual(registry.recordSpawn(old, pid: 999), .ignored)
+        XCTAssertEqual(registry.snapshot(for: current)?.state, .running)
+        XCTAssertEqual(registry.snapshot(for: current)?.pid, 0)
+    }
+
+    func testStopBeforeSpawnKeepsBackendCancellationChannel() {
+        let registry = CommandTaskRegistry(retentionLimit: 4)
+        let calls = LockedCalls()
+        let key = registry.begin(jobId: "queued", sessionId: "S", source: .builtin)
+        registry.attachCancellation(key) { calls.add("cancel") }
+        XCTAssertTrue(registry.requestStop(jobId: "queued").isEmpty)
+        XCTAssertEqual(calls.values, ["cancel"])
+        XCTAssertEqual(registry.recordSpawn(key, pid: 404), .killImmediately)
+    }
+
+    private final class LockedCalls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String] = []
+        func add(_ value: String) { lock.lock(); storage.append(value); lock.unlock() }
+        var values: [String] { lock.lock(); defer { lock.unlock() }; return storage }
+    }
 }

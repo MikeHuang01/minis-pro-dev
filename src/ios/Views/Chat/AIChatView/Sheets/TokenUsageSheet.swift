@@ -29,8 +29,15 @@ struct TokenUsageSheet: View {
         CompatNavigationStack {
             List {
                 let s = vm.sessionTokenStats
+                let searchAttribution = WebSearchService.AttributionStore.snapshot(sessionId: vm.sessionId)
                 let cost = UsageCostSnapshot(basis: .reportedSession, input: s.input,
-                    cacheRead: s.cacheRead, cacheWrite: s.cacheWrite, output: s.output)
+                    cacheRead: s.cacheRead, cacheWrite: s.cacheWrite, output: s.output,
+                    independentSearchRequests: searchAttribution?.independentRequests)
+                let currentModelId = vm.resolveCurrentEntry()?.model.id
+                let reportedModelIds = Set(vm.messages.compactMap { $0.usage?.calibrationModelId })
+                let sessionModelId = reportedModelIds.count == 1 ? reportedModelIds.first : currentModelId
+                let modelAttributionIsSafe = reportedModelIds.count == 1 && reportedModelIds.first == currentModelId
+                let prices = modelAttributionIsSafe ? OfflinePriceCatalog.prices(for: sessionModelId) : nil
 
                 // [T-context-breakdown]
                 ContextBreakdownSection(vm: vm)
@@ -59,15 +66,28 @@ struct TokenUsageSheet: View {
                     let inputTotal = cost.totalInput
                     StatRow(label: "Input (incl. cache)", value: formatted(inputTotal), icon: "arrow.down.circle")
                     StatRow(label: "Output", value: formatted(s.output), icon: "arrow.up.circle")
-                    // Session usage can span providers/models. Until rates and
-                    // independent search are attributed per request, unknown is
-                    // safer than pricing everything with the current model.
-                    StatRow(label: "Cost (reported session)", value: cost.cost(prices: nil).map { String(format: "%.4f", $0) } ?? "—", icon: "creditcard")
+                    StatRow(label: "Cost (reported; estimated USD)", value: cost.cost(prices: prices).map { String(format: "%.4f", $0) } ?? "—", icon: "creditcard")
+                    if let prices {
+                        Text("Offline rate table \(prices.version); model \(sessionModelId ?? "unknown"). Input/cache/output are provider-reported. Missing cache-write or search price is unknown.")
+                            .font(.caption).foregroundColor(.secondary)
+                    } else {
+                        Text(modelAttributionIsSafe
+                             ? "No verified offline price for this model; cost is unknown, not zero."
+                             : "Session spans models or has incomplete model attribution; cost is unknown, not priced using the current model.")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    if let searchAttribution {
+                        StatRow(label: "Independent searches", value: "\(searchAttribution.independentRequests) · budget \(searchAttribution.independentBudget) results", icon: "magnifyingglass")
+                        StatRow(label: "Search calls (all adapters)", value: "\(searchAttribution.totalRequests)", icon: "network")
+                    } else {
+                        StatRow(label: "Independent searches", value: "—", icon: "magnifyingglass")
+                    }
                 }
 
                 Section(header: Text(LKey("Cache (Session Total)"))) {
                     StatRow(label: "Cache Read", value: formatted(s.cacheRead), icon: "arrow.triangle.2.circlepath")
                     StatRow(label: "Cache Write", value: formatted(s.cacheWrite), icon: "square.and.arrow.down")
+                    StatRow(label: "Cache classification", value: "Provider-reported buckets; next-request estimate separate", icon: "info.circle")
                     // [T-ios-token-usage-cache-hit-rate] Cache hit rate = cache read
                     // over total input (incl. cache) — the same denominator as the
                     // "Input (incl. cache)" row above (input + cacheRead + cacheWrite).

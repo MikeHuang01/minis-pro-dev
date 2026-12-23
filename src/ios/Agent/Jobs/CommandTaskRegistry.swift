@@ -1,37 +1,47 @@
 import Foundation
 
-/// R18.1 E4: per-job command task state, independent of the view model's
+/// R18.1/R19 E4: per-job command task state, independent of the view model's
 /// historical single `runningCommandPid` slot.
 ///
-/// The shell backend (`ISHExecutionCoordinator`) already supports several
-/// in-flight executions per session/workspace and kills them by recorded PID /
-/// owner. What it did not have was a stable per-job identity that UI and stop
-/// paths could use: `AIChatViewModel.runningCommandPid` held only the most
-/// recent PID, so a concurrent sibling's spawn overwrote it and its completion
-/// (or a stop) could clear or kill work that belonged to another tool call.
-///
-/// This registry is the Foundation-only bookkeeping layer for that identity:
-///  - A task is keyed by `jobId` (the tool-use id for `shell_execute`) and a
-///    monotonically increasing `generation`. A key from an older generation is
-///    rejected by `recordSpawn` / `finish`, so a late callback from a previous
-///    run can never overwrite the current run's PID or terminal state.
+/// The shell backends (iSH coordinator, device posix_spawn shell and the
+/// in-process builtin shell) all run several tasks concurrently and can cancel
+/// them by recorded PID / handle / owner. This registry is the Foundation-only
+/// bookkeeping layer that gives UI, stop paths and diagnostics a stable
+/// per-job identity:
+///  - A task is keyed by `jobId` (the tool-use id for `shell_execute`, or a
+///    unique `probe:…` id for internal probes) and a monotonically increasing
+///    `generation`. A key from an older generation is rejected by `recordSpawn`
+///    / `finish`, so a late callback from a previous run can never overwrite
+///    the current run's PID or terminal state.
 ///  - `finish` only transitions a `running` entry; duplicate / late finishes
-///    are ignored (no state flip of a sibling, no double terminal write).
-///  - `requestStop(jobId:)` marks only that job's current run cancelled and
-///    returns only its live PID; a spawn reported after the stop request is
-///    answered with `.killImmediately` so the caller can kill that exact PID.
-///  - All state is guarded by one `NSLock`; no closure or user code is ever
-///    invoked while the lock is held. Nothing here awaits, so it is safe to
-///    call from `pidCallback`'s nonisolated context.
+///    are ignored. `markAbandoned` / `reclaimExpired` close a stopped task that
+///    did not exit within the grace period and reclaim timed-out tasks.
+///  - `requestStop(jobId:)` marks only that job's current run cancelled, runs
+///    its registered cancellation handler (builtin/device handles) outside the
+///    lock, and returns only its live PID(s). A spawn reported after the stop
+///    request is answered with `.killImmediately`.
+///  - All state is guarded by one `NSLock`; no closure or user code is invoked
+///    while the lock is held. Nothing here awaits, so it is safe to call from
+///    `pidCallback`'s nonisolated context.
 ///
-/// It does NOT kill processes and does not know about iSH: callers translate
-/// the returned PID targets into the backend's existing kill primitive
-/// (`ISHShellExecutor.killProcessGroup` on `ISHExecutionCoordinator.killQueue`).
+/// It does NOT kill iSH processes and does not know about iSH/posix_spawn:
+/// callers translate the returned targets into the backend's kill primitive.
 enum CommandTaskState: String, Sendable, Equatable {
     case running
     case completed
     case cancelled
     case failed
+    case abandoned
+    case timedOut
+}
+
+/// Which backend owns the process. Used by stop paths to choose the matching
+/// kill primitive and by diagnostics / the running-tasks panel.
+enum CommandTaskSource: String, Sendable, Equatable {
+    case ish
+    case device
+    case builtin
+    case probe
 }
 
 /// Identity of one command run. `generation` distinguishes a later run that
@@ -53,11 +63,48 @@ struct CommandTaskSnapshot: Equatable, Sendable {
     let startedAt: Date
     let endedAt: Date?
     let exitCode: Int?
+    let source: CommandTaskSource
+    let title: String
+    /// Agent job whose run session issued this shell task, when it belongs to a
+    /// sub-agent/scheduled run. Linking happens in AgentJobRegistry.markRunning.
+    let agentJobId: String?
+    /// Set by `requestStop`; a non-nil `abandonDeadline` means the entry is in
+    /// its grace window and is still shown as stopping in the running panel.
+    let stopRequestedAt: Date?
+    let abandonDeadline: Date?
+    /// Coordinator deadline (`begin` + timeout). `reclaimExpired` closes an
+    /// entry that is still `running` after this instant.
+    let timeoutAt: Date?
+}
+
+/// Read-only projection shared by the running-tasks panel and diagnostics.
+/// Commands and agent jobs are both represented without exposing live objects.
+struct RuntimeTaskSnapshot: Equatable, Sendable {
+    enum Kind: String, Sendable { case command, agent }
+    let id: String
+    let kind: Kind
+    let title: String
+    let state: String
+    let sessionId: String?
+    let parentSessionId: String?
+    let agentJobId: String?
+    let pid: Int32
+    let startedAt: Date
+    let endedAt: Date?
+    let source: String
+    let isActive: Bool
 }
 
 struct CommandProcessTarget: Equatable, Sendable {
     let jobId: String
     let pid: Int32
+    let source: CommandTaskSource
+
+    init(jobId: String, pid: Int32, source: CommandTaskSource = .ish) {
+        self.jobId = jobId
+        self.pid = pid
+        self.source = source
+    }
 }
 
 /// Result of reporting a process id for a task.
@@ -80,11 +127,16 @@ final class CommandTaskRegistry: @unchecked Sendable {
     /// when this many terminal entries exist the oldest terminal one is
     /// dropped on the next `begin`.
     static let defaultRetentionLimit = 128
+    /// Default single-tool stop grace before an unexited command is abandoned.
+    static let defaultAbandonGrace: TimeInterval = 3
 
     private let lock = NSLock()
     private var tasks: [CommandTaskKey: CommandTaskSnapshot] = [:]
     private var generations: [String: UInt64] = [:]
     private var order: [CommandTaskKey] = []
+    private var cancellations: [CommandTaskKey: @Sendable () -> Void] = [:]
+    /// runSessionId -> agent jobId for sub-agent/scheduled runs.
+    private var agentJobByRunSession: [String: String] = [:]
     private let retentionLimit: Int
 
     init(retentionLimit: Int = CommandTaskRegistry.defaultRetentionLimit) {
@@ -97,7 +149,9 @@ final class CommandTaskRegistry: @unchecked Sendable {
     /// the same `jobId` from the previous generation is closed as `.cancelled`
     /// first; old terminal entries with the same job id are left to retention.
     @discardableResult
-    func begin(jobId: String, sessionId: String?, at date: Date = Date()) -> CommandTaskKey {
+    func begin(jobId: String, sessionId: String?, source: CommandTaskSource = .ish,
+               title: String = "", timeout: TimeInterval? = nil,
+               agentJobId: String? = nil, at date: Date = Date()) -> CommandTaskKey {
         lock.lock()
         defer { lock.unlock() }
         let next = (generations[jobId] ?? 0) &+ 1
@@ -105,19 +159,38 @@ final class CommandTaskRegistry: @unchecked Sendable {
         let key = CommandTaskKey(jobId: jobId, generation: next)
         // Supersede the previous generation if it was still running. Its late
         // callbacks carry the old key and will be rejected by the checks below.
-        for (oldKey, var old) in tasks where oldKey.jobId == jobId && old.state == .running {
-            old = CommandTaskSnapshot(jobId: old.jobId, generation: old.generation,
-                                      sessionId: old.sessionId, pid: old.pid, state: .cancelled,
-                                      startedAt: old.startedAt, endedAt: date, exitCode: nil)
-            tasks[oldKey] = old
+        for oldKey in Array(tasks.keys) where oldKey.jobId == jobId {
+            guard let old = tasks[oldKey], old.state == .running else { continue }
+            tasks[oldKey] = old.closedSnapshot(state: .cancelled, at: date, exitCode: nil, pid: old.pid,
+                                               stopRequestedAt: date, abandonDeadline: nil)
         }
+        let resolvedAgentJob: String? = {
+            if let agentJobId { return agentJobId }
+            guard let sessionId else { return nil }
+            return agentJobByRunSession[sessionId]
+        }()
+        let timeoutAt = timeout.flatMap { $0 > 0 ? date.addingTimeInterval($0) : nil }
         let snapshot = CommandTaskSnapshot(jobId: jobId, generation: next, sessionId: sessionId,
                                            pid: 0, state: .running, startedAt: date,
-                                           endedAt: nil, exitCode: nil)
+                                           endedAt: nil, exitCode: nil, source: source,
+                                           title: title, agentJobId: resolvedAgentJob,
+                                           stopRequestedAt: nil, abandonDeadline: nil,
+                                           timeoutAt: timeoutAt)
         tasks[key] = snapshot
+        cancellations.removeValue(forKey: oldKeyForSameJobLocked(jobId: jobId, generation: next - 1))
         order.append(key)
         pruneLocked()
         return key
+    }
+
+    /// Register a backend cancellation handler (device/builtin shell handles)
+    /// invoked by `requestStop` outside the lock. iSH tasks are signalled by
+    /// their PID targets on `ISHExecutionCoordinator.killQueue` instead.
+    func attachCancellation(_ key: CommandTaskKey, _ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard tasks[key] != nil, generations[key.jobId] == key.generation else { return }
+        cancellations[key] = handler
     }
 
     /// Report the OS pid for a spawning task. Returns what the caller should
@@ -127,22 +200,16 @@ final class CommandTaskRegistry: @unchecked Sendable {
         guard pid > 0 else { return .ignored }
         lock.lock()
         defer { lock.unlock() }
-        guard let current = tasks[key] else { return .ignored }
+        guard let current = tasks[key], current.state == .running else {
+            if let current = tasks[key], generations[key.jobId] == key.generation,
+               current.pid == 0, current.stopRequestedAt != nil {
+                return .killImmediately
+            }
+            return .ignored
+        }
         guard generations[key.jobId] == key.generation else { return .ignored }
-        if current.state == .running {
-            tasks[key] = CommandTaskSnapshot(jobId: current.jobId, generation: current.generation,
-                                             sessionId: current.sessionId, pid: pid,
-                                             state: .running, startedAt: current.startedAt,
-                                             endedAt: nil, exitCode: nil)
-            return .accepted
-        }
-        // This exact run was stop-requested (or already finished) before the
-        // spawn callback landed. A still-running-but-replaced entry never
-        // keeps `.running` here: `begin` closes it.
-        if current.state == .cancelled && current.pid == 0 {
-            return .killImmediately
-        }
-        return .ignored
+        tasks[key] = current.with(pid: pid)
+        return .accepted
     }
 
     /// Finish a task. Only the current generation and only a `running` entry
@@ -155,10 +222,10 @@ final class CommandTaskRegistry: @unchecked Sendable {
         defer { lock.unlock() }
         guard let current = tasks[key], current.state == .running,
               generations[key.jobId] == key.generation else { return false }
-        tasks[key] = CommandTaskSnapshot(jobId: current.jobId, generation: current.generation,
-                                         sessionId: current.sessionId, pid: current.pid,
-                                         state: state, startedAt: current.startedAt,
-                                         endedAt: date, exitCode: exitCode)
+        tasks[key] = current.closedSnapshot(state: state, at: date, exitCode: exitCode,
+                                            pid: current.pid, stopRequestedAt: current.stopRequestedAt,
+                                            abandonDeadline: nil)
+        cancellations.removeValue(forKey: key)
         return true
     }
 
@@ -172,48 +239,139 @@ final class CommandTaskRegistry: @unchecked Sendable {
         defer { lock.unlock() }
         guard let current = tasks[key], current.state == .running, current.pid != 0,
               generations[key.jobId] == key.generation else { return false }
-        tasks[key] = CommandTaskSnapshot(jobId: current.jobId, generation: current.generation,
-                                         sessionId: current.sessionId, pid: 0,
-                                         state: .running, startedAt: current.startedAt,
-                                         endedAt: nil, exitCode: nil)
+        tasks[key] = current.with(pid: 0)
         return true
     }
 
     /// Ask to stop exactly the current run of `jobId`. Marks a running entry
-    /// `.cancelled` and returns its live PID (if one was recorded) so the
-    /// caller can signal only that process. Other jobs are untouched.
+    /// `.cancelled` (with a grace deadline) and returns its live PID so the
+    /// caller can signal only that process. Other jobs are untouched. A
+    /// registered cancellation handler runs outside the lock.
     @discardableResult
-    func requestStop(jobId: String, at date: Date = Date()) -> [CommandProcessTarget] {
+    func requestStop(jobId: String, at date: Date = Date(),
+                     grace: TimeInterval = CommandTaskRegistry.defaultAbandonGrace) -> [CommandProcessTarget] {
         lock.lock()
-        defer { lock.unlock() }
-        guard let generation = generations[jobId] else { return [] }
+        guard let generation = generations[jobId] else { lock.unlock(); return [] }
         let key = CommandTaskKey(jobId: jobId, generation: generation)
-        guard let current = tasks[key], current.state == .running else { return [] }
-        tasks[key] = CommandTaskSnapshot(jobId: current.jobId, generation: current.generation,
-                                         sessionId: current.sessionId, pid: current.pid,
-                                         state: .cancelled, startedAt: current.startedAt,
-                                         endedAt: date, exitCode: nil)
-        return current.pid > 0 ? [CommandProcessTarget(jobId: jobId, pid: current.pid)] : []
+        guard let current = tasks[key], current.state == .running else { lock.unlock(); return [] }
+        let deadline = date.addingTimeInterval(max(0, grace))
+        let stopped = current.closedSnapshot(state: .cancelled, at: date, exitCode: nil,
+                                             pid: current.pid, stopRequestedAt: date,
+                                             abandonDeadline: deadline)
+        tasks[key] = stopped
+        let handler = cancellations[key]
+        let targets = current.pid > 0
+            ? [CommandProcessTarget(jobId: jobId, pid: current.pid, source: current.source)] : []
+        lock.unlock()
+        handler?()
+        return targets
     }
 
     /// Mark every running task of `sessionId` (all sessions when nil) as
-    /// cancelled without returning PIDs — used by the batch stop path, which
-    /// already kills through `ISHExecutionCoordinator.stopAllNonisolated`.
-    /// Returns how many entries changed.
+    /// cancelled, run their cancellation handlers, and return how many entries
+    /// changed. The batch stop path also kills iSH/device PIDs through the
+    /// coordinator's owner-scoped sweep.
     @discardableResult
-    func requestStopAll(sessionId: String?, at date: Date = Date()) -> Int {
+    func requestStopAll(sessionId: String?, at date: Date = Date(),
+                        grace: TimeInterval = CommandTaskRegistry.defaultAbandonGrace) -> Int {
+        var handlers: [@Sendable () -> Void] = []
+        lock.lock()
+        var changed = 0
+        let deadline = date.addingTimeInterval(max(0, grace))
+        for key in Array(tasks.keys) {
+            guard let current = tasks[key], current.state == .running else { continue }
+            if let sessionId, current.sessionId != sessionId { continue }
+            tasks[key] = current.closedSnapshot(state: .cancelled, at: date, exitCode: nil,
+                                                pid: current.pid, stopRequestedAt: date,
+                                                abandonDeadline: deadline)
+            if let handler = cancellations[key] { handlers.append(handler) }
+            changed += 1
+        }
+        lock.unlock()
+        for handler in handlers { handler() }
+        return changed
+    }
+
+    /// Record that the backend abandoned a command after the stop grace: it is
+    /// no longer awaited and its process is left behind. Accepts the running
+    /// entry or an already stop-requested (`.cancelled`) one.
+    @discardableResult
+    func markAbandoned(_ key: CommandTaskKey, at date: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = tasks[key], generations[key.jobId] == key.generation,
+              current.state == .running || current.state == .cancelled else { return false }
+        tasks[key] = current.closedSnapshot(state: .abandoned, at: date, exitCode: nil,
+                                            pid: 0, stopRequestedAt: current.stopRequestedAt ?? date,
+                                            abandonDeadline: nil)
+        cancellations.removeValue(forKey: key)
+        return true
+    }
+
+    /// Record a coordinator timeout (explicit path; `reclaimExpired` performs
+    /// the same transition lazily from `timeoutAt`).
+    @discardableResult
+    func markTimedOut(_ key: CommandTaskKey, at date: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = tasks[key], generations[key.jobId] == key.generation,
+              current.state == .running || current.state == .cancelled else { return false }
+        tasks[key] = current.closedSnapshot(state: .timedOut, at: date, exitCode: nil,
+                                            pid: 0, stopRequestedAt: current.stopRequestedAt,
+                                            abandonDeadline: nil)
+        cancellations.removeValue(forKey: key)
+        return true
+    }
+
+    /// Reclaim tasks whose timeout elapsed while still `running`, and stopped
+    /// tasks whose abandon grace elapsed while still `.cancelled`. Returns the
+    /// number of entries transitioned. Callers tick this from the UI/diagnostic
+    /// snapshot path; `snapshots()` itself stays a pure read.
+    @discardableResult
+    func reclaimExpired(at date: Date = Date()) -> Int {
         lock.lock()
         defer { lock.unlock() }
         var changed = 0
-        for (key, current) in tasks where current.state == .running {
-            if let sessionId, current.sessionId != sessionId { continue }
-            tasks[key] = CommandTaskSnapshot(jobId: current.jobId, generation: current.generation,
-                                             sessionId: current.sessionId, pid: current.pid,
-                                             state: .cancelled, startedAt: current.startedAt,
-                                             endedAt: date, exitCode: nil)
-            changed += 1
+        for key in Array(tasks.keys) {
+            guard let current = tasks[key] else { continue }
+            guard generations[key.jobId] == key.generation else { continue }
+            if current.state == .running, let deadline = current.timeoutAt, date >= deadline {
+                tasks[key] = current.closedSnapshot(state: .timedOut, at: deadline, exitCode: nil,
+                                                    pid: 0, stopRequestedAt: current.stopRequestedAt,
+                                                    abandonDeadline: nil)
+                cancellations.removeValue(forKey: key)
+                changed += 1
+            } else if current.state == .cancelled, let deadline = current.abandonDeadline, date >= deadline {
+                tasks[key] = current.closedSnapshot(state: .abandoned, at: deadline, exitCode: nil,
+                                                    pid: 0, stopRequestedAt: current.stopRequestedAt,
+                                                    abandonDeadline: nil)
+                cancellations.removeValue(forKey: key)
+                changed += 1
+            }
         }
         return changed
+    }
+
+    // MARK: - Agent job mapping
+
+    /// Link a running agent job to the session its shell tasks are issued by.
+    /// Child VMs file their commands under `job.runSessionId`, so `begin` stamps
+    /// them with this agent job id for the unified running-tasks snapshot.
+    func linkAgentJob(jobId: String, runSessionId: String) {
+        lock.lock()
+        agentJobByRunSession[runSessionId] = jobId
+        lock.unlock()
+    }
+
+    func unlinkAgentJob(jobId: String) {
+        lock.lock()
+        agentJobByRunSession = agentJobByRunSession.filter { $0.value != jobId }
+        lock.unlock()
+    }
+
+    func agentJobId(forSession sessionId: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return agentJobByRunSession[sessionId]
     }
 
     // MARK: - Queries
@@ -230,10 +388,32 @@ final class CommandTaskRegistry: @unchecked Sendable {
         return tasks[CommandTaskKey(jobId: jobId, generation: generation)]
     }
 
-    /// Every retained snapshot, oldest `begin` first.
+    /// Every retained snapshot, oldest `begin` first. Pure read (no lazy
+    /// reclaim); call `reclaimExpired(at:)` first when terminal freshness
+    /// matters.
     func snapshots() -> [CommandTaskSnapshot] {
         lock.lock(); defer { lock.unlock() }
         return order.compactMap { tasks[$0] }
+    }
+
+    /// Read-only projection for the running-tasks panel. Includes running
+    /// entries and stop-in-grace (`cancelled` with a future abandon deadline).
+    func runtimeSnapshots(sessionId: String? = nil, includeTerminal: Bool = false,
+                          at now: Date = Date()) -> [RuntimeTaskSnapshot] {
+        lock.lock(); defer { lock.unlock() }
+        return order.compactMap { key -> RuntimeTaskSnapshot? in
+            guard let snapshot = tasks[key] else { return nil }
+            if let sessionId, snapshot.sessionId != sessionId { return nil }
+            let inGrace = snapshot.state == .cancelled && (snapshot.abandonDeadline ?? .distantPast) > now
+            let active = snapshot.state == .running || inGrace
+            if !includeTerminal && !active { return nil }
+            return RuntimeTaskSnapshot(id: snapshot.jobId, kind: .command, title: snapshot.title,
+                                       state: snapshot.state.rawValue, sessionId: snapshot.sessionId,
+                                       parentSessionId: nil, agentJobId: snapshot.agentJobId,
+                                       pid: snapshot.pid, startedAt: snapshot.startedAt,
+                                       endedAt: snapshot.endedAt, source: snapshot.source.rawValue,
+                                       isActive: active)
+        }
     }
 
     /// Running snapshots, oldest first; optionally scoped to one issuing
@@ -283,9 +463,14 @@ final class CommandTaskRegistry: @unchecked Sendable {
     func removeAll() {
         lock.lock(); defer { lock.unlock() }
         tasks.removeAll(); generations.removeAll(); order.removeAll()
+        cancellations.removeAll(); agentJobByRunSession.removeAll()
     }
 
     // MARK: - Private
+
+    private func oldKeyForSameJobLocked(jobId: String, generation: UInt64) -> CommandTaskKey {
+        CommandTaskKey(jobId: jobId, generation: generation)
+    }
 
     private func pruneLocked() {
         guard order.count > retentionLimit else { return }
@@ -295,12 +480,33 @@ final class CommandTaskRegistry: @unchecked Sendable {
             let key = order[index]
             if let snapshot = tasks[key], snapshot.state != .running {
                 tasks.removeValue(forKey: key)
+                cancellations.removeValue(forKey: key)
                 order.remove(at: index)
                 excess -= 1
             } else {
                 index += 1
             }
         }
+    }
+}
+
+private extension CommandTaskSnapshot {
+    func with(pid newPID: Int32) -> CommandTaskSnapshot {
+        CommandTaskSnapshot(jobId: jobId, generation: generation, sessionId: sessionId,
+                            pid: newPID, state: state, startedAt: startedAt, endedAt: endedAt,
+                            exitCode: exitCode, source: source, title: title,
+                            agentJobId: agentJobId, stopRequestedAt: stopRequestedAt,
+                            abandonDeadline: abandonDeadline, timeoutAt: timeoutAt)
+    }
+
+    func closedSnapshot(state newState: CommandTaskState, at date: Date, exitCode newExitCode: Int?,
+                        pid newPID: Int32, stopRequestedAt newStopRequestedAt: Date?,
+                        abandonDeadline newAbandonDeadline: Date?) -> CommandTaskSnapshot {
+        CommandTaskSnapshot(jobId: jobId, generation: generation, sessionId: sessionId,
+                            pid: newPID, state: newState, startedAt: startedAt, endedAt: date,
+                            exitCode: newExitCode, source: source, title: title,
+                            agentJobId: agentJobId, stopRequestedAt: newStopRequestedAt,
+                            abandonDeadline: newAbandonDeadline, timeoutAt: timeoutAt)
     }
 }
 

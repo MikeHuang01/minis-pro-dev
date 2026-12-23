@@ -2322,6 +2322,81 @@ enum BackgroundTaskNotificationID {
 }
 // [T-sched-notif-in-place] END bg-task-notification-id
 
+// BEGIN R19E2DurabilityPolicy
+/// Minimal durable checkpoint states. These record what was last known; they
+/// do not claim iOS will keep a process resident while suspended.
+enum TaskCheckpointPhase: String, CaseIterable { case running, waiting, suspended, needsConfirmation, failed, completed }
+enum TaskCheckpointResume: Equatable { case continueIdempotent, askUser, leaveSuspended, terminal }
+enum TaskCheckpointPolicy {
+    static func resume(_ phase: TaskCheckpointPhase, operationIsIdempotent: Bool, foreground: Bool) -> TaskCheckpointResume {
+        switch phase {
+        case .completed, .failed: return .terminal
+        case .needsConfirmation: return .askUser
+        case .waiting: return foreground ? .continueIdempotent : .leaveSuspended
+        case .running, .suspended:
+            guard foreground else { return .leaveSuspended }
+            return operationIsIdempotent ? .continueIdempotent : .askUser
+        }
+    }
+}
+
+enum TaskCheckpointStore {
+    private static let key = "r19.e2.task.checkpoints"
+    static func put(taskID: String, phase: TaskCheckpointPhase, idempotent: Bool, defaults: UserDefaults = .standard) {
+        var values = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        values[taskID] = "\(phase.rawValue)|\(idempotent ? 1 : 0)|\(Date().timeIntervalSince1970)"
+        if values.count > 32 { values.removeValue(forKey: values.keys.sorted().first ?? taskID) }
+        defaults.set(values, forKey: key)
+    }
+    static func remove(taskID: String, defaults: UserDefaults = .standard) {
+        var values = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        values.removeValue(forKey: taskID)
+        defaults.set(values, forKey: key)
+    }
+    static func resumeDecision(taskID: String, foreground: Bool = true,
+                               defaults: UserDefaults = .standard) -> TaskCheckpointResume? {
+        guard let raw = (defaults.dictionary(forKey: key) as? [String: String])?[taskID] else { return nil }
+        let parts = raw.split(separator: "|")
+        guard let phase = parts.first.flatMap({ TaskCheckpointPhase(rawValue: String($0)) }) else { return nil }
+        let idempotent = parts.dropFirst().first == "1"
+        return TaskCheckpointPolicy.resume(phase, operationIsIdempotent: idempotent, foreground: foreground)
+    }
+}
+
+enum LowPowerTier: Int { case normal, reduced, critical }
+enum LowPowerTierPolicy {
+    static func tier(lowPower: Bool, thermalState: Int, batteryLevel: Float) -> LowPowerTier {
+        if thermalState >= 3 || (lowPower && batteryLevel >= 0 && batteryLevel < 0.10) { return .critical }
+        return lowPower || thermalState >= 2 ? .reduced : .normal
+    }
+    static func allowWarmup(_ tier: LowPowerTier) -> Bool { tier == .normal }
+    static func allowDecorativeAnimation(_ tier: LowPowerTier) -> Bool { tier == .normal }
+    static func cancelRunningWork(_ tier: LowPowerTier) -> Bool { false }
+    static func preserveDataCorrectness(_ tier: LowPowerTier) -> Bool { true }
+}
+
+/// Observational lease ledger. It never replaces UIApplication's expiry
+/// handler; reconciliation is only a foreground recovery assessment.
+struct BackgroundLeaseSnapshot: Equatable { let owner: String; let startedAt: Date; let expiresAt: Date? }
+enum BackgroundLeaseRecovery {
+    static func shouldReassess(_ lease: BackgroundLeaseSnapshot, now: Date, foreground: Bool) -> Bool {
+        foreground && (lease.expiresAt.map { $0 <= now } ?? false)
+    }
+}
+@MainActor
+final class BackgroundLeaseLedger {
+    static let shared = BackgroundLeaseLedger()
+    private var leases: [String: BackgroundLeaseSnapshot] = [:]
+    func acquire(owner: String, expiresAt: Date? = nil) {
+        leases[owner] = BackgroundLeaseSnapshot(owner: owner, startedAt: Date(), expiresAt: expiresAt)
+    }
+    func release(owner: String) { leases.removeValue(forKey: owner) }
+    func reassess(now: Date = Date()) -> [String] {
+        leases.values.filter { BackgroundLeaseRecovery.shouldReassess($0, now: now, foreground: true) }.map(\.owner)
+    }
+}
+// END R19E2DurabilityPolicy
+
 // MARK: - Continued processing (iOS 26+) [T-bka-continued-processing]
 
 /// iOS 26's BGContinuedProcessingTask as the FALLBACK keep-alive.

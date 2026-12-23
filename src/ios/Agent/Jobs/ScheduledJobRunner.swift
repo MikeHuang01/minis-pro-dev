@@ -58,7 +58,7 @@ enum ScheduledJobRunner {
         case .once(let after):
             let at = preclaimed ? Date() : (firstFireAt ?? Date().addingTimeInterval(after))
             job.nextFireAt = at
-            scheduleInsurance(job, at: at)
+            scheduleInsurance(job, at: at, manual: preclaimed)
             job.task = Task { @MainActor in
                 guard await sleepUntil(at) else {
                     if preclaimed { job.fireInFlight = false }
@@ -71,7 +71,7 @@ enum ScheduledJobRunner {
         case .loop(let interval, _):
             let first = preclaimed ? Date() : (firstFireAt ?? Date().addingTimeInterval(interval))
             job.nextFireAt = first
-            scheduleInsurance(job, at: first)
+            scheduleInsurance(job, at: first, manual: preclaimed)
             job.task = Task { @MainActor in
                 var next = first
                 var claimed = preclaimed
@@ -102,7 +102,7 @@ enum ScheduledJobRunner {
                 return
             }
             job.nextFireAt = first
-            scheduleInsurance(job, at: first)
+            scheduleInsurance(job, at: first, manual: preclaimed)
             job.task = Task { @MainActor in
                 var next = first
                 // The slot this fire consumes: the fire time itself, except
@@ -334,7 +334,7 @@ enum ScheduledJobRunner {
         // typed. `scheduledEnvelope` keeps `roundPrefix`'s line inside the
         // body verbatim, so what the MODEL reads is unchanged.
         let text = scheduledEnvelope(job, prompt: prompt)
-        cancelInsurance(job)
+        cancelInsurance(job, plannedAt: claimed ? job.nextFireAt : (job.firingSlot ?? job.nextFireAt), manual: claimed)
 
         switch job.target {
         case .new:
@@ -458,6 +458,7 @@ enum ScheduledJobRunner {
             registry.releaseChildStart(key: slotReservation)   // counted as running now
             JobInsuranceNotification.schedule(
                 jobId: job.id,
+                plannedAt: Date(),
                 at: Date().addingTimeInterval(TimeInterval(AIChatViewModel.helperMaxMinutes * 60)),
                 title: AppLocalized("Minis Pro agent"),
                 body: String(format: AppLocalized("The agent \"%@\" may have finished or been interrupted. Open to check."), title),
@@ -694,18 +695,19 @@ enum ScheduledJobRunner {
 
     // MARK: - Insurance
 
-    private static func scheduleInsurance(_ job: AgentJob, at date: Date) {
+    private static func scheduleInsurance(_ job: AgentJob, at date: Date, manual: Bool = false) {
         let name = job.label ?? job.title
         JobInsuranceNotification.schedule(
-            jobId: job.id, at: date.addingTimeInterval(5),
+            jobId: job.id, plannedAt: date, manual: manual, at: date.addingTimeInterval(5),
             title: AppLocalized("Minis Pro scheduled task"),
             body: String(format: AppLocalized("\"%@\" is due. Open Minis Pro to see whether it ran."), name),
             userInfo: job.target.parentSessionId.map { ["sessionId": $0] }
                 ?? job.target.sessionIdForNavigation.map { ["sessionId": $0] } ?? [:])
     }
 
-    private static func cancelInsurance(_ job: AgentJob) {
-        JobInsuranceNotification.cancel(jobId: job.id)
+    private static func cancelInsurance(_ job: AgentJob, plannedAt: Date? = nil, manual: Bool = false) {
+        if let plannedAt { JobInsuranceNotification.cancel(jobId: job.id, plannedAt: plannedAt, manual: manual) }
+        else { JobInsuranceNotification.cancel(jobId: job.id) }
     }
 }
 
@@ -718,7 +720,15 @@ enum ScheduledJobRunner {
 enum JobInsuranceNotification {
     static func identifier(_ jobId: String) -> String { "job-\(jobId)" }
 
-    static func schedule(jobId: String, at date: Date, title: String, body: String, userInfo: [String: String]) {
+    /// A scheduled occurrence is keyed by its planned wall-clock slot. A manual
+    /// Run Now uses a separate namespace so it cannot consume that slot's ID.
+    static func identifier(_ jobId: String, plannedAt: Date, manual: Bool = false) -> String {
+        let slot = Int64(plannedAt.timeIntervalSince1970.rounded(.down))
+        return "job-\(jobId)-\(manual ? "manual-" : "")\(slot)"
+    }
+
+    static func schedule(jobId: String, plannedAt: Date, manual: Bool = false, at date: Date,
+                         title: String, body: String, userInfo: [String: String]) {
         guard UserDefaults.standard.object(forKey: "backgroundNotificationsEnabled") == nil
                 || UserDefaults.standard.bool(forKey: "backgroundNotificationsEnabled") else { return }
         let center = UNUserNotificationCenter.current()
@@ -733,10 +743,11 @@ enum JobInsuranceNotification {
         content.categoryIdentifier = ShortcutNotification.categoryId
         content.userInfo = userInfo
         let interval = max(1, date.timeIntervalSinceNow)
-        let request = UNNotificationRequest(identifier: identifier(jobId), content: content,
+        let requestID = identifier(jobId, plannedAt: plannedAt, manual: manual)
+        let request = UNNotificationRequest(identifier: requestID, content: content,
                                             trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false))
-        // Replace any earlier registration for the same job (loop re-arms).
-        center.removePendingNotificationRequests(withIdentifiers: [identifier(jobId)])
+        // Replace only this occurrence; a later slot has a distinct ID.
+        center.removePendingNotificationRequests(withIdentifiers: [requestID])
         center.add(request)
     }
 
@@ -746,6 +757,13 @@ enum JobInsuranceNotification {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [identifier(jobId)])
         center.removeDeliveredNotifications(withIdentifiers: [identifier(jobId)])
+    }
+
+    static func cancel(jobId: String, plannedAt: Date, manual: Bool = false) {
+        let id = identifier(jobId, plannedAt: plannedAt, manual: manual)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        center.removeDeliveredNotifications(withIdentifiers: [id])
     }
 }
 

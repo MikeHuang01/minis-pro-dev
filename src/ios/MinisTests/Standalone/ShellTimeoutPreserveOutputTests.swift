@@ -181,7 +181,7 @@ guard let coord = read("../../Agent/ISH/ISHExecutionCoordinator.swift") else {
 ck("the output-discarding resume is gone",
    !coord.contains("ISHCommandResult(output: \"(command timed out after \\(Int(effectiveTimeout))s)\""))
 ck("the timeout resumes with the assembled output",
-   coord.contains("continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1))"))
+   coord.contains("continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1, termination: .timedOut))"))
 
 // The mirror must be fed from the line callback, or it is always empty.
 ck("the line callback feeds the mirror", coord.contains("recordPartial(line)"))

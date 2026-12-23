@@ -48,10 +48,19 @@ check("compaction shadow keeps the legacy trigger and output budget",
       && compactionSource.contains("renderedUserMessage: compactUserMessage")
       && compactionSource.contains("legacyTokens: conversationText.count / 4 + 800"))
 check("token usage sheet reads the normalized snapshot and shows unknown cost as a dash",
-      usageSheetSource.contains("UsageCostSnapshot(basis: .reportedSession, input: s.input,")
-      && usageSheetSource.contains("let inputTotal = cost.totalInput")
-      && usageSheetSource.contains("cost.cost(prices: nil)")
-      && usageSheetSource.contains("?? \"—\""))
+       usageSheetSource.contains("UsageCostSnapshot(basis: .reportedSession, input: s.input,")
+       && usageSheetSource.contains("let inputTotal = cost.totalInput")
+       && usageSheetSource.contains("cost.cost(prices: prices)")
+       && usageSheetSource.contains("?? \"—\""))
+check("offline price catalog is versioned and unknown models remain unknown",
+      contextSource.contains("enum OfflinePriceCatalog")
+      && contextSource.contains("offline-public-prices-2026-12-23-peak-upper-bound")
+      && contextSource.contains("static func prices(for modelId: String?)")
+      && contextSource.contains("default: return nil"))
+check("web search attribution records real native and independent requests",
+      usageSheetSource.contains("AttributionStore.snapshot(sessionId: vm.sessionId)")
+      && source("Agent/WebSearch/WebSearchService.swift").contains("AttributionStore.record")
+      && source("Agent/Chat/AIChatViewModel+ConcurrentTools.swift").contains("sessionId: sessionId"))
 
 print("\n[2] N3 wiring — one flight per config/auth epoch, stale results rejected")
 check("manual and automatic refreshes join the same in-flight worker",

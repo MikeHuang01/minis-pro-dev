@@ -21,6 +21,22 @@ extension AIChatViewModel {
                         lineCallback: @escaping (String) -> Void,
                         partialCallback: @escaping (String) -> Void = { _ in }) async throws -> CommandResult {
         let effectiveTimeout = timeout ?? defaultCommandTimeout
+        // R19 E3: one `.terminal` lease (quota 1) covers the real shell work:
+        // iSH execution, the on-demand bash installer, device/builtin shells
+        // and the hybrid device probe. Permission decisions and tool delay
+        // happen before executeCommand; bash re-runs happen inside this single
+        // lease (no nested acquire), so a waiting command never holds a slot.
+        return try await HeavyResourceScheduler.shared.withLease(.terminal) {
+            try await self.executeCommandHoldingTerminalLease(command, timeout: effectiveTimeout,
+                                                              lineCallback: lineCallback,
+                                                              partialCallback: partialCallback)
+        }
+    }
+
+    private func executeCommandHoldingTerminalLease(_ command: String, timeout: TimeInterval,
+                                                   lineCallback: @escaping (String) -> Void,
+                                                   partialCallback: @escaping (String) -> Void) async throws -> CommandResult {
+        let effectiveTimeout = timeout
         logger.info("Executing command via coordinator (timeout: \(Int(effectiveTimeout))s): \(command)")
 
         // [T-device-shell] Route by the user's runtime-environment choice BEFORE
@@ -128,7 +144,8 @@ extension AIChatViewModel {
                                    side: "device · built-in shell")
             }
             guard DeviceEnvironmentInfo.shared.supportsDeviceShell, DeviceShellExecutor.hasShell else { break }
-            if await Self.deviceCommandAvailable(command, timeout: min(effectiveTimeout, 8)) {
+            if await Self.deviceCommandAvailable(command, timeout: min(effectiveTimeout, 8),
+                                                  sessionId: self.sessionId) {
                 let deviceResult = await runDeviceCommand(command, timeout: effectiveTimeout,
                                                           lineCallback: lineCallback,
                                                           partialCallback: partialCallback)
@@ -175,6 +192,13 @@ extension AIChatViewModel {
     /// [T-builtin-shell] One command through the bundled ios_system shell.
     func runBuiltinShellCommand(_ command: String, timeout: TimeInterval) async -> CommandResult {
         let handle = DeviceShellProcessHandle()
+        // R19 E4: builtin shell has no child PID, but it is a first-class job:
+        // the attached handle lets a per-job stop cancel ios_system in-process.
+        let jobId = ShellToolTaskContext.jobId ?? "builtin:\(UUID().uuidString)"
+        let key = CommandTaskRegistry.shared.begin(
+            jobId: jobId, sessionId: self.sessionId, source: .builtin,
+            title: String(command.prefix(120)), timeout: timeout)
+        CommandTaskRegistry.shared.attachCancellation(key) { handle.cancel() }
         let result: (output: String, exitCode: Int) = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<(output: String, exitCode: Int), Never>) in
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -185,6 +209,9 @@ extension AIChatViewModel {
             handle.cancel()
         }
         let output = Self.clampToolOutput(Self.sanitizeTerminalOutput(result.output))
+        CommandTaskRegistry.shared.finish(key,
+            state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)
+        syncRunningCommandSlot()
         logger.info("[BuiltinShell] done exit=\(result.exitCode) cmd=\(command.prefix(160))")
         return CommandResult(output: output, exitCode: result.exitCode)
     }
@@ -235,9 +262,37 @@ extension AIChatViewModel {
     /// Executor adapter handing OnDemandBash a way to run guest commands.
     private func ishExecutor(sessionId sid: String) -> OnDemandBash.Executor {
         OnDemandBash.Executor(run: { command, timeout in
+            // R19 E4: the bash installer probe is a real shell task too. File it
+            // under a unique `probe:…` job with its own PID instead of the old
+            // empty pidCallback, so the coordinator's stop sweep and the
+            // read-only snapshot both see it.
+            let probeJobId = ShellToolTaskContext.jobId ?? "probe:\(UUID().uuidString)"
+            let key = CommandTaskRegistry.shared.begin(
+                jobId: probeJobId, sessionId: self.sessionId, source: .probe,
+                title: "bash probe", timeout: timeout)
             let r = try? await ISHExecutionCoordinator.shared.execute(
                 sessionId: sid, command: command, timeout: timeout,
-                lineCallback: { _ in }, partialCallback: { _ in }, pidCallback: { _ in })
+                ownerId: self.sessionId, jobId: probeJobId,
+                lineCallback: { _ in }, partialCallback: { _ in },
+                pidCallback: { pid in
+                    if pid > 0 {
+                        var disposition = CommandTaskRegistry.shared.recordSpawn(key, pid: pid)
+                        if disposition == .accepted, Task.isCancelled {
+                            _ = CommandTaskRegistry.shared.requestStop(jobId: probeJobId)
+                            disposition = .killImmediately
+                        }
+                        if disposition == .killImmediately {
+                            ISHExecutionCoordinator.killQueue.async {
+                                ISHShellExecutor.killProcessGroup(pid)
+                            }
+                        }
+                    } else {
+                        CommandTaskRegistry.shared.clearPID(key)
+                    }
+                })
+            CommandTaskRegistry.shared.finish(key,
+                state: r == nil ? .failed : (Task.isCancelled ? .cancelled : .completed),
+                exitCode: r?.exitCode)
             return r?.exitCode ?? -1
         })
     }
@@ -321,7 +376,9 @@ extension AIChatViewModel {
         // NOT the `sid` workspace key above, which a helper agent shares with
         // its parent: parent and child tasks never share registry entries.
         let commandJobId = ShellToolTaskContext.jobId ?? "shell:\(UUID().uuidString)"
-        let taskKey = CommandTaskRegistry.shared.begin(jobId: commandJobId, sessionId: self.sessionId)
+        let taskKey = CommandTaskRegistry.shared.begin(
+            jobId: commandJobId, sessionId: self.sessionId, source: .ish,
+            title: String(command.prefix(120)), timeout: effectiveTimeout)
 
         let cmdIdx = await ShellCommandRingBuffer.shared.didStart(command: command, sessionId: sid)
 
@@ -346,6 +403,9 @@ extension AIChatViewModel {
                 // [T-shell-stop-owner] Filed under the shared workspace (`sid`)
                 // but owned by THIS session, so its Stop kills only its own.
                 ownerId: sessionId,
+                // R19 E4: job id lets the single-job stop arm the 3s abandon
+                // for exactly this coordinator entry.
+                jobId: commandJobId,
                 // ISHShellExecutor dispatches every line on the main queue
                 // already (ISHShellExecutor.m:780/812), so we're guaranteed to
                 // run on the main thread here. Calling the MainActor-isolated
@@ -409,8 +469,20 @@ extension AIChatViewModel {
             throw error
         }
 
-        CommandTaskRegistry.shared.finish(taskKey,
-            state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)
+        // R19 E4: classify timeout / stopped-abandon precisely so the registry
+        // (and the running-tasks panel) shows a reclaimed terminal state.
+        switch result.termination {
+        case .timedOut:
+            CommandTaskRegistry.shared.finish(taskKey, state: .timedOut, exitCode: result.exitCode)
+            _ = CommandTaskRegistry.shared.markTimedOut(taskKey)
+        case .abandonedAfterStop:
+            _ = CommandTaskRegistry.shared.markAbandoned(taskKey)
+        case .spawnFailed:
+            CommandTaskRegistry.shared.finish(taskKey, state: .failed, exitCode: result.exitCode)
+        case .exited:
+            CommandTaskRegistry.shared.finish(taskKey,
+                state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)
+        }
         syncRunningCommandSlot()
         await ShellCommandRingBuffer.shared.didExit(index: cmdIdx, exitCode: result.exitCode)
 
@@ -1502,6 +1574,17 @@ extension AIChatViewModel {
                           lineCallback: @escaping (String) -> Void,
                           partialCallback: @escaping (String) -> Void) async -> CommandResult {
         let started = Date()
+        // R19 E4: the `.device` posix_spawn shell is now a per-job registry
+        // entry (it used to write only the legacy single slot, and its onSpawn
+        // callback was never forwarded, leaving the slot at 0).
+        let jobId = ShellToolTaskContext.jobId ?? "device:\(UUID().uuidString)"
+        let key = CommandTaskRegistry.shared.begin(
+            jobId: jobId, sessionId: self.sessionId, source: .device,
+            title: String(command.prefix(120)), timeout: timeout)
+        let handle = DeviceShellProcessHandle()
+        // Registry stop invokes this outside its lock; DeviceShellProcessHandle
+        // sends host SIGTERM (then SIGKILL) to the child's own process group.
+        CommandTaskRegistry.shared.attachCancellation(key) { handle.cancel() }
         // Publish the child pid so the background keep-alive treats a device
         // command like an iSH one (the single-slot `runningCommandPid` is the
         // shape the rest of the app already expects).
@@ -1509,14 +1592,17 @@ extension AIChatViewModel {
             onLine: lineCallback,
             onPartial: partialCallback,
             onSpawn: { pid in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.runningCommandPid = pid
-                    self.commandStartTime = Date()
+                let disposition = CommandTaskRegistry.shared.recordSpawn(key, pid: pid)
+                if disposition == .killImmediately {
+                    // Stop landed between spawn and this callback: signal only
+                    // this child's process group (it is a host process, NOT an
+                    // iSH guest pid).
+                    _ = kill(-pid, SIGTERM)
+                } else if disposition == .accepted {
+                    Task { @MainActor [weak self] in self?.syncRunningCommandSlot() }
                 }
             }
         )
-        let handle = DeviceShellProcessHandle()
 
         // The child runs on a background queue; a cancelled tool task (the stop
         // button) terminates the whole process group instead of leaking it.
@@ -1524,7 +1610,8 @@ extension AIChatViewModel {
             await withCheckedContinuation { (continuation: CheckedContinuation<DeviceShellExecutor.Result, Never>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let outcome = DeviceShellExecutor.run(command, timeout: timeout, handle: handle,
-                                                          onLine: box.line, onPartial: box.partial)
+                                                          onLine: box.line, onPartial: box.partial,
+                                                          onSpawn: box.spawned)
                     continuation.resume(returning: outcome)
                 }
             }
@@ -1532,10 +1619,15 @@ extension AIChatViewModel {
             handle.cancel()
         }
 
+        let finalState: CommandTaskState = result.timedOut
+            ? .timedOut : (Task.isCancelled ? .cancelled : .completed)
+        CommandTaskRegistry.shared.finish(key, state: finalState, exitCode: result.exitCode)
+        if result.timedOut { _ = CommandTaskRegistry.shared.markTimedOut(key) }
         if runningCommandPid == handle.currentPid {
             runningCommandPid = 0
             commandStartTime = nil
         }
+        syncRunningCommandSlot()
         var output = Self.sanitizeTerminalOutput(result.output)
         if result.timedOut {
             output += "\n\n[device-shell] Command timed out after \(Int(timeout))s — "
@@ -1551,7 +1643,8 @@ extension AIChatViewModel {
     /// Hybrid-mode gate: does the first executable word of `command` resolve on
     /// the DEVICE's PATH? `command -v` is run by a real device shell, so it
     /// honours the same PATH the command itself will get.
-    nonisolated static func deviceCommandAvailable(_ command: String, timeout: TimeInterval) async -> Bool {
+    nonisolated static func deviceCommandAvailable(_ command: String, timeout: TimeInterval,
+                                                    sessionId: String? = nil) async -> Bool {
         // [T-hybrid-routing] A command whose first word cannot be resolved
         // statically (`$VAR`, a glob, a subshell) runs on the device: hybrid
         // mode is device-first, and a real "not found" (exit 127) still
@@ -1562,8 +1655,16 @@ extension AIChatViewModel {
         if DeviceShellExecutor.shellBuiltins.contains(word) { return true }
 
         let probe = "command -v " + DeviceShellExecutor.shellQuote(word) + " >/dev/null 2>&1"
+        // R19 E4: the hybrid availability probe used to run with no registry
+        // entry at all. Track it as a `.probe` job so it is visible, stoppable
+        // and reclaimed like any other device shell task.
+        let probeJobId = ShellToolTaskContext.jobId ?? "probe:\(UUID().uuidString)"
+        let probeKey = CommandTaskRegistry.shared.begin(
+            jobId: probeJobId, sessionId: sessionId, source: .probe,
+            title: "device probe", timeout: max(2.0, timeout))
         let box = DeviceShellCallbackBox(onLine: { _ in }, onPartial: { _ in })
         let handle = DeviceShellProcessHandle()
+        CommandTaskRegistry.shared.attachCancellation(probeKey) { handle.cancel() }
         let outcome: DeviceShellExecutor.Result = await withCheckedContinuation {
             (continuation: CheckedContinuation<DeviceShellExecutor.Result, Never>) in
             DispatchQueue.global(qos: .utility).async {
@@ -1572,6 +1673,9 @@ extension AIChatViewModel {
                 continuation.resume(returning: result)
             }
         }
+        CommandTaskRegistry.shared.finish(probeKey,
+            state: outcome.timedOut ? .timedOut : .completed, exitCode: outcome.exitCode)
+        if outcome.timedOut { _ = CommandTaskRegistry.shared.markTimedOut(probeKey) }
         return outcome.exitCode == 0
     }
 

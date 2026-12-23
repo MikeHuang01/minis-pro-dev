@@ -93,7 +93,9 @@ final class GeminiProvider: LLMProvider {
         // Use the 600s session — image-generation models (e.g.
         // gemini-3.1-flash-image-preview) routinely take 1–5 min, well past
         // URLSession.shared's 60s timeoutIntervalForRequest.
-        let (data, response) = try await geminiStreamingSession(tag: networkTag).compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await geminiStreamingSession(tag: networkTag).compat14Data(for: request)
+        }
         try checkHTTPResponse(response, data: data)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -123,7 +125,9 @@ final class GeminiProvider: LLMProvider {
         logFullRequest(request)
         #endif
 
-        let (bytes, response) = try await geminiStreamingSession(tag: networkTag).compat14Bytes(for: request)
+        let (bytes, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await geminiStreamingSession(tag: networkTag).compat14Bytes(for: request)
+        }
         try await checkStreamHTTPResponse(response, bytes: bytes)
 
         return AsyncThrowingStream { continuation in
@@ -214,9 +218,11 @@ final class GeminiProvider: LLMProvider {
         // the turn with no watchdog at all. Bound the open by the same idle
         // budget the watchdog applies to the body afterwards. Gemini has no
         // per-provider override, so this is the shipped default (120 s).
-        let (bytes, response) = try await geminiStreamingSession(tag: networkTag).compat14Bytes(
-            for: request,
-            requestTimeout: TimeInterval(ResponseIdleTimeoutSetting.defaultSeconds))
+        let (bytes, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await geminiStreamingSession(tag: networkTag).compat14Bytes(
+                for: request,
+                requestTimeout: TimeInterval(ResponseIdleTimeoutSetting.defaultSeconds))
+        }
         try await checkStreamHTTPResponse(response, bytes: bytes)
 
         return AsyncThrowingStream { continuation in
@@ -286,7 +292,9 @@ final class GeminiProvider: LLMProvider {
         #endif
 
         // Use the 600s session — same image-generation timeout rationale as sendMessage.
-        let (data, response) = try await geminiStreamingSession(tag: networkTag).compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await geminiStreamingSession(tag: networkTag).compat14Data(for: request)
+        }
         try checkHTTPResponse(response, data: data)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]

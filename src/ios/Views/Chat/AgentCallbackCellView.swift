@@ -520,6 +520,10 @@ enum RunningTasks {
         let kind: Kind
         let title: String
         let startedAt: Date
+        let jobId: String?
+        let state: String?
+        let sessionId: String?
+        let pid: Int32?
         let stop: () -> Void
     }
 
@@ -527,22 +531,58 @@ enum RunningTasks {
     /// sheet lists them so one can be stopped; the "N running tasks" count,
     /// like Claude's, is only about background work).
     static func items(sessionId: String?, includeForeground: Bool = false) -> [Item] {
-        var out: [Item] = BackgroundToolRegistry.list(sessionId: sessionId).map { e in
+        CommandTaskRegistry.shared.reclaimExpired()
+        let agentSnapshots = AgentJobRegistry.shared.runtimeSnapshots(sessionId: sessionId)
+        let agentIDs = Set(agentSnapshots.compactMap(\.agentJobId))
+        let childRunSessions = Set(agentSnapshots.compactMap(\.sessionId))
+        let directlyScopedCommands = CommandTaskRegistry.shared.runtimeSnapshots(sessionId: sessionId)
+        let linkedChildCommands = CommandTaskRegistry.shared.runtimeSnapshots().filter { snapshot in
+            snapshot.agentJobId.map { agentIDs.contains($0) } ?? false
+        }
+        let commandSnapshots = (directlyScopedCommands + linkedChildCommands).reduce(into: [String: RuntimeTaskSnapshot]()) {
+            $0[$1.id] = $1
+        }.values.sorted { $0.startedAt < $1.startedAt }.filter { snapshot in
+            guard let sessionId else { return true }
+            return snapshot.sessionId == sessionId
+                || (snapshot.sessionId.map { childRunSessions.contains($0) } ?? false)
+                || (snapshot.agentJobId.map { agentIDs.contains($0) } ?? false)
+        }
+        let commandIDs = Set(commandSnapshots.map(\.id))
+        var out: [Item] = BackgroundToolRegistry.list(sessionId: sessionId)
+            .filter { !commandIDs.contains($0.id) }
+            .map { e in
             Item(id: e.id, kind: .shell, title: e.title, startedAt: e.startedAt,
+                 jobId: e.id, state: "running", sessionId: e.sessionId, pid: nil,
                  stop: { BackgroundToolRegistry.cancel(e.id) })
         }
-        if let sessionId {
-            for job in AgentJobRegistry.shared.activeChildren(parent: sessionId) where !job.looksStuck {
-                let jobId = job.id
-                out.append(Item(id: jobId, kind: .agent, title: job.title,
-                                startedAt: job.startedAt ?? job.createdAt,
-                                stop: { AgentJobRegistry.shared.cancel(jobId: jobId, reason: "user stopped via running tasks", silent: false) }))
-            }
+        for snapshot in commandSnapshots {
+            let commandID = snapshot.id
+            out.append(Item(id: "command:\(commandID)", kind: .shell,
+                            title: snapshot.title, startedAt: snapshot.startedAt,
+                            jobId: commandID, state: snapshot.state,
+                            sessionId: snapshot.sessionId, pid: snapshot.pid > 0 ? snapshot.pid : nil,
+                            stop: {
+                                if BackgroundToolRegistry.contains(commandID) {
+                                    BackgroundToolRegistry.cancel(commandID)
+                                } else if ForegroundToolRegistry.contains(commandID) {
+                                    ForegroundToolRegistry.stop(commandID)
+                                } else {
+                                    _ = AIChatViewModel.stopShellJob(commandID)
+                                }
+                            }))
+        }
+        for snapshot in agentSnapshots where snapshot.isActive {
+            let jobId = snapshot.agentJobId ?? snapshot.id
+            out.append(Item(id: "agent:\(jobId)", kind: .agent, title: snapshot.title,
+                            startedAt: snapshot.startedAt, jobId: jobId,
+                            state: snapshot.state, sessionId: snapshot.sessionId, pid: nil,
+                            stop: { AgentJobRegistry.shared.cancel(jobId: jobId, reason: "user stopped via running tasks", silent: false) }))
         }
         if includeForeground {
-            for e in ForegroundToolRegistry.list(sessionId: sessionId) {
+            for e in ForegroundToolRegistry.list(sessionId: sessionId) where !commandIDs.contains(e.id) {
                 let id = e.id
-                out.append(Item(id: id, kind: .tool, title: e.title, startedAt: e.startedAt,
+                out.append(Item(id: "tool:\(id)", kind: .tool, title: e.title, startedAt: e.startedAt,
+                                jobId: id, state: "running", sessionId: e.sessionId, pid: nil,
                                 stop: { ForegroundToolRegistry.stop(id) }))
             }
         }
@@ -586,9 +626,21 @@ struct RunningTasksSheet: View {
                                 .lineLimit(2)
                             Text(verbatim: (item.kind == .shell ? AppLocalized("Background task")
                                             : item.kind == .tool ? AppLocalized("Running command") : AppLocalized("Sub agent"))
-                                    + " · " + ToolGroupRowView.durationText(max(0, now.timeIntervalSince(item.startedAt))))
+                                     + " · " + ToolGroupRowView.durationText(max(0, now.timeIntervalSince(item.startedAt))))
                                 .font(.system(size: 12))
                                 .foregroundColor(ChatColors.secondaryText)
+                            if let jobId = item.jobId {
+                                Text(verbatim: "jobId=\(jobId) state=\(item.state ?? "unknown")")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(ChatColors.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            if let sid = item.sessionId {
+                                Text(verbatim: "session=\(sid)\(item.pid.map { " pid=\($0)" } ?? "")")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(ChatColors.secondaryText)
+                                    .lineLimit(1)
+                            }
                         }
                         Spacer(minLength: 4)
                         Button {

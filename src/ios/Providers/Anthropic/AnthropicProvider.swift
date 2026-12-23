@@ -347,7 +347,9 @@ final class AnthropicProvider: LLMProvider {
 
         let response: MessageResponse
         do {
-            response = try await service.createMessage(parameter)
+            response = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await service.createMessage(parameter)
+            }
         } catch {
             logger.error("createMessage failed: \(String(describing: error))")
             #if DEBUG
@@ -394,7 +396,9 @@ final class AnthropicProvider: LLMProvider {
 
         let stream: AsyncThrowingStream<MessageStreamResponse, Error>
         do {
-            stream = try await service.streamMessage(parameter)
+            stream = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await service.streamMessage(parameter)
+            }
         } catch {
             logger.error("streamMessage failed: \(String(describing: error))")
             #if DEBUG

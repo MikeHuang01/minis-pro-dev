@@ -2637,7 +2637,7 @@ extension AIChatViewModel {
     /// Per-row `isRetrying` plus the generation/session checks after each await
     /// make duplicate taps, session switches and late callbacks harmless.
     func retryPendingMessageSave() async {
-        let targetSession = sessionId
+        guard let targetSession = sessionId else { return }
         let generation = sessionGeneration
         let targets = pendingMessageSaveFailures.filter {
             $0.sessionId == targetSession && $0.sessionGeneration == generation && !$0.isRetrying

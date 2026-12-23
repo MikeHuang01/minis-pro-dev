@@ -48,6 +48,13 @@ let registrySource = source("Agent/Jobs/CommandTaskRegistry.swift")
 let thumbnailSource = source("Shared/ThumbnailCache.swift")
 let concurrentToolsSource = source("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
 let ishCommandSource = source("Agent/Chat/AIChatViewModel+ISHCommand.swift")
+let coordinatorSource = source("Agent/ISH/ISHExecutionCoordinator.swift")
+let agentJobsSource = source("Agent/Jobs/AgentJobRegistry.swift")
+let toolSheetSource = source("Views/Chat/AgentCallbackCellView.swift")
+let openAISource = source("Providers/OpenAI/OpenAIProvider.swift")
+let anthropicAgentSource = source("Providers/Anthropic/AnthropicAgentProvider.swift")
+let geminiSource = source("Providers/Gemini/GeminiProvider.swift")
+let antigravitySource = source("Providers/Antigravity/AntigravityProvider.swift")
 let backgroundTaskSource = source("Agent/Chat/AIChatViewModel+BackgroundTask.swift")
 let agentLoopSource = source("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let pbxprojSource = source("Minis.xcodeproj/project.pbxproj")
@@ -374,6 +381,32 @@ do {
     expect("running task is never pruned", snaps.contains { $0.jobId == "live" && $0.state == .running && $0.pid == 808 })
 }
 
+// 9. Single-job grace, timeout reclamation and cancellation-handler isolation.
+do {
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func increment() { lock.lock(); value += 1; lock.unlock() }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+    }
+    let r = CommandTaskRegistry(retentionLimit: 8)
+    let t0 = Date(timeIntervalSince1970: 2000)
+    let aStops = Counter()
+    let bStops = Counter()
+    let a = r.begin(jobId: "cancel-A", sessionId: "A", source: .device, at: t0)
+    let b = r.begin(jobId: "cancel-B", sessionId: "B", source: .builtin, at: t0)
+    r.attachCancellation(a) { aStops.increment() }
+    r.attachCancellation(b) { bStops.increment() }
+    _ = r.requestStop(jobId: "cancel-A", at: t0, grace: 3)
+    expect("only A cancellation handler runs", aStops.count == 1 && bStops.count == 0)
+    expect("stopping snapshot exposes job/source/state", r.runtimeSnapshots(sessionId: "A", at: t0).first?.state == "cancelled")
+    expect("grace reclaim marks only stopped A abandoned", r.reclaimExpired(at: t0.addingTimeInterval(4)) == 1
+           && r.snapshot(for: a)?.state == .abandoned && r.snapshot(for: b)?.state == .running)
+    let timed = r.begin(jobId: "timeout", sessionId: "A", timeout: 5, at: t0)
+    expect("timeout reclaim closes an expired running entry", r.reclaimExpired(at: t0.addingTimeInterval(6)) == 1
+           && r.snapshot(for: timed)?.state == .timedOut)
+}
+
 print(fails == 0 ? "HARNESS_OK" : "HARNESS_FAILURES=\(fails)")
 exit(fails == 0 ? 0 : 1)
 """#
@@ -432,23 +465,30 @@ check("read_image no longer reads/decodes on the main actor before the lease",
       && !concurrentToolsSource.contains("let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap"))
 check("thumbnail decode lease is limited to the synchronous decode (no await inside)",
       !thumbnailSource.contains("withLease(.fileDecode) {\n                    await"))
-check("network quota is NOT wired (E3 is partial; no URLSession call sites)",
-      !concurrentToolsSource.contains("withLease(.network")
-      && !thumbnailSource.contains("withLease(.network"))
+check("LLM streaming/HTTP establishment uses the shared network lease",
+      openAISource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && anthropicAgentSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && geminiSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && antigravitySource.contains("HeavyResourceScheduler.shared.withLease(.network)"))
+check("shell execution uses terminal lease after tool permission/delay paths",
+      ishCommandSource.contains("HeavyResourceScheduler.shared.withLease(.terminal)")
+      && ishCommandSource.contains("executeCommandHoldingTerminalLease"))
 
 print("\n3. E4 per-job state wiring")
 check("shell tool publishes its tool-use id as the job id (task-local)",
       concurrentToolsSource.contains("ShellToolTaskContext.$jobId.withValue(tu.id)")
       && concurrentToolsSource.contains("try await executeCommand(command, timeout: timeout, lineCallback:"))
 check("runRaw begins a registry entry under the VM's own session id",
-      ishCommandSource.contains("let taskKey = CommandTaskRegistry.shared.begin(jobId: commandJobId, sessionId: self.sessionId)"))
+      ishCommandSource.contains("jobId: commandJobId, sessionId: self.sessionId, source: .ish")
+      && ishCommandSource.contains("timeout: effectiveTimeout"))
 check("pidCallback records spawn per job and kills a spawn-after-stop PID only",
       ishCommandSource.contains("var disposition = CommandTaskRegistry.shared.recordSpawn(taskKey, pid: pid)")
       && ishCommandSource.contains("if disposition == .accepted, Task.isCancelled {")
       && ishCommandSource.contains("if disposition == .killImmediately {")
       && ishCommandSource.contains("ISHShellExecutor.killProcessGroup(pid)"))
 check("runRaw finishes only its own entry on both success and throw",
-      ishCommandSource.contains("CommandTaskRegistry.shared.finish(taskKey,\n            state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)")
+      ishCommandSource.contains("CommandTaskRegistry.shared.finish(taskKey, state: .timedOut, exitCode: result.exitCode)")
+      && ishCommandSource.contains("CommandTaskRegistry.shared.markAbandoned(taskKey)")
       && ishCommandSource.contains("CommandTaskRegistry.shared.finish(taskKey, state: cancelled ? .cancelled : .failed)"))
 check("legacy runningCommandPid slot is projected from per-job live snapshots",
       concurrentToolsSource.contains("CommandTaskRegistry.shared.livePIDs(sessionId: sessionId)")
@@ -458,6 +498,10 @@ check("single-tool stop cancels the task and signals only that job's PID",
       agentLoopSource.contains("_ = AIChatViewModel.stopShellJob(tu.id)")
       && concurrentToolsSource.contains("nonisolated static func stopShellJob(_ jobId: String) -> Int")
       && concurrentToolsSource.contains("let targets = CommandTaskRegistry.shared.requestStop(jobId: jobId)"))
+check("single-job stop arms coordinator grace and abandon by jobId",
+      coordinatorSource.contains("func armAbandon(jobId: String")
+      && coordinatorSource.contains("jobId: String? = nil")
+      && concurrentToolsSource.contains("ISHExecutionCoordinator.armAbandon(jobId: jobId"))
 check("batch stop still clears the legacy slot and closes registry entries for this VM",
       backgroundTaskSource.contains("CommandTaskRegistry.shared.requestStopAll(sessionId: sessionId)")
       && backgroundTaskSource.contains("runningCommandPids.removeAll()")
@@ -465,9 +509,17 @@ check("batch stop still clears the legacy slot and closes registry entries for t
 check("legacy guarded batch-stop predicates kept verbatim",
       backgroundTaskSource.contains("guard !runningCommandPids.isEmpty || shellRunning || toolDelayWaitActive || browserLoading else {")
       && backgroundTaskSource.contains("if !runningCommandPids.isEmpty || shellRunning {"))
-check("device-shell path keeps the legacy slot untouched by registry sync",
-      concurrentToolsSource.contains("registry.ownsPID(runningCommandPid, sessionId: sessionId)")
-      && ishCommandSource.contains("if runningCommandPid == handle.currentPid {"))
+check("device/builtin/probe shell paths report registry PIDs and cancellation handles",
+      ishCommandSource.contains("onSpawn: box.spawned")
+      && ishCommandSource.contains("CommandTaskRegistry.shared.attachCancellation(key) { handle.cancel() }")
+      && ishCommandSource.contains("source: .probe"))
+check("AgentJobRegistry links run sessions and provides read-only snapshots",
+      agentJobsSource.contains("CommandTaskRegistry.shared.linkAgentJob(jobId: jobId, runSessionId: sid)")
+      && agentJobsSource.contains("func runtimeSnapshots(sessionId: String? = nil, includeTerminal: Bool = false)"))
+check("running tasks UI shows unified job/session/status snapshots and target stop",
+      toolSheetSource.contains("CommandTaskRegistry.shared.runtimeSnapshots(sessionId: sessionId)")
+      && toolSheetSource.contains("jobId=\\(jobId) state=")
+      && toolSheetSource.contains("AIChatViewModel.stopShellJob(commandID)"))
 
 print("\n4. Project registration")
 check("CommandTaskRegistry.swift is registered in app Sources, file refs and group",

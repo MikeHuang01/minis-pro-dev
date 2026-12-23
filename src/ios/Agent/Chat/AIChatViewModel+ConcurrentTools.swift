@@ -124,11 +124,16 @@ extension AIChatViewModel {
     @discardableResult
     nonisolated static func stopShellJob(_ jobId: String) -> Int {
         let targets = CommandTaskRegistry.shared.requestStop(jobId: jobId)
-        for target in targets {
+        for target in targets where target.source == .ish {
             ISHExecutionCoordinator.killQueue.async {
                 ISHShellExecutor.killProcessGroup(target.pid)
             }
         }
+        // R19 E4: single-tool stop now gets the same 3s grace as the batch
+        // stop. If the killed iSH command stays blocked in host I/O, the
+        // coordinator abandons exactly this job and returns its result.
+        // Device/builtin handles are cancelled by the registry handler.
+        ISHExecutionCoordinator.armAbandon(jobId: jobId, after: ISHExecutionCoordinator.stopAbandonGrace)
         return targets.count
     }
 
@@ -537,7 +542,8 @@ extension AIChatViewModel {
                 toolSuccess = false
                 break
             }
-            let result = await WebSearchService.search(argsJson: argsJson, currentEntryId: resolveCurrentEntry()?.id)
+            let result = await WebSearchService.search(argsJson: argsJson, currentEntryId: resolveCurrentEntry()?.id,
+                                                       sessionId: sessionId)
             toolOutput = result.output
             toolSuccess = result.success
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
@@ -1934,6 +1940,9 @@ enum BackgroundToolRegistry {
     static func cancel(_ id: String) {
         lock.lock(); let e = entries[id]; lock.unlock()
         e?.cancel()
+        // A shell command moved to the background is stopped through the same
+        // per-job PID + abandon channel as a foreground one.
+        _ = AIChatViewModel.stopShellJob(id)
     }
 }
 
@@ -1958,6 +1967,10 @@ enum ForegroundToolRegistry {
         lock.unlock()
     }
     static func remove(_ id: String) { lock.lock(); entries.removeValue(forKey: id); lock.unlock() }
+    static func contains(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries[id] != nil
+    }
 
     /// Commands stopped on their own: the turn goes on without them.
     private static var stoppedAlone: Set<String> = []

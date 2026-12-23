@@ -1072,6 +1072,7 @@ extension AIChatViewModel {
 
         JobInsuranceNotification.schedule(
             jobId: job.id,
+            plannedAt: startedAt,
             at: startedAt.addingTimeInterval(TimeInterval(minutes * 60 + 60)),
             title: AppLocalized("Minis Pro agent"),
             body: String(format: AppLocalized("The agent \"%@\" may have finished or been interrupted. Open to check."), title),

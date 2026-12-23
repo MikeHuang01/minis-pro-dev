@@ -147,6 +147,10 @@ extension AIChatViewModel {
 
     func beginBackgroundProcessing() {
         guard backgroundTaskSlot.current == nil else { return }
+        if let sid = sessionId, !sid.isEmpty {
+            TaskCheckpointStore.put(taskID: sid, phase: .running, idempotent: true)
+            BackgroundLeaseLedger.shared.acquire(owner: "agent-loop:\(sid)")
+        }
         let remaining = UIApplication.shared.backgroundTimeRemaining
         let remainingStr = remaining > 99999 ? "unlimited" : String(format: "%.1fs", remaining)
         let sessions = SessionActivityTracker.shared.activeSessions.count
@@ -224,6 +228,9 @@ extension AIChatViewModel {
                 logger.warning("[Background] Task expiring (no keep-alive) — suspending agent loop")
             }
             self.backgroundSuspended = true
+            if let sid = self.sessionId, !sid.isEmpty {
+                TaskCheckpointStore.put(taskID: sid, phase: .suspended, idempotent: true)
+            }
             if !keepAlive.enhancedBackgroundEffective || audioLost {
                 BackgroundInterruptionTracker.shared.recordInterruption()
                 // [T-session-paused-badge-active-false-positive] The PAUSED badge
@@ -335,6 +342,9 @@ extension AIChatViewModel {
 
         guard let grant = backgroundTaskSlot.current,
               backgroundTaskSlot.releaseIfCurrent(grant) else { return }
+        if let sid = sessionId, !sid.isEmpty {
+            BackgroundLeaseLedger.shared.release(owner: "agent-loop:\(sid)")
+        }
         let endRemaining = UIApplication.shared.backgroundTimeRemaining
         let endRemainingStr = endRemaining > 99999 ? "unlimited" : String(format: "%.1fs", endRemaining)
         logger.info("[Background] ⏱ status ended remaining: \(endRemainingStr) | \(backgroundToolStatusSummary())")
@@ -364,6 +374,14 @@ extension AIChatViewModel {
                 errorMessage: errorMessage,
                 canResume: canResume,
                 userStopped: userDidCancel)
+            if !sid.isEmpty {
+                let phase: TaskCheckpointPhase = switch outcome {
+                case .completed: .completed
+                case .failed: .failed
+                case .interrupted: canResume ? .needsConfirmation : .suspended
+                }
+                TaskCheckpointStore.put(taskID: sid, phase: phase, idempotent: true)
+            }
             let hasError = outcome == .failed
             logger.info("[BackgroundNotification] outcome=\(outcome) expired=\(backgroundTimeExpired) turnError=\(turnError != nil) errorMessage=\(self.errorMessage != nil) canResume=\(self.canResume) userStopped=\(self.userDidCancel)")
             let responseSummary: String = {
@@ -570,6 +588,11 @@ extension AIChatViewModel {
             // Periodic per-5s status is an opt-in detailed diagnostic. Default
             // mode only keeps one warning near expiry plus the end summary.
             if AppLogger.isDetailEnabled() {
+                let tier = LowPowerTierPolicy.tier(
+                    lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    thermalState: ProcessInfo.processInfo.thermalState.rawValue,
+                    batteryLevel: -1)
+                guard tier == .normal else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - self.backgroundStatusDetailLastLogAt >= 4.5 {
                     self.backgroundStatusDetailLastLogAt = now

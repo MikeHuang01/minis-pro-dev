@@ -26,6 +26,7 @@ extension AIChatViewModel {
     var sessionTokenStats: (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, context: Int, loopCount: Int) {
         var context = 0
         var toolCalls = 0
+        var childInput = 0, childOutput = 0, childRead = 0, childWrite = 0
         for msg in messages where msg.role == .assistant {
             if let u = msg.usage, u.latestContextTokens > 0 {
                 context = u.latestContextTokens
@@ -37,8 +38,22 @@ extension AIChatViewModel {
                 }
             }
         }
+        // Include actual usage from cached child sessions in the parent's
+        // session view. Child usage remains separately stored and is not added
+        // to provider-reported parent message rows.
+        if let sid = sessionId {
+            for job in AgentJobRegistry.shared.list() where job.target.parentSessionId == sid {
+                guard let childId = job.runSessionId,
+                      let child = ViewModelCache.shared.get(for: childId), child !== self else { continue }
+                let stats = child.sessionTokenStats
+                childInput += stats.input; childOutput += stats.output
+                childRead += stats.cacheRead; childWrite += stats.cacheWrite
+            }
+        }
         let assistantCount = messages.filter({ $0.role == .assistant }).count
-        return (sessionInputTokens, sessionOutputTokens, sessionCacheReadTokens, sessionCacheWriteTokens, context, max(toolCalls, assistantCount))
+        return (sessionInputTokens + childInput, sessionOutputTokens + childOutput,
+                sessionCacheReadTokens + childRead, sessionCacheWriteTokens + childWrite,
+                context, max(toolCalls, assistantCount))
     }
 
     /// Context window size of the current model (from models.dev or heuristic).

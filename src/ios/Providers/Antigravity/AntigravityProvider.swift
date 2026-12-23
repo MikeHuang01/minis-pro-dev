@@ -43,7 +43,9 @@ final class AntigravityProvider: LLMProvider {
         logFullRequest(request)
         #endif
 
-        let (data, response) = try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
+        }
         try checkHTTPResponse(response, data: data)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -72,7 +74,9 @@ final class AntigravityProvider: LLMProvider {
         logFullRequest(request)
         #endif
 
-        let (bytes, response) = try await NetworkSessionFactory.plain(tag: networkTag).compat14Bytes(for: request)
+        let (bytes, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain(tag: networkTag).compat14Bytes(for: request)
+        }
         try await checkStreamHTTPResponse(response, bytes: bytes)
 
         return AsyncThrowingStream { continuation in
@@ -152,9 +156,11 @@ final class AntigravityProvider: LLMProvider {
         // that accepts the request and then never sends a response head hung
         // the turn. Bound it by the same idle budget the watchdog uses on the
         // body. Antigravity has no per-provider override → the shipped default.
-        let (bytes, response) = try await NetworkSessionFactory.plain(tag: networkTag).compat14Bytes(
-            for: request,
-            requestTimeout: TimeInterval(ResponseIdleTimeoutSetting.defaultSeconds))
+        let (bytes, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain(tag: networkTag).compat14Bytes(
+                for: request,
+                requestTimeout: TimeInterval(ResponseIdleTimeoutSetting.defaultSeconds))
+        }
         try await checkStreamHTTPResponse(response, bytes: bytes)
 
         return AsyncThrowingStream { continuation in
@@ -217,7 +223,9 @@ final class AntigravityProvider: LLMProvider {
         logFullRequest(request)
         #endif
 
-        let (data, response) = try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
+        }
         try checkHTTPResponse(response, data: data)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]

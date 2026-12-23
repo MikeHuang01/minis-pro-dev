@@ -100,6 +100,39 @@ enum WebSearchSettings {
 enum WebSearchService {
     struct Result { let output: String; let success: Bool }
 
+    /// Session-scoped, persisted attribution for actual outbound search calls.
+    /// No query or result data is retained; this is only billing/accounting
+    /// metadata. Unknown costs remain unknown to the caller.
+    struct Attribution: Codable, Equatable {
+        var totalRequests: Int = 0
+        var independentRequests: Int = 0
+        var providers: [String: Int] = [:]
+        var independentBudget: Int = 0
+    }
+
+    enum AttributionStore {
+        private static let prefix = "webSearch.attribution.v1."
+        static func record(sessionId: String?, provider: String, independent: Bool, budget: Int) {
+            guard let sessionId, !sessionId.isEmpty else { return }
+            let key = prefix + sessionId
+            let defaults = UserDefaults.standard
+            var value = defaults.data(forKey: key).flatMap {
+                try? JSONDecoder().decode(Attribution.self, from: $0)
+            } ?? Attribution()
+            guard value.totalRequests < 100_000 else { return }
+            value.totalRequests += 1
+            if independent { value.independentRequests += 1; value.independentBudget += max(0, budget) }
+            value.providers[provider, default: 0] += 1
+            if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
+        }
+        static func snapshot(sessionId: String?) -> Attribution? {
+            guard let sessionId, !sessionId.isEmpty else { return nil }
+            return UserDefaults.standard.data(forKey: prefix + sessionId).flatMap {
+                try? JSONDecoder().decode(Attribution.self, from: $0)
+            }
+        }
+    }
+
     /// Official 1.17 wording for "nothing can search for this model".
     static let unavailableText = "Error: web search is not available - no Web Search group is set and this model's provider has no search adapter."
 
@@ -130,7 +163,8 @@ enum WebSearchService {
 
     // MARK: - Entry point
 
-    @MainActor static func search(argsJson: String, currentEntryId: String? = nil) async -> Result {
+    @MainActor static func search(argsJson: String, currentEntryId: String? = nil,
+                                  sessionId: String? = nil) async -> Result {
         guard let data = argsJson.data(using: .utf8),
               let args = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
@@ -204,8 +238,8 @@ enum WebSearchService {
                     continue
                 }
                 let result = await searchIndependent(query: query, count: count,
-                                                     provider: WebSearchSettings.Provider(rawValue: adapter) ?? .none,
-                                                     budget: budget)
+                                                      provider: WebSearchSettings.Provider(rawValue: adapter) ?? .none,
+                                                      budget: budget, sessionId: sessionId)
                 switch result {
                 case .cancelled: return Result(output: "Search cancelled.", success: false)
                 case .success(let output): return Result(output: output, success: true)
@@ -232,7 +266,8 @@ enum WebSearchService {
                     continue
                 }
                 let result = await searchNative(query: query, count: count, entry: entry,
-                                                instance: instance, adapter: adapter, budget: budget)
+                                                instance: instance, adapter: adapter, budget: budget,
+                                                sessionId: sessionId)
                 switch result {
                 case .cancelled: return Result(output: "Search cancelled.", success: false)
                 case .success(let output): return Result(output: output, success: true)
@@ -282,7 +317,7 @@ enum WebSearchService {
 
     private static func searchNative(query: String, count: Int, entry: ModelEntry,
                                      instance: ProviderInstance, adapter: String,
-                                     budget: WebSearchBudget) async -> AttemptResult {
+                                     budget: WebSearchBudget, sessionId: String?) async -> AttemptResult {
         do {
             var prepared = try await buildNativeRequest(query: query, count: count, entry: entry,
                                                         instance: instance, adapter: adapter)
@@ -297,6 +332,7 @@ enum WebSearchService {
             // Settings → Network: a provider-tagged session follows that
             // provider's route (Direct returns the shared session unchanged).
             let session = NetworkSessionFactory.plain(tag: NetworkSessionFactory.tag(forProvider: instance.id))
+            AttributionStore.record(sessionId: sessionId, provider: adapter, independent: false, budget: count)
             let first = try await perform(prepared.request, session: session)
             try budget.checkCancellation()
             var data = first.0
@@ -323,6 +359,7 @@ enum WebSearchService {
                 }
                 retryRequest.timeoutInterval = retryTimeout
                 do {
+                    AttributionStore.record(sessionId: sessionId, provider: adapter, independent: false, budget: count)
                     let retry = try await perform(retryRequest, session: session)
                     try budget.checkCancellation()
                     if let retryHTTP = retry.1 as? HTTPURLResponse {
@@ -573,7 +610,7 @@ enum WebSearchService {
     // MARK: - Independent Search APIs (Tavily / Brave / Exa)
 
     private static func searchIndependent(query: String, count: Int, provider: WebSearchSettings.Provider,
-                                          budget: WebSearchBudget) async -> AttemptResult {
+                                          budget: WebSearchBudget, sessionId: String?) async -> AttemptResult {
         let key = WebSearchSettings.apiKey
         do {
             var request: URLRequest
@@ -606,6 +643,7 @@ enum WebSearchService {
             // Independent APIs are app traffic without a provider tag: follow
             // the ambient tag (defaults to the Default Route).
             let session = NetworkSessionFactory.plain()
+            AttributionStore.record(sessionId: sessionId, provider: provider.rawValue, independent: true, budget: count)
             let (responseData, response) = try await perform(request, session: session)
             try budget.checkCancellation()
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

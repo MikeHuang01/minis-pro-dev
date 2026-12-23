@@ -73,6 +73,20 @@ final class CacheKeepAliveManager {
         let elapsed = Date().timeIntervalSince(state.lastRequestTime)
         let elapsedStr = String(format: "%.1fs", elapsed)
 
+        // Cache warmups are optional prewarming. Under low power or thermal
+        // pressure, defer them rather than cancelling any running agent work or
+        // changing request/data semantics.
+        let tier = LowPowerTierPolicy.tier(
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermalState: ProcessInfo.processInfo.thermalState.rawValue,
+            batteryLevel: -1)
+        guard LowPowerTierPolicy.allowWarmup(tier) else {
+            logger.info("🔥 cache keep-alive: deferred by power tier=\(tier.rawValue) session=\(sessionId.prefix(8))")
+            state.timer = scheduleTimer(sessionId: sessionId)
+            sessions[sessionId] = state
+            return
+        }
+
         guard state.keepAliveCount < maxKeepAlives else {
             logger.info("🔥 cache keep-alive: max count reached (\(state.keepAliveCount)/\(self.maxKeepAlives)) session=\(sessionId.prefix(8)) elapsed=\(elapsedStr) — no more warmups")
             return

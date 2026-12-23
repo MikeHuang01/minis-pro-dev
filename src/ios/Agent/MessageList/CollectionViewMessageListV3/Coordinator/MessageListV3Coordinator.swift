@@ -115,6 +115,10 @@ extension CollectionViewMessageListV3 {
         /// one. Pruned alongside `cellBridges`.
         var lastFooterShapeByMessage: [UUID: FooterHeightShape] = [:]
         var snapshotMessages: [ChatMessage] = []
+        /// UI-only history window. Never applied to vm.messages / agentHistory.
+        var displayHistoryPagePlan: DisplayHistoryPagePlan?
+        var displayHistoryPageSize: Int = DisplayHistoryPagePlan.defaultPageSize
+        var displayHistoryPageSessionId: String?
 
         // === Bridges ===
         var cellBridges: [UUID: CellStateBridgeV2] = [:]

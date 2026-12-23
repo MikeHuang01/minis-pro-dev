@@ -212,7 +212,7 @@ def main() -> int:
     parser.add_argument("tipa", type=Path)
     parser.add_argument("--expected-version", required=True)
     parser.add_argument("--expected-build", required=True)
-    parser.add_argument("--expected-min-ios", default="14.0")
+    parser.add_argument("--expected-min-ios", default="16.0")
     parser.add_argument("--min-aot-bytes", type=int, default=100_000_000)
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()

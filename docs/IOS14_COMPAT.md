@@ -1,4 +1,9 @@
-# iOS 14 compatibility
+# iOS 14 compatibility (historical R17/R18)
+
+> R19 raises the shipping main app and Share target deployment floor to iOS
+> 16.0. This document remains as the compatibility record for the R17/R18
+> iOS-14 branch and its dedicated package path; it is not a promise that the
+> R19 main package installs on iOS 14.
 
 The `ios14-on-1.15` branch lowers Minis' deployment target from iOS 16 to
 **iOS 14.0** without dropping any shipped feature except voice-activity

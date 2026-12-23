@@ -173,17 +173,20 @@ check("only explicit import/browser actions add presentations to Skills",
 print("\n[5] File editor feedback-loop invariants")
 let editor = source("Views/Skills/SkillFileEditorView.swift")
 let fileDetail = section(skills, from: "private struct SkillFileDetailView: View {", to: "// MARK: - Minis Skills Browser") ?? ""
-check("SkillFileDetailView delegates editing to UIKit UITextView wrapper",
-      fileDetail.contains("SkillFileEditorView(text: $content, hasChanges: $hasChanges)")
-      && editor.contains("struct SkillFileEditorView: UIViewRepresentable")
-      && editor.contains("UITextViewDelegate"))
-check("programmatic text loads cannot mark hasChanges",
-      editor.contains("var isUpdating = false")
-      && editor.contains("guard !isUpdating else { return }")
-      && editor.contains("context.coordinator.isUpdating = true")
-      && editor.contains("context.coordinator.isUpdating = false"))
-check("editor removed SwiftUI content onChange feedback path",
-      !fileDetail.contains(".onChange(of: content)") && !fileDetail.contains("TextEditor(text: $content)"))
+check("SkillFileDetailView delegates the whole file screen to a UIKit controller",
+      fileDetail.contains("SkillFileEditorView(skillId: skillId, relativePath: relativePath, onSaved: onSaved)")
+      && editor.contains("struct SkillFileEditorView: UIViewControllerRepresentable")
+      && editor.contains("final class SkillFileEditorViewController: UIViewController, UITextViewDelegate"))
+check("editor has no SwiftUI text state, binding, toolbar or onChange feedback path",
+      !fileDetail.contains("@State") && !fileDetail.contains("@ObservedObject")
+      && !fileDetail.contains("@Binding") && !fileDetail.contains(".toolbar")
+      && !fileDetail.contains(".onChange(of: content)")
+      && !fileDetail.contains("TextEditor(text: $content)"))
+check("UIKit controller suppresses programmatic delegate callbacks and owns Save enablement",
+      editor.contains("applyingProgrammaticText = true")
+      && editor.contains("guard !applyingProgrammaticText else { return }")
+      && editor.contains("saveButton.isHidden = !dirty")
+      && editor.contains("saveButton.isEnabled = dirty && !isSaving"))
 check("editor remains in the existing navigation route without nested stack",
       !editor.contains("NavigationStack") && !editor.contains("NavigationView")
       && skills.contains("NavigationLink {\n                            SkillFileDetailView"))

@@ -131,13 +131,32 @@ check("renaming refreshes the snapshot",
 check("detail file rows keep pushing SkillFileDetailView inside the sheet's stack and refresh the snapshot",
       detail.contains("NavigationLink {\n                            SkillFileDetailView(skillId: skillId, relativePath: relativePath) {\n                                refreshUpdatedAgo()\n                                reloadDetailSnapshot()\n                            }\n                        } label: {"))
 let fileDetail = section(skills, from: "private struct SkillFileDetailView: View {", to: "// MARK: - Minis Skills Browser") ?? ""
+let fileEditor = readIOS("Views/Skills/SkillFileEditorView.swift")
 check("SkillFileDetailView notifies the detail after a successful save",
       fileDetail.contains("var onSaved: () -> Void = {}")
-       && fileDetail.contains("            saveError = nil\n            onSaved()\n        } catch {"))
-check("file editor uses UIKit wrapper without SwiftUI TextEditor/onChange feedback",
-      fileDetail.contains("SkillFileEditorView(text: $content, hasChanges: $hasChanges)")
+      && fileDetail.contains("SkillFileEditorView(skillId: skillId, relativePath: relativePath, onSaved: onSaved)")
+      && fileEditor.contains("try SkillStore.shared.writeSkillFile(skillId, relativePath: relativePath, content: content)")
+      && fileEditor.contains("            onSaved()\n        } catch {"))
+check("file editor owns text, dirty state, save and alerts entirely in UIKit",
+      fileEditor.contains("struct SkillFileEditorView: UIViewControllerRepresentable")
+      && fileEditor.contains("final class SkillFileEditorViewController: UIViewController, UITextViewDelegate")
+      && fileEditor.contains("private let textView = UITextView()")
+      && fileEditor.contains("private let saveButton = UIButton(type: .system)")
+      && fileEditor.contains("UIAlertController(title: AppLocalized(\"Error\")")
+      && !fileDetail.contains("@State")
+      && !fileDetail.contains("@ObservedObject")
+      && !fileDetail.contains("@Binding")
+      && !fileDetail.contains(".toolbar")
+      && !fileDetail.contains("onAppear")
       && !fileDetail.contains("TextEditor(text: $content)")
       && !fileDetail.contains(".onChange(of: content)"))
+check("file open/load/edit/save/disappear phases have local breadcrumbs",
+      fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.load.start\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.load.end\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.didAppear\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.edit.first\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.saved\"")
+      && fileEditor.contains("CrashBreadcrumbs.record(\"skills.file.disappear\""))
 check("detail Done delegates to route pop while retaining standalone dismiss fallback",
       detail.contains("if let onDone { onDone() }")
       && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))

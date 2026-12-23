@@ -18,16 +18,16 @@
 THEOS ?= /opt/theos
 export THEOS
 
-TARGET := iphone:clang:latest:14.0
+TARGET := iphone:clang:latest:16.0
 ARCHS := arm64
 INSTALL_TARGET_PROCESSES := Minis
 
 # ---------------------------------------------------------------------------
-# VAD is OFF in this build (and in the Xcode 14.0 configs).
+# VAD remains OFF in this build (Xcode configs now target iOS 16.0).
 #
 # RealTimeCutVADLibrary's prebuilt RealTimeCutVADCXXLibrary.xcframework declares
 # MinimumOSVersion 15.6, so an app that links/embeds it is refused by dyld on
-# iOS 14 (and 15.0-15.5). The package is not an SPM dependency here, so the
+# iOS 14/15 (and 15.0-15.5). The package is not an SPM dependency here, so the
 # import has to be compiled out: -DIOS14_NO_VAD selects the stub in
 # src/ios/Shared/Compat14/Compat14VAD.swift, where `VADWrapper.init?()` returns
 # nil and VoiceActivityDetector.start() reports "Failed to initialize VAD" as a
@@ -77,7 +77,7 @@ Minis_SWIFTFLAGS := -swift-version 5 -DGUEST_ARM64 -DTHEOS_SWIFT -DIOS14_NO_VAD
 # iSH static libraries (meson output, built by deps/build_ish.sh)
 # ---------------------------------------------------------------------------
 ISH_LIB_DIR := $(THEOS_PROJECT_DIR)/deps/libs
-# Weakly linked on purpose: these four frameworks postdate the iOS 14 floor.
+# Weakly linked on purpose: these four frameworks postdate the historical iOS 14 floor.
 # A plain -framework would make dyld refuse to load the app on iOS 14/15; a weak
 # link leaves the symbol undefined and every call site is behind @available /
 # #if canImport, so the class simply resolves to nil there.

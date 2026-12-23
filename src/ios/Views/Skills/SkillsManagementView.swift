@@ -1036,56 +1036,15 @@ private struct SkillFileDetailView: View {
     /// `onAppear` firing again on pop.
     var onSaved: () -> Void = {}
 
-    @ObservedObject private var store = SkillStore.shared
-    @State private var content: String = ""
-    @State private var hasChanges = false
-    @State private var didLoad = false
-    @State private var saveError: String?
-
-    private var fileName: String {
-        (relativePath as NSString).lastPathComponent
-    }
-
     var body: some View {
-        SkillFileEditorView(text: $content, hasChanges: $hasChanges)
-            .padding(.horizontal, 8)
-            .overlay(Group {
-                if let saveError {
-                    Text(saveError)
-                        .foregroundColor(.red)
-                        .font(.caption)
-                        .padding(8)
-                        .compatBackground(CompatMaterial.ultraThin, in: RoundedRectangle(cornerRadius: 8))
-                        .padding()
-                }
-            }, alignment: .bottom)
-            .navigationTitle(fileName)
+        // [R19-skill-file-uikit] Keep the destination free of editable
+        // SwiftUI state and of an observed store. The UIKit controller owns
+        // the text view, dirty state, Save button and error alert; SwiftUI
+        // only supplies the navigation title. This removes the R18.2
+        // AttributeGraph feedback loop that still hung on SKILL.md.
+        SkillFileEditorView(skillId: skillId, relativePath: relativePath, onSaved: onSaved)
+            .navigationTitle((relativePath as NSString).lastPathComponent)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .compatTopBarTrailing) {
-                    if hasChanges {
-                        Button(AppLocalized("Save")) { save() }
-                    }
-                }
-            }
-            .onAppear {
-                // Programmatic initial load must not count as an edit. UIKit
-                // wrapper suppresses delegate callbacks during setText.
-                guard !didLoad else { return }
-                didLoad = true
-                content = store.readSkillFile(skillId, relativePath: relativePath) ?? ""
-            }
-    }
-
-    private func save() {
-        do {
-            try store.writeSkillFile(skillId, relativePath: relativePath, content: content)
-            hasChanges = false
-            saveError = nil
-            onSaved()
-        } catch {
-            saveError = error.localizedDescription
-        }
     }
 }
 

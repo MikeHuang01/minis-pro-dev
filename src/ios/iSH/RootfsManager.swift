@@ -272,6 +272,10 @@ class RootfsManager {
         MinisDevEnvironmentInstaller.isPinnedLegacyArchive(from: sourceURL)
     }
 
+    static func sourceDigest(_ sourceURL: URL) -> String? {
+        MinisDevEnvironmentInstaller.sourceDigest(sourceURL)
+    }
+
     /// Basenames of a ZIP's entries, without extracting anything.
     ///
     /// Used only to decide whether a picked ZIP is the pinned kit's outer
@@ -2700,7 +2704,7 @@ enum MinisDevEnvironmentInstaller {
         guard matches.count == 1, let entry = matches.first else { return false }
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("MinisDev-pinned-probe-\(UUID().uuidString).tar.gz")
-        defer { try? FileManager.default.removeItem(at: temp) }
+        defer { _ = try? FileManager.default.removeItem(at: temp) }
         guard (try? archive.extractFile(for: entry, to: temp)), isRegularFile(temp) else { return false }
         return (try? sha256(of: temp, progress: { _ in })) == archiveSHA256
     }
@@ -3873,6 +3877,7 @@ enum MinisDevEnvironmentInstaller {
 
         progress(AppLocalized("Writing the environment marker…"))
         try writeGenericInstallMarker(at: stage, format: format, digest: sourceDigest,
+                                      sourceName: sourceURL.lastPathComponent,
                                       hiddenDocuments: hiddenResolution.documentsPath ?? "")
         // Hand the user a note about what this copy is, next to the tree.
         try writeRootfsIntegrationGuide(at: stage)
@@ -4025,13 +4030,14 @@ enum MinisDevEnvironmentInstaller {
     private static func writeGenericInstallMarker(at stage: URL,
                                                  format: EnvironmentArchiveFormat,
                                                  digest: String,
+                                                 sourceName: String,
                                                  hiddenDocuments: String) throws {
         let marker = GenericInstallMarker(
             schema: 1,
             markerId: Self.genericMarkerId,
             archiveSHA256: digest,
             format: format.rawValue,
-            sourceName: sourceURL.lastPathComponent,
+            sourceName: sourceName,
             hiddenDocuments: hiddenDocuments,
             installedAt: Date()
         )

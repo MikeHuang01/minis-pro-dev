@@ -104,7 +104,7 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 11;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 12;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes
@@ -537,7 +537,7 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.8.3 --expected-build 11 --expected-min-ios 14.0 \
+            --expected-version 1.8.4 --expected-build 12 --expected-min-ios 14.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
           {
@@ -580,7 +580,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.8.3', 'build': '11', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.8.4', 'build': '12', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),

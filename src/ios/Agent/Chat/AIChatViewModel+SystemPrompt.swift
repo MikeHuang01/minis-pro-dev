@@ -341,6 +341,18 @@ extension AIChatViewModel {
         // How many models the user has configured for the agent loop.
         parts.append("You have \(ProviderConfigStore.shared.resolvedAgentLoopEntries.count) model(s) available.")
 
+        // [T-minisdev-agent-capability] RootFS management is the sole source of
+        // truth for the local MinisDev builder. Inject only its verified snapshot
+        // into the dynamic half so fresh and resumed conversations do not depend
+        // on a stale README or a user's previous claim about the environment.
+        //
+        // The accessor computes the verified `state()` synchronously (a handful
+        // of lstat calls and small marker reads, never the 115 MB toolchain), so
+        // both a fresh and a resumed session get the real available/unavailable
+        // text without any warm-up trigger — capability discovery must not depend
+        // on the user visiting RootFS Management.
+        parts.append(MinisDevEnvironmentInstaller.capabilitySnapshotForAgent().fragment)
+
         // [T-sub-agents-v1] The roster the model chooses from, same gate as the
         // subagent_task bullet in the static half, and generated from the same
         // list the tool schema's enumValues use.
@@ -405,6 +417,7 @@ extension AIChatViewModel {
     var systemPromptFreezeKey: String? {
         guard let sid = helperConfig?.parentSessionId ?? sessionId else { return nil }
         let gate = sid + (memoryEnabled ? "|mem-on" : "|mem-off")
+            + "|minisdev-\(MinisDevEnvironmentInstaller.agentCapabilityRevision())"
         // Default (nothing switched off) keeps the exact pre-existing key.
         let selection = MemoryInjectionPolicy.signature()
         return selection == "all" ? gate : gate + "|inj-" + selection

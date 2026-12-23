@@ -88,7 +88,6 @@ extension ChatStore {
         addColumnIfMissing(table: "sessions", column: "memory_enabled", definition: "INTEGER NOT NULL DEFAULT 1")
         addColumnIfMissing(table: "sessions", column: "last_synced_at", definition: "REAL")
         addColumnIfMissing(table: "sessions", column: "remote_origin_device_id", definition: "TEXT")
-        addColumnIfMissing(table: "sync_devices", column: "upload_types", definition: "TEXT NOT NULL DEFAULT ''")
         addColumnIfMissing(table: "sessions", column: "pinned_at", definition: "REAL")
         // Folder membership. NULL = ungrouped. Intentionally NOT a declared FK:
         // a folder_id pointing at a folder that does not exist locally is a
@@ -127,11 +126,9 @@ extension ChatStore {
         // Folder pinning (mirrors sessions.pinned_at). Also present in the
         // CREATE TABLE DDL above — per the add-column wipe trap, a new column
         // must exist in BOTH the initial DDL and the idempotent migration.
-        addColumnIfMissing(table: "folders", column: "pinned_at", definition: "REAL")
         // One-sentence group description (≤100 chars): written at creation
         // (typed or AI-suggested), edited in the rename dialog, and fed to
         // the auto-grouping prompt as context. Not rendered in the list.
-        addColumnIfMissing(table: "folders", column: "description", definition: "TEXT")
         addColumnIfMissing(table: "messages", column: "updated_at", definition: "REAL")
         // [T-error-persist-ios] Device-local error string shown on a failed
         // assistant turn (provider/network/empty-response/context-full/…). Persisted
@@ -155,8 +152,6 @@ extension ChatStore {
         // 28k+ row backlog never starves freshly-typed user messages.
         // priority: 0 = user-driven (default), 1 = migration backlog
         // (push only after priority=0 drains in each batch).
-        addColumnIfMissing(table: "sync_dirty_records", column: "priority", definition: "INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "sync_dirty_records", column: "created_at", definition: "REAL NOT NULL DEFAULT 0")
 
         // [T-token-attribution-snapshot] Which model actually produced each
         // message, captured at write time.
@@ -249,6 +244,12 @@ extension ChatStore {
                 PRIMARY KEY (record_type, record_id)
             )
         """)
+        // The table must exist before patching v2 columns. Running these
+        // idempotent migrations above the CREATE TABLE on a fresh test/store
+        // silently leaves the initial table without columns used by markDirty
+        // (priority/created_at), causing every append's dirty mark to fail.
+        addColumnIfMissing(table: "sync_dirty_records", column: "priority", definition: "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(table: "sync_dirty_records", column: "created_at", definition: "REAL NOT NULL DEFAULT 0")
         // Distinct recordIDs that have ever been confirmed saved to
         // iCloud (via CKSyncEngine SentRecordZoneChanges). Used by the
         // migration progress UI to show a real "unique records pushed"
@@ -321,6 +322,12 @@ extension ChatStore {
                 updated_at  REAL NOT NULL
             )
         """)
+        // These patches must run after the table exists. On a fresh database
+        // the previous placement above silently no-op'd, so newer stores were
+        // created without columns used by sync and folders (migrated databases
+        // already had the tables and masked the ordering bug).
+        addColumnIfMissing(table: "folders", column: "pinned_at", definition: "REAL")
+        addColumnIfMissing(table: "folders", column: "description", definition: "TEXT")
         exec("""
             CREATE TABLE IF NOT EXISTS sync_devices (
                 device_id   TEXT PRIMARY KEY,
@@ -330,6 +337,7 @@ extension ChatStore {
                 os_version  TEXT NOT NULL DEFAULT ''
             )
         """)
+        addColumnIfMissing(table: "sync_devices", column: "upload_types", definition: "TEXT NOT NULL DEFAULT ''")
         exec("""
             CREATE TABLE IF NOT EXISTS remote_sessions (
                 id          TEXT NOT NULL,

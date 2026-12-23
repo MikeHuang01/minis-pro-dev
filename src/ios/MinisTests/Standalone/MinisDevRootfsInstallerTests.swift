@@ -33,7 +33,17 @@ let realfs = (try? String(contentsOf: repo.appendingPathComponent("deps/ish/fs/r
 check("pins the user-provided archive digest and size",
       rootfs.contains("ce65e05da91b05d89e7eab98b174020b36fd785ae556e908802bc9b76417f888")
       && rootfs.contains("archiveByteCount: Int64 = 423_673_169")
-      && rootfs.contains("innerTarSHA256 = \"f4d55d786784b8b81abb4b18f4f680dd7b52c643244be9087e1fbbccac6e0f29\""))
+       && rootfs.contains("innerTarSHA256 = \"f4d55d786784b8b81abb4b18f4f680dd7b52c643244be9087e1fbbccac6e0f29\""))
+check("flat v3 is allowlisted without claiming a bundled or measured archive",
+       rootfs.contains("flatV3ArchiveSHA256 = \"6ec64ca9de64ac4a29c3974083d1332a782244c9dad2915a2cfcb61b3c945351\"")
+       && rootfs.contains("isApprovedGenericSourceDigest(marker.archiveSHA256)")
+       && rootfs.contains("looksLikeBuildEnvironment(root: targetHostURL)"))
+check("agent capability APIs provide a cheap revision and a refreshable snapshot",
+       rootfs.contains("static func agentCapabilityRevision() -> UInt64")
+       && rootfs.contains("static func capabilitySnapshotForAgent() -> (revision: UInt64, fragment: String)")
+       && rootfs.contains("static func invalidateAgentCapabilitySnapshot()")
+       && rootfs.contains("switch state() {")
+       && !rootfs.contains("refreshCapabilitySnapshotForAgent"))
 check("installs under RootFS /root/MinisDev, not mobile Documents or jbroot",
       rootfs.contains("static let guestPath = \"/root/MinisDev\"")
       && rootfs.contains("RootfsManager.shared.dataPath.appendingPathComponent(\"root\"")
@@ -175,12 +185,38 @@ check("RootHide Documents removal exists but stays inside the verified plan",
         // R8：重复的橙色提示已从 minisDevDetails 去重，统一由 minisDevNotice
         // 展示；断言跟随真实展示点，仍要求 read-only/legacy 状态进入同一提示。
         && view.contains("if minisDevHasHiddenManaged || minisDevHasLegacyRootHideCopy {"))
-check("outer environment ZIP import extracts exactly one MinisDevOfflineKit.tar.gz",
+check("outer environment ZIP import safely locates one named kit payload then hashes it",
        rootfs.contains("static func prepareImportedArchive(from sourceURL: URL, to destinationURL: URL)")
        && rootfs.contains("matches.count == 1")
-       && rootfs.contains("MinisDevOfflineKit.tar.gz")
+       && rootfs.contains("parts.last == \"MinisDevOfflineKit.tar.gz\"")
+       && rootfs.contains("isPinnedMinisDevArchive(from sourceURL: URL)")
+       && view.contains("digest == MinisDevEnvironmentInstaller.archiveSHA256")
+       && view.contains("digest == MinisDevEnvironmentInstaller.flatV3ArchiveSHA256")
        && rootfs.contains("!parts.contains(\"..\")")
        && rootfs.contains("ZIP payload path or contents are invalid"))
+check("legacy kit SHA256SUMS coverage and inner digest are checked before normalization",
+       rootfs.contains("MinisDevOfflineKit/SHA256SUMS")
+       && rootfs.contains("rows.count == expectedNames.count")
+       && rootfs.contains("innerRow.0 == innerTarSHA256")
+       && rootfs.contains("innerSize == innerTarByteCount")
+       && rootfs.contains("Legacy kit member did not match SHA256SUMS.")
+       && rootfs.contains("MINISDEV_LIST_COMPLETE")
+       && rootfs.contains("MINISDEV_INNER_LIST_COMPLETE")
+       && rootfs.contains("--strip-components=1"))
+check("legacy wrapper expanded-size cap is included in installer preflight before extraction",
+       rootfs.contains("legacyWrapperExpandedBytes: Int64 = 512 * 1024 * 1024")
+       && rootfs.contains("let required = legacyWrapperExpandedBytes + innerTarByteCount + expandedTreeBytes")
+       && rootfs.contains("directoryByteSize(wrapperURL) <= legacyWrapperExpandedBytes")
+       && rootfs.contains("try fm.moveItem(at: stagedInnerTar, to: innerTarURL)")
+       && rootfs.contains("try fm.removeItem(at: wrapperURL)"))
+check("outer ZIP and direct archive import peak copies are included in UI preflight",
+       view.contains("outerZIP: format == .zip")
+       && view.contains("importCopies = sourceBytes + 512 * 1024 * 1024")
+       && view.contains("importCopies = Int64(max(0, sourceCopies)) * sourceBytes")
+       && view.contains("try FileManager.default.moveItem(at: payload, to: destination)"))
+check("generic archive import cannot mark an unapproved digest as managed",
+       rootfs.contains("This generic archive digest is not approved for MinisDev deployment.")
+       && rootfs.contains("approvedGenericSourceDigests.contains(digest)"))
 check("RootfsManager exposes read-only RootHide status and archive-import wrappers",
         rootfs.contains("static func minisDevRootHideDocumentsState()")
          && rootfs.contains("static func minisDevRootHideDocumentsDiagnostic() -> String")

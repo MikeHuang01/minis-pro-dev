@@ -145,16 +145,37 @@ check("the pinned kit still verifies size, SHA-256 and the inner tar",
         && rootfs.contains("guard try sha256(of: sourceURL, progress: { _ in }, isCancelled: { handle.isCancelled }) == archiveSHA256 else {")
         && rootfs.contains("innerTarByteCount")
         && rootfs.contains("toolchainSHA256"))
-check("the pinned ZIP still requires exactly one MinisDevOfflineKit.tar.gz",
-      rootfs.contains("guard matches.count == 1, let entry = matches.first else {")
-        && rootfs.contains("AppLocalized(\"ZIP must contain exactly one MinisDevOfflineKit.tar.gz file.\")"))
+check("the pinned ZIP locates one safe named MinisDevOfflineKit.tar.gz",
+       rootfs.contains("guard matches.count == 1, let entry = matches.first else {")
+         && rootfs.contains("parts.last == \"MinisDevOfflineKit.tar.gz\"")
+         && rootfs.contains("isPinnedMinisDevArchive(from sourceURL: URL)"))
 check("a generic deploy writes a DIFFERENT marker so it cannot pass as the pinned kit",
-      rootfs.contains("static let genericMarkerName = \".minisdev-generic.json\"")
+       rootfs.contains("static let genericMarkerName = \".minisdev-generic.json\"")
         && rootfs.contains("static let genericMarkerId = \"com.openminis.app.minisdev-generic/v1\"")
         && rootfs.contains("struct GenericInstallMarker: Codable {"))
-check("only an archive whose SIZE matches the pinned kit takes the pinned path",
-      view.contains("if size == MinisDevEnvironmentInstaller.archiveByteCount {")
-        && view.contains("return .pinnedKit"))
+check("flat v3 digest is allowlisted and generic receipt checks provenance plus structure",
+      rootfs.contains("6ec64ca9de64ac4a29c3974083d1332a782244c9dad2915a2cfcb61b3c945351")
+        && rootfs.contains("isApprovedGenericSourceDigest(marker.archiveSHA256)")
+        && rootfs.contains("looksLikeBuildEnvironment(root: targetHostURL)"))
+check("import route uses exact archive or extracted payload SHA-256, not size/suffix alone",
+      view.contains("RootfsManager.sourceDigest(url)")
+        && view.contains("digest == MinisDevEnvironmentInstaller.archiveSHA256")
+        && view.contains("digest == MinisDevEnvironmentInstaller.flatV3ArchiveSHA256")
+        && view.contains("defer { try? FileManager.default.removeItem(at: payload) }")
+        && !view.contains("archive.filter({ $0.lowercased().hasSuffix(\".tar.gz\") }).count == 1"))
+check("generic installer refuses unapproved source digests before extraction",
+      rootfs.contains("isApprovedGenericSourceDigest(sourceDigest)")
+        && rootfs.contains("This generic archive digest is not approved for MinisDev deployment."))
+check("legacy import verifies fixed outer digest, manifest coverage and inner tar pin",
+      rootfs.contains("digest == archiveSHA256")
+        && rootfs.contains("Legacy kit SHA256SUMS does not uniquely cover all archive files")
+        && rootfs.contains("innerSize == innerTarByteCount")
+        && rootfs.contains("innerRow.0 == innerTarSHA256")
+        && rootfs.contains("tar -xf \\(innerTarPath) -C \\(stagePath) --strip-components=1"))
+check("only exact legacy or flat-v3 digest chooses an approved import route",
+      view.contains("digest == MinisDevEnvironmentInstaller.archiveSHA256")
+        && view.contains("digest == MinisDevEnvironmentInstaller.flatV3ArchiveSHA256")
+        && view.contains("This gzip archive is not an approved MinisDev build archive."))
 
 // MARK: - 7. Atomic swap and no main-thread IO
 
@@ -190,7 +211,19 @@ check("the import route is decided once from the bytes",
         && view.contains("static func stageImportedArchive(route: ImportRoute,")
         && view.contains("case .generic(let genericFormat):"))
 check("a generic archive keeps its original suffix through staging",
-      view.contains("appendingPathComponent(\"MinisDev-import-\\(UUID().uuidString).\\(suffix.isEmpty ? \"bin\" : suffix)\")"))
+       view.contains("appendingPathComponent(\"MinisDev-import-\\(UUID().uuidString).\\(suffix.isEmpty ? \"bin\" : suffix)\")"))
+check("agent capability snapshot has a cheap revision and mutation invalidation",
+      rootfs.contains("static func agentCapabilityRevision() -> UInt64")
+        && rootfs.contains("static func capabilitySnapshotForAgent() -> (revision: UInt64, fragment: String)")
+        && rootfs.contains("static func invalidateAgentCapabilitySnapshot()"))
+check("agent capability accessor computes current state and returns complete build facts",
+      rootfs.contains("static func capabilitySnapshotForAgent() -> (revision: UInt64, fragment: String)")
+        && rootfs.contains("switch state() {")
+        && rootfs.contains("/root/MinisDev") && rootfs.contains("build-v2.py")
+        && rootfs.contains("build-tipa.py") && rootfs.contains("build-only")
+        && rootfs.contains("RootHide arm64e") && rootfs.contains("iPhoneOS16.4 SDK")
+        && !rootfs.contains("refreshCapabilitySnapshotForAgent")
+        && !rootfs.contains("hidden.documentsPath.map { \"\\($0)/Downloads\""))
 
 print(failures == 0 ? "PASS MinisDevGenericArchive" : "FAILURES \(failures)")
 exit(failures == 0 ? 0 : 1)

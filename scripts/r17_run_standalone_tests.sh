@@ -109,6 +109,7 @@ for name in \
   R9RuntimeEnvironment R9SidebarPerf R9BackgroundEntry R9BackupNavigation \
   R9TelemetrySingleRow MinisDevLocalization RootfsActionsContract \
   RootHideReachability MinisDevRootfsInstaller MinisDevGenericArchive \
+  MinisDevAgentCapability \
   RootfsMaintenanceOperation RootfsMaintenanceMode MarketplacePaginationGuard \
   RootfsFirstEntryAndMinisDevUI SkillSettingsNavigationInvariant \
   CompactionSummaryRecovery HelperSafeResumeRetry SessionLoadAssistantScanReuse \

@@ -446,6 +446,24 @@ final class R17MessageWriteReliabilityTests: XCTestCase {
 
     // MARK: - appendMessages: success contract
 
+    func testFreshSchemaCreatesTablesBeforeAddingSyncAndFolderColumns() async {
+        // A new ChatStore starts with an empty SQLite file. `addColumnIfMissing`
+        // on an absent table silently does nothing, so migrations for tables
+        // created later in createTables() must run after their CREATE TABLE.
+        let dirtyColumns = await queryInt("SELECT COUNT(*) FROM pragma_table_info('sync_dirty_records') WHERE name IN ('priority', 'created_at')")
+        let deviceColumns = await queryInt("SELECT COUNT(*) FROM pragma_table_info('sync_devices') WHERE name = 'upload_types'")
+        let folderColumns = await queryInt("SELECT COUNT(*) FROM pragma_table_info('folders') WHERE name IN ('pinned_at', 'description')")
+        XCTAssertEqual(dirtyColumns, 2)
+        XCTAssertEqual(deviceColumns, 1)
+        XCTAssertEqual(folderColumns, 2)
+
+        let sid = await makeSession("fresh-schema")
+        let appended = await store.appendMessages([message("fresh-schema-message", sid, text: "usable")])
+        XCTAssertTrue(appended)
+        let dirty = await dirtyCount(recordId: "fresh-schema-message")
+        XCTAssertGreaterThan(dirty, 0)
+    }
+
     func testSuccessfulAppendAssignsIncreasingSortOrdersAndNotifiesAfterCommit() async {
         let sid = await makeSession("success")
         let sessionBefore = await sessionRow(sid)

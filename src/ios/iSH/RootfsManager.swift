@@ -266,6 +266,12 @@ class RootfsManager {
         try MinisDevEnvironmentInstaller.prepareImportedArchive(from: sourceURL, to: destinationURL)
     }
 
+    /// True only when a direct gzip or a uniquely located ZIP member has the
+    /// exact legacy archive digest. ZIP filenames/extensions never authorize it.
+    static func isPinnedMinisDevArchive(from sourceURL: URL) -> Bool {
+        MinisDevEnvironmentInstaller.isPinnedLegacyArchive(from: sourceURL)
+    }
+
     /// Basenames of a ZIP's entries, without extracting anything.
     ///
     /// Used only to decide whether a picked ZIP is the pinned kit's outer
@@ -503,6 +509,7 @@ class RootfsManager {
     @discardableResult
     func reset(keepUserData: Bool = false) throws -> URL? {
         lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        defer { MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot() }
         guard !ISHKernel.shared.isBooted, !didResetWhileBooted else {
             throw NSError(domain: "RootfsManager", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Quit and reopen Minis before resetting RootFS; the Linux filesystem is already mounted."])
@@ -1273,9 +1280,17 @@ class RootfsManager {
 /// does not bundle or publish the kit.
 enum MinisDevEnvironmentInstaller {
     static let archiveSHA256 = "ce65e05da91b05d89e7eab98b174020b36fd785ae556e908802bc9b76417f888"
+    /// Approved flat v3 archive digest. No archive bytes are bundled; an
+    /// accepted file is still checked against the live structural contract.
+    static let flatV3ArchiveSHA256 = "6ec64ca9de64ac4a29c3974083d1332a782244c9dad2915a2cfcb61b3c945351"
     static let archiveByteCount: Int64 = 423_673_169
     static let innerTarSHA256 = "f4d55d786784b8b81abb4b18f4f680dd7b52c643244be9087e1fbbccac6e0f29"
     static let innerTarByteCount: Int64 = 352_215_040
+    /// Runtime cap and conservative preflight bound for the complete expanded
+    /// legacy wrapper (including MinisDev.tar). This is an explicit accepted
+    /// upper limit, not a claim that an absent archive fixture was measured.
+    /// Reject larger wrappers before payload normalization.
+    static let legacyWrapperExpandedBytes: Int64 = 512 * 1024 * 1024
     static let toolchainSHA256 = "3d0643480324e1b2708567e621a777ce6033d48e93566dbdeec273374f6c610c"
     static let expectedToolchainBytes: Int64 = 115_384_657
     static let expandedTreeBytes: Int64 = 333_453_808
@@ -1290,8 +1305,51 @@ enum MinisDevEnvironmentInstaller {
     /// can never mistake one for the other.
     static let genericMarkerName = ".minisdev-generic.json"
     static let genericMarkerId = "com.openminis.app.minisdev-generic/v1"
+    /// Digests with an explicitly approved provenance. Structural validation
+    /// remains mandatory; this list is not a substitute for validating files.
+    static let approvedGenericSourceDigests: Set<String> = [
+        archiveSHA256,
+        flatV3ArchiveSHA256
+    ]
+
+    static func isApprovedGenericSourceDigest(_ digest: String) -> Bool {
+        approvedGenericSourceDigests.contains(digest)
+    }
     private static let log = AppLogger(category: "MinisDevInstaller")
     private static let operationLock = NSLock()
+    private static let capabilityLock = NSLock()
+    private static var capabilityRevision: UInt64 = 0
+
+    /// Cheap revision token for prompt-cache keys; does not touch disk.
+    static func agentCapabilityRevision() -> UInt64 {
+        capabilityLock.lock(); defer { capabilityLock.unlock() }
+        return capabilityRevision
+    }
+
+    /// Build the agent-facing summary from lightweight marker/layout state.
+    /// `state()` uses lstat and small marker reads; it does not hash the SDK.
+    static func capabilitySnapshotForAgent() -> (revision: UInt64, fragment: String) {
+        let revision = agentCapabilityRevision()
+        let fragment: String
+        switch state() {
+        case .absent: fragment = "MinisDev RootFS environment: not installed."
+        case .installed:
+            let tipaBuilder = isRegularFile(targetHostURL.appendingPathComponent("v2/build-tipa.py"))
+            let packageFact = tipaBuilder
+                ? " `build-tipa.py` creates a package; output is delivered under active RootHide Documents/Downloads (builder validates path)."
+                : " This approved legacy kit does not include `build-tipa.py`; it can build with its listed entry points but does not claim TIPA packaging."
+            fragment = "MinisDev is installed at Linux /root/MinisDev. Build a project with `python3 /root/MinisDev/v2/build-v2.py <project-dir>`; the v1 `build-project.sh` path is also available.\(packageFact) This environment is build-only and does not install packages or auto-install optional debs. It targets RootHide arm64e and the bundled iPhoneOS16.4 SDK; newer SDK/API targets and non-RootHide hosts are not promised."
+        case .unmanagedConflict: fragment = "MinisDev RootFS environment: unmanaged content exists; do not overwrite automatically."
+        case .invalidManaged: fragment = "MinisDev RootFS environment: managed marker exists but payload validation failed; do not assume ready."
+        }
+        return (revision, fragment)
+    }
+
+    /// Call after any deployment/removal/reset that can change agent-visible
+    /// state. Monotonic, process-local, and deliberately cheap.
+    static func invalidateAgentCapabilitySnapshot() {
+        capabilityLock.lock(); capabilityRevision &+= 1; capabilityLock.unlock()
+    }
 
     struct InstallMarker: Codable {
         let schema: Int
@@ -1856,7 +1914,25 @@ enum MinisDevEnvironmentInstaller {
     static func state() -> State {
         let fm = FileManager.default
         guard pathExistsIncludingSymlink(targetHostURL) else { return .absent }
-        guard isRealDirectory(targetHostURL), hasManagedMarker(at: targetHostURL),
+        guard isRealDirectory(targetHostURL) else { return .unmanagedConflict }
+        if let data = try? Data(contentsOf: targetHostURL.appendingPathComponent(genericMarkerName)),
+           let marker = try? JSONDecoder().decode(GenericInstallMarker.self, from: data) {
+            guard marker.schema == 1, marker.markerId == genericMarkerId,
+                  isSHA256(marker.archiveSHA256),
+                  isApprovedGenericSourceDigest(marker.archiveSHA256),
+                   looksLikeBuildEnvironment(root: targetHostURL),
+                   isRealDirectory(targetHostURL.appendingPathComponent("v1")),
+                   isRealDirectory(targetHostURL.appendingPathComponent("v2")),
+                   isRealDirectory(targetHostURL.appendingPathComponent("shared/theos")),
+                   isRealDirectory(targetHostURL.appendingPathComponent("shared/theos/sdks/iPhoneOS16.4.sdk")),
+                   isRegularFile(targetHostURL.appendingPathComponent("v1/build-project.sh")),
+                   isRegularFile(targetHostURL.appendingPathComponent("v2/build-v2.py")),
+                   isRegularFile(targetHostURL.appendingPathComponent("v2/build-tipa.py")) else {
+                return .unmanagedConflict
+            }
+            return .installed(String(marker.archiveSHA256.prefix(12)))
+        }
+        guard hasApprovedMarker(at: targetHostURL),
               let data = try? Data(contentsOf: markerURL),
               let marker = try? JSONDecoder().decode(InstallMarker.self, from: data),
               marker.schema == 1,
@@ -1869,9 +1945,10 @@ enum MinisDevEnvironmentInstaller {
         let v2 = targetHostURL.appendingPathComponent("v2/build-v2.py")
         let toolchain = targetHostURL.appendingPathComponent("v2/toolchain.tar.gz")
         guard isRealDirectory(targetHostURL.appendingPathComponent("v1")),
-              isRealDirectory(targetHostURL.appendingPathComponent("v2")),
-              isRealDirectory(targetHostURL.appendingPathComponent("shared/theos")),
-              isRegularFile(v1), isRegularFile(v2), isRegularFile(toolchain) else {
+               isRealDirectory(targetHostURL.appendingPathComponent("v2")),
+               isRealDirectory(targetHostURL.appendingPathComponent("shared/theos")),
+               isRealDirectory(targetHostURL.appendingPathComponent("shared/theos/sdks/iPhoneOS16.4.sdk")),
+               isRegularFile(v1), isRegularFile(v2), isRegularFile(toolchain) else {
             return .invalidManaged(AppLocalized("required files or directories are missing or replaced by symlinks"))
         }
         return .installed(String(marker.archiveSHA256.prefix(12)))
@@ -2604,6 +2681,67 @@ enum MinisDevEnvironmentInstaller {
         }
     }
 
+    static func isPinnedLegacyArchive(from sourceURL: URL) -> Bool {
+        guard isRegularFile(sourceURL), !isSymlink(sourceURL) else { return false }
+        if detectEnvironmentArchiveFormat(sourceURL) == .gzip {
+            let size = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+            return size == archiveByteCount
+                && (try? sha256(of: sourceURL, progress: { _ in })) == archiveSHA256
+        }
+        guard detectEnvironmentArchiveFormat(sourceURL) == .zip,
+              let archive = ZIPArchive(url: sourceURL) else { return false }
+        let matches = archive.entries.filter { entry in
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true)
+            return !entry.isDirectory && parts.last == "MinisDevOfflineKit.tar.gz"
+                && !entry.path.hasPrefix("/") && !parts.contains("..") && !parts.contains(".")
+                && (entry.unixMode == 0 || (entry.unixMode & UInt32(S_IFMT)) == UInt32(S_IFREG))
+                && entry.uncompressedSize == Int(archiveByteCount)
+        }
+        guard matches.count == 1, let entry = matches.first else { return false }
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MinisDev-pinned-probe-\(UUID().uuidString).tar.gz")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard (try? archive.extractFile(for: entry, to: temp)), isRegularFile(temp) else { return false }
+        return (try? sha256(of: temp, progress: { _ in })) == archiveSHA256
+    }
+
+    static func sourceDigest(_ sourceURL: URL) -> String? {
+        guard isRegularFile(sourceURL), !isSymlink(sourceURL) else { return nil }
+        return try? sha256(of: sourceURL, progress: { _ in })
+    }
+
+    /// Extract only one safely named wrapper payload, for subsequent digest
+    /// routing. The caller owns/removes the returned temporary file.
+    static func uniqueKitGzipPayload(from sourceURL: URL) -> URL? {
+        guard detectEnvironmentArchiveFormat(sourceURL) == .zip,
+              isRegularFile(sourceURL), !isSymlink(sourceURL),
+              let archive = ZIPArchive(url: sourceURL) else { return nil }
+        let matches = archive.entries.filter { entry in
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: false)
+            return !entry.isDirectory && parts.last == "MinisDevOfflineKit.tar.gz"
+                && !entry.path.hasPrefix("/") && !entry.path.contains("\\") && !entry.path.contains("\0")
+                && !parts.contains("..") && !parts.contains(".")
+                && !parts.contains(where: { $0.isEmpty })
+                && (entry.unixMode == 0 || (entry.unixMode & UInt32(S_IFMT)) == UInt32(S_IFREG))
+                && entry.uncompressedSize > 0 && entry.uncompressedSize <= 512 * 1024 * 1024
+        }
+        guard matches.count == 1, let entry = matches.first else { return nil }
+        let payload = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MinisDev-kit-payload-\(UUID().uuidString).tar.gz")
+        do {
+            try archive.extractFile(for: entry, to: payload,
+                                    ceiling: Int(EnvironmentArchiveLimits.singleEntryBytes))
+            guard isRegularFile(payload), hasExpectedArchiveSignature(payload) else {
+                try? FileManager.default.removeItem(at: payload)
+                return nil
+            }
+            return payload
+        } catch {
+            try? FileManager.default.removeItem(at: payload)
+            return nil
+        }
+    }
+
     /// Convert a Files-imported outer `environment.zip` into the exact
     /// `MinisDevOfflineKit.tar.gz` payload expected by `install`.  A direct
     /// `.tar.gz`/`.tgz` is copied as-is.  ZIPs must contain exactly one
@@ -2629,11 +2767,13 @@ enum MinisDevEnvironmentInstaller {
                 throw InstallError.invalidPayload(AppLocalized("Could not open the selected ZIP archive."))
             }
             let matches = archive.entries.filter { entry in
+                let path = entry.path.lowercased()
                 let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true)
                 return !entry.isDirectory && parts.last == "MinisDevOfflineKit.tar.gz"
+                    && !entry.path.hasPrefix("/") && !parts.contains("..") && !parts.contains(".")
             }
             guard matches.count == 1, let entry = matches.first else {
-                throw InstallError.invalidPayload(AppLocalized("ZIP must contain exactly one MinisDevOfflineKit.tar.gz file."))
+                throw InstallError.invalidPayload(AppLocalized("ZIP must contain exactly one safe MinisDevOfflineKit.tar.gz file."))
             }
             let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true)
             guard !entry.path.hasPrefix("/"), !parts.contains(".."), !parts.contains("."),
@@ -2646,14 +2786,16 @@ enum MinisDevEnvironmentInstaller {
             try archive.extractFile(for: entry, to: temporary)
         } else if ext == "gz" || ext == "tgz" {
             let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? -1
-            guard size == archiveByteCount, hasExpectedArchiveSignature(sourceURL) else {
-                throw InstallError.invalidPayload(AppLocalized("Selected gzip archive does not match the expected MinisDev kit size or format."))
+            let digest = try sha256(of: sourceURL, progress: { _ in })
+            guard size == archiveByteCount, digest == archiveSHA256, hasExpectedArchiveSignature(sourceURL) else {
+                throw InstallError.invalidPayload(AppLocalized("Selected gzip archive does not match the approved legacy MinisDev kit digest, size, or format."))
             }
             try fm.copyItem(at: sourceURL, to: temporary)
         } else {
             throw InstallError.invalidPayload(AppLocalized("Select MinisDevOfflineKit.tar.gz or an environment ZIP."))
         }
-        guard isRegularFile(temporary), hasExpectedArchiveSignature(temporary) else {
+        guard isRegularFile(temporary), hasExpectedArchiveSignature(temporary),
+              (try sha256(of: temporary, progress: { _ in })) == archiveSHA256 else {
             throw InstallError.invalidPayload(AppLocalized("Prepared archive is not a regular gzip file."))
         }
         if fm.fileExists(atPath: destinationURL.path) { try fm.removeItem(at: destinationURL) }
@@ -3103,6 +3245,7 @@ enum MinisDevEnvironmentInstaller {
                         replacingManaged: Bool,
                         handle: DeviceShellProcessHandle,
                         progress: @escaping (String) -> Void) throws {
+        defer { invalidateAgentCapabilitySnapshot() }
         operationLock.lock(); defer { operationLock.unlock() }
         try RootfsManager.shared.withLifecycleLock {
             try installWhileHoldingLifecycleLock(from: sourceURL,
@@ -3166,7 +3309,7 @@ enum MinisDevEnvironmentInstaller {
         // before `install` is entered, so it already consumes part of the
         // volume's free space. Count only the remaining inner-tar + expanded
         // stage + optional old version + safety margin here.
-        let required = innerTarByteCount + expandedTreeBytes
+        let required = legacyWrapperExpandedBytes + innerTarByteCount + expandedTreeBytes
             + (targetAlreadyExists ? expandedTreeBytes : 0) + 128 * 1024 * 1024
         guard free >= required else { throw InstallError.noSpace(required: required, available: free) }
 
@@ -3235,7 +3378,7 @@ enum MinisDevEnvironmentInstaller {
             throw InstallError.shellFailed(probeResult.output.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         let missingHostTools = probeResult.output
-            .split(whereSeparator: \.isNewline)
+            .split(whereSeparator: { $0.isNewline })
             .compactMap { line -> String? in
                 guard line.hasPrefix("MISSING:") else { return nil }
                 return String(line.dropFirst("MISSING:".count))
@@ -3308,21 +3451,144 @@ enum MinisDevEnvironmentInstaller {
         let archivePath = DeviceShellExecutor.shellQuote(sourceURL.path)
         let stagePath = DeviceShellExecutor.shellQuote(stage.path)
         let innerTarURL = stage.appendingPathComponent(".MinisDev.payload.tar")
-        let innerTarPath = DeviceShellExecutor.shellQuote(innerTarURL.path)
-        let extractPayload = "set -eu; command -v tar >/dev/null 2>&1 || { echo 'Missing device-side tar' >&2; exit 127; }; "
-            + "tar -xOzf \(archivePath) MinisDevOfflineKit/MinisDev.tar > \(innerTarPath)"
-        let extractResult = runDeviceShell(extractPayload, handle: handle, timeout: 2400)
-        guard extractResult.exitCode == 0, !extractResult.timedOut else {
-            let output = extractResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if output.contains("Missing device-side tar") { throw InstallError.missingHostTool("tar") }
-            throw InstallError.shellFailed(output)
+        // The archive digest is the trust anchor. The embedded manifest is
+        // nevertheless required to account for every regular archive member,
+        // and its MinisDev.tar row must agree with the independently pinned
+        // inner digest below. README/checksum prose is never trusted.
+        let listingComplete = "MINISDEV_LIST_COMPLETE"
+        let membersURL = stage.appendingPathComponent(".MinisDev-archive-members")
+        let membersPath = DeviceShellExecutor.shellQuote(membersURL.path)
+        let listPayload = "set -eu; tar -tzf \(archivePath) > \(membersPath); printf '\\n\(listingComplete)\\n' >> \(membersPath); "
+            + "echo \(listingComplete)"
+        let listResult = runDeviceShell(listPayload, handle: handle, timeout: 600)
+        guard listResult.exitCode == 0, !listResult.timedOut else {
+            throw InstallError.shellFailed(listResult.output.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        guard listResult.output.trimmingCharacters(in: .whitespacesAndNewlines) == listingComplete,
+              isRegularFile(membersURL),
+              let listingBytes = try? Data(contentsOf: membersURL), listingBytes.count <= 16 * 1024 * 1024 else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy archive listing was incomplete; refusing extraction."))
+        }
+        let listing = String(decoding: listingBytes, as: UTF8.self)
+        let listingLines = listing.split(whereSeparator: { $0.isNewline }).map(String.init)
+        guard listingLines.last == listingComplete else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy archive listing was incomplete; refusing extraction."))
+        }
+        let members = Array(listingLines.dropLast())
+        guard !members.isEmpty, members.count <= EnvironmentArchiveLimits.entries,
+              members.allSatisfy({ path in
+                  let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+                  let parts = trimmed.split(separator: "/", omittingEmptySubsequences: true)
+                  return !trimmed.isEmpty && !trimmed.hasPrefix("/") && !trimmed.contains("\\")
+                      && !parts.contains("..") && !parts.contains(".") && !trimmed.contains("\0")
+                      && !trimmed.contains("\n") && !trimmed.contains("\r")
+                      && parts.first == "MinisDevOfflineKit"
+              }),
+              members.filter({ $0 == "MinisDevOfflineKit/SHA256SUMS" }).count == 1,
+              members.filter({ $0 == "MinisDevOfflineKit/MinisDev.tar" }).count == 1 else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy kit archive paths or required checksum members are invalid."))
+        }
+        let innerTarPath = DeviceShellExecutor.shellQuote(innerTarURL.path)
+        let wrapperURL = stage.appendingPathComponent(".MinisDev-verified-wrapper", isDirectory: true)
+        let wrapperPath = DeviceShellExecutor.shellQuote(wrapperURL.path)
+        try fm.createDirectory(at: wrapperURL, withIntermediateDirectories: false)
+        let extractWrapper = "set -eu; tar -xzf \(archivePath) -C \(wrapperPath) --no-same-owner --no-same-permissions; "
+            + "test -f \(wrapperPath)/MinisDevOfflineKit/MinisDev.tar; "
+            + "test -f \(wrapperPath)/MinisDevOfflineKit/SHA256SUMS"
+        let wrapperResult = runDeviceShell(extractWrapper, handle: handle, timeout: 2400)
+        guard wrapperResult.exitCode == 0, !wrapperResult.timedOut else {
+            throw InstallError.invalidPayload(AppLocalized("Could not safely stage the approved legacy wrapper."))
+        }
+        let sumsURL = wrapperURL.appendingPathComponent("MinisDevOfflineKit/SHA256SUMS")
+        guard isRegularFile(sumsURL), isRegularFile(wrapperURL.appendingPathComponent("MinisDevOfflineKit/MinisDev.tar")),
+              directoryByteSize(wrapperURL) <= legacyWrapperExpandedBytes else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy wrapper expanded contents exceed the safe staging limit."))
+        }
+        let sums = try String(contentsOf: sumsURL, encoding: .utf8)
+        let rows = sums.split(whereSeparator: { $0.isNewline }).compactMap { line -> (String, String)? in
+            let columns = line.split(omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            guard columns.count == 2 else { return nil }
+            let digest = String(columns[0]).lowercased()
+            var name = String(columns[1])
+            if name.hasPrefix("*") { name.removeFirst() }
+            if !name.hasPrefix("MinisDevOfflineKit/") { name = "MinisDevOfflineKit/" + name }
+            return (digest, name)
+        }
+        let expectedNames = Set(members.filter { !$0.hasSuffix("/") && $0 != "MinisDevOfflineKit/SHA256SUMS" }.map { String($0) })
+        guard rows.count == expectedNames.count,
+              Set(rows.map { $0.1 }) == expectedNames,
+              Set(rows.map { $0.1 }).count == rows.count,
+              rows.allSatisfy({ isSHA256($0.0) }),
+              let innerRow = rows.first(where: { $0.1 == "MinisDevOfflineKit/MinisDev.tar" }),
+              innerRow.0 == innerTarSHA256 else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy kit SHA256SUMS does not uniquely cover all archive files and the approved inner tar."))
+        }
+        guard !rows.contains(where: { $0.1.hasSuffix("/") }) else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy kit SHA256SUMS contains a directory entry."))
+        }
+        for (expected, archivePathName) in rows {
+            guard archivePathName.hasPrefix("MinisDevOfflineKit/") else {
+                throw InstallError.invalidPayload(AppLocalized("Legacy kit SHA256SUMS contains an unsafe member path."))
+            }
+            let relative = String(archivePathName.dropFirst("MinisDevOfflineKit/".count))
+            let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+            guard !relative.isEmpty, !relative.hasPrefix("/"), !relative.contains("\\"),
+                  !parts.contains(where: { $0.isEmpty || $0 == ".." || $0 == "." }) else {
+                throw InstallError.invalidPayload(AppLocalized("Legacy kit SHA256SUMS contains an unsafe member path."))
+            }
+            let memberURL = wrapperURL.appendingPathComponent("MinisDevOfflineKit", isDirectory: true)
+                .appendingPathComponent(relative)
+            guard isRegularFile(memberURL),
+                  try sha256(of: memberURL, progress: { _ in }, isCancelled: { handle.isCancelled }) == expected else {
+                throw InstallError.invalidPayload(AppLocalized("Legacy kit member did not match SHA256SUMS."))
+            }
+        }
+        let stagedInnerTar = wrapperURL.appendingPathComponent("MinisDevOfflineKit/MinisDev.tar")
+        guard isRegularFile(stagedInnerTar) else {
+            throw InstallError.invalidPayload(AppLocalized("Legacy inner tar is not a regular file."))
+        }
+        try fm.moveItem(at: stagedInnerTar, to: innerTarURL)
+        try fm.removeItem(at: wrapperURL)
+        try? fm.removeItem(at: membersURL)
         let innerAttrs = try fm.attributesOfItem(atPath: innerTarURL.path)
         let innerSize = (innerAttrs[.size] as? NSNumber)?.int64Value ?? -1
         guard innerSize == innerTarByteCount,
               try sha256(of: innerTarURL, progress: { _ in }, isCancelled: { handle.isCancelled }) == innerTarSHA256 else {
             throw InstallError.invalidPayload(AppLocalized("inner MinisDev.tar checksum/size mismatch"))
         }
+        let innerListingComplete = "MINISDEV_INNER_LIST_COMPLETE"
+        let innerMembersURL = stage.appendingPathComponent(".MinisDev-inner-members")
+        let innerMembersPath = DeviceShellExecutor.shellQuote(innerMembersURL.path)
+        let innerList = runDeviceShell("tar -tf \(innerTarPath) > \(innerMembersPath); printf '\\n\(innerListingComplete)\\n' >> \(innerMembersPath); echo \(innerListingComplete)",
+                                       handle: handle, timeout: 300)
+        guard innerList.exitCode == 0, !innerList.timedOut else {
+            throw InstallError.invalidPayload(AppLocalized("Could not safely inspect the inner MinisDev.tar."))
+        }
+        guard innerList.output.trimmingCharacters(in: .whitespacesAndNewlines) == innerListingComplete,
+              isRegularFile(innerMembersURL),
+              let innerListingBytes = try? Data(contentsOf: innerMembersURL),
+              innerListingBytes.count <= 16 * 1024 * 1024 else {
+            throw InstallError.invalidPayload(AppLocalized("Inner archive listing was incomplete; refusing extraction."))
+        }
+        let innerLines = String(decoding: innerListingBytes, as: UTF8.self)
+            .split(whereSeparator: { $0.isNewline }).map(String.init)
+        guard innerLines.last == innerListingComplete else {
+            throw InstallError.invalidPayload(AppLocalized("Inner archive listing was incomplete; refusing extraction."))
+        }
+        let innerMembers = Array(innerLines.dropLast())
+        guard !innerMembers.isEmpty, innerMembers.count <= EnvironmentArchiveLimits.entries,
+              innerMembers.allSatisfy({ path in
+                  let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+                  let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+                  return trimmed.hasPrefix("MinisDev/") && !trimmed.hasPrefix("/")
+                      && !trimmed.contains("\\") && !trimmed.contains("\0")
+                      && !trimmed.contains("\n") && !trimmed.contains("\r")
+                      && !parts.contains("..") && !parts.contains(".")
+                      && !parts.contains(where: { $0.isEmpty })
+              }) else {
+            throw InstallError.invalidPayload(AppLocalized("Inner archive must contain exactly one safe MinisDev/ tree."))
+        }
+        try? fm.removeItem(at: innerMembersURL)
         progress(AppLocalized("Inner MinisDev.tar SHA-256 verified; extracting files…"))
         let expandPayload = "set -eu; tar -xf \(innerTarPath) -C \(stagePath) --strip-components=1; rm -f -- \(innerTarPath); "
             + "test -x \(stagePath)/v1/build-project.sh; "
@@ -3422,6 +3688,7 @@ enum MinisDevEnvironmentInstaller {
     }
 
     static func remove() throws {
+        defer { invalidateAgentCapabilitySnapshot() }
         operationLock.lock(); defer { operationLock.unlock() }
         try RootfsManager.shared.withLifecycleLock {
             try removeWhileHoldingLifecycleLock()
@@ -3451,6 +3718,7 @@ enum MinisDevEnvironmentInstaller {
         handle: DeviceShellProcessHandle,
         progress: @escaping (String) -> Void
     ) throws -> EnvironmentArchiveFormat {
+        defer { invalidateAgentCapabilitySnapshot() }
         operationLock.lock(); defer { operationLock.unlock() }
         return try RootfsManager.shared.withLifecycleLock {
             try installGenericEnvironmentWhileLocked(from: sourceURL,
@@ -3476,6 +3744,11 @@ enum MinisDevEnvironmentInstaller {
         guard RootfsManager.shared.isInstalled else { throw InstallError.rootfsMissing }
         guard isRegularFile(sourceURL), !isSymlink(sourceURL) else {
             throw InstallError.invalidPayload(AppLocalized("Selected archive is not a regular file."))
+        }
+
+        guard let sourceDigest = try? sha256(of: sourceURL, progress: { _ in }, isCancelled: { handle.isCancelled }),
+              isApprovedGenericSourceDigest(sourceDigest) else {
+            throw InstallError.invalidPayload(AppLocalized("This generic archive digest is not approved for MinisDev deployment."))
         }
 
         // The RootHide copy blocks this the same way it blocks the pinned kit:
@@ -3586,6 +3859,10 @@ enum MinisDevEnvironmentInstaller {
             // is identical no matter how the archive was packed.
             try flattenEnvironmentRoot(root, into: stage)
         }
+        guard isRealDirectory(stage.appendingPathComponent("shared/theos/sdks/iPhoneOS16.4.sdk")),
+              isRegularFile(stage.appendingPathComponent("v2/build-tipa.py")) else {
+            throw InstallError.invalidPayload(AppLocalized("Approved flat v3 environment is missing its iPhoneOS16.4 SDK or v2/build-tipa.py."))
+        }
         try verifyExpandedTreeLimits(at: stage)
         let expanded = directoryByteSize(stage)
         let remainingFree = ((try? fm.attributesOfFileSystem(forPath: RootfsManager.shared.dataPath.path)[.systemFreeSize]) as? NSNumber)?.int64Value ?? 0
@@ -3595,7 +3872,7 @@ enum MinisDevEnvironmentInstaller {
         }
 
         progress(AppLocalized("Writing the environment marker…"))
-        try writeGenericInstallMarker(at: stage, format: format, sourceURL: sourceURL,
+        try writeGenericInstallMarker(at: stage, format: format, digest: sourceDigest,
                                       hiddenDocuments: hiddenResolution.documentsPath ?? "")
         // Hand the user a note about what this copy is, next to the tree.
         try writeRootfsIntegrationGuide(at: stage)
@@ -3747,10 +4024,8 @@ enum MinisDevEnvironmentInstaller {
     /// makes that explicit in the marker itself.
     private static func writeGenericInstallMarker(at stage: URL,
                                                  format: EnvironmentArchiveFormat,
-                                                 sourceURL: URL,
+                                                 digest: String,
                                                  hiddenDocuments: String) throws {
-        let digest = (try? sha256(of: sourceURL, progress: { _ in }, isCancelled: { false }))
-            ?? String(repeating: "0", count: 64)
         let marker = GenericInstallMarker(
             schema: 1,
             markerId: Self.genericMarkerId,

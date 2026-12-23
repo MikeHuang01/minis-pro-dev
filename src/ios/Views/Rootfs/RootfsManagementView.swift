@@ -1217,20 +1217,19 @@ class RootfsManagementViewModel: ObservableObject {
         // the extension, so a `.zip` that is really a `.tar.gz` still works and
         // an actual RAR is refused with the honest reason.
         let format = MinisDevEnvironmentInstaller.detectEnvironmentArchiveFormat(url)
-        switch Self.importRoute(for: url, format: format) {
-        case .refused(let reason):
-            showMinisDevError(reason)
+        if format == .rar || !format.isSupported {
+            let route = Self.importRoute(for: url, format: format)
+            if case .refused(let reason) = route { showMinisDevError(reason) }
             return
-        case .pinnedKit, .generic:
-            break
         }
         // Standard files are read directly into the final staged gzip. Mounted
         // paths need an extra coordinated snapshot before ZIP extraction.
-        let mountedSourceCopies = MountedFolderCoordinator.isUnderMount(url) ? 2 : 0
         let selectedSourceSize = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value
             ?? MinisDevEnvironmentInstaller.archiveByteCount
-        if !hasSpaceForArchiveAndDeployment(sourceCopies: mountedSourceCopies, sourceBytes: selectedSourceSize) {
-            showMinisDevError(minisDevSpaceErrorText(sourceCopies: mountedSourceCopies, sourceBytes: selectedSourceSize))
+        if !hasSpaceForArchiveAndDeployment(sourceCopies: 2, sourceBytes: selectedSourceSize,
+                                            outerZIP: format == .zip) {
+            showMinisDevError(minisDevSpaceErrorText(sourceCopies: 2, sourceBytes: selectedSourceSize,
+                                                     outerZIP: format == .zip))
             return
         }
         isProcessing = true
@@ -1238,7 +1237,6 @@ class RootfsManagementViewModel: ObservableObject {
         minisDevOperationSucceeded = false
         minisDevImportCancelled = false
         minisDevStatusMessage = AppLocalized("Copying selected archive from Files…")
-        let route = Self.importRoute(for: url, format: format)
         let suffix = url.pathExtension.lowercased()
         DispatchQueue.global(qos: .userInitiated).async {
             let accessed = url.startAccessingSecurityScopedResource()
@@ -1248,28 +1246,27 @@ class RootfsManagementViewModel: ObservableObject {
             // normalised into a `.tar.gz` it is not.
             let local = FileManager.default.temporaryDirectory
                 .appendingPathComponent("MinisDev-import-\(UUID().uuidString).\(suffix.isEmpty ? "bin" : suffix)")
+            let sourceStage = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MinisDev-source-\(UUID().uuidString).\(suffix.isEmpty ? "bin" : suffix)")
             do {
+                defer { try? FileManager.default.removeItem(at: sourceStage) }
                 if MountedFolderCoordinator.isUnderMount(url) {
-                    let source = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("MinisDev-source-\(UUID().uuidString).\(suffix)")
-                    defer { try? FileManager.default.removeItem(at: source) }
-                    try Self.copyPickedArchive(from: url, to: source)
-                    try Self.stageImportedArchive(route: route, from: source, to: local)
+                    try Self.copyPickedArchive(from: url, to: sourceStage)
                 } else {
                     var coordinatorError: NSError?
                     var copyError: Error?
                     NSFileCoordinator().coordinate(readingItemAt: url, options: [.withoutChanges],
-                                                   writingItemAt: local, options: .forReplacing,
+                                                   writingItemAt: sourceStage, options: .forReplacing,
                                                    error: &coordinatorError) { coordinatedSource, coordinatedDestination in
                         do {
-                            try Self.stageImportedArchive(route: route,
-                                                          from: coordinatedSource,
-                                                          to: coordinatedDestination)
+                            try FileManager.default.copyItem(at: coordinatedSource, to: coordinatedDestination)
                         } catch { copyError = error }
                     }
                     if let coordinatorError { throw coordinatorError }
                     if let copyError { throw copyError }
                 }
+                let route = Self.importRoute(for: sourceStage, format: format)
+                try Self.stageImportedArchive(route: route, from: sourceStage, to: local)
                 DispatchQueue.main.async {
                     if self.minisDevImportCancelled {
                         self.minisDevImportCancelled = false
@@ -1324,25 +1321,26 @@ class RootfsManagementViewModel: ObservableObject {
         guard format.isSupported else {
             return .refused(AppLocalized("This file is not a recognised environment archive. Supported formats are ZIP, TAR, TAR.GZ/.TGZ and TAR.XZ."))
         }
-        let fm = FileManager.default
         if format == .gzip {
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? -1
-            // Only the pinned kit has this exact size. Any other .tar.gz is a
-            // generic environment, which is the whole point of this change.
-            if size == MinisDevEnvironmentInstaller.archiveByteCount {
-                return .pinnedKit
+            guard let digest = RootfsManager.sourceDigest(url) else {
+                return .refused(AppLocalized("Could not verify the selected archive digest."))
             }
-        }
-        if format == .zip {
-            // The outer environment archive that CONTAINS the pinned kit still
-            // goes through the pinned path so its SHA-256 is verified. A zip of
-            // any other shape is a generic environment.
-            if let archive = RootfsManager.zipEntryBasenames(url),
-               archive.filter({ $0 == "MinisDevOfflineKit.tar.gz" }).count == 1 {
-                return .pinnedKit
+            if digest == MinisDevEnvironmentInstaller.archiveSHA256 { return .pinnedKit }
+            if digest == MinisDevEnvironmentInstaller.flatV3ArchiveSHA256 { return .generic(.gzip) }
+            return .refused(AppLocalized("This gzip archive is not an approved MinisDev build archive."))
+        } else if format == .zip {
+            guard let payload = MinisDevEnvironmentInstaller.uniqueKitGzipPayload(from: url) else {
+                return .refused(AppLocalized("ZIP must contain exactly one safe MinisDevOfflineKit.tar.gz file."))
             }
+            defer { try? FileManager.default.removeItem(at: payload) }
+            guard let digest = RootfsManager.sourceDigest(payload) else {
+                return .refused(AppLocalized("Could not verify the ZIP payload digest."))
+            }
+            if digest == MinisDevEnvironmentInstaller.archiveSHA256 { return .pinnedKit }
+            if digest == MinisDevEnvironmentInstaller.flatV3ArchiveSHA256 { return .generic(.gzip) }
+            return .refused(AppLocalized("The ZIP payload digest is not approved."))
         }
-        return .generic(format)
+        return .refused(AppLocalized("This archive format has no approved MinisDev installer route."))
     }
 
     /// Stage the picked file exactly as the receiving installer expects it.
@@ -1352,13 +1350,18 @@ class RootfsManagementViewModel: ObservableObject {
         switch route {
         case .pinnedKit:
             _ = try RootfsManager.prepareMinisDevImportedArchive(from: source, to: destination)
+        case .generic(.gzip):
+            if MinisDevEnvironmentInstaller.detectEnvironmentArchiveFormat(source) == .zip {
+                guard let payload = MinisDevEnvironmentInstaller.uniqueKitGzipPayload(from: source) else {
+                    throw MinisDevEnvironmentInstaller.InstallError.invalidPayload(AppLocalized("ZIP must contain exactly one safe MinisDevOfflineKit.tar.gz file."))
+                }
+                try FileManager.default.moveItem(at: payload, to: destination)
+            } else {
+                try FileManager.default.copyItem(at: source, to: destination)
+            }
         case .generic:
-            // Byte-for-byte: the generic installer re-sniffs the format and
-            // does its own validation, so a normalising copy here would only
-            // hide what the user actually selected.
-            let fm = FileManager.default
-            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-            try fm.copyItem(at: source, to: destination)
+            throw MinisDevEnvironmentInstaller.InstallError.unsupportedEnvironmentArchive(
+                AppLocalized("Only the approved legacy and flat v3 MinisDev archives can be deployed."))
         case .refused(let reason):
             throw MinisDevEnvironmentInstaller.InstallError.invalidPayload(reason)
         }
@@ -1447,9 +1450,14 @@ class RootfsManagementViewModel: ObservableObject {
                     handle: shellHandle) { phase in
                         DispatchQueue.main.async { self.minisDevStatusMessage = phase }
                     }
+                let receiptIsManaged: Bool
+                if case .installed = MinisDevEnvironmentInstaller.state() { receiptIsManaged = true }
+                else { receiptIsManaged = false }
                 DispatchQueue.main.async {
-                    self.finishMinisDevOperation(success: true,
-                                                 message: AppLocalized("Environment deployed to Linux /root/MinisDev."),
+                    self.finishMinisDevOperation(success: receiptIsManaged,
+                                                 message: receiptIsManaged
+                                                    ? AppLocalized("Environment deployed to Linux /root/MinisDev.")
+                                                    : AppLocalized("Deployment finished, but its receipt did not verify as managed; review the RootFS state before use."),
                                                  forceRefresh: true)
                 }
             } catch {
@@ -1472,8 +1480,12 @@ class RootfsManagementViewModel: ObservableObject {
             showMinisDevError(reason)
             return
         }
-        guard hasSpaceForArchiveAndDeployment(sourceCopies: 0, sourceBytes: 0) else {
-            showMinisDevError(minisDevSpaceErrorText(sourceCopies: 0, sourceBytes: 0))
+        guard hasSpaceForArchiveAndDeployment(sourceCopies: 1,
+                                              sourceBytes: MinisDevEnvironmentInstaller.archiveByteCount,
+                                              outerZIP: false) else {
+            showMinisDevError(minisDevSpaceErrorText(sourceCopies: 1,
+                                                     sourceBytes: MinisDevEnvironmentInstaller.archiveByteCount,
+                                                     outerZIP: false))
             return
         }
         let raw = minisDevDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1604,9 +1616,15 @@ class RootfsManagementViewModel: ObservableObject {
                     handle: shellHandle) { phase in
                     DispatchQueue.main.async { self.minisDevStatusMessage = phase }
                 }
+                let receiptIsManaged: Bool
+                if case .installed = MinisDevEnvironmentInstaller.state() { receiptIsManaged = true }
+                else { receiptIsManaged = false }
                 DispatchQueue.main.async {
-                    self.finishMinisDevOperation(success: true,
-                        message: AppLocalized("MinisDev was deployed to Linux /root/MinisDev."))
+                    self.finishMinisDevOperation(success: receiptIsManaged,
+                        message: receiptIsManaged
+                            ? AppLocalized("MinisDev was deployed to Linux /root/MinisDev.")
+                            : AppLocalized("Deployment finished, but its receipt did not verify as managed; review the RootFS state before use."),
+                        forceRefresh: true)
                 }
             } catch MinisDevEnvironmentInstaller.InstallError.currentAlreadyInstalled {
                 DispatchQueue.main.async {
@@ -1736,6 +1754,9 @@ class RootfsManagementViewModel: ObservableObject {
         minisDevOperationSucceeded = success
         minisDevStatusMessage = message
         discardPendingMinisDevArchive()
+        // Keep prompt consumers from retaining a stale environment receipt on
+        // both success and failure (a failed transaction may have rolled back).
+        MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot()
         // [T-minisdev-roothide-removal] A completed deploy/remove changed what
         // the scan reports, so it must not be answered from the cache.
         if forceRefresh { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
@@ -1747,26 +1768,39 @@ class RootfsManagementViewModel: ObservableObject {
             forPath: RootfsManager.shared.dataPath.path)[.systemFreeSize]) as? NSNumber)?.int64Value ?? 0
     }
 
-    private func requiredMinisDevSourceSpace(sourceCopies: Int, sourceBytes: Int64) -> Int64 {
-        // `sourceCopies` is 0 for already coordinated Files/download staging
-        // (the normalized gzip occupies one tmp copy), and 2 for a mounted
-        // source requiring both a snapshot and a normalized gzip. Count the
-        // selected archive's actual source size for mounted ZIP imports.
-        MinisDevEnvironmentInstaller.archiveByteCount
-            + (sourceCopies == 2 ? sourceBytes : 0)
+    private func requiredMinisDevSourceSpace(sourceCopies: Int, sourceBytes: Int64,
+                                             outerZIP: Bool) -> Int64 {
+        // Import stages a source snapshot and a normalized payload. A ZIP can
+        // transiently hold sourceStage + one extracted gzip candidate (capped
+        // at 512 MiB); that candidate is MOVED into the deploy path, not copied.
+        // A direct gzip needs sourceStage + destination, both sized by source.
+        let importCopies: Int64
+        if outerZIP {
+            importCopies = sourceBytes + 512 * 1024 * 1024
+        } else {
+            importCopies = Int64(max(0, sourceCopies)) * sourceBytes
+        }
+        return importCopies
+            + MinisDevEnvironmentInstaller.legacyWrapperExpandedBytes
             + MinisDevEnvironmentInstaller.innerTarByteCount
             + MinisDevEnvironmentInstaller.expandedTreeBytes
             + (minisDevIsManaged ? MinisDevEnvironmentInstaller.expandedTreeBytes : 0)
             + 128 * 1024 * 1024
     }
 
-    private func hasSpaceForArchiveAndDeployment(sourceCopies: Int, sourceBytes: Int64) -> Bool {
-        availableMinisDevSpace >= requiredMinisDevSourceSpace(sourceCopies: sourceCopies, sourceBytes: sourceBytes)
+    private func hasSpaceForArchiveAndDeployment(sourceCopies: Int, sourceBytes: Int64,
+                                                  outerZIP: Bool) -> Bool {
+        availableMinisDevSpace >= requiredMinisDevSourceSpace(sourceCopies: sourceCopies,
+                                                              sourceBytes: sourceBytes,
+                                                              outerZIP: outerZIP)
     }
 
-    private func minisDevSpaceErrorText(sourceCopies: Int, sourceBytes: Int64) -> String {
+    private func minisDevSpaceErrorText(sourceCopies: Int, sourceBytes: Int64,
+                                        outerZIP: Bool) -> String {
         let free = ByteCountFormatter.string(fromByteCount: availableMinisDevSpace, countStyle: .file)
-        let required = ByteCountFormatter.string(fromByteCount: requiredMinisDevSourceSpace(sourceCopies: sourceCopies, sourceBytes: sourceBytes), countStyle: .file)
+        let required = ByteCountFormatter.string(fromByteCount: requiredMinisDevSourceSpace(sourceCopies: sourceCopies,
+                                                                                             sourceBytes: sourceBytes,
+                                                                                             outerZIP: outerZIP), countStyle: .file)
         return String(format: AppLocalized("Not enough free space to stage and deploy the environment: need about %@, available %@. Free storage and try again."),
                       required, free)
     }
@@ -1912,6 +1946,7 @@ class RootfsManagementViewModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let backup = try RootfsManager.shared.reset(keepUserData: keepUserData)
+                MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot()
 
                 DispatchQueue.main.async {
                     self.isProcessing = false
@@ -1959,6 +1994,7 @@ class RootfsManagementViewModel: ObservableObject {
                     self.refresh()
                 }
             } catch {
+                MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot()
                 DispatchQueue.main.async {
                     self.isProcessing = false
                     self.lastOperationSuccess = false

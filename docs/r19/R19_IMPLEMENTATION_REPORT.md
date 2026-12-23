@@ -1,8 +1,8 @@
 # Minis Pro R19 implementation report
 
 > Candidate identity: **1.9.0 (13)**, branch `r19/dev`, code candidate
-> `7eb47ad` plus the compile fixes in `ceb2747` (GitHub snapshot
-> `2163b3f4`). This report covers implementation and static evidence; final
+> `ead7807` (includes compile fixes `ceb2747`; GitHub snapshot `737e06c7`).
+> This report covers implementation and static evidence; final
 > CI/TIPA numbers live in `R19_FINAL_BUILD_REPORT.md`.
 
 ## 1. P0 device freeze — Skills file screen
@@ -36,6 +36,32 @@ Breadcrumbs now cover load start/end, didAppear, first edit, saved, save failed
 and disappear. The R15/R16/navigation contracts were updated; the first CI
 source gate run exposed and we fixed one exact-string mismatch in
 `UIAlertController(title: AppLocalized("Error")`.
+
+### R19 additional live-use feedback — context percentages disagree
+
+The user's next in-app screenshot (20:21) showed the composer placeholder saying
+**上下文已用 24% · 254.3k / 1050k** while the telemetry ring below showed
+**33%** during the same running turn. Trace:
+
+- Both displays start from `AIChatViewModel.contextUsage`, built from the
+  provider-reported `latestContextTokens` against the effective model window.
+- The telemetry ring reads that @Published value directly, including live
+  per-API-call `liveContextTokens`; it is the current accurate figure.
+- `contextUsageHint` (placeholder) was only regenerated at tier crossings and
+  loop end. A later API call inside a multi-tool turn changed `contextUsage`
+  from 24% to 33% without crossing a tier, leaving the older 24% hint on
+  screen. A secondary edge was `ContextUsage.percent` lacked the 0–100 clamp
+  already used by the telemetry ring.
+
+Fix (`ead7807`): `publishContextUsage` now refreshes an existing hint from the
+same `next` value on every real contextUsage change (new generation); nil
+usage clears it. `ChatInputBar` applies a newer generation in place when the
+usage line is already visible, avoiding a debounce window with stale text.
+`ContextUsage.percent` now rounds and clamps identically to
+`SessionTelemetry.Context.percent` (0...100). Thus the ring and placeholder
+always show the same used/window percentage; the live ring was the accurate
+value at the moment of the screenshot. R19 source-contract tests
+(`ContextUsageHintTests`, `ProviderQuotaTests`) were updated.
 
 ## 2. R17/R18 debt closure (application code)
 

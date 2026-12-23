@@ -134,7 +134,7 @@ eq("default whole-call budget stays bounded", WebSearchBudget.defaultTotal, 100)
 
 // MARK: 6. Source contracts: WebSearchService wiring
 let service = readIOS("Agent/WebSearch/WebSearchService.swift")
-let searchBody = between(service, "static func search(argsJson: String, currentEntryId: String? = nil) async -> Result {",
+let searchBody = between(service, "static func search(argsJson: String, currentEntryId: String? = nil,",
                          "// MARK: - Native (provider-hosted) search")
 check("search passes a budget clock through the call", !searchBody.isEmpty
       && searchBody.contains("var budget = WebSearchBudget(")
@@ -153,7 +153,9 @@ check("no parallel racing over paid sources (sequential loop only)",
       !searchBody.contains("TaskGroup") && !searchBody.contains("async let") && !searchBody.contains("withThrowingTaskGroup"))
 check("搜索结果无重复的独立源只尝试一次 (dedupe counter is surfaced for the fake-service test)",
       searchBody.components(separatedBy: "guard deduper.begin(key) else {").count - 1 == 2)
-check("service keeps its signature", service.contains("static func search(argsJson: String, currentEntryId: String? = nil) async -> Result {"))
+check("service keeps its signature (with optional session attribution)",
+      service.contains("static func search(argsJson: String, currentEntryId: String? = nil,")
+      && searchBody.contains("sessionId: String? = nil) async -> Result {"))
 
 // Per-await cancellation checks: every await in the search loop is preceded by
 // a cancellation/budget check.

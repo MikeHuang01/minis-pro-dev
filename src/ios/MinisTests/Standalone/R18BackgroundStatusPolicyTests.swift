@@ -73,7 +73,7 @@ check("R19 E2 persists minimal task phases and makes idempotent resume decisions
       && bka.contains("operationIsIdempotent")
       && bg.contains("TaskCheckpointStore.put(taskID: sid, phase: .running")
       && bg.contains("TaskCheckpointStore.put(taskID: sid, phase: .suspended")
-      && bg.contains("phase: canResume ? .needsConfirmation : .suspended"))
+      && bg.contains("case .interrupted: canResume ? .needsConfirmation : .suspended"))
 check("scheduled insurance notifications dedup by job plus planned slot and isolate Run Now",
       runner.contains("identifier(_ jobId: String, plannedAt: Date, manual: Bool = false)")
       && runner.contains("plannedAt: date, manual: manual")

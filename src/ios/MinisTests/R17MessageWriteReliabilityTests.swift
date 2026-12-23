@@ -628,6 +628,9 @@ final class R17MessageWriteReliabilityTests: XCTestCase {
 
         let conflictSid = await makeSession("dup-in-batch-conflict")
         let conflictSessionBefore = await sessionRow(conflictSid)
+        // Isolate the rollback assertion from the dirty rows left by the
+        // successful sub-case above; only this failed batch's writes matter.
+        await clearDirty()
         recorder.reset()
         let conflictOK = await store.appendMessages([
             message("dup-id", conflictSid, text: "first"),

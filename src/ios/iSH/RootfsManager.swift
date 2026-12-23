@@ -2705,7 +2705,12 @@ enum MinisDevEnvironmentInstaller {
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("MinisDev-pinned-probe-\(UUID().uuidString).tar.gz")
         defer { _ = try? FileManager.default.removeItem(at: temp) }
-        guard (try? archive.extractFile(for: entry, to: temp)), isRegularFile(temp) else { return false }
+        do {
+            try archive.extractFile(for: entry, to: temp)
+        } catch {
+            return false
+        }
+        guard isRegularFile(temp) else { return false }
         return (try? sha256(of: temp, progress: { _ in })) == archiveSHA256
     }
 

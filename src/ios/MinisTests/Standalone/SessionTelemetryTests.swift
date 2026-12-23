@@ -776,7 +776,7 @@ check("source: view model reset clears a previous reading",
 check("source: view model record ignores later tool iterations and invalid values",
       vm.contains("func recordFirstTokenLatency(_ latency: TimeInterval) {\n        guard sessionFirstTokenLatency == nil else { return }\n        guard latency.isFinite, latency > 0 else { return }\n        sessionFirstTokenLatency = latency\n    }"))
 check("source: rebinding the VM to a different session drops the old reading",
-       vm.contains("if let oldValue, oldValue != sessionId {\n                sessionGeneration &+= 1\n                resetFirstTokenLatency()\n                sessionCompactionCount = 0\n                pendingMessageSaveFailure = nil\n            }"))
+       vm.contains("if let oldValue, oldValue != sessionId {\n                sessionGeneration &+= 1\n                resetFirstTokenLatency()\n                sessionCompactionCount = 0\n                pendingMessageSaveFailures.removeAll()\n            }"))
 check("source: VM publishes session-isolated compaction count",
       vm.contains("@Published var sessionCompactionCount: Int = 0"))
 check("source: loading/restoring a session clears the reading with the counters",

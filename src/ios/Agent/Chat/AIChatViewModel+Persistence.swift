@@ -2609,7 +2609,12 @@ extension AIChatViewModel {
             } else {
                 idx = agentHistory.lastIndex(where: { $0.dbMessageId == nil && $0.role == msg.role })
             }
-            pendingMessageSaveFailure = PendingMessageSaveFailure(sessionId: raw.sessionId, sessionGeneration: sessionGeneration, raw: raw, historyIndex: idx)
+            let failure = PendingMessageSaveFailure(sessionId: raw.sessionId, sessionGeneration: sessionGeneration, raw: raw, historyIndex: idx)
+            if let duplicate = pendingMessageSaveFailures.firstIndex(where: { $0.raw.id == raw.id }) {
+                pendingMessageSaveFailures[duplicate] = failure
+            } else {
+                pendingMessageSaveFailures.append(failure)
+            }
             return nil
         }
         // Post-write DB sanity check: query count + max(sort_order) for this session
@@ -2623,49 +2628,59 @@ extension AIChatViewModel {
         // 2048-row session) for messages this view model wrote itself.
         lastKnownDbSortOrder += 1
         lastKnownDbCount = min(lastKnownDbCount + 1, stats.count)
-        if pendingMessageSaveFailure?.raw.id == raw.id { pendingMessageSaveFailure = nil }
+        pendingMessageSaveFailures.removeAll { $0.raw.id == raw.id }
         return raw.id
     }
 
-    /// Retry only the previously-built SQLite row. This never calls send or
-    /// touches model/network state, and is guarded against duplicate taps.
+    /// Retry every previously-built SQLite row for the current session in
+    /// failure order. This never calls send or touches model/network state.
+    /// Per-row `isRetrying` plus the generation/session checks after each await
+    /// make duplicate taps, session switches and late callbacks harmless.
     func retryPendingMessageSave() async {
-        guard var pending = pendingMessageSaveFailure,
-              pending.sessionId == sessionId,
-              pending.sessionGeneration == sessionGeneration,
-              !pending.isRetrying else { return }
-        pending.isRetrying = true
-        pendingMessageSaveFailure = pending
-        let identity = pending.raw.id
-        let generation = pending.sessionGeneration
-        let ok = await ChatStore.shared.appendMessage(pending.raw)
-        guard sessionId == pending.sessionId, sessionGeneration == generation,
-              pendingMessageSaveFailure?.raw.id == identity else { return }
-        guard ok else {
-            pending.isRetrying = false
-            pending.attempts += 1
-            pending.message = "Message not saved — kept in chat. Retry failed."
-            pendingMessageSaveFailure = pending
-            return
+        let targetSession = sessionId
+        let generation = sessionGeneration
+        let targets = pendingMessageSaveFailures.filter {
+            $0.sessionId == targetSession && $0.sessionGeneration == generation && !$0.isRetrying
         }
-        let stats = await ChatStore.shared.sessionWriteStats(sessionId: pending.sessionId)
-        guard sessionId == pending.sessionId, sessionGeneration == generation,
-              pendingMessageSaveFailure?.raw.id == identity else { return }
-        lastKnownDbSortOrder += 1
-        lastKnownDbCount = min(lastKnownDbCount + 1, stats.count)
+        guard !targets.isEmpty else { return }
+        var succeededAny = false
+        for pending in targets {
+            guard sessionId == targetSession, sessionGeneration == generation,
+                  let current = pendingMessageSaveFailures.firstIndex(where: { $0.raw.id == pending.raw.id }),
+                  !pendingMessageSaveFailures[current].isRetrying else { return }
+            var active = pendingMessageSaveFailures[current]
+            active.isRetrying = true
+            pendingMessageSaveFailures[current] = active
+            let identity = active.raw.id
+            let ok = await ChatStore.shared.appendMessage(active.raw)
+            guard sessionId == targetSession, sessionGeneration == generation,
+                  let settled = pendingMessageSaveFailures.firstIndex(where: { $0.raw.id == identity }) else { return }
+            guard ok else {
+                var failed = pendingMessageSaveFailures[settled]
+                failed.isRetrying = false
+                failed.attempts += 1
+                failed.message = "Message not saved — kept in chat. Retry failed."
+                pendingMessageSaveFailures[settled] = failed
+                continue
+            }
+            let stats = await ChatStore.shared.sessionWriteStats(sessionId: active.sessionId)
+            guard sessionId == targetSession, sessionGeneration == generation,
+                  pendingMessageSaveFailures.contains(where: { $0.raw.id == identity }) else { return }
+            lastKnownDbSortOrder += 1
+            lastKnownDbCount = min(lastKnownDbCount + 1, stats.count)
+            if let idx = active.historyIndex, agentHistory.indices.contains(idx),
+               agentHistory[idx].dbMessageId == nil {
+                agentHistory[idx].dbMessageId = identity
+            }
+            pendingMessageSaveFailures.removeAll { $0.raw.id == identity }
+            succeededAny = true
+        }
+        guard succeededAny, sessionId == targetSession, sessionGeneration == generation else { return }
         let fingerprint = await ChatStore.shared.sessionMessageFingerprint(
-            sessionId: pending.sessionId, deviceId: remoteDeviceId
+            sessionId: targetSession, deviceId: remoteDeviceId
         )
-        // A session switch or a newer failure may have landed while the final
-        // fingerprint query was suspended. Never apply this result to a
-        // different session or clear a replacement pending row.
-        guard sessionId == pending.sessionId, sessionGeneration == generation,
-              pendingMessageSaveFailure?.raw.id == identity else { return }
+        guard sessionId == targetSession, sessionGeneration == generation else { return }
         lastKnownMessageFingerprint = fingerprint
-        if let idx = pending.historyIndex, agentHistory.indices.contains(idx) {
-            agentHistory[idx].dbMessageId = pending.raw.id
-        }
-        pendingMessageSaveFailure = nil
     }
 
     /// [T-error-persist-ios] Persist (or clear, when `error == nil`) the device-local

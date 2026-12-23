@@ -56,7 +56,8 @@ check("token usage sheet reads the normalized snapshot and shows unknown cost as
 print("\n[2] N3 wiring — one flight per config/auth epoch, stale results rejected")
 check("manual and automatic refreshes join the same in-flight worker",
       storeSource.contains("if let flight = modelRefreshFlights[instance.id],")
-      && storeSource.contains("flight.configRevision == revision, flight.authRevision == auth")
+       && storeSource.contains("flight.configRevision == revision, flight.authRevision == auth,")
+       && storeSource.contains("flight.credentialScope == credentialScope")
       && storeSource.contains("return await flight.task.value")
       && storeSource.contains("modelRefreshFlights[instance.id]?.task.cancel()"))
 check("cancelled, disabled or config/auth-rotated results never replace entries",
@@ -66,13 +67,18 @@ check("attempt time is stamped before the task; only a vendor response counts as
       storeSource.contains("recordModelRefreshAttempt(for: instance.id)")
       && storeSource.contains("if result.vendorError == nil {")
       && storeSource.contains("recordModelRefreshSuccess(for: instance.id)")
-      && storeSource.contains("modelRefreshAttemptDefaultsPrefix")
-      && storeSource.contains("modelRefreshSuccessDefaultsPrefix"))
+       && storeSource.contains("modelRefreshAttemptDefaultsPrefix")
+       && storeSource.contains("modelRefreshSuccessDefaultsPrefix")
+       && storeSource.contains("modelRefreshFailureCountDefaultsPrefix")
+       && storeSource.contains("UserDefaults.standard.set(min(max(oldCount, 0) + 1, 32)")
+       && storeSource.contains("SHA256.hash(data: Data((providerVersion + \"|\" + credentialDigest).utf8))"))
 check("automatic refreshes use one worker and the pure rolling/backoff gate",
       storeSource.contains("guard !automaticModelRefreshRunning else { return }")
       && storeSource.contains("guard ModelRefreshPolicy.shouldAttempt(now: Date(),")
       && storeSource.contains("successWindow: Self.modelsRefreshWindow,")
-      && storeSource.contains("failureBackoff: Self.modelRefreshFailureBackoff"))
+       && storeSource.contains("baseFailureBackoff: Self.modelRefreshFailureBackoff")
+       && storeSource.contains("maximumFailureBackoff: Self.modelRefreshMaximumBackoff")
+       && storeSource.contains("modelRefreshCredentialFingerprint"))
 
 print("\n[3] Shipping Foundation-only policy source executes")
 guard let policies = slice(contextSource, from: "struct CompactionEstimateSnapshot", to: "/// Determines offload"),
@@ -127,12 +133,18 @@ verify(unknownSearch.cost(prices: prices) == nil, "missing search attribution no
 let now = Date(timeIntervalSince1970: 100000)
 func attempt(_ age: Double?, _ successAge: Double?) -> Bool {
     ModelRefreshPolicy.shouldAttempt(now: now, lastAttemptAt: age.map { now.addingTimeInterval(-$0) },
-        lastSuccessAt: successAge.map { now.addingTimeInterval(-$0) },
-        successWindow: 21600, failureBackoff: 900)
+        lastSuccessAt: successAge.map { now.addingTimeInterval(-$0) }, successWindow: 21600,
+        failureCount: 1, baseFailureBackoff: 900, maximumFailureBackoff: 21600)
 }
 verify(attempt(nil, nil), "cold start")
 verify(!attempt(0, 21601), "failure does not freshen old success; backoff applies")
 verify(attempt(900, 21601), "retry at backoff boundary")
+verify(ModelRefreshPolicy.failureBackoff(failureCount: 1, base: 60, maximum: 3600) == 60, "first failure uses base delay")
+verify(ModelRefreshPolicy.failureBackoff(failureCount: 4, base: 60, maximum: 3600) == 480, "failure delay doubles")
+verify(ModelRefreshPolicy.failureBackoff(failureCount: 12, base: 60, maximum: 3600) == 3600, "failure delay is capped")
+verify(!ModelRefreshPolicy.shouldAttempt(now: now, lastAttemptAt: now.addingTimeInterval(-100),
+    lastSuccessAt: nil, successWindow: 21600, failureCount: 3, baseFailureBackoff: 60,
+    maximumFailureBackoff: 3600), "retry waits for failure-count-derived delay")
 verify(!attempt(1000, 21599), "success cache is fresh")
 verify(attempt(1000, 21600), "six hour rolling boundary")
 verify(attempt(-1000, -1000), "future clock stamp cannot block indefinitely")

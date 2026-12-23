@@ -1125,7 +1125,18 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         var isRetrying = false
         var message: String = "Message not saved — kept in chat"
     }
-    @Published var pendingMessageSaveFailure: PendingMessageSaveFailure?
+    /// All rows whose local SQLite append failed for this session, ordered by
+    /// failure time. R18.1 kept only one slot, so a burst of failures (for
+    /// example two tool results in the same turn) dropped earlier rows from the
+    /// retry UI. Retrying replays only these exact in-memory raw rows, never a
+    /// model/network request.
+    @Published var pendingMessageSaveFailures: [PendingMessageSaveFailure] = []
+    /// Backwards-compatible read-only projection for the banner and existing
+    /// diagnostics. Publishing `pendingMessageSaveFailures` invalidates views.
+    var pendingMessageSaveFailure: PendingMessageSaveFailure? { pendingMessageSaveFailures.first }
+    var isRetryingAnyPendingMessageSave: Bool {
+        pendingMessageSaveFailures.contains(where: { $0.isRetrying })
+    }
     private(set) var sessionGeneration: UInt64 = 0
 
     /// [T-ios-retry-keyboard] Marks the in-flight turn as one the user started
@@ -1566,7 +1577,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 sessionGeneration &+= 1
                 resetFirstTokenLatency()
                 sessionCompactionCount = 0
-                pendingMessageSaveFailure = nil
+                pendingMessageSaveFailures.removeAll()
             }
         }
     }

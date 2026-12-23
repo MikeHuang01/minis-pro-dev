@@ -1721,15 +1721,22 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         var generation = generation
         while true {
             listRefreshAgain = false
-            let rows = readSkillRowSnapshots()
+            // Capture only the Sendable DB path here. The worker opens its own
+            // short-lived read-only handle and returns plain value rows; it
+            // never receives or touches the store's writable connection.
+            let dbPath = dbPath
             let skillsDir = skillsDir
             let rootfs = Self.rootfsSkillsDirURL
-            // Background, value-in/value-out. Deliberately NOT
-            // Task.detached { self… }: nothing here captures the @MainActor
-            // store, only Sendable values.
-            let preparation = await Task.detached(priority: .userInitiated) {
-                SkillSnapshotWorker.prepare(rows: rows, skillsDir: skillsDir, rootfsSkillsDir: rootfs)
+            let result = await Task.detached(priority: .userInitiated) {
+                guard let rows = SkillStore.readSkillRowSnapshots(dbPath: dbPath) else { return nil }
+                return SkillSnapshotWorker.prepare(rows: rows, skillsDir: skillsDir, rootfsSkillsDir: rootfs)
             }.value
+            // If SQLite is temporarily unavailable (e.g. restore/replace), do
+            // not mistake that for a legitimately empty database and trigger
+            // the mass-prune circuit breaker. The serialized actor-owned handle
+            // is the safe fallback; only the normal path is fully off-main.
+            let preparation = result ?? SkillSnapshotWorker.prepare(
+                rows: readSkillRowSnapshotsFromOwnedHandle(), skillsDir: skillsDir, rootfsSkillsDir: rootfs)
 
             if Task.isCancelled {
                 listRefreshInFlight = false
@@ -1763,22 +1770,49 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         }
     }
 
-    /// Read the `skills` table into plain values. Main actor only: this is the
-    /// one place that touches `db` for a list refresh.
-    private func readSkillRowSnapshots() -> [SkillRowSnapshot] {
+    /// Read through a short-lived, isolated read-only SQLite connection. The
+    /// store's writable handle is never captured or used off its actor.
+    nonisolated fileprivate static func readSkillRowSnapshots(dbPath: String) -> [SkillRowSnapshot]? {
+        var reader: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &reader, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+              let reader else { return nil }
+        defer { sqlite3_close(reader) }
+        sqlite3_exec(reader, "BEGIN DEFERRED TRANSACTION", nil, nil, nil)
+        defer { sqlite3_exec(reader, "ROLLBACK", nil, nil, nil) }
+        let sql = "SELECT id, name, description, version, import_source, is_enabled, installed_at, updated_at, use_count FROM skills"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(reader, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        func text(_ index: Int32) -> String {
+            guard let value = sqlite3_column_text(stmt, index) else { return "" }
+            return String(cString: value)
+        }
+        var rows: [SkillRowSnapshot] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rows.append(SkillRowSnapshot(id: text(0), name: text(1), description: text(2),
+                version: text(3), importSourceRaw: text(4), isEnabled: sqlite3_column_int(stmt, 5) != 0,
+                installedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6)),
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)),
+                useCount: sqlite3_column_double(stmt, 8)))
+        }
+        return rows
+    }
+
+    /// Exceptional fallback only when the independent read connection cannot
+    /// open/prepare (for example during a restore replacing the DB file).
+    private func readSkillRowSnapshotsFromOwnedHandle() -> [SkillRowSnapshot] {
         var rows: [SkillRowSnapshot] = []
         let sql = "SELECT id, name, description, version, import_source, is_enabled, installed_at, updated_at, use_count FROM skills"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return rows }
         defer { sqlite3_finalize(stmt) }
+        func text(_ index: Int32) -> String {
+            guard let value = sqlite3_column_text(stmt, index) else { return "" }
+            return String(cString: value)
+        }
         while sqlite3_step(stmt) == SQLITE_ROW {
-            rows.append(SkillRowSnapshot(
-                id: String(cString: sqlite3_column_text(stmt, 0)),
-                name: String(cString: sqlite3_column_text(stmt, 1)),
-                description: String(cString: sqlite3_column_text(stmt, 2)),
-                version: String(cString: sqlite3_column_text(stmt, 3)),
-                importSourceRaw: String(cString: sqlite3_column_text(stmt, 4)),
-                isEnabled: sqlite3_column_int(stmt, 5) != 0,
+            rows.append(SkillRowSnapshot(id: text(0), name: text(1), description: text(2),
+                version: text(3), importSourceRaw: text(4), isEnabled: sqlite3_column_int(stmt, 5) != 0,
                 installedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6)),
                 updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)),
                 useCount: sqlite3_column_double(stmt, 8)))

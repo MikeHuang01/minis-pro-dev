@@ -104,7 +104,7 @@ extension AIChatView {
                         Text(LKey("Retry Save"))
                             .font(.caption.weight(.semibold))
                     }
-                    .disabled(pending.isRetrying)
+                    .disabled(pending.isRetrying || vm.isRetryingAnyPendingMessageSave)
                     .accessibilityLabel(Text(LKey("Retry saving message")))
                 }
                 .padding(.horizontal, 12)

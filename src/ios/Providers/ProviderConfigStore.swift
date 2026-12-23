@@ -246,15 +246,33 @@ final class ProviderConfigStore: ObservableObject {
         let id: UUID
         let configRevision: UInt
         let authRevision: UInt
+        let credentialScope: String
         let task: Task<ModelRefreshOutcome, Never>
     }
     private var modelRefreshFlights: [String: ModelRefreshFlight] = [:]
     private var modelRefreshAttemptAt: [String: Date] = [:]
     private var modelRefreshSuccessAt: [String: Date] = [:]
     private var automaticModelRefreshRunning = false
-    private static let modelRefreshFailureBackoff: TimeInterval = 15 * 60
-    private static let modelRefreshAttemptDefaultsPrefix = "modelRefresh.attempt.v1."
-    private static let modelRefreshSuccessDefaultsPrefix = "modelRefresh.success.v1."
+    private static let modelRefreshFailureBackoff: TimeInterval = 60
+    private static let modelRefreshMaximumBackoff: TimeInterval = 6 * 60 * 60
+    private static let modelRefreshAttemptDefaultsPrefix = "modelRefresh.attempt.v2."
+    private static let modelRefreshSuccessDefaultsPrefix = "modelRefresh.success.v2."
+    private static let modelRefreshFailureCountDefaultsPrefix = "modelRefresh.failures.v2."
+
+    /// Scope refresh results to the current credential without retaining any
+    /// credential bytes. SHA-256 is one-way and the digest is namespaced by the
+    /// provider id, so a rotated/deleted credential cannot inherit old status.
+    private func modelRefreshScopeKey(for instanceId: String) -> String {
+        let instance = config.instances.first { $0.id == instanceId }
+        let providerVersion = [instance?.providerType.rawValue ?? "removed",
+                              instance?.credentialType.rawValue ?? "none",
+                              instance?.effectiveCustomBaseURL ?? "default",
+                              instance?.appendV1Suffix == true ? "v1" : "root"].joined(separator: "|")
+        let credentialDigest = ProviderKeychainHelper.modelRefreshCredentialFingerprint(instanceId: instanceId)
+        let scopeDigest = SHA256.hash(data: Data((providerVersion + "|" + credentialDigest).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return instanceId + "." + scopeDigest
+    }
 
     private func persistedModelRefreshDate(prefix: String, instanceId: String) -> Date? {
         guard let stamp = UserDefaults.standard.object(forKey: prefix + instanceId) as? Double,
@@ -262,39 +280,48 @@ final class ProviderConfigStore: ObservableObject {
         return Date(timeIntervalSince1970: stamp)
     }
 
-    private func lastModelRefreshAttempt(for instanceId: String) -> Date? {
-        modelRefreshAttemptAt[instanceId]
-            ?? persistedModelRefreshDate(prefix: Self.modelRefreshAttemptDefaultsPrefix, instanceId: instanceId)
+    private func lastModelRefreshAttempt(for scope: String) -> Date? {
+        modelRefreshAttemptAt[scope]
+            ?? persistedModelRefreshDate(prefix: Self.modelRefreshAttemptDefaultsPrefix, instanceId: scope)
     }
 
-    private func lastModelRefreshSuccess(for instanceId: String) -> Date? {
-        modelRefreshSuccessAt[instanceId]
-            ?? persistedModelRefreshDate(prefix: Self.modelRefreshSuccessDefaultsPrefix, instanceId: instanceId)
+    private func lastModelRefreshSuccess(for scope: String) -> Date? {
+        modelRefreshSuccessAt[scope]
+            ?? persistedModelRefreshDate(prefix: Self.modelRefreshSuccessDefaultsPrefix, instanceId: scope)
     }
 
-    private func recordModelRefreshAttempt(for instanceId: String, at date: Date = Date()) {
-        modelRefreshAttemptAt[instanceId] = date
+    private func recordModelRefreshAttempt(for scope: String, at date: Date = Date()) {
+        modelRefreshAttemptAt[scope] = date
         UserDefaults.standard.set(date.timeIntervalSince1970,
-                                  forKey: Self.modelRefreshAttemptDefaultsPrefix + instanceId)
+                                  forKey: Self.modelRefreshAttemptDefaultsPrefix + scope)
     }
 
-    private func recordModelRefreshSuccess(for instanceId: String, at date: Date = Date()) {
-        modelRefreshSuccessAt[instanceId] = date
+    private func recordModelRefreshSuccess(for scope: String, at date: Date = Date()) {
+        modelRefreshSuccessAt[scope] = date
         UserDefaults.standard.set(date.timeIntervalSince1970,
-                                  forKey: Self.modelRefreshSuccessDefaultsPrefix + instanceId)
+                                  forKey: Self.modelRefreshSuccessDefaultsPrefix + scope)
+        UserDefaults.standard.removeObject(forKey: Self.modelRefreshFailureCountDefaultsPrefix + scope)
+    }
+
+    private func recordModelRefreshFailure(for scope: String) {
+        let key = Self.modelRefreshFailureCountDefaultsPrefix + scope
+        let oldCount = UserDefaults.standard.integer(forKey: key)
+        UserDefaults.standard.set(min(max(oldCount, 0) + 1, 32), forKey: key)
     }
 
     private func clearPersistedModelRefreshDates() {
         let defaults = UserDefaults.standard
         for key in defaults.dictionaryRepresentation().keys
         where key.hasPrefix(Self.modelRefreshAttemptDefaultsPrefix)
-            || key.hasPrefix(Self.modelRefreshSuccessDefaultsPrefix) {
+            || key.hasPrefix(Self.modelRefreshSuccessDefaultsPrefix)
+            || key.hasPrefix(Self.modelRefreshFailureCountDefaultsPrefix) {
             defaults.removeObject(forKey: key)
         }
     }
 
     func modelRefreshDates(for instanceId: String) -> (lastAttemptAt: Date?, lastSuccessAt: Date?) {
-        (lastModelRefreshAttempt(for: instanceId), lastModelRefreshSuccess(for: instanceId))
+        let scope = modelRefreshScopeKey(for: instanceId)
+        return (lastModelRefreshAttempt(for: scope), lastModelRefreshSuccess(for: scope))
     }
 
     private let fileURL: URL
@@ -3014,19 +3041,23 @@ final class ProviderConfigStore: ObservableObject {
         }
         let revision = configRevision
         let auth = authRevision
+        let credentialScope = modelRefreshScopeKey(for: instance.id)
         if let flight = modelRefreshFlights[instance.id],
-           flight.configRevision == revision, flight.authRevision == auth {
+           flight.configRevision == revision, flight.authRevision == auth,
+           flight.credentialScope == credentialScope {
             return await flight.task.value
         }
         modelRefreshFlights[instance.id]?.task.cancel()
         let id = UUID()
-        recordModelRefreshAttempt(for: instance.id)
+        recordModelRefreshAttempt(for: credentialScope)
         let task = Task { @MainActor in
             await self.performModelRefresh(for: instance, caller: caller,
-                                           revision: revision, auth: auth)
+                                           revision: revision, auth: auth,
+                                           credentialScope: credentialScope)
         }
         modelRefreshFlights[instance.id] = ModelRefreshFlight(
-            id: id, configRevision: revision, authRevision: auth, task: task)
+            id: id, configRevision: revision, authRevision: auth,
+            credentialScope: credentialScope, task: task)
         let outcome = await task.value
         if modelRefreshFlights[instance.id]?.id == id {
             modelRefreshFlights.removeValue(forKey: instance.id)
@@ -3035,7 +3066,8 @@ final class ProviderConfigStore: ObservableObject {
     }
 
     private func performModelRefresh(for instance: ProviderInstance, caller: String,
-                                     revision: UInt, auth: UInt) async -> ModelRefreshOutcome {
+                                     revision: UInt, auth: UInt,
+                                     credentialScope: String) async -> ModelRefreshOutcome {
         // [T-mimo-shadow-voice] No longer skipped for "voice-only" providers.
         // Refresh ALWAYS runs the real /models fetch so a mixed vendor (e.g.
         // MiMo: text chat + voice on one host) gets its text models; audio-modality
@@ -3048,18 +3080,24 @@ final class ProviderConfigStore: ObservableObject {
             // A disabled/deleted instance or rotated config must not be
             // resurrected by a late response. Never mutate entries on failure.
             guard !Task.isCancelled, configRevision == revision, authRevision == auth,
+                  modelRefreshScopeKey(for: instance.id) == credentialScope,
                   config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {
                 throw CancellationError()
             }
             let diff = replaceEntries(for: instance.id, models: result.models, caller: caller)
             // Fallback data is usable, but it is not a fresh vendor response.
             if result.vendorError == nil {
-                recordModelRefreshSuccess(for: instance.id)
+                recordModelRefreshSuccess(for: credentialScope)
+            } else {
+                recordModelRefreshFailure(for: credentialScope)
             }
             for w in result.warnings { logger.warning("⚠️ \(w)") }
             outcome = ModelRefreshOutcome(source: ModelRefreshSource(fetchSource: result.source),
                                           diff: diff, vendorError: result.vendorError)
         } catch {
+            if !(error is CancellationError) && !Task.isCancelled {
+                recordModelRefreshFailure(for: credentialScope)
+            }
             // Nothing was replaced: the list on screen is the list from before.
             let kept = config.modelEntries.filter { $0.providerInstanceId == instance.id }.count
             outcome = ModelRefreshOutcome(source: .kept, diff: ModelListDiff(total: kept),
@@ -3091,11 +3129,14 @@ final class ProviderConfigStore: ObservableObject {
 
     /// Auto-refresh: fetch models for a single instance, skipping if user has custom models.
     private func autoRefreshModels(for instance: ProviderInstance) async {
+        let scope = modelRefreshScopeKey(for: instance.id)
+        let failures = UserDefaults.standard.integer(forKey: Self.modelRefreshFailureCountDefaultsPrefix + scope)
         guard ModelRefreshPolicy.shouldAttempt(now: Date(),
-            lastAttemptAt: lastModelRefreshAttempt(for: instance.id),
-            lastSuccessAt: lastModelRefreshSuccess(for: instance.id),
+            lastAttemptAt: lastModelRefreshAttempt(for: scope),
+            lastSuccessAt: lastModelRefreshSuccess(for: scope),
             successWindow: Self.modelsRefreshWindow,
-            failureBackoff: Self.modelRefreshFailureBackoff) else { return }
+            failureCount: failures, baseFailureBackoff: Self.modelRefreshFailureBackoff,
+            maximumFailureBackoff: Self.modelRefreshMaximumBackoff) else { return }
         // [T-mimo-shadow-voice] No longer skipped for "voice-only" providers —
         // audio-modality template seed entries survive replaceEntries.
         let hasCustomModels = config.modelEntries.contains { $0.providerInstanceId == instance.id && $0.isCustom }
@@ -3170,11 +3211,14 @@ final class ProviderConfigStore: ObservableObject {
         }
         logger.info("[VoiceMigrate] one-time refresh: FIRE for \(affected.count) instance(s): [\(affected.map { $0.label }.joined(separator: ","))]")
         // Force the manual-refresh path (does NOT skip instances with custom
-        // models — the affected users often re-added custom text models). Each
-        // instance in its own Task so one failure never blocks the others.
-        for instance in affected {
-            Task { [weak self] in
-                await self?.refreshModels(for: instance)
+        // models — affected users often re-added custom text models). One
+        // ordered task with small gaps prevents a launch burst of detached
+        // provider requests and preserves per-instance completion ordering.
+        Task { [weak self] in
+            for (index, instance) in affected.enumerated() {
+                guard !Task.isCancelled else { return }
+                if index > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
+                await self?.refreshModels(for: instance, caller: "voiceModalityMigration(staggered)")
                 logger.info("[VoiceMigrate] one-time refresh done: instance=\(instance.label) hasVoiceModels=\(self?.hasVoiceModels(for: instance.id) ?? false)")
             }
         }
@@ -3241,8 +3285,11 @@ final class ProviderConfigStore: ObservableObject {
         automaticModelRefreshRunning = true
         Task {
             defer { automaticModelRefreshRunning = false }
-            for instance in enabledInstances {
+            for (index, instance) in enabledInstances.enumerated() {
                 guard !Task.isCancelled else { break }
+                // Keep discovery serialized and yield between providers so a
+                // large account cannot monopolize foreground startup/network.
+                if index > 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
                 await autoRefreshModels(for: instance)
             }
         }
@@ -3736,6 +3783,39 @@ enum ModelRefreshError: LocalizedError {
 enum ProviderKeychainHelper {
     private static let account = "api-key"
 
+    /// Digest of all credential material that can authorize model discovery.
+    /// Only the digest leaves Keychain; access and refresh token values are
+    /// never persisted in model-refresh metadata.
+    static func modelRefreshCredentialFingerprint(instanceId: String) -> String {
+        var pieces: [String] = [loadAPIKey(instanceId: instanceId, caller: "modelRefreshScope") ?? ""]
+        for acct in ["manual-oauth-token", "oauth-token"] {
+            if let value = loadOAuthString(instanceId: instanceId, account: acct, caller: "modelRefreshScope") {
+                pieces.append(acct + ":" + value)
+            } else if acct == "oauth-token" {
+                if let blob = oauthTokenBytes(instanceId: instanceId) { pieces.append("oauth-token:" + blob.base64EncodedString()) }
+            }
+        }
+        let payload = Data(pieces.joined(separator: "\u{0}").utf8)
+        return SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func oauthTokenBytes(instanceId: String) -> Data? {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.openminis.app.provider.\(instanceId)",
+            kSecAttrAccount as String: "oauth-token",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var sync = base
+        sync[kSecAttrSynchronizable as String] = true
+        var result: AnyObject?
+        if SecItemCopyMatching(sync as CFDictionary, &result) == errSecSuccess, let data = result as? Data { return data }
+        result = nil
+        guard SecItemCopyMatching(base as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
     /// UserDefaults key for the local "last saved at" timestamp of an API key.
     /// Used for iCloud sync LWW: when a newer device uploads a rotated key, receiving
     /// devices compare `remote.updatedAt` against this stamp to decide whether to
@@ -4153,16 +4233,27 @@ enum ProviderKeychainHelper {
 /// refresh bypasses this policy, but still joins the same in-flight worker.
 enum ModelRefreshPolicy {
     static func shouldAttempt(now: Date, lastAttemptAt: Date?, lastSuccessAt: Date?,
-                              successWindow: TimeInterval, failureBackoff: TimeInterval) -> Bool {
+                              successWindow: TimeInterval, failureCount: Int = 0,
+                              baseFailureBackoff: TimeInterval = 60,
+                              maximumFailureBackoff: TimeInterval = 6 * 60 * 60) -> Bool {
         if let success = lastSuccessAt {
             let age = now.timeIntervalSince(success)
             if age >= 0 && age < successWindow { return false }
         }
         if let attempt = lastAttemptAt {
             let age = now.timeIntervalSince(attempt)
-            if age >= 0 && age < failureBackoff { return false }
+            let delay = failureBackoff(failureCount: failureCount,
+                base: baseFailureBackoff, maximum: maximumFailureBackoff)
+            if age >= 0 && age < delay { return false }
         }
         return true
+    }
+
+    static func failureBackoff(failureCount: Int, base: TimeInterval,
+                               maximum: TimeInterval) -> TimeInterval {
+        guard base.isFinite, maximum.isFinite, base > 0, maximum >= base else { return 0 }
+        let exponent = min(max(failureCount - 1, 0), 30)
+        return min(base * pow(2, Double(exponent)), maximum)
     }
 }
 // END ModelRefreshPolicy

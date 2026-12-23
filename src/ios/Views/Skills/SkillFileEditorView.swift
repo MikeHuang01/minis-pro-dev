@@ -169,9 +169,7 @@ final class SkillFileEditorViewController: UIViewController, UITextViewDelegate 
         } catch {
             CrashBreadcrumbs.record("skills.file.save.failed",
                                     detail: "skill=\(pathHash(skillId)) path=\(pathHash(relativePath)) error=\(type(of: error))")
-            let alert = UIAlertController(title: AppLocalized("Error"),
-                                          message: error.localizedDescription,
-                                          preferredStyle: .alert)
+            let alert = UIAlertController(title: AppLocalized("Error"), message: error.localizedDescription, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: AppLocalized("OK"), style: .default))
             present(alert, animated: true)
         }

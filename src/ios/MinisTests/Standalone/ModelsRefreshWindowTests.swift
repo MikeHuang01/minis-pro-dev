@@ -159,9 +159,12 @@ if store.isEmpty || app.isEmpty {
     check("window constant is 6h", store.contains("static let modelsRefreshWindow: TimeInterval = 6 * 60 * 60"))
     check("gate compares a rolling success window and a separate failure backoff",
           store.contains("if age >= 0 && age < successWindow { return false }")
-          && store.contains("if age >= 0 && age < failureBackoff { return false }")
+          && store.contains("if age >= 0 && age < delay { return false }")
           && store.contains("successWindow: Self.modelsRefreshWindow,")
-          && store.contains("failureBackoff: Self.modelRefreshFailureBackoff"))
+          && store.contains("baseFailureBackoff: Self.modelRefreshFailureBackoff")
+          && store.contains("maximumFailureBackoff: Self.modelRefreshMaximumBackoff")
+          && store.contains("modelRefreshFailureCountDefaultsPrefix")
+          && store.contains("modelRefreshCredentialFingerprint(instanceId: instanceId)"))
     // The old gate must be gone from this function.
     if let r = store.range(of: "func refreshAllModelsIfNeeded()") {
         let body = String(store[r.lowerBound...].prefix(2600))

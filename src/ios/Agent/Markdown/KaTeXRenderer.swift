@@ -25,6 +25,14 @@ final class KaTeXRenderer: NSObject {
     private var queuedKeys: [String: Int] = [:]
     private var isRendering = false
     private var webViewCreationScheduled = false
+    /// Bound retained work when SwiftMath repeatedly falls back on a large
+    /// transcript. Duplicate formulas still coalesce below this limit.
+    private let maximumQueuedRequests = 24
+    private let maximumFormulaCharacters = 16_384
+    private let firstRenderBudget: TimeInterval = 8
+    private var firstRenderDeadline: DispatchTime?
+    private var firstRenderBudgetWork: DispatchWorkItem?
+    private var firstFormulaCompleted = false
 
     /// CSS font size in points for rendered math. Matches the chat theme base font.
     static let defaultFontSize: CGFloat = 17
@@ -72,10 +80,16 @@ final class KaTeXRenderer: NSObject {
             if let index = self.queuedKeys[key], self.requestQueue.indices.contains(index) {
                 self.requestQueue[index].completions.append(completion)
             } else {
+                guard latex.count <= self.maximumFormulaCharacters,
+                      self.requestQueue.count < self.maximumQueuedRequests else {
+                    completion(nil, .zero)
+                    return
+                }
                 self.queuedKeys[key] = self.requestQueue.count
                 self.requestQueue.append((latex, displayMode, fontSize, key, [completion]))
             }
             self.renderDemandSeen = true
+            self.armFirstRenderBudgetIfNeeded()
             self.processNextRequest()
         }
     }
@@ -101,6 +115,10 @@ final class KaTeXRenderer: NSObject {
     private func processNextRequest() {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !isRendering, !requestQueue.isEmpty else { return }
+        if let deadline = firstRenderDeadline, DispatchTime.now() >= deadline {
+            drainQueueWithError()
+            return
+        }
 
         if webView == nil {
             scheduleWebViewCreation()
@@ -224,6 +242,12 @@ final class KaTeXRenderer: NSObject {
         dispatchPrecondition(condition: .onQueue(.main))
         pendingTimeout?.cancel()
         pendingTimeout = nil
+        if !firstFormulaCompleted {
+            firstFormulaCompleted = true
+            firstRenderBudgetWork?.cancel()
+            firstRenderBudgetWork = nil
+            firstRenderDeadline = nil
+        }
         let completion = pendingCompletion
         pendingCompletion = nil
         isRendering = false
@@ -257,12 +281,36 @@ final class KaTeXRenderer: NSObject {
     }
 
     private func drainQueueWithError() {
+        firstRenderBudgetWork?.cancel()
+        firstRenderBudgetWork = nil
+        firstRenderDeadline = nil
         let queued = requestQueue
         requestQueue.removeAll()
         queuedKeys.removeAll()
         for req in queued {
             DispatchQueue.main.async { req.completions.forEach { $0(nil, .zero) } }
         }
+    }
+
+    /// Put a hard upper bound on the cold first-formula WebKit startup. If
+    /// WebKit cannot become ready/render within budget, fail queued work and
+    /// let callers use their normal fallback; never keep callbacks/WebView
+    /// alive indefinitely while attached to the live window.
+    private func armFirstRenderBudgetIfNeeded() {
+        guard webView == nil, firstRenderDeadline == nil else { return }
+        firstRenderDeadline = .now() + firstRenderBudget
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.firstRenderDeadline = nil
+            self.drainQueueWithError()
+            if self.isRendering { self.finishRender(image: nil, size: .zero) }
+            self.webView?.stopLoading()
+            self.webView?.removeFromSuperview()
+            self.webView = nil
+            self.isReady = false
+        }
+        firstRenderBudgetWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + firstRenderBudget, execute: timeout)
     }
 }
 
@@ -278,6 +326,9 @@ extension KaTeXRenderer: WKNavigationDelegate {
         logger.error("webView didFail: \(error.localizedDescription)")
         isReady = false
         drainQueueWithError()
+        webView.stopLoading()
+        webView.removeFromSuperview()
+        self.webView = nil
     }
 }
 

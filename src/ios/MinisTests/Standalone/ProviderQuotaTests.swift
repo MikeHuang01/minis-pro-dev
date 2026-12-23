@@ -942,8 +942,8 @@ do {
 do {
     let chatModelsSrc = source("Agent/Chat/ChatModels.swift")
     let vmSrc = chatViewModelSource()
-    check("composer hint: every ContextUsageHint.make passes the quota part (3 call sites)",
-          vmSrc.components(separatedBy: "quota: composerQuotaPart())").count - 1 == 3
+    check("composer hint: every ContextUsageHint.make passes the quota part (4 call sites incl. live sync)",
+          vmSrc.components(separatedBy: "quota: composerQuotaPart())").count - 1 == 4
           && !vmSrc.contains("generation: contextUsageHintGeneration)"))
     // [T-composer-hint-carousel] The composer shows the quota as its own
     // page after the context one; the voice panel keeps the joined line.

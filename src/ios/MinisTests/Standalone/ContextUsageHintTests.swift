@@ -60,7 +60,7 @@ struct ContextUsage: Equatable {
     let usedTokens: Int
     let windowTokens: Int
     var fraction: Double { windowTokens > 0 ? Double(usedTokens) / Double(windowTokens) : 0 }
-    var percent: Int { Int((fraction * 100).rounded()) }
+    var percent: Int { min(100, max(0, Int((fraction * 100).rounded()))) }
     enum Tier: Equatable { case normal, warning, critical }
     var tier: Tier {
         if fraction >= Self.criticalFraction { return .critical }
@@ -91,6 +91,7 @@ checkEq("140k/200k → warning (exactly 70%)", ContextUsage(usedTokens: 140_000,
 checkEq("159,999/200k → warning", ContextUsage(usedTokens: 159_999, windowTokens: 200_000).tier, .warning)
 checkEq("160k/200k → critical (exactly 80%)", ContextUsage(usedTokens: 160_000, windowTokens: 200_000).tier, .critical)
 checkEq("250k/200k → critical (overflow)", ContextUsage(usedTokens: 250_000, windowTokens: 200_000).tier, .critical)
+checkEq("250k/200k → percent clamps at 100 like the telemetry ring", ContextUsage(usedTokens: 250_000, windowTokens: 200_000).percent, 100)
 checkEq("124k/200k → 62%", ContextUsage(usedTokens: 124_000, windowTokens: 200_000).percent, 62)
 checkEq("1/200k rounds to 0%", ContextUsage(usedTokens: 1, windowTokens: 200_000).percent, 0)
 checkEq("zero window → fraction 0, never divides by zero", ContextUsage(usedTokens: 5, windowTokens: 0).fraction, 0)
@@ -168,6 +169,12 @@ check("hint requires user-started, uncancelled turn and empty composer",
       vm.contains("if !userDidCancel, !turnWasSilentProgrammatic, inputText.isEmpty,"))
 check("usage hidden when either side is unknown", vm.contains("(used > 0 && window > 0)"))
 check("publishContextUsage is called where usage is written", vm.components(separatedBy: "publishContextUsage()").count - 1 >= 4)
+check("R19: both context displays refresh from the same contextUsage value",
+      vm.contains("if next != contextUsage {\n            contextUsage = next")
+      && vm.contains("if contextUsageHint != nil {\n                    contextUsageHintGeneration += 1\n                    contextUsageHint = ContextUsageHint.make(")
+      && vm.contains("contextUsageHint = ContextUsageHint.make(\n                        usage: next, generation: contextUsageHintGeneration,\n                        quota: composerQuotaPart())")
+      && bar.contains("let updateVisibleHint = hasUnconsumedTransientHint && transientHintApplied && textView.text.isEmpty")
+      && bar.contains("if updateVisibleHint {\n                contextHintDebounce = nil\n                work.perform()"))
 check("source warning threshold is 0.7 (critical 0.8)", models.contains("static let warningFraction: Double = 0.7") && models.contains("static let criticalFraction: Double = 0.8"))
 check("localization key present", xc.contains("\"Context %@ · %@\" : {"))
 check("zh-Hans translation present", xc.contains("上下文 %1$@ · %2$@"))

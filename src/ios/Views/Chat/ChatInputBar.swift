@@ -2301,6 +2301,10 @@ struct PastableTextView: UIViewRepresentable {
             }
             guard let hint = parent.contextUsageHint,
                   hint.generation != contextHintGeneration else { return }
+            // A live context update replaces figures already visible on the
+            // label. Apply that update in place (not after 0.4s debounce) so
+            // the placeholder never shows an older percentage than the ring.
+            let updateVisibleHint = hasUnconsumedTransientHint && transientHintApplied && textView.text.isEmpty
             contextHintGeneration = hint.generation
             hintLog.info("[sync] new gen\(hint.generation) → debounce 0.4s (textEmpty=\(textView.text.isEmpty))")
             // Claim the label NOW, before the debounce: from this instant a
@@ -2322,8 +2326,13 @@ struct PastableTextView: UIViewRepresentable {
                 self.contextHintDebounce = nil
                 self.showTransientHint(hint, in: textView)
             }
-            contextHintDebounce = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+            if updateVisibleHint {
+                contextHintDebounce = nil
+                work.perform()
+            } else {
+                contextHintDebounce = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+            }
         }
 
         private func showTransientHint(_ hint: ContextUsageHint, in textView: UITextView) {

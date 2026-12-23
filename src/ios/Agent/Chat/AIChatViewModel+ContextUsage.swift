@@ -97,7 +97,28 @@ extension AIChatViewModel {
         let window = currentModelContextWindow ?? 0
         let next: ContextUsage? = (used > 0 && window > 0)
             ? ContextUsage(usedTokens: used, windowTokens: window) : nil
-        if next != contextUsage { contextUsage = next }
+        if next != contextUsage {
+            contextUsage = next
+            // [R19-context-single-source] The composer shows two views of the
+            // same occupancy: the live telemetry ring/footer and the ambient
+            // placeholder hint. Updating only the ring made the older hint
+            // stay at e.g. 24% while a multi-tool turn had already reached
+            // 33%. Once a hint exists, refresh its figures on every real
+            // context change (new generation so ChatInputBar updates too).
+            // Before the first finished-turn hint this stays nil; the ring is
+            // still published immediately, and loop-end creates the hint from
+            // this same contextUsage value.
+            if let next {
+                if contextUsageHint != nil {
+                    contextUsageHintGeneration += 1
+                    contextUsageHint = ContextUsageHint.make(
+                        usage: next, generation: contextUsageHintGeneration,
+                        quota: composerQuotaPart())
+                }
+            } else {
+                contextUsageHint = nil
+            }
+        }
     }
 
     /// [T-ctx-usage-after-compact] Called when a compaction (manual or

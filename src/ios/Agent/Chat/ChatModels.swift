@@ -280,7 +280,10 @@ struct ContextUsage: Equatable {
     var fraction: Double {
         windowTokens > 0 ? Double(usedTokens) / Double(windowTokens) : 0
     }
-    var percent: Int { Int((fraction * 100).rounded()) }
+    /// Same whole-percent rule as SessionTelemetry.Context.percent: round to
+    /// nearest, then clamp to 0...100. The placeholder hint and the footer
+    /// ring must never differ by a rounding or >100% edge.
+    var percent: Int { min(100, max(0, Int((fraction * 100).rounded()))) }
 
     enum Tier: Equatable {
         /// Below 70%: no highlight, no glow.

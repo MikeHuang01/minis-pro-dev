@@ -187,7 +187,7 @@ let dirItem = try! store.stash(guestPath: "/var/minis/shared/empty-dir", hostPat
                                operation: .rmdir)
 check("empty dir recorded as directory", dirItem?.kind == FileGuardTrashKind.directory.rawValue &&
       dirItem?.isDirectory == true)
-try! fm.rmdir(emptyDir.path)
+try! fm.removeItem(at: emptyDir)
 _ = try! store.restore(id: dirItem!.id, allowedRoots: roots)
 var isDir: ObjCBool = false
 check("restore recreates directory", fm.fileExists(atPath: emptyDir.path, isDirectory: &isDir) && isDir.boolValue)

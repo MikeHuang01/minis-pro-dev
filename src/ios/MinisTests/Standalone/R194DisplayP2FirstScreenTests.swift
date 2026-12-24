@@ -114,7 +114,20 @@ do {
 let ios = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 func readIOS(_ rel: String) -> String {
-    (try? String(contentsOf: ios.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+    if let s = try? String(contentsOf: ios.appendingPathComponent(rel), encoding: .utf8), !s.isEmpty {
+        return s
+    }
+    // This harness is copied to a temporary main.swift and compiled with
+    // DisplayHistoryPolicy.swift (the Foundation-only policy needs the app
+    // target's other types otherwise). `#filePath` then points at /tmp, not at
+    // src/ios — resolve from the repository root the CI gate runs in.
+    var dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    for _ in 0..<8 {
+        let candidate = dir.appendingPathComponent("src/ios").appendingPathComponent(rel)
+        if let s = try? String(contentsOf: candidate, encoding: .utf8), !s.isEmpty { return s }
+        dir.deleteLastPathComponent()
+    }
+    return ""
 }
 func code(_ text: String) -> String {
     text.components(separatedBy: "\n")

@@ -1423,7 +1423,7 @@ enum MinisDevScanCachePolicy {
         return "\(short)|\(build)"
     }
 
-    static func verdict<Value>(cached: Envelope<Value>?,
+    static func verdict<Value: Codable & Equatable>(cached: Envelope<Value>?,
                                currentFingerprint: String,
                                expectedAppVersion: String,
                                expectedSchema: Int = schema) -> Verdict {

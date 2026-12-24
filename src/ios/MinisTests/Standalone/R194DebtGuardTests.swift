@@ -274,8 +274,8 @@ do {
     var rows: [UsageLedgerEntry] = []
     let failAt = t0.addingTimeInterval(3)
     UsageLedgerPolicy.upsert(entry("run-never", model: "model-z", status: "running", hasSample: false), into: &rows)
-    UsageLedgerPolicy.upsert(entry("run-never", model: "model-z", status: "failed", finished: failAt,
-                                   updated: failAt, hasSample: false), into: &rows)
+    UsageLedgerPolicy.upsert(entry("run-never", model: "model-z", status: "failed", updated: failAt,
+                                   finished: failAt, hasSample: false), into: &rows)
     verify(rows.count == 1 && rows[0].status == "failed" && rows[0].finishedAt == failAt,
            "terminal closes a never-sampled run with its outcome and end time")
     verify(!rows[0].hasUsageSample && rows[0].totals.isEmpty,
@@ -285,9 +285,9 @@ do {
                                    status: "running", updated: laterAt), into: &rows)
     verify(rows[0].status == "failed" && rows[0].finishedAt == failAt, "late running sample after failure keeps first terminal status/time")
     verify(rows[0].inputTokens == 50 && rows[0].hasUsageSample, "late real sample may still recover observed tokens")
-    UsageLedgerPolicy.upsert(entry("run-never", model: "model-z", status: "cancelled",
-                                   finished: laterAt.addingTimeInterval(1), updated: laterAt.addingTimeInterval(1),
-                                   input: 60), into: &rows)
+    UsageLedgerPolicy.upsert(entry("run-never", model: "model-z", input: 60, status: "cancelled",
+                                   updated: laterAt.addingTimeInterval(1),
+                                   finished: laterAt.addingTimeInterval(1)), into: &rows)
     verify(rows[0].status == "failed" && rows[0].finishedAt == failAt && rows[0].inputTokens == 60,
            "repeated terminal rewrite keeps first outcome/finishedAt and max tokens")
     verify(UsageLedgerPolicy.totals(forParent: "P", in: rows).input == 60, "rewrites never double-add")
@@ -331,7 +331,7 @@ do {
     } catch {
         verify(false, "legacy decode threw \(error)")
     }
-    let modern = entry("rt", model: "m-a", input: 7, status: "done", finished: t0, updated: t0,
+    let modern = entry("rt", model: "m-a", input: 7, status: "done", updated: t0, finished: t0,
                        modelIds: ["m-a", "m-b"], hasSample: false)
     do {
         let data = try JSONEncoder().encode(modern)

@@ -795,8 +795,6 @@ struct ContentView: View {
             }
             handleNewChatRequest()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .chatExportRequested),
-                   perform: handleChatExportRequested)
         // Cold-launch belt-and-braces: a Home Screen Quick Action that
         // fires before `.onReceive(.newChatRequested)` is attached
         // (WindowGroup still mounting) would otherwise be lost. The
@@ -829,6 +827,10 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            // Kept out of the giant modifier chain above: attaching here gives
+            // the same main-queue delivery without adding another generic
+            // onReceive modifier to the already type-checker-heavy body.
+            ChatExportRequestBridge.shared.attach { handleChatExportRequested($0) }
             if !rootfsMaintenance.isActive,
                quickActionRouter.newChatTrigger != consumedQuickActionTrigger {
                 consumedQuickActionTrigger = quickActionRouter.newChatTrigger

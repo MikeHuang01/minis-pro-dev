@@ -14,6 +14,25 @@ extension Notification.Name {
     static let chatExportRequested = Notification.Name("MinisChatExportRequested")
 }
 
+/// Bridges the UIKit chat toolbar's export notification to the currently
+/// mounted home screen. The handler captures the ContentView value; its
+/// @State storage is reference-backed, so export progress updates normally.
+@MainActor
+final class ChatExportRequestBridge {
+    static let shared = ChatExportRequestBridge()
+    private var observer: NSObjectProtocol?
+    private var handler: ((Notification) -> Void)?
+
+    func attach(_ handler: @escaping (Notification) -> Void) {
+        self.handler = handler
+        guard observer == nil else { return }
+        observer = NotificationCenter.default.addObserver(forName: .chatExportRequested,
+                                                            object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in self?.handler?(note) }
+        }
+    }
+}
+
 extension ContentView {
     enum ExportFormat { case json, plainText }
 

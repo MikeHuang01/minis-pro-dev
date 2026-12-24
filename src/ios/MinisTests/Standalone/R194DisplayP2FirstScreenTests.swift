@@ -141,7 +141,8 @@ func between(_ text: String, _ start: String, _ end: String) -> String {
 
 let persistence = readIOS("Agent/Chat/AIChatViewModel+Persistence.swift")
 let persistenceCode = code(persistence)
-let vmDisplay = code(readIOS("Agent/Chat/AIChatViewModel+DisplayHistory.swift"))
+let vmDisplayRaw = readIOS("Agent/Chat/AIChatViewModel+DisplayHistory.swift")
+let vmDisplay = code(vmDisplayRaw)
 let preparation = readIOS("Agent/Chat/DisplayHistoryPreparation.swift")
 let preparationCode = code(preparation)
 let snapshot = readIOS("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+Snapshot.swift")
@@ -232,8 +233,8 @@ do {
 // --- Phase B model-only preparation (DisplayHistory.swift + Preparation.swift) ---
 do {
     let modelGateStart = vmDisplay.range(of: "func preparedModelHistoryIfStillCurrent(")
-    let modelGateEnd = vmDisplay.range(of: "// MARK: - R19.2 P2: DB-backed display pages", range: modelGateStart!.upperBound..<vmDisplay.endIndex)
-    let modelGate = String(vmDisplay[modelGateStart!.lowerBound..<modelGateEnd!.lowerBound])
+    let modelGateEnd = vmDisplayRaw.range(of: "// MARK: - R19.2 P2: DB-backed display pages", range: modelGateStart!.upperBound..<vmDisplayRaw.endIndex)
+    let modelGate = String(vmDisplayRaw[modelGateStart!.lowerBound..<modelGateEnd!.lowerBound])
     check("modelGate: prepares the complete model history off-main (model-only)",
           modelGate.contains("DisplayHistoryPreparer.prepareModelHistoryOffMain(")
           && modelGate.contains("rawMessages: rawMessages"))

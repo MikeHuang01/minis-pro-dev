@@ -1374,7 +1374,7 @@ class RootfsManager {
 enum MinisDevScanCachePolicy {
     static let schema = 1
 
-    struct Envelope<Value: Codable & Equatable>: Codable, Equatable {
+    struct Envelope<Value: Codable>: Codable {
         let schema: Int
         let appVersion: String
         let fingerprint: String
@@ -1423,7 +1423,7 @@ enum MinisDevScanCachePolicy {
         return "\(short)|\(build)"
     }
 
-    static func verdict<Value: Codable & Equatable>(cached: Envelope<Value>?,
+    static func verdict<Value: Codable>(cached: Envelope<Value>?,
                                currentFingerprint: String,
                                expectedAppVersion: String,
                                expectedSchema: Int = schema) -> Verdict {

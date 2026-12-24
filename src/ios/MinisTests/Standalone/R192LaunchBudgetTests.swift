@@ -139,7 +139,10 @@ do {
     await b.beginForegroundWork()
     let background = Task { try? await b.run(.background) { await sleepMs(20); return 1 } }
     let prefetch = Task { try? await b.run(.prefetch) { await sleepMs(20); return 2 } }
-    await sleepMs(50)
+    for _ in 0..<200 {
+        if await b.snapshot().waiting == 2 { break }
+        await sleepMs(10)
+    }
     var snap = await b.snapshot()
     expect("background and prefetch wait while foreground work is active",
            snap.waiting == 2 && snap.activeBackground == 0 && snap.activePrefetch == 0)
@@ -160,12 +163,21 @@ do {
 do {
     let b = LaunchTaskBudget(rules: LaunchTaskBudgetRules(maxConcurrent: 1, maxPrefetch: 1))
     let log = OrderLog()
-    let holder = Task { try? await b.run(.background) { await sleepMs(900); return 0 } }
-    await sleepMs(30)
+    let holder = Task { try? await b.run(.background) { await sleepMs(3000); return 0 } }
+    for _ in 0..<200 {
+        if await b.snapshot().activeTotal == 1 { break }
+        await sleepMs(10)
+    }
     let pf = Task { try? await b.run(.prefetch) { log.append("prefetch"); return 0 } }
-    await sleepMs(20)
+    for _ in 0..<200 {
+        if await b.snapshot().waiting == 1 { break }
+        await sleepMs(10)
+    }
     let bg = Task { try? await b.run(.background) { log.append("background"); return 0 } }
-    await sleepMs(20)
+    for _ in 0..<200 {
+        if await b.snapshot().waiting == 2 { break }
+        await sleepMs(10)
+    }
     let fg = Task { try? await b.run(.foreground) { log.append("foreground"); return 0 } }
     // Do not assume a loaded CI runner schedules three unstructured Tasks in
     // 20 ms. Poll until all waiters are visible while the holder still owns
@@ -207,8 +219,11 @@ do {
 // 4. Cancellation while waiting returns no slot and run throws CancellationError.
 do {
     let b = LaunchTaskBudget(rules: LaunchTaskBudgetRules(maxConcurrent: 1, maxPrefetch: 1))
-    let holder = Task { try? await b.run(.foreground) { await sleepMs(900); return 0 } }
-    await sleepMs(30)
+    let holder = Task { try? await b.run(.foreground) { await sleepMs(3000); return 0 } }
+    for _ in 0..<200 {
+        if await b.snapshot().activeTotal == 1 { break }
+        await sleepMs(10)
+    }
     let cancelled = Task { () -> String in
         do {
             _ = try await b.run(.background) { 1 }

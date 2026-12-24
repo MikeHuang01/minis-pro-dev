@@ -173,7 +173,8 @@ final class R19DisplayHistoryPagingTests: XCTestCase {
     func testPartsUpdateSucceedsAndIsReportedAsSuccess() async throws {
         let sid = await makeSession()
         try await seedTurns(sid, count: 4)
-        let target = try XCTUnwrap(await store.loadMessages(sessionId: sid).first)
+        let loaded = await store.loadMessages(sessionId: sid)
+        let target = try XCTUnwrap(loaded.first)
         let result = await store.updateMessagePartsReportingFailure(
             messageId: target.id, parts: [.text("rewritten")]
         )
@@ -197,7 +198,8 @@ final class R19DisplayHistoryPagingTests: XCTestCase {
     func testPartsUpdateFailureKeepsRowUnchangedAndIsReplayable() async throws {
         let sid = await makeSession()
         try await seedTurns(sid, count: 4)
-        let target = try XCTUnwrap(await store.loadMessages(sessionId: sid).first)
+        let loaded = await store.loadMessages(sessionId: sid)
+        let target = try XCTUnwrap(loaded.first)
 
         await store.debugMakeMessageWritesFail(true)
         let failed = await store.updateMessagePartsReportingFailure(
@@ -220,7 +222,8 @@ final class R19DisplayHistoryPagingTests: XCTestCase {
     func testBoolWrapperKeepsR17Contract() async throws {
         let sid = await makeSession()
         try await seedTurns(sid, count: 2)
-        let target = try XCTUnwrap(await store.loadMessages(sessionId: sid).first)
+        let loaded = await store.loadMessages(sessionId: sid)
+        let target = try XCTUnwrap(loaded.first)
         let miss = await store.updateMessageParts(messageId: "missing", parts: [.text("x")])
         XCTAssertFalse(miss)
         let hit = await store.updateMessageParts(messageId: target.id, parts: [.text("ok")])

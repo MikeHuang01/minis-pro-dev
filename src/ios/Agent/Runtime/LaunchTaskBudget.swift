@@ -136,6 +136,10 @@ actor LaunchTaskBudget {
     private var activePrefetch = 0
     private var foregroundWork = 0
     private var thermalLevel: LaunchThermalLevel = .nominal
+    /// A level injected by tests (or by an explicit lifecycle hook). While
+    /// present, the system notification is the only thing allowed to replace
+    /// it; polling ProcessInfo on admission must not overwrite it.
+    private var injectedThermalLevel: LaunchThermalLevel?
     private var waiters: [Waiter] = []
     private var nextSequence = 0
     private var thermalObserver: NSObjectProtocol?
@@ -144,7 +148,7 @@ actor LaunchTaskBudget {
         self.rules = rules
         self.thermalLevel = Self.systemThermalLevel()
         self.thermalObserver = Self.observeThermal { [weak self] level in
-            Task { await self?.setThermalLevel(level) }
+            Task { await self?.systemThermalDidChange(level) }
         }
     }
 
@@ -178,6 +182,15 @@ actor LaunchTaskBudget {
     /// Test / lifecycle hook. The default observer follows
     /// `ProcessInfo.thermalStateDidChangeNotification` anyway.
     func setThermalLevel(_ level: LaunchThermalLevel) {
+        injectedThermalLevel = level
+        thermalLevel = level
+        pump()
+    }
+
+    /// Observer callback. Real system notifications clear any injected test
+    /// level so production follows the device again.
+    private func systemThermalDidChange(_ level: LaunchThermalLevel) {
+        injectedThermalLevel = nil
         thermalLevel = level
         pump()
     }
@@ -301,6 +314,10 @@ actor LaunchTaskBudget {
     }
 
     private func refreshThermal() {
+        if let injectedThermalLevel {
+            if thermalLevel != injectedThermalLevel { thermalLevel = injectedThermalLevel }
+            return
+        }
         let current = Self.systemThermalLevel()
         if current != thermalLevel {
             thermalLevel = current

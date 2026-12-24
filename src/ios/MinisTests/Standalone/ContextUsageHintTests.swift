@@ -153,8 +153,8 @@ check("consumption resets to the default entry so clearing the text does not rev
 // in-place refresh reuses that same work item, so one call and one claim is
 // the intended shape (the generation guard above still gates repeats).
 check("R19 immediate refresh shares the single debounced show path",
-      bar.components(separatedBy: "self.showTransientHint(hint, in: textView)").count == 1
-      && bar.components(separatedBy: "hasUnconsumedTransientHint = true").count == 1
+      bar.components(separatedBy: "self.showTransientHint(hint, in: textView)").count == 2
+      && bar.components(separatedBy: "hasUnconsumedTransientHint = true").count == 2
       && bar.contains("if updateVisibleHint {\n                contextHintDebounce = nil\n                work.perform()"))
 check("debounce is a Coordinator work item, not @State", bar.contains("private var contextHintDebounce: DispatchWorkItem?"))
 check("no DispatchWorkItem lives in composer @State", !view.contains("@State private var") || !view.contains("@State private var sessionRefreshCooldownWork"))

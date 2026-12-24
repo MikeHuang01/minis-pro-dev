@@ -168,7 +168,7 @@ do {
     var rows: [UsageLedgerEntry] = []
     UsageLedgerPolicy.upsert(entry("run-neg", input: -5, output: -1, updated: t0), into: &rows)
     verify(rows[0].inputTokens == 0 && rows[0].outputTokens == 0, "negative tokens clamp to zero")
-    UsageLedgerPolicy.upsert(entry("run-neg", job: "", parent: nil, model: nil, input: 7, updated: t0.addingTimeInterval(1)), into: &rows)
+    UsageLedgerPolicy.upsert(entry("run-neg", parent: nil, job: "", model: nil, input: 7, updated: t0.addingTimeInterval(1)), into: &rows)
     verify(rows[0].parentSessionId == "P" && rows[0].jobId == "job" && rows[0].model == "model-x",
            "missing metadata on a later snapshot is filled from the earlier row")
 }

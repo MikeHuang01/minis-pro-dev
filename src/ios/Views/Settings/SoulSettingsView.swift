@@ -306,7 +306,7 @@ struct SoulSettingsView: View {
             .buttonStyle(.plain)
             .contentShape(Rectangle())
             .accessibilityLabel(AppLocalized("Picture"))
-            .accessibilityValue(userIcon.isEmpty ? AppLocalized("Not Set") : AppLocalized("Set"))
+            .accessibilityValue(Text(userIcon.isEmpty ? AppLocalized("Not Set") : AppLocalized("Set")))
             .confirmationDialog(AppLocalized("Your Picture"), isPresented: $showUserIconOptions) {
                 Button(AppLocalized("Choose Emoji…")) { showUserEmojiPrompt = true }
                 Button(AppLocalized("Choose Image…")) { showUserPhotoPicker = true }

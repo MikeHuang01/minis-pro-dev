@@ -531,7 +531,7 @@ final class TerminalOutputStagingBuffer {
             condition.broadcast()
             return slice
         }
-        if hasSpoolWorkLocked { scheduleIOLocked() }
+        if hasSpoolWorkLocked() { scheduleIOLocked() }
         return Data()
     }
 
@@ -548,8 +548,8 @@ final class TerminalOutputStagingBuffer {
                 return slice
             }
             if readFailed { return Data() }
-            if !hasSpoolWorkLocked && fallbackMemory.isEmpty { return Data() }
-            if hasSpoolWorkLocked { scheduleIOLocked() }
+            if !hasSpoolWorkLocked() && fallbackMemory.isEmpty { return Data() }
+            if hasSpoolWorkLocked() { scheduleIOLocked() }
             if !condition.wait(until: deadline) { return Data() }
         }
     }
@@ -559,20 +559,20 @@ final class TerminalOutputStagingBuffer {
             let count = min(sliceBytes, memory.count)
             let slice = Data(memory.prefix(count))
             memory.removeFirst(count)
-            if hasSpoolWorkLocked && readAhead.count < readAheadLimit { scheduleIOLocked() }
+            if hasSpoolWorkLocked() && readAhead.count < readAheadLimit { scheduleIOLocked() }
             return slice
         }
         if !readAhead.isEmpty {
             let count = min(sliceBytes, readAhead.count)
             let slice = Data(readAhead.prefix(count))
             readAhead.removeFirst(count)
-            if hasSpoolWorkLocked && readAhead.count < readAheadLimit { scheduleIOLocked() }
+            if hasSpoolWorkLocked() && readAhead.count < readAheadLimit { scheduleIOLocked() }
             if readAhead.isEmpty && pendingWrites.isEmpty && writtenAbs == readAbs {
                 closeAndRemoveSpillLocked()
             }
             return slice
         }
-        if hasSpoolWorkLocked {
+        if hasSpoolWorkLocked() {
             scheduleIOLocked()
             return Data()
         }

@@ -1132,7 +1132,6 @@ final class ProviderDefinitionRuntime {
             self.baseConsoleMessages = self.consoleMessages
             condition.lock()
             ready = true
-            startupError = self.startupError
             condition.broadcast()
             condition.unlock()
 

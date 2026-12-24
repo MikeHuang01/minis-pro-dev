@@ -420,8 +420,8 @@ do {
         var migratedRows: [UsageLedgerEntry] = []
         UsageLedgerPolicy.upsert(decoded, into: &migratedRows)
         UsageLedgerPolicy.upsert(entry("legacy-amb", model: "m-b", input: 170, output: 25,
-                                       updated: t0.addingTimeInterval(1), finished: t0.addingTimeInterval(1),
-                                       status: "done"), into: &migratedRows)
+                                       status: "done", updated: t0.addingTimeInterval(1),
+                                       finished: t0.addingTimeInterval(1)), into: &migratedRows)
         verify(migratedRows[0].totals(forModel: nil).input == 150
                && migratedRows[0].totals(forModel: "m-b") == UsageLedgerTotals(input: 20, output: 5)
                && migratedRows[0].totals == UsageLedgerTotals(input: 170, output: 25),

@@ -48,6 +48,15 @@
 
 全部保存在 `deliverables/R19.3/` 的 zip 与解压目录；packages zip `testzip=None`。
 
+源码分发包（本地 tag `r19.3-rc1`，提交 `60795b7`，文档含本报告）：
+
+- `MinisPro-R19.3-1.10.1-15-source.zip`：129,487,506 B，5,584 条目，
+  SHA-256 `181f1b485f7ff2216bd1d03476a35d24b5644f686d49d925d4c864dc76cd28b9`。
+- `MinisPro-R19.3-1.10.1-15-source-iOS-light.zip`：108,356,754 B，4,391 条目，
+  SHA-256 `6e86c82011324cf83d21611e1b2e7b61b147bab3688401e481b6bae6b5f963c0`。
+- 轻量包排除 `ci-source/feature.patch` 与 `src/android`，保留设计源/iOS 源码/模型/
+  tokenizer/本地化/扩展；均 `ZipFile.testzip()=None`。
+
 ### source gate / XCTest
 
 - source gate 汇总 `SUMMARY.txt`：**Standalone gate aggregate result: PASS**
@@ -58,7 +67,14 @@
     子进程编译并执行 dotenv/JSON/转义/错误/500 条上限共 25+ 断言。
   - `R193PressFeedbackTests`：PASS；锁住非对称动画、0.12s 按住高亮、防双击。
   - `SkillSettingsNavigationInvariantTests`、`ComposerThinkingControlTests` 等均保持 PASS。
-- **XCTest（模拟器）**：`[R193_XCTEST_RESULT]`
+- **XCTest（模拟器）**：R19.3 同一 7 套件的最终重跑 run `51587629686`（head
+  `856c678b`，仅比构建提交 `ab3f014c` 多 R19.3 文档提交 `60795b7`/本报告）在交付时
+  仍处于 macos-26 runner 排队；此前 run `51582330343`/`51582879407` 被 GitHub
+  capacity 取消（runner_id=0，未执行任何测试，不算通过）。故**本报告不声称
+  R19.3 XCTest 已全绿**；已实际通过的是 R19.2 最终提交 `c4049a63` 的 **80/80**
+  （run `51558532825`，证据 `deliverables/R19.2/final-xctest-51558532825.zip`）。
+  R19.3 的真实 Xcode archive、独立包审计、84 个 source gate 日志已通过；XCTest
+  待 runner 可用后补充。这是待补验证项，不冒称完成。
 
 ## 3. 本版四项真机反馈修复（详见 R19_3_IMPLEMENTATION_REPORT.md）
 

@@ -795,11 +795,8 @@ struct ContentView: View {
             }
             handleNewChatRequest()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .chatExportRequested)) { note in
-            guard let sid = note.userInfo?["sessionId"] as? String,
-                  let format = note.userInfo?["format"] as? String else { return }
-            exportSessions(ids: [sid], format: format == "json" ? .json : .plainText)
-        }
+        .onReceive(NotificationCenter.default.publisher(for: .chatExportRequested),
+                   perform: handleChatExportRequested)
         // Cold-launch belt-and-braces: a Home Screen Quick Action that
         // fires before `.onReceive(.newChatRequested)` is attached
         // (WindowGroup still mounting) would otherwise be lost. The

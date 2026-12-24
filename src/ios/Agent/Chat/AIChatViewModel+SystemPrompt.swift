@@ -316,8 +316,9 @@ extension AIChatViewModel {
     /// address. Display name and avatar remain local-only and are never sent.
     private static func userCallPromptFragment() -> String {
         let profile = SoulStore.userProfile
-        let call = String((profile.userCall.isEmpty ? profile.userName : profile.userCall)
-            .filter { !$0.isNewline && !$0.isControl }.prefix(40))
+        let rawCall = profile.userCall.isEmpty ? profile.userName : profile.userCall
+        let call = String(rawCall.unicodeScalars
+            .filter { !$0.properties.isControl }.prefix(40))
         guard !call.isEmpty else { return "" }
         return "\n\nPreferred form of address for the user: \(call). Use it naturally when appropriate."
     }

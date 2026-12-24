@@ -261,7 +261,7 @@ class ISHTerminalViewModel: ObservableObject {
                 if outputBuffer.bufferedByteCount == 0 || readFailed { drainScheduled = false }
                 pendingLock.unlock()
                 if readFailed {
-                    logger.error("[Terminal] output spill read failed; queued bytes retained for retry")
+                    self.logger.error("[Terminal] output spill read failed; queued bytes retained for retry")
                     return
                 }
                 if !slice.isEmpty { emulator.feed(slice) }
@@ -279,7 +279,7 @@ class ISHTerminalViewModel: ObservableObject {
                 bufferedBytes: outputBuffer.bufferedByteCount, drainScheduled: drainScheduled)
             pendingLock.unlock()
             if spillFailed {
-                logger.error("[Terminal] output spill failed; retaining queued bytes in fallback memory")
+                self.logger.error("[Terminal] output spill failed; retaining queued bytes in fallback memory")
             }
             if shouldSchedule { scheduleDrain() }
         }

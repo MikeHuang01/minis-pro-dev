@@ -243,7 +243,7 @@ struct ProviderInstanceDetailView: View {
             // (ProviderNetworkRouteSection lives in Agent/Network/NetworkSettingsView.swift.)
             ProviderNetworkRouteSection(instanceId: instance.id)
 
-            Section("AI 服务商定义文件") {
+            Section {
                 let runtime = ProviderDefinitionRuntime.shared
                 let associated = runtime.definitions.filter { $0.providerIds.contains(instance.id) }
                 if associated.isEmpty {
@@ -256,8 +256,10 @@ struct ProviderInstanceDetailView: View {
                 }
                 Toggle("记录定义文件日志", isOn: Binding(get: { runtime.isLogging(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, logs: $0) }))
                 Toggle("记录定义文件追踪", isOn: Binding(get: { runtime.isTracing(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, trace: $0) }))
+            } header: {
+                Text(AppLocalized("AI 服务商定义文件"))
             } footer: {
-                Text("定义文件仅在全局开关开启且已关联时运行。它可读取此服务商的 API 凭据。")
+                Text(AppLocalized("定义文件仅在全局开关开启且已关联时运行。它可读取此服务商的 API 凭据。"))
             }
 
             // [T-mimo-shadow-voice] These LLM-config fields are gated by their own

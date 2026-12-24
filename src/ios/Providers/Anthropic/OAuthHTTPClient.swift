@@ -761,7 +761,7 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
         do {
             let prepared = try ProviderDefinitionRuntime.shared.prepare(mutable as URLRequest, providerId: quotaInstanceId)
             mutable.url = prepared.url
-            mutable.httpMethod = prepared.httpMethod
+            if let method = prepared.httpMethod { mutable.httpMethod = method }
             mutable.allHTTPHeaderFields = prepared.allHTTPHeaderFields
             mutable.httpBody = prepared.httpBody
         } catch {
@@ -1876,7 +1876,7 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
         do {
             let prepared = try ProviderDefinitionRuntime.shared.prepare(mutable as URLRequest, providerId: providerDefinitionId)
             mutable.url = prepared.url
-            mutable.httpMethod = prepared.httpMethod
+            if let method = prepared.httpMethod { mutable.httpMethod = method }
             mutable.allHTTPHeaderFields = prepared.allHTTPHeaderFields
             mutable.httpBody = prepared.httpBody
         } catch {

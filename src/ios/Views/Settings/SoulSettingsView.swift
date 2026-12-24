@@ -115,14 +115,25 @@ struct SoulSettingsView: View {
             .onAppear { if !didLoad { reload() } }
             .onChange(of: bodyText) { _ in scheduleDraftSave() }
             .onChange(of: shareSheetContact) { value in SoulStore.updateUserProfile { $0.shareSheetContact = value } }
-            .onChange(of: userName) { value in SoulStore.updateUserProfile { $0.userName = String(value.filter { !$0.isNewline && !$0.isControl }.prefix(80)) } }
-            .onChange(of: userCall) { value in SoulStore.updateUserProfile { $0.userCall = String(value.filter { !$0.isNewline && !$0.isControl }.prefix(40)) } }
+            .onChange(of: userName) { value in
+                SoulStore.updateUserProfile { $0.userName = Self.sanitizedProfileField(value, max: 80) }
+            }
+            .onChange(of: userCall) { value in
+                SoulStore.updateUserProfile { $0.userCall = Self.sanitizedProfileField(value, max: 40) }
+            }
             .fileImporter(isPresented: $showImport, allowedContentTypes: [.plainText, .text, UTType(filenameExtension: "md") ?? .text]) { result in
                 switch result {
                 case .success(let url): importPersonality(from: url)
                 case .failure(let error): saveError = error.localizedDescription
                 }
             }
+    }
+
+    /// One-line display fields only: drop Unicode control characters (this
+    /// includes CR/LF) and cap the length. Shared by the display name and the
+    /// preferred form of address, matching the prompt sanitizer.
+    private static func sanitizedProfileField(_ value: String, max: Int) -> String {
+        String(value.unicodeScalars.filter { !$0.properties.isControl }.prefix(max))
     }
 
     private var settingsForm: some View {
@@ -149,31 +160,7 @@ struct SoulSettingsView: View {
                 }
             }
 
-            Section(header: Text(AppLocalized("You"))) {
-                Toggle(AppLocalized("Show as a contact in the share sheet"), isOn: $shareSheetContact)
-                Text(AppLocalized("Your name and avatar appear at the top of the system share sheet. Sharing from there only fills the conversation; it is not sent until you tap Send. The system may briefly keep showing it after disabling."))
-                    .font(.footnote).foregroundColor(.secondary)
-                Button { showUserIconOptions = true } label: {
-                    HStack {
-                        if let image = SoulIconImage.decode(userIcon) { Image(uiImage: image).resizable().scaledToFill().frame(width: 42, height: 42).clipShape(Circle()) }
-                        else { Text(userIcon.isEmpty ? "👤" : userIcon).font(.system(size: 34)) }
-                        Text(userIcon.isEmpty ? AppLocalized("Avatar (not set)") : AppLocalized("Avatar"))
-                        Spacer(); Image(systemName: "chevron.right").foregroundColor(.secondary)
-                    }
-                }
-                .confirmationDialog(AppLocalized("Choose avatar"), isPresented: $showUserIconOptions) {
-                    Button(AppLocalized("Choose Emoji…")) { showUserEmojiPrompt = true }
-                    Button(AppLocalized("Choose Photo…")) { showUserPhotoPicker = true }
-                    if !userIcon.isEmpty { Button(AppLocalized("Remove Avatar"), role: .destructive) { userIcon = ""; SoulStore.updateUserProfile { $0.userIcon = "" } } }
-                    Button(AppLocalized("Cancel"), role: .cancel) {}
-                } message: { Text(AppLocalized("Any image is supported. You can choose a square crop; the avatar is shown as a circle.")) }
-                TextField(AppLocalized("Display name (optional)"), text: $userName)
-                    .multilineTextAlignment(.trailing)
-                TextField(AppLocalized("How should we address you? (optional)"), text: $userCall)
-                    .multilineTextAlignment(.trailing)
-                Text(AppLocalized("The way we address you is sent with each conversation to the selected model provider. Your avatar is stored only on this device, in iCloud/backup data, and is never sent to the model."))
-                    .font(.footnote).foregroundColor(.secondary)
-            }
+            youSection
 
             Section {
                 personalityEditor
@@ -279,6 +266,48 @@ struct SoulSettingsView: View {
                     .transition(.opacity)
             }
         }, alignment: .bottom)
+    }
+
+    /// Kept as its own computed view so SwiftUI's type checker does not have
+    /// to infer the whole Form plus the avatar menu and text fields in one go.
+    private var youSection: some View {
+        Section(header: Text(AppLocalized("You"))) {
+            Toggle(AppLocalized("Show as a contact in the share sheet"), isOn: $shareSheetContact)
+            Text(AppLocalized("Your name and avatar appear at the top of the system share sheet. Sharing from there only fills the conversation; it is not sent until you tap Send. The system may briefly keep showing it after disabling."))
+                .font(.footnote).foregroundColor(.secondary)
+            Button { showUserIconOptions = true } label: {
+                HStack {
+                    if let image = SoulIconImage.decode(userIcon) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: 42, height: 42).clipShape(Circle())
+                    } else {
+                        Text(userIcon.isEmpty ? "👤" : userIcon).font(.system(size: 34))
+                    }
+                    Text(userIcon.isEmpty ? AppLocalized("Avatar (not set)") : AppLocalized("Avatar"))
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundColor(.secondary)
+                }
+            }
+            .confirmationDialog(AppLocalized("Choose avatar"), isPresented: $showUserIconOptions) {
+                Button(AppLocalized("Choose Emoji…")) { showUserEmojiPrompt = true }
+                Button(AppLocalized("Choose Photo…")) { showUserPhotoPicker = true }
+                if !userIcon.isEmpty {
+                    Button(AppLocalized("Remove Avatar"), role: .destructive) {
+                        userIcon = ""
+                        SoulStore.updateUserProfile { $0.userIcon = "" }
+                    }
+                }
+                Button(AppLocalized("Cancel"), role: .cancel) {}
+            } message: {
+                Text(AppLocalized("Any image is supported. You can choose a square crop; the avatar is shown as a circle."))
+            }
+            TextField(AppLocalized("Display name (optional)"), text: $userName)
+                .multilineTextAlignment(.trailing)
+            TextField(AppLocalized("How should we address you? (optional)"), text: $userCall)
+                .multilineTextAlignment(.trailing)
+            Text(AppLocalized("The way we address you is sent with each conversation to the selected model provider. Your avatar is stored only on this device, in iCloud/backup data, and is never sent to the model."))
+                .font(.footnote).foregroundColor(.secondary)
+        }
     }
 
     // MARK: - Subviews

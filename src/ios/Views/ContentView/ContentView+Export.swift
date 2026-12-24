@@ -17,6 +17,14 @@ extension Notification.Name {
 extension ContentView {
     enum ExportFormat { case json, plainText }
 
+    /// Notification bridge used by the chat trailing menu (the chat toolbar
+    /// lives in UIKit, so it posts instead of holding the home-screen VM).
+    func handleChatExportRequested(_ note: Notification) {
+        guard let sid = note.userInfo?["sessionId"] as? String,
+              let format = note.userInfo?["format"] as? String else { return }
+        exportSessions(ids: [sid], format: format == "json" ? .json : .plainText)
+    }
+
     func exportSessions(ids: Set<String>, format: ExportFormat) {
         let targetSessions = sessions.filter { ids.contains($0.id) }
         guard !targetSessions.isEmpty else { return }

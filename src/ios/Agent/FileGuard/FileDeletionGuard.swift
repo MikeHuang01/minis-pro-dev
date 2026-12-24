@@ -33,7 +33,7 @@
 import Foundation
 import UIKit
 
-private let fileGuardLog = AppLogger(category: "FileGuard")
+let fileGuardLog = AppLogger(category: "FileGuard")
 
 /// One question to put to the user, resolved when they answer.
 struct FileGuardPrompt {
@@ -106,10 +106,6 @@ final class FileDeletionGuard: @unchecked Sendable {
     }
     /// True when a command has finished / been stopped.
     var commandOverProvider: (String?) -> Bool = { _ in false }
-    /// Presents the prompt and calls back with the answer (main thread).
-    var presenter: (FileGuardPrompt, @escaping (FileGuardVerdict) -> Void) -> Void = { prompt, done in
-        FileGuardPromptPresenter.shared.present(prompt, completion: done)
-    }
     /// Uptime clock in seconds (monotonic).
     var uptime: () -> Double = { ProcessInfo.processInfo.systemUptime }
 

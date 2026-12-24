@@ -48,14 +48,11 @@
 
 全部保存在 `deliverables/R19.3/` 的 zip 与解压目录；packages zip `testzip=None`。
 
-源码分发包（本地 tag `r19.3-rc1`，提交 `60795b7`，文档含本报告）：
-
-- `MinisPro-R19.3-1.10.1-15-source.zip`：129,487,506 B，5,584 条目，
-  SHA-256 `181f1b485f7ff2216bd1d03476a35d24b5644f686d49d925d4c864dc76cd28b9`。
-- `MinisPro-R19.3-1.10.1-15-source-iOS-light.zip`：108,356,754 B，4,391 条目，
-  SHA-256 `6e86c82011324cf83d21611e1b2e7b61b147bab3688401e481b6bae6b5f963c0`。
-- 轻量包排除 `ci-source/feature.patch` 与 `src/android`，保留设计源/iOS 源码/模型/
-  tokenizer/本地化/扩展；均 `ZipFile.testzip()=None`。
+源码分发包：全源码 `MinisPro-R19.3-1.10.1-15-source.zip` 与轻量 iOS 包
+`MinisPro-R19.3-1.10.1-15-source-iOS-light.zip`（排除 `ci-source/feature.patch`
+与 `src/android`，保留设计源/iOS 源码/模型/tokenizer/本地化/扩展）。最终 tag 为
+`r19.3-rc1`；两包大小与 SHA-256 记录在交付目录 `deliverables/R19.3/README.txt`
+（避免把报告自身写入归档造成哈希递归），`ZipFile.testzip()=None`。
 
 ### source gate / XCTest
 

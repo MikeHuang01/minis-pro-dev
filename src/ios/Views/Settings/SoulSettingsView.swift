@@ -133,7 +133,7 @@ struct SoulSettingsView: View {
     /// includes CR/LF) and cap the length. Shared by the display name and the
     /// preferred form of address, matching the prompt sanitizer.
     private static func sanitizedProfileField(_ value: String, max: Int) -> String {
-        String(value.unicodeScalars.filter { !$0.properties.isControl }.prefix(max))
+        String(value.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(max))
     }
 
     private var settingsForm: some View {

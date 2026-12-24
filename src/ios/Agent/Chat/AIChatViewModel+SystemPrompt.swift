@@ -318,7 +318,7 @@ extension AIChatViewModel {
         let profile = SoulStore.userProfile
         let rawCall = profile.userCall.isEmpty ? profile.userName : profile.userCall
         let call = String(rawCall.unicodeScalars
-            .filter { !$0.properties.isControl }.prefix(40))
+            .filter { !CharacterSet.controlCharacters.contains($0) }.prefix(40))
         guard !call.isEmpty else { return "" }
         return "\n\nPreferred form of address for the user: \(call). Use it naturally when appropriate."
     }

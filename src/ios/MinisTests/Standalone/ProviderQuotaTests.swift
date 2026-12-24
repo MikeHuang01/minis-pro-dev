@@ -636,9 +636,13 @@ var calls = 0
 var results: [Int] = []
 Task { @MainActor in
     let sf = QuotaSingleFlight<String, Int>()
-    async let a = sf.run("subject") { calls += 1; try? await Task.sleep(nanoseconds: 50_000_000); return 7 }
-    async let b = sf.run("subject") { calls += 1; return 8 }
-    results = await [a, b]
+    let first = Task { @MainActor in
+        await sf.run("subject") { calls += 1; try? await Task.sleep(nanoseconds: 50_000_000); return 7 }
+    }
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    let second = await sf.run("subject") { calls += 1; return 8 }
+    let firstValue = await first.value
+    results = [firstValue, second]
     let c = await sf.run("subject") { calls += 1; return 9 }
     results.append(c)
     sem2.signal()

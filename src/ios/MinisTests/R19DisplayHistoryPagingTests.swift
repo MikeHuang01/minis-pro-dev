@@ -234,6 +234,5 @@ final class R19DisplayHistoryPagingTests: XCTestCase {
 // MARK: - Test-only accessors
 
 private extension Result {
-    var isSuccess: Bool { if case .success = self { return true }; return false }
     var failureError: Failure? { if case .failure(let e) = self { return e }; return nil }
 }

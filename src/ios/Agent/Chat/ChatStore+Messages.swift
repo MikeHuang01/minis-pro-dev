@@ -16,6 +16,16 @@ import os.log
 
 private let logger = AppLogger(category: "ChatStore")
 
+/// Convenience used by the R17 D1 Bool adapter and the R19.2 UI call sites.
+/// Kept in the app target so `Result.isSuccess` does not depend on XCTest-only
+/// helpers (a test-file extension is not compiled into the app).
+extension Result {
+    var isSuccess: Bool {
+        if case .success = self { return true }
+        return false
+    }
+}
+
 /// R17 D1: the single place message parts / usage are encoded before a write.
 /// Factored out so the "encoding fails before any SQL runs" contract can be
 /// exercised directly with a throwing `Encodable` in tests.

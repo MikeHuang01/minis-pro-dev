@@ -88,9 +88,12 @@ check("job-wide insurance cancellation removes every exact-job slot without pref
        && runner.contains("center.getDeliveredNotifications")
        && runner.contains("filter { belongsToJob($0, jobId: jobId) }"))
 check("checkpoint eviction sorts by persisted timestamp, not task ID",
-       bka.contains("let oldest = values.keys.min")
-       && bka.contains("dropFirst(2).first")
-       && !bka.contains("values.keys.sorted().first"))
+        bka.contains("static func oldestTaskID(in values: [String: String]) -> String?")
+        && bka.contains("values.keys.min { lhs, rhs in")
+        && bka.contains("dropFirst(2).first")
+        && bka.contains("return lt == rt ? lhs < rhs : lt < rt")
+        && bka.contains("if let oldest = oldestTaskID(in: values) { values.removeValue(forKey: oldest) }")
+        && !bka.contains("values.keys.sorted().first"))
 check("checkpoint decision gates explicit resume in foreground",
        send.contains("TaskCheckpointStore.resumeDecision(taskID: sid, foreground: true)")
        && send.contains("case .terminal:")

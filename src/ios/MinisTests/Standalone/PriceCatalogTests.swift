@@ -301,7 +301,7 @@ let agreeing = LivePriceSnapshot(fetchedAt: Date(timeIntervalSince1970: 5000), s
 expect(PriceCatalogResolver.resolve(modelId: "only/model", providerHints: [], live: agreeing, customs: [], seed: nil)?.source == .live, "model-id-only live match accepted when every entry agrees")
 expect(PriceCatalogResolver.resolve(modelId: "0rate", providerHints: ["relay"], live: live, customs: [], seed: nil)?.quote.inputPerMillion == 0, "published zero survives resolution as 0, not nil")
 if let r = PriceCatalogResolver.resolve(modelId: "deepseek-v4-flash", providerHints: ["deepseek"], live: live, customs: [], seed: seed) {
-    let buckets = [r.quote.inputPerMillion, r.quote.cacheReadPerMillion, r.quote.cacheWritePerMillion, r.quote.outputPerMillion]
+    var buckets = [r.quote.inputPerMillion, r.quote.cacheReadPerMillion, r.quote.cacheWritePerMillion, r.quote.outputPerMillion]
     buckets.append(seed.quote.inputPerMillion)
     expect(buckets.count == 5 && r.quote.cacheWritePerMillion == nil, "unknown bucket is distinguishable from 0 / seed")
 }

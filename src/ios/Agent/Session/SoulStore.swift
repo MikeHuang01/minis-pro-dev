@@ -704,7 +704,7 @@ enum SoulStore {
             userDefaults.set(newValue.userCall, forKey: userCallKey)
             userDefaults.set(newValue.userIcon, forKey: userIconKey)
             NotificationCenter.default.post(name: .soulUserProfileChanged, object: nil)
-            if newValue.shareSheetContact { ShareContactDonationCenter.shared.donateIfEnabled() }
+            ShareContactDonationCenter.shared.donateIfEnabled()
         }
     }
 

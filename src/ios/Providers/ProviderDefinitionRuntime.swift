@@ -48,7 +48,7 @@ final class ProviderDefinitionRuntime {
     }
     var isEnabled: Bool { get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true } set { UserDefaults.standard.set(newValue, forKey: enabledKey) } }
     var definitions: [Definition] { queue.sync { load(); return state.definitions } }
-    var entries: [Entry] { queue.sync { load(); return state.logs.reversed() } }
+    var entries: [Entry] { queue.sync { load(); return Array(state.logs.reversed()) } }
     func isLogging(providerId: String) -> Bool { queue.sync { load(); return state.logProviders.contains(providerId) } }
     func isTracing(providerId: String) -> Bool { queue.sync { load(); return state.traceProviders.contains(providerId) } }
     func setDefinitionEnabled(_ id: String, enabled: Bool) { queue.sync { load(); if let i = state.definitions.firstIndex(where: {$0.id == id}) { state.definitions[i].enabled = enabled; save() } } }
@@ -79,6 +79,14 @@ final class ProviderDefinitionRuntime {
         return try queue.sync {
             load()
             guard let definition = state.definitions.first(where: {$0.enabled && $0.providerIds.contains(providerId)}) else { return request }
+            // `fileName` comes from persisted state: accept only the generated
+            // basename so corrupted/tampered state cannot read outside our dir.
+            guard !definition.fileName.isEmpty,
+                  URL(fileURLWithPath: definition.fileName).lastPathComponent == definition.fileName,
+                  definition.fileName != ".", definition.fileName != ".." else {
+                throw NSError(domain: "ProviderDefinition", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Installed definition is missing"])
+            }
             guard let source = try? String(contentsOf: directory.appendingPathComponent(definition.fileName), encoding: .utf8) else { throw NSError(domain: "ProviderDefinition", code: 2, userInfo: [NSLocalizedDescriptionKey: "Installed definition is missing"]) }
             let context = JSContext()!
             var consoleMessages: [String] = []

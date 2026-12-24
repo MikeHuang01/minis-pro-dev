@@ -119,7 +119,46 @@ do {
           DisplayHistoryPagePolicy.readBudget(pageRowBudget: 90, compactBoundaryDistance: 350)
             <= DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
     check("budget: a non-positive distance is ignored",
-          DisplayHistoryPagePolicy.readBudget(pageRowBudget: 90, compactBoundaryDistance: 0) == 90)
+         DisplayHistoryPagePolicy.readBudget(pageRowBudget: 90, compactBoundaryDistance: 0) == 90)
     check("budget: page budget is clamped to at least one",
           DisplayHistoryPagePolicy.readBudget(pageRowBudget: 0, compactBoundaryDistance: nil) == 1)
 }
+
+// 6. Bounded first-screen window over the FULL display array.
+do {
+    func wrow(_ so: Int, _ boundary: Bool) -> DisplayHistoryPagePolicy.DisplayWindowRow {
+        DisplayHistoryPagePolicy.DisplayWindowRow(sourceSortOrder: so, isTurnBoundary: boundary)
+    }
+    // 40 rows, a user turn every 4th row: 0 U, 1 A, 2 A, 3 A, 4 U, …
+    var rows: [DisplayHistoryPagePolicy.DisplayWindowRow] = []
+    for i in 0..<40 { rows.append(wrow(i, i % 4 == 0)) }
+    check("firstScreen: a short transcript renders everything (start 0)",
+          DisplayHistoryPagePolicy.boundedFirstScreenStart(rows: rows, maxRows: 90) == 0)
+    let start = DisplayHistoryPagePolicy.boundedFirstScreenStart(rows: rows, maxRows: 10)
+    check("firstScreen: a long transcript opens on a user turn", rows[start].isTurnBoundary)
+    check("firstScreen: the window covers at least the requested tail budget",
+          rows.count - start >= 10)
+    check("firstScreen: the window never starts at 0 for a long session",
+          start > 0)
+    check("firstScreen: empty input is safe",
+          DisplayHistoryPagePolicy.boundedFirstScreenStart(rows: [], maxRows: 10) == 0)
+    // Every row an assistant: cannot align, so it falls back to the beginning.
+    check("firstScreen: all-assistant rows fall back to the beginning",
+          DisplayHistoryPagePolicy.boundedFirstScreenStart(
+            rows: Array(repeating: wrow(0, false), count: 40), maxRows: 10) == 0)
+}
+
+// 7. Older-page overlap test (prepend only if genuinely above the window).
+do {
+    check("olderPageExtendsAbove: strictly above => true",
+          DisplayHistoryPagePolicy.olderPageExtendsAbove(
+            olderPage: [row(1, "user"), row(2, "assistant")], firstKeptSortOrder: 3))
+    check("olderPageExtendsAbove: overlap at the boundary => false",
+          !DisplayHistoryPagePolicy.olderPageExtendsAbove(
+            olderPage: [row(1, "user"), row(3, "assistant")], firstKeptSortOrder: 3))
+    check("olderPageExtendsAbove: empty page => false",
+          !DisplayHistoryPagePolicy.olderPageExtendsAbove(olderPage: [], firstKeptSortOrder: 3))
+}
+
+print(failures == 0 ? "ALL PASS R19DisplayHistoryPagePolicyTests" : "FAILURES \(failures)")
+exit(failures == 0 ? 0 : 1)

@@ -349,7 +349,11 @@ final class FileDeletionGuard: @unchecked Sendable {
 
         // 3. Ask (or reuse this command's answer).
         let sessionKey = request.sessionId ?? ""
-        let folderKey = root.id.key
+        // The workspace is one global switch, but its questions must not be
+        // shared across chats: identify it per session (from the path if the
+        // fs_context is unknown, else the asking chat). Every other folder keeps
+        // its static identity.
+        let folderKey = root.id.isWorkspace ? "workspace:\(sessionKey)" : root.id.key
         let key = Key(folder: folderKey, command: commandKeyLocked(request, folderKey, sessionKey), session: sessionKey)
         let verdict = decide(request: request, root: root, placement: placement,
                              key: key, sessionKey: sessionKey)

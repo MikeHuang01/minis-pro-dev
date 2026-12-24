@@ -56,10 +56,24 @@ final class BackgroundVoiceCatalog: ObservableObject {
         let enhancedLabel = AppLocalized("Enhanced", comment: "Speech voice quality")
         let premiumLabel = AppLocalized("Premium", comment: "Speech voice quality")
         Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
-                Self.buildCatalog(enhancedLabel: enhancedLabel, premiumLabel: premiumLabel)
-            }.value
+            // [R19.2 E1] Building the full TTS voice list is non-critical
+            // warm-up: admit it through the shared launch budget (prefetch
+            // class), so it yields to foreground chat/tool work and pauses for
+            // new prefetch admissions while the device is thermally serious or
+            // critical. The built catalog is cached; a cancelled budget wait
+            // clears loading so the next prefetchIfNeeded() retries.
+            let result: BackgroundVoiceCatalogResult? = try? await LaunchTaskBudget.shared.run(.prefetch) {
+                await Task.detached(priority: .utility) {
+                    Self.buildCatalog(enhancedLabel: enhancedLabel, premiumLabel: premiumLabel)
+                }.value
+            }
             guard let self, self.generation == request else { return }
+            guard let result else {
+                self.loadingBundlePath = nil
+                self.isReady = false
+                self.isLoading = false
+                return
+            }
             self.english = result.english
             self.chinese = result.chinese
             self.readyBundlePath = bundlePath

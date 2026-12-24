@@ -231,7 +231,11 @@ enum OpenAIModelsAPI {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let accountId { request.setValue(accountId, forHTTPHeaderField: "Chatgpt-Account-Id") }
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        // [R19.2 E3] Only the model-list HTTP exchange holds the network
+        // lease; token resolution and response parsing stay outside it.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status) else {
             let body = String(data: data, encoding: .utf8) ?? ""
@@ -346,7 +350,9 @@ enum OpenAIModelsAPI {
     }
 
     private static func performFetch(_ request: URLRequest, filterOpenAIOnly: Bool = true) async throws -> [LLMModel] {
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
 

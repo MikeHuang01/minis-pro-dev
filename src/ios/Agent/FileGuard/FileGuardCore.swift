@@ -164,15 +164,29 @@ enum FileGuardPaths {
         return String(cString: buf)
     }
 
-    /// `<base>/<sid>/workspace[/...]` -> the session id. nil for any other
-    /// shape, the base itself, or another bucket of the chat. Used by the note
-    /// to name the workspace; the decision itself uses `workspaceProtected`.
+    /// The session id a workspace path belongs to. Two shapes are accepted,
+    /// because a delete reaches us as a guest path while the real host layout
+    /// is `<minisBase>/<sid>/workspace` (see MinisFsRouter.hostPath):
+    ///
+    ///   guest shape: `<sessionsBase>/<sid>/<tail>`        (e.g.
+    ///                "/var/minis/workspace/abc123/x.txt")
+    ///   host shape:  `<sessionsBase>/<sid>/workspace/<tail>`
+    ///                (e.g. "<AppGroup>/MinisChat/minis/abc123/workspace/x.txt")
+    ///
+    /// For the host shape `<sid>/workspace` is consumed so the session id is
+    /// still the segment before "workspace"; returning nil (other bucket, the
+    /// base itself, an empty sid) lets the caller fall back to the delete's own
+    /// session. Pure string logic — `sessionsBase` is passed already normalised.
     static func workspaceSession(_ path: String, sessionsBase: String) -> String? {
         if sessionsBase.isEmpty || !path.hasPrefix(sessionsBase + "/") { return nil }
-        let rest = String(path.dropFirst(sessionsBase.count + 1))
-        let parts = rest.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
-        guard parts.count >= 2, !parts[0].isEmpty, parts[1] == "workspace" else { return nil }
-        return String(parts[0])
+        var parts = String(path.dropFirst(sessionsBase.count + 1))
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard let first = parts.first, !first.isEmpty else { return nil }
+        // Host shape: "<sid>/workspace[/...]" — consume the "workspace".
+        if parts.count >= 2, parts[1] == "workspace" { parts.removeFirst(2) }
+        if parts.isEmpty { return nil }   // the base itself, or "<sid>/workspace"
+        return first
     }
 }
 

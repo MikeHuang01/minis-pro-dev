@@ -3144,7 +3144,20 @@ final class ProviderConfigStore: ObservableObject {
             logger.info("[ModelList] autoRefreshModels (DAILY): instance=\(instance.label) SKIP — user has custom models")
             return
         }
-        await refreshModels(for: instance, caller: "autoRefreshModels(daily)")
+        // [R19.2 E1] Automatic discovery is non-critical background work: it
+        // waits on the shared launch budget and yields to foreground chat/tool
+        // work instead of competing with startup. Manual refreshModels(...)
+        // calls stay direct (the user is waiting for them).
+        await refreshModelsInBackground(for: instance, caller: "autoRefreshModels(daily)")
+    }
+
+    /// [R19.2 E1] Run one non-critical model discovery refresh under the
+    /// shared launch budget. Returns immediately with no work when the budget
+    /// is cancelled while waiting; `refreshModels` itself never throws.
+    private func refreshModelsInBackground(for instance: ProviderInstance, caller: String) async {
+        _ = try? await LaunchTaskBudget.shared.run(.background) { [weak self] in
+            await self?.refreshModels(for: instance, caller: caller)
+        }
     }
 
     /// [T-mimo-shadow-voice] One-time upgrade migration: existing users whose
@@ -3218,7 +3231,7 @@ final class ProviderConfigStore: ObservableObject {
             for (index, instance) in affected.enumerated() {
                 guard !Task.isCancelled else { return }
                 if index > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
-                await self?.refreshModels(for: instance, caller: "voiceModalityMigration(staggered)")
+                await self?.refreshModelsInBackground(for: instance, caller: "voiceModalityMigration(staggered)")
                 logger.info("[VoiceMigrate] one-time refresh done: instance=\(instance.label) hasVoiceModels=\(self?.hasVoiceModels(for: instance.id) ?? false)")
             }
         }

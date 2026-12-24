@@ -50,8 +50,12 @@ check("canonical resolves /private alias",
       FileGuardPaths.canonical("/private/var/minis/shared", resolve: fakeResolve) == "/var/minis/shared")
 check("workspaceSession extracts sid",
       FileGuardPaths.workspaceSession("/var/minis/workspace/abc123/x.txt", sessionsBase: "/var/minis/workspace") == "abc123")
-check("workspaceSession rejects other bucket",
+check("workspaceSession accepts host layout",
+      FileGuardPaths.workspaceSession("/grp/MinisChat/minis/abc123/workspace/x.txt", sessionsBase: "/grp/MinisChat/minis") == "abc123")
+check("workspaceSession rejects the base itself",
       FileGuardPaths.workspaceSession("/var/minis/workspace", sessionsBase: "/var/minis/workspace") == nil)
+check("workspaceSession rejects another bucket",
+      FileGuardPaths.workspaceSession("/var/minis/mounts/Obsidian/x", sessionsBase: "/var/minis/workspace") == nil)
 
 // MARK: - [2] Classifier
 

@@ -57,7 +57,18 @@ check("picker choice uses the existing setThinkingLevel path", controls.contains
 check("no VM setThinkingLevel implementation was altered", !controls.contains("func setThinkingLevel"))
 
 check("button has no blue active styling", !code(button).contains("Color.accentColor") && !code(button).contains("isActive"))
-check("entry is visibly compact and neutral", button.contains(".font(.system(size: 11, weight: .medium))") && button.contains(".frame(height: 28)") && button.contains(".frame(maxWidth: 72)") && button.contains("fill(ChatColors.inputIconBg)"))
+let pressStyle = source("Views/Shared/PressHighlightButtonStyle.swift")
+check("entry matches neighboring height, stays compact, and keeps neutral press feedback",
+       button.contains(".font(.system(size: 11, weight: .medium))")
+       && button.contains("HStack(spacing: 2)")
+       && button.contains(".padding(.horizontal, 4)")
+       && button.contains(".frame(height: 34)")
+       && button.contains(".frame(maxWidth: 72)")
+       && button.contains("fill(ChatColors.inputIconBg)")
+       && button.contains(".buttonStyle(PressHighlightButtonStyle(shape: Capsule()))")
+       && pressStyle.contains("colorScheme == .dark ? 0.15 : 0.20")
+       && pressStyle.contains("accessibilityReduceMotion")
+       && !pressStyle.contains("Color.accentColor"))
 check("current level stays visible and accessible", button.contains("Text(current.displayName)") && button.contains("accessibilityValue(Text(verbatim: accessibilityValue))"))
 check("button does not alter focus or slash menu", !code(button).contains("inputFocused") && !code(button).contains("showSlashMenu") && !code(button).contains("resignFirstResponder"))
 

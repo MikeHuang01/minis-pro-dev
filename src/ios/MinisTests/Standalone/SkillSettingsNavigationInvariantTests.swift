@@ -110,7 +110,13 @@ check("rows show native-style disclosure chevron hidden from duplicate accessibi
       && sharedRow.contains(".accessibilityHidden(true)"))
 check("pressed feedback is derived only from Button isPressed without layout mutation",
        buttonStyle.contains("configuration.isPressed")
-       && buttonStyle.contains("Color.primary.opacity(0.07)")
+       // The overlay is a flat opacity tint whose value may be tuned per color
+       // scheme (R19.2 tuned it for dark mode). Pin the structure — `isPressed ?
+       // <color opacity> : Color.clear` — not the tuning constant, and prove the
+       // highlight has no layout-mutating transform.
+       && buttonStyle.contains("configuration.isPressed\n                    ? Color.primary.opacity(")
+       && buttonStyle.contains(": Color.clear")
+       && buttonStyle.contains("Color.primary.opacity(")
        && !buttonStyle.contains("scaleEffect") && !buttonStyle.contains("offset("))
 let settingsBody = section(settings, from: "var body: some View {", to: "/// Settings push destination.") ?? ""
 check("Settings root keeps low-frequency body-build and first-appearance timing markers",

@@ -38,6 +38,14 @@ let backupImporterSource = source("Agent/Backup/BackupImporter.swift")
 let openAISource = source("Providers/OpenAI/OpenAIProvider.swift")
 let anthropicAgentSource = source("Providers/Anthropic/AnthropicAgentProvider.swift")
 let geminiSource = source("Providers/Gemini/GeminiProvider.swift")
+let openAIModelsSource = source("Providers/OpenAI/OpenAIModelsAPI.swift")
+let anthropicModelsSource = source("Providers/Anthropic/AnthropicModelsAPI.swift")
+let geminiModelsSource = source("Providers/Gemini/GeminiModelsAPI.swift")
+let openRouterModelsSource = source("Providers/OpenRouter/OpenRouterModelsAPI.swift")
+let antigravityModelsSource = source("Providers/Antigravity/AntigravityModelsAPI.swift")
+let copilotModelsSource = source("Providers/Copilot/CopilotModelsAPI.swift")
+let modelsDevSource = source("Providers/ModelsDevAPI.swift")
+let quotaAdaptersSource = source("Providers/Quota/QuotaAdapters.swift")
 
 check("HeavyResourceScheduler.swift readable", !schedulerSource.isEmpty)
 check("WebSearchService.swift readable", !webSearchSource.isEmpty)
@@ -55,6 +63,17 @@ let providersWrapped = openAISource.contains("HeavyResourceScheduler.shared.with
     && anthropicAgentSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
     && geminiSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
 check("existing provider network leases are still present", providersWrapped)
+let modelAPIsWrapped = openAIModelsSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && openAIModelsSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 2
+    && anthropicModelsSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && geminiModelsSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && openRouterModelsSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && antigravityModelsSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+    && copilotModelsSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+check("provider model-list discovery HTTP exchanges hold the network lease", modelAPIsWrapped)
+check("models.dev refresh and quota transport HTTP exchanges hold the network lease",
+      modelsDevSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && quotaAdaptersSource.contains("HeavyResourceScheduler.shared.withLease(.network)"))
 
 print("\n[2] Shipping scheduler compiles and passes executable checks")
 let temporary = FileManager.default.temporaryDirectory

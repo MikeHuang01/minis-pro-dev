@@ -146,7 +146,11 @@ final class QuotaURLSessionTransport: QuotaHTTPTransport, @unchecked Sendable {
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.compat14Data(for: req)
+        // [R19.2 E3] Only the quota HTTP exchange holds the network lease;
+        // credential/OAuth refresh and response parsing stay outside it.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await session.compat14Data(for: req)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw QuotaFetchError(kind: .badResponse, detail: "not HTTP")
         }

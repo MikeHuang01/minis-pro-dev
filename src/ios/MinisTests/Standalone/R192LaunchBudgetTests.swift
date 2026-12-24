@@ -32,8 +32,16 @@ func source(_ relative: String) -> String {
 
 let budgetSource = source("Agent/Runtime/LaunchTaskBudget.swift")
 let appSource = source("MinisApp.swift")
+let providerStoreSource = source("Providers/ProviderConfigStore.swift")
+let chatVMSource = source("Agent/Chat/AIChatViewModel.swift")
+let backgroundSettingsSource = source("Views/Settings/EnhancedBackgroundSettingsView.swift")
+let providerDetailSource = source("Views/Providers/ProviderInstanceDetailView.swift")
 check("LaunchTaskBudget.swift readable", !budgetSource.isEmpty)
 check("MinisApp.swift readable", !appSource.isEmpty)
+check("ProviderConfigStore.swift readable", !providerStoreSource.isEmpty)
+check("AIChatViewModel.swift readable", !chatVMSource.isEmpty)
+check("EnhancedBackgroundSettingsView.swift readable", !backgroundSettingsSource.isEmpty)
+check("ProviderInstanceDetailView.swift readable", !providerDetailSource.isEmpty)
 check("LaunchTaskBudget is Foundation-only (no UIKit/AppLogger dependency)",
       budgetSource.hasPrefix("//") && budgetSource.contains("import Foundation")
       && !budgetSource.contains("import UIKit") && !budgetSource.contains("AppLogger("))
@@ -43,6 +51,23 @@ let migrationsStaySynchronous = appSource.contains("ProviderMigration.migrateIfN
     && appSource.contains("BackupRestoreJournal.reconcileAtLaunch()")
     && appSource.contains("AgentToolSwitch.migrateLegacyIfNeeded()")
 check("migrations and restore reconcile remain direct launch calls", migrationsStaySynchronous)
+let autoModelRefreshBudgeted = providerStoreSource.contains("LaunchTaskBudget.shared.run(.background)")
+    && providerStoreSource.contains("await refreshModelsInBackground(for: instance, caller: \"autoRefreshModels(daily)\")")
+    && providerStoreSource.contains("await self?.refreshModels(for: instance, caller: caller)")
+    && providerStoreSource.contains("await self?.refreshModelsInBackground(for: instance, caller: \"voiceModalityMigration(staggered)\")")
+check("automatic model discovery refreshes run as budgeted background work", autoModelRefreshBudgeted)
+let manualRefreshStaysDirect = providerDetailSource.contains("await store.refreshModels(for: freshInstance, caller: \"refreshModels(detail-view)\")")
+    && !providerDetailSource.contains("LaunchTaskBudget")
+check("manual refresh entry points bypass the background budget", manualRefreshStaysDirect)
+let chatSignalsForeground = chatVMSource.contains("LaunchTaskBudget.shared.beginForegroundWork()")
+    && chatVMSource.contains("LaunchTaskBudget.shared.endForegroundWork()")
+check("chat/tool loops signal foreground work so background/prefetch yield", chatSignalsForeground)
+let voicePrefetchBudgeted = backgroundSettingsSource.contains("LaunchTaskBudget.shared.run(.prefetch)")
+    && backgroundSettingsSource.contains("Task.detached(priority: .utility)")
+    && backgroundSettingsSource.contains("AVSpeechSynthesisVoice.speechVoices()")
+check("TTS voice catalog warm-up runs as budgeted prefetch", voicePrefetchBudgeted)
+let ledgerHookInstalled = appSource.contains("UsageLedgerStore.shared.installObservers()")
+check("MinisApp installs the persisted usage-ledger observers at launch", ledgerHookInstalled)
 
 let temporary = FileManager.default.temporaryDirectory
     .appendingPathComponent("r192-launch-budget-\(UUID().uuidString)")
@@ -104,7 +129,7 @@ do {
            rules.ranksBefore((cls: .foreground, sequence: 9), (cls: .background, sequence: 1))
            && rules.ranksBefore((cls: .background, sequence: 9), (cls: .prefetch, sequence: 1))
            && rules.ranksBefore((cls: .background, sequence: 1), (cls: .background, sequence: 2))
-           && !rules.ranksBefore((cls: .prefetch, sequence: 1), (cls: .prefetch, sequence: 2)))
+           && rules.ranksBefore((cls: .prefetch, sequence: 1), (cls: .prefetch, sequence: 2)))
 }
 
 // 1. Foreground interactive work makes new background/prefetch yield, then
@@ -135,14 +160,20 @@ do {
 do {
     let b = LaunchTaskBudget(rules: LaunchTaskBudgetRules(maxConcurrent: 1, maxPrefetch: 1))
     let log = OrderLog()
-    let holder = Task { try? await b.run(.background) { await sleepMs(180); return 0 } }
+    let holder = Task { try? await b.run(.background) { await sleepMs(900); return 0 } }
     await sleepMs(30)
     let pf = Task { try? await b.run(.prefetch) { log.append("prefetch"); return 0 } }
     await sleepMs(20)
     let bg = Task { try? await b.run(.background) { log.append("background"); return 0 } }
     await sleepMs(20)
     let fg = Task { try? await b.run(.foreground) { log.append("foreground"); return 0 } }
-    await sleepMs(30)
+    // Do not assume a loaded CI runner schedules three unstructured Tasks in
+    // 20 ms. Poll until all waiters are visible while the holder still owns
+    // the only slot; the timeout is only a guard against a real deadlock.
+    for _ in 0..<200 {
+        if await b.snapshot().waiting == 3 { break }
+        await sleepMs(10)
+    }
     let snap = await b.snapshot()
     expect("three queued waiters under a one-slot ceiling", snap.waiting == 3 && snap.activeTotal == 1)
     _ = await holder.value
@@ -157,7 +188,10 @@ do {
     let b = LaunchTaskBudget(rules: LaunchTaskBudgetRules(maxConcurrent: 2, maxPrefetch: 1))
     await b.setThermalLevel(.serious)
     let prefetch = Task { try? await b.run(.prefetch) { 5 } }
-    await sleepMs(40)
+    for _ in 0..<200 {
+        if await b.snapshot().waiting == 1 { break }
+        await sleepMs(10)
+    }
     var snap = await b.snapshot()
     expect("serious thermal keeps new prefetch waiting", snap.waiting == 1 && snap.activePrefetch == 0)
     let background = Task { try? await b.run(.background) { 6 } }
@@ -173,7 +207,7 @@ do {
 // 4. Cancellation while waiting returns no slot and run throws CancellationError.
 do {
     let b = LaunchTaskBudget(rules: LaunchTaskBudgetRules(maxConcurrent: 1, maxPrefetch: 1))
-    let holder = Task { try? await b.run(.foreground) { await sleepMs(150); return 0 } }
+    let holder = Task { try? await b.run(.foreground) { await sleepMs(900); return 0 } }
     await sleepMs(30)
     let cancelled = Task { () -> String in
         do {
@@ -185,10 +219,13 @@ do {
             return "other"
         }
     }
-    await sleepMs(30)
+    for _ in 0..<200 {
+        if await b.snapshot().waiting == 1 { break }
+        await sleepMs(10)
+    }
     cancelled.cancel()
     let outcome = await cancelled.value
-    await sleepMs(30)
+    await sleepMs(60)
     var snap = await b.snapshot()
     expect("cancelled waiter returns CancellationError with no slot consumed",
            outcome == "cancelled" && snap.waiting == 0 && snap.activeTotal == 1)

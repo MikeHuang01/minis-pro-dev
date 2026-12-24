@@ -108,7 +108,7 @@ struct ResolvedPriceQuote: Equatable, Sendable {
     var providerLabel: String?
     /// Human-readable model the quote belongs to (catalog name or model ID).
     var modelLabel: String?
-    /// Version / origin detail: OfflinePriceCatalog.version for the seed,
+    /// Version / origin detail: the built-in seed's published version tag,
     /// "models.dev" for live entries, the custom entry id for custom prices.
     var detail: String?
     var customId: String? = nil
@@ -246,7 +246,7 @@ enum PriceRateField: String, Equatable {
     case input, cacheRead, cacheWrite, output
 }
 
-enum PriceInputError: Equatable {
+enum PriceInputError: Error, Equatable {
     case providerRequired
     case modelRequired
     case currencyInvalid

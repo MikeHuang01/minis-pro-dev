@@ -856,6 +856,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         didSet {
             _deinitSnapshot = "isProcessing=\(isProcessing) session=\(sessionId ?? "nil") draft=\(draftId ?? "nil")"
             if isProcessing && !oldValue {
+                // [R19.2 E1] Tell the shared launch budget that the user's core
+                // chat/tool work is active, so new non-critical background and
+                // prefetch admissions yield (already-running work is not
+                // cancelled). Balanced by the endForegroundWork() below.
+                Task { await LaunchTaskBudget.shared.beginForegroundWork() }
                 // Agent loop starting — defer iCloud sync sends until completion.
                 // [T-p0-sync-defer-refcount] Owner-keyed: two sessions can run
                 // loops concurrently (ViewModelCache + SessionConcurrencyManager),
@@ -881,6 +886,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 // elsewhere — and correlate with the content being rendered.
                 StreamingHangLogger.shared.acquire(reason: "isProcessing=true session=\(sessionId ?? "nil")")
             } else if !isProcessing && oldValue {
+                // [R19.2 E1] Core turn finished — release the foreground yield
+                // that admits queued background/prefetch launch work again.
+                Task { await LaunchTaskBudget.shared.endForegroundWork() }
                 // [T-ios-defer-icloud-sync-after-stop] Agent loop finished. Do
                 // NOT flush the deferred iCloud push or replay a pull reload now
                 // — that immediate sync is what overwrote the just-finished

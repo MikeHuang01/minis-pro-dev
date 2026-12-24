@@ -153,37 +153,22 @@ extension CollectionViewMessageListV3.Coordinator {
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             if scrollView.contentOffset.y <= 24,
-               let vm, let current = displayHistoryPagePlan, current.hasEarlier,
-               !vm.isLoadingSession {
-                let rows = vm.messages.filter { !$0.isInternalBridge }.map { message -> DisplayHistoryRowKind in
-                    if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
-                    if message.role == .user { return .userTurn }
-                    if message.role == .systemInfo { return .systemInfo }
-                    return .assistant
-                }
-                let next = current.loadingEarlier(rows: rows, pageSize: displayHistoryPageSize)
-                if next.loadedStart < current.loadedStart {
-                    let cv = viewController?.collectionView
-                    let anchor = cv?.indexPathsForVisibleItems.sorted().first.flatMap { indexPath -> (MessageListItem, CGFloat)? in
-                        guard indexPath.item < previousSnapshotIds.count,
-                              let cell = cv?.cellForItem(at: indexPath) else { return nil }
-                        return (previousSnapshotIds[indexPath.item],
-                                cell.frame.minY - scrollView.contentOffset.y)
-                    }
-                    displayHistoryPagePlan = next
-                    applySnapshot(messages: vm.messages, caller: "displayHistoryEarlier")
-                    // Anchor by the exact diffable item (whole message, header,
-                    // assistant block, tool group or footer), not only whole
-                    // bubbles. New rows are inserted above, so the item's new
-                    // Y minus its old viewport offset keeps the reading spot.
-                    if let anchor, let newIndex = previousSnapshotIds.firstIndex(of: anchor.0) {
-                        DispatchQueue.main.async {
-                            cv?.layoutIfNeeded()
-                            guard let cell = cv?.cellForItem(at: IndexPath(item: newIndex, section: 0)) else { return }
-                            scrollView.contentOffset.y = cell.frame.minY - anchor.1
-                        }
-                    }
-                }
+               let vm, displayHistoryPagePlan != nil, !vm.isLoadingSession,
+               !displayHistoryPageLoadInFlight, !displayHistoryExhausted {
+                // R19.2 P2: load the page ABOVE the rendered window from SQLite.
+                //
+                // Why a DB read rather than extending an in-memory slice: the
+                // list's job here is to reach further back in a LONG session.
+                // `loadDisplayPageBefore` reads only that page (keyset LIMIT,
+                // turn-aligned) so the first screen's cost does not grow with
+                // history, and the rows are real persisted rows even after a
+                // reload/compact replaced the in-memory objects.
+                //
+                // The in-memory planner stays as a safe FALLBACK (see
+                // `loadEarlierDisplayPageInMemory`) for a window whose rows have
+                // no resolvable DB cursor — it can only widen within the full
+                // `vm.messages` array, which is never truncated.
+                requestOlderDisplayPageFromDB(scrollView: scrollView, vm: vm)
             }
             // [T-scroll-sync-defer] Hold back sync refreshes while the user flings.
             if scrollView.isTracking || scrollView.isDecelerating {
@@ -423,5 +408,139 @@ extension CollectionViewMessageListV3.Coordinator {
                 self?.settleJustFinished = false
             }
             AppLogger(category: "Settle").debug("[Settle] END offset=\(String(format: "%.1f", cv.contentOffset.y)) contentSize=\(String(format: "%.1f", cv.contentSize.height))")
+        }
+
+        // MARK: - R19.2 P2: DB-backed up-scroll
+
+        /// Fetch the page ABOVE the rendered window from SQLite and prepend it,
+        /// preserving the reader's viewport anchor.
+        ///
+        /// Concurrency discipline:
+        ///   * `displayHistoryPageLoadInFlight` collapses a fast-scroll burst to
+        ///     one read;
+        ///   * `displayHistoryPageLoadGeneration` is snapshotted before the await
+        ///     and re-checked after it, so a session switch / reload during the
+        ///     read can never apply a page belonging to the old session;
+        ///   * only after BOTH checks does anything mutate the window.
+        ///
+        /// Falls back to the in-memory planner when the DB cannot resolve a
+        /// cursor (e.g. rows still being flushed, or a window created by a path
+        /// that never stamped `sourceSortOrder`). The fallback never reads or
+        /// trims `vm.messages` — it only widens a slice of the complete array.
+        func requestOlderDisplayPageFromDB(scrollView: UIScrollView, vm: AIChatViewModel) {
+            guard !displayHistoryPageLoadInFlight else { return }
+            let generation = displayHistoryPageLoadGeneration
+            let anchor = viewportAnchor(scrollView: scrollView)
+
+            // Resolve the cursor of the oldest rendered row. Prefer the cursor
+            // remembered from the previous page; otherwise derive it from the
+            // window's first row's source sort order.
+            var cursor = displayHistoryOldestCursor
+            if cursor == nil {
+                let firstSort = (displayHistoryOlderPages.first ?? snapshotMessages.first)?.sourceSortOrder
+                if let firstSort, let sid = vm.sessionId {
+                    displayHistoryPageLoadInFlight = true
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let resolved = await ChatStore.shared.displayCursor(sessionId: sid, sortOrder: firstSort)
+                        guard self.displayHistoryPageLoadGeneration == generation,
+                              self.vm?.sessionId == sid else {
+                            self.displayHistoryPageLoadInFlight = false
+                            return
+                        }
+                        self.displayHistoryOldestCursor = resolved
+                        self.displayHistoryPageLoadInFlight = false
+                        if resolved != nil {
+                            self.requestOlderDisplayPageFromDB(scrollView: scrollView, vm: vm)
+                        } else {
+                            self.loadEarlierDisplayPageInMemory(scrollView: scrollView, vm: vm)
+                        }
+                    }
+                    return
+                }
+            }
+
+            guard let cursor else {
+                loadEarlierDisplayPageInMemory(scrollView: scrollView, vm: vm)
+                return
+            }
+            displayHistoryPageLoadInFlight = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let loaded = await vm.loadOlderDisplayPageFromDB(before: cursor)
+                // Identity checks BEFORE any mutation.
+                guard self.displayHistoryPageLoadGeneration == generation,
+                      self.vm === vm,
+                      vm.sessionId != nil else {
+                    self.displayHistoryPageLoadInFlight = false
+                    return
+                }
+                self.displayHistoryPageLoadInFlight = false
+                guard let loaded else {
+                    // DB cannot serve above this point: either genuinely at the
+                    // session start or unresolvable. Try the in-memory path once;
+                    // if that yields nothing the list is exhausted.
+                    self.loadEarlierDisplayPageInMemory(scrollView: scrollView, vm: vm)
+                    return
+                }
+                guard !loaded.messages.isEmpty else {
+                    self.displayHistoryExhausted = !loaded.hasEarlier
+                    return
+                }
+                self.displayHistoryOlderPages = loaded.messages + self.displayHistoryOlderPages
+                self.displayHistoryOldestCursor = loaded.oldestCursor
+                self.displayHistoryExhausted = !loaded.hasEarlier
+                self.applySnapshot(messages: vm.messages, caller: "displayHistoryOlderPageDB")
+                self.restoreViewport(anchor: anchor, scrollView: scrollView)
+            }
+        }
+
+        /// In-memory fallback: widen `displayHistoryPagePlan` inside the FULL
+        /// `vm.messages` array. Used only when no DB cursor can be resolved; it
+        /// cannot drop history because it never truncates the array.
+        func loadEarlierDisplayPageInMemory(scrollView: UIScrollView, vm: AIChatViewModel) {
+            guard let current = displayHistoryPagePlan, current.hasEarlier else {
+                displayHistoryExhausted = true
+                return
+            }
+            let rows = vm.messages.filter { !$0.isInternalBridge }.map { message -> DisplayHistoryRowKind in
+                if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
+                if message.role == .user { return .userTurn }
+                if message.role == .systemInfo { return .systemInfo }
+                return .assistant
+            }
+            let next = current.loadingEarlier(rows: rows, pageSize: displayHistoryPageSize)
+            guard next.loadedStart < current.loadedStart else {
+                displayHistoryExhausted = true
+                return
+            }
+            let anchor = viewportAnchor(scrollView: scrollView)
+            displayHistoryPagePlan = next
+            applySnapshot(messages: vm.messages, caller: "displayHistoryEarlier")
+            restoreViewport(anchor: anchor, scrollView: scrollView)
+        }
+
+        /// The first visible item plus its offset from the viewport top. Stable
+        /// across a prepend because it names the exact diffable item.
+        func viewportAnchor(scrollView: UIScrollView) -> (MessageListItem, CGFloat)? {
+            let cv = viewController?.collectionView
+            guard let indexPath = cv?.indexPathsForVisibleItems.sorted().first,
+                  indexPath.item < previousSnapshotIds.count,
+                  let cell = cv?.cellForItem(at: indexPath) else { return nil }
+            return (previousSnapshotIds[indexPath.item],
+                    cell.frame.minY - scrollView.contentOffset.y)
+        }
+
+        /// Put `anchor` back at the same viewport offset after rows were inserted
+        /// above it. Deferred one runloop so layout has placed the new cells.
+        func restoreViewport(anchor: (MessageListItem, CGFloat)?, scrollView: UIScrollView) {
+            guard let anchor, let newIndex = previousSnapshotIds.firstIndex(of: anchor.0) else { return }
+            let cv = viewController?.collectionView
+            DispatchQueue.main.async {
+                guard let cv else { return }
+                cv.layoutIfNeeded()
+                guard let cell = cv.cellForItem(at: IndexPath(item: newIndex, section: 0)) else { return }
+                scrollView.contentOffset.y = cell.frame.minY - anchor.1
+            }
         }
 }

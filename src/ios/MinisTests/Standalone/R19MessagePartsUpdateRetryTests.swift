@@ -51,7 +51,7 @@ let noteBody = code(section(persistence,
     to: "/// Replay every retained in-place parts rewrite"))
 let retryBody = code(section(persistence,
     from: "func retryPendingMessagePartsUpdate() async {",
-    to: "/// [T-error-persist-ios] Persist (or clear"))
+    to: "// MARK: - Images when a turn is persisted"))
 let cleanRetry = retryBody.components(separatedBy: "\n")
     .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
     .joined(separator: "\n")

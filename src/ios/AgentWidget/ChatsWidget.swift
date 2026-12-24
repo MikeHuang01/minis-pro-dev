@@ -101,6 +101,7 @@ struct ChatsWidgetView: View {
     }
 
     private func sessionURL(_ id: String) -> URL {
-        URL(string: "minis://sessions/\(id)") ?? URL(string: "minis://sessions")!
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return URL(string: "minis://sessions/\(encoded)") ?? URL(string: "minis://sessions")!
     }
 }

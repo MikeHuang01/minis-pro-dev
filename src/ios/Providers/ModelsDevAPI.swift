@@ -705,7 +705,11 @@ enum ModelsDevAPI {
             guard let url = URL(string: sourceURL) else { return }
             var request = URLRequest(url: url)
             request.timeoutInterval = 15
-            let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+            // [R19.2 E3] The optional models.dev background refresh leases
+            // only its HTTP exchange; cache/parse stay outside.
+            let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain().compat14Data(for: request)
+            }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 logger.error("models.dev HTTP error: \((response as? HTTPURLResponse)?.statusCode ?? -1)")
                 return

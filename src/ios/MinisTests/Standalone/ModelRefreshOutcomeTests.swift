@@ -196,8 +196,10 @@ check("a failed refresh returns .kept and never replaces the list",
       refresh.contains("} catch {") && refresh.contains("outcome = ModelRefreshOutcome(source: .kept, diff: ModelListDiff(total: kept),")
       && refresh.components(separatedBy: "replaceEntries(").count - 1 == 1)
 check("one outcome log line per refresh", refresh.contains("logger.info(\"[ModelList] refresh outcome caller=\\(caller)"))
-check("the daily refresh goes through the same path",
-      store.contains("await refreshModels(for: instance, caller: \"autoRefreshModels(daily)\")"))
+check("the daily refresh goes through the same path under the launch budget",
+      store.contains("await refreshModelsInBackground(for: instance, caller: \"autoRefreshModels(daily)\")")
+      && store.contains("LaunchTaskBudget.shared.run(.background)")
+      && store.contains("await self?.refreshModels(for: instance, caller: caller)"))
 check("fallback choice comes from ModelRefreshFallback.decide, with the vendor error carried along",
       store.contains("switch ModelRefreshFallback.decide(vendorThrew: vendorThrew, isThirdParty: isThirdParty,")
       && store.contains("source: \"models.dev\", warnings: warnings, vendorError: vendorError)")

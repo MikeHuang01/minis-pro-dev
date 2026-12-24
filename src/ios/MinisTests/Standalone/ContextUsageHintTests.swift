@@ -121,8 +121,11 @@ checkEq("20% is not confused with 20k", (tricky as NSString).substring(with: hig
 // MARK: - Source invariants
 
 print("\n▶️  source invariants")
-let root = "../../"
-func src(_ p: String) -> String { (try? String(contentsOfFile: root + p, encoding: .utf8)) ?? "" }
+let iosRoot = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+func src(_ p: String) -> String {
+    (try? String(contentsOf: iosRoot.appendingPathComponent(p), encoding: .utf8)) ?? ""
+}
 let bar = src("Views/Chat/ChatInputBar.swift")
 let view = chatViewSource()
 let vm = chatViewModelSource()
@@ -137,7 +140,9 @@ check("no auto-expiry timer remains: the line persists", !bar.contains("transien
 check("persistence is a plain boolean, not a deadline", bar.contains("private(set) var hasUnconsumedTransientHint = false"))
 check("Coordinator.parent is refreshed on every update (the root-cause fix)",
       bar.contains("func updateUIView(_ tv: PastableUITextView, context: Context) {\n        // [T-ios-context-usage-hint]") && bar.contains("        context.coordinator.parent = self\n"))
-check("the unconsumed flag is claimed at sync time, before the debounce", bar.range(of: "hasUnconsumedTransientHint = true")!.lowerBound < bar.range(of: "DispatchQueue.main.asyncAfter(deadline: .now() + 0.4")!.lowerBound)
+let flagPosition = bar.range(of: "hasUnconsumedTransientHint = true")?.lowerBound ?? bar.endIndex
+let debouncePosition = bar.range(of: "DispatchQueue.main.asyncAfter(deadline: .now() + 0.4")?.lowerBound ?? bar.endIndex
+check("the unconsumed flag is claimed at sync time, before the debounce", flagPosition < debouncePosition)
 check("re-assertion waits for the visual apply", bar.contains("if transientHintApplied,\n                   label.text != Self.page(of: hint, at: transientPageIndex).text"))
 check("focusing without typing does not dismiss the line", bar.contains("[rotate] yield — usage line keeps the label"))
 check("typing consumes the line on the empty → non-empty edge", bar.contains("guard hasUnconsumedTransientHint, !textView.text.isEmpty else { return }"))

@@ -84,10 +84,10 @@ func verify(_ condition: Bool, _ label: String) {
     if condition { checks += 1 } else { failed += 1; print("FAIL \(label)") }
 }
 let t0 = Date(timeIntervalSince1970: 1_000_000)
-func entry(_ run: String, parent: String? = "P", job: String = "job", input: Int = 0, output: Int = 0,
+func entry(_ run: String, parent: String? = "P", job: String = "job", model: String? = "model-x", input: Int = 0, output: Int = 0,
            cacheRead: Int = 0, cacheWrite: Int = 0, status: String = "running",
            updated: Date = t0, finished: Date? = nil) -> UsageLedgerEntry {
-    UsageLedgerEntry(parentSessionId: parent, runSessionId: run, jobId: job, model: "model-x",
+    UsageLedgerEntry(parentSessionId: parent, runSessionId: run, jobId: job, model: model,
                      inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead,
                      cacheWriteTokens: cacheWrite, updatedAt: updated, finishedAt: finished, status: status)
 }

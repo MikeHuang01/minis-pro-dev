@@ -256,4 +256,60 @@ enum DisplayHistoryPagePolicy {
         }
         return olderPage
     }
+
+    // MARK: - R19.2 P2: bounded first-screen window over the full display array
+
+    /// One ASCENDING display row as the window reconciler sees it: its DB
+    /// position (`sourceSortOrder` — the FIRST raw row that produced this UI
+    /// message) and whether it is a visible turn boundary (so a window start can
+    /// land on it).
+    struct DisplayWindowRow: Equatable, Sendable {
+        let sourceSortOrder: Int
+        let isTurnBoundary: Bool
+        init(sourceSortOrder: Int, isTurnBoundary: Bool) {
+            self.sourceSortOrder = sourceSortOrder
+            self.isTurnBoundary = isTurnBoundary
+        }
+    }
+
+    /// Start INDEX of a bounded first-screen window over the COMPLETE display
+    /// array (`vm.messages`, always full). The window begins at the earliest
+    /// user turn whose row count still fits `maxRows` from the tail — i.e. the
+    /// trailing `maxRows` rows, walked UP to a visible turn boundary so the
+    /// first screen never opens on an assistant reply sliced off its user turn.
+    ///
+    /// Returns 0 when the whole array fits (short sessions render everything,
+    /// identical to the pre-paging behaviour), so only genuinely long sessions
+    /// take a bounded window — and even then `vm.messages` is never truncated:
+    /// this only decides which SLICE the list renders.
+    static func boundedFirstScreenStart(
+        rows: [DisplayWindowRow],
+        maxRows: Int
+    ) -> Int {
+        guard !rows.isEmpty else { return 0 }
+        let budget = max(1, maxRows)
+        let naiveStart = max(0, rows.count - budget)
+        guard naiveStart > 0 else { return 0 }
+        // Walk up to the nearest visible turn boundary at or above naiveStart.
+        var index = naiveStart
+        while index > 0 {
+            if rows[index].isTurnBoundary { return index }
+            index -= 1
+        }
+        return 0
+    }
+
+    /// True when the row whose `sourceSortOrder` equals `boundarySortOrder`
+    /// belongs to the window that starts at `firstKeptSortOrder`. Used to decide
+    /// whether an OLDER DB page genuinely continues above the current window
+    /// (no overlap) rather than re-covering a turn already on screen.
+    static func olderPageExtendsAbove(
+        olderPage: [DisplayHistoryRowDescriptor],
+        firstKeptSortOrder: Int
+    ) -> Bool {
+        guard let last = olderPage.last else { return false }
+        // The older page is ascending; its newest row must sit strictly above
+        // the current window's first row, otherwise it overlaps and must be cut.
+        return last.cursor.sortOrder < firstKeptSortOrder
+    }
 }

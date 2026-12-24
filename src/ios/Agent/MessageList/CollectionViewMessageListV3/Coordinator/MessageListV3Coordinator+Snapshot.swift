@@ -135,29 +135,76 @@ extension CollectionViewMessageListV3.Coordinator {
             let messages = rawMessages.contains(where: { $0.isInternalBridge })
                 ? rawMessages.filter { !$0.isInternalBridge }
                 : rawMessages
+            // [R19.2 P2] A session switch or a transcript-shape change invalidates
+            // any DB pages loaded for the previous window.
+            if displayHistoryPageSessionId != vm.sessionId {
+                displayHistoryOlderPages.removeAll()
+                displayHistoryExhausted = false
+                displayHistoryOldestCursor = nil
+                displayHistoryPageLoadGeneration = UUID()
+                displayHistoryPageLoadInFlight = false
+            }
             if displayHistoryPagePlan == nil || displayHistoryPageSessionId != vm.sessionId
                 || displayHistoryPagePlan?.totalRowCount != messages.count {
+                // R19.2 P2: the rendered window is about to be recomputed from the
+                // new tail. Prepended DB pages were anchored to the OLD window
+                // boundary, so keeping them could duplicate rows that the new
+                // window now includes. Drop them and let up-scroll reload — a
+                // duplicate row is worse than a re-fetch. (Pure count growth from
+                // streaming lands here; the user's scroll position is preserved
+                // by the normal auto-follow / settle path.)
+                displayHistoryOlderPages.removeAll()
+                displayHistoryOldestCursor = nil
+                displayHistoryExhausted = false
                 let rowKinds = messages.map { message -> DisplayHistoryRowKind in
                     if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
                     if message.role == .user { return .userTurn }
                     if message.role == .systemInfo { return .systemInfo }
                     return .assistant
                 }
-                let tail = DisplayHistoryPagePlan.initial(totalRowCount: messages.count,
-                                                          pageSize: displayHistoryPageSize)
-                // The first window is turn-aligned just like every earlier
-                // page: never open on an assistant reply whose user turn sits
-                // just above the trailing 60-row boundary.
-                let alignedStart = DisplayHistoryPagePlan.turnAlignedStart(
-                    tail.loadedStart, rows: rowKinds, limit: tail.loadedStart)
+                // R19.2 P2: the FIRST screen is bounded by a DB-order-aware
+                // turn-aligned window (`boundedFirstScreenStart`), not a blind
+                // trailing slice. `vm.messages` keeps every row; only the
+                // rendered window is bounded. Short sessions still return 0 and
+                // render exactly as before.
+                let windowRows = messages.enumerated().map { index, message in
+                    DisplayHistoryPagePolicy.DisplayWindowRow(
+                        sourceSortOrder: message.sourceSortOrder ?? index,
+                        isTurnBoundary: rowKinds[index] != .assistant)
+                }
+                let alignedStart = DisplayHistoryPagePolicy.boundedFirstScreenStart(
+                    rows: windowRows,
+                    maxRows: displayHistoryPageSize)
                 displayHistoryPagePlan = DisplayHistoryPagePlan(
-                    totalRowCount: tail.totalRowCount,
+                    totalRowCount: messages.count,
                     loadedStart: alignedStart,
-                    loadedCount: tail.loadedEnd - alignedStart)
+                    loadedCount: messages.count - alignedStart)
                 displayHistoryPageSessionId = vm.sessionId
             }
             let pagePlan = displayHistoryPagePlan ?? DisplayHistoryPagePlan.initial(totalRowCount: messages.count, pageSize: displayHistoryPageSize)
-            let displayMessages = Array(messages[pagePlan.loadedRange])
+            let windowMessages = Array(messages[pagePlan.loadedRange])
+            // [R19.2 P2] Prepended DB pages render ABOVE the in-memory window.
+            // They are distinct ChatMessage objects (built from their own rows),
+            // so identities never collide with the window's.
+            let displayMessages: [ChatMessage] = displayHistoryOlderPages.isEmpty
+                ? windowMessages
+                : displayHistoryOlderPages + windowMessages
+            if let firstWindowRow = windowMessages.first(where: { $0.sourceSortOrder != nil }),
+               let firstSort = firstWindowRow.sourceSortOrder,
+               let cursorSessionId = vm.sessionId {
+                // Keep the up-scroll anchor in step with every re-apply.
+                if displayHistoryOldestCursor == nil {
+                    let cursorGeneration = displayHistoryPageLoadGeneration
+                    Task { @MainActor [weak self] in
+                        let resolved = await ChatStore.shared.displayCursor(
+                            sessionId: cursorSessionId, sortOrder: firstSort)
+                        guard let self,
+                              self.displayHistoryPageLoadGeneration == cursorGeneration,
+                              self.vm?.sessionId == cursorSessionId else { return }
+                        self.displayHistoryOldestCursor = resolved
+                    }
+                }
+            }
             // [T-subagent-callback-visible] Every sub agent callback renders,
             // progress and final alike.
             //
@@ -614,7 +661,11 @@ extension CollectionViewMessageListV3.Coordinator {
                 }
                 // Drop entries for messages no longer present so the map cannot
                 // grow without bound across a long session.
-                let liveIds = Set(messages.map(\.id))
+                // [R19.2 P2] Live set = every RENDERED row, including prepended DB
+                // pages. Using the full `messages` array here kept the map alive
+                // for rows the list no longer shows; using only the window would
+                // drop the state of scroll-back rows the moment a page lands.
+                let liveIds = Set(displayMessages.map(\.id))
                 lastBlockCountByMessage = lastBlockCountByMessage.filter { liveIds.contains($0.key) }
 
                 // [T-ios-earlier-stream-seed-freeze] New snapshot => block set

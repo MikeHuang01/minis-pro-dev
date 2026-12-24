@@ -79,6 +79,24 @@ func int(_ v: Any?) -> Int? {
     return n.intValue
 }
 func isNull(_ v: Any?) -> Bool { v == nil || v is NSNull }
+/// The shared vectors name the week start symbolically ("monday"); the
+/// shipping query stores it as Calendar.firstWeekday (1 = Sunday … 7 =
+/// Saturday). Translate both forms so a symbolic option is never silently
+/// replaced by the runner's own locale.
+func firstWeekdayNumber(_ value: Any?) -> Int? {
+    if let n = value as? Int { return n }
+    guard let s = value as? String else { return nil }
+    switch s.lowercased() {
+    case "sunday": return 1
+    case "monday": return 2
+    case "tuesday": return 3
+    case "wednesday": return 4
+    case "thursday": return 5
+    case "friday": return 6
+    case "saturday": return 7
+    default: return nil
+    }
+}
 
 let args = CommandLine.arguments
 guard args.count > 1,
@@ -177,7 +195,7 @@ for c in cases {
         var q = UsageQuery(range: range, timeZone: tz, now: now)
         q.groupBy = (o["groupBy"] as? String) == "model" ? .model : .provider
         q.exactModelId = (o["exactModelId"] as? Bool) ?? false
-        q.firstWeekday = (o["firstWeekday"] as? Int) ?? Calendar.current.firstWeekday
+        q.firstWeekday = firstWeekdayNumber(o["firstWeekday"]) ?? Calendar.current.firstWeekday
         if let arr = o["liveInstances"] as? [[String: Any]] {
             for inst in arr {
                 if let id = inst["id"] as? String {

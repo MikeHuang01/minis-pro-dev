@@ -102,7 +102,10 @@ enum AnthropicModelsAPI {
     }
 
     private static func performFetch(_ request: URLRequest) async throws -> [LLMModel] {
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        // [R19.2 E3] Lease only the /models HTTP exchange.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
 
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(statusCode) else {

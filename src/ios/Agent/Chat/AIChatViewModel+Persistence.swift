@@ -199,107 +199,6 @@ extension AIChatViewModel {
         return "[BlocksLost] RAW-MERGE so=\(raw.sortOrder) id=\(raw.id.prefix(8)) partsCount=\(raw.parts.count) textParts=\(textParts.count) rawTextLens=[\(textParts.map { "\($0.count)" }.joined(separator: ","))] blocks=\(continuation.blocks.count) textBlocks=[\(textBlockSummary)]"
     }
 
-    /// R19.2 P2: the DISPLAY merge pass, extracted verbatim from `loadSession`'s
-    /// Phase 2 loop. It folds raw rows into the `ChatMessage` array the list
-    /// renders: continuation assistant rows append blocks, tool-result carriers
-    /// fold into their open assistant turn, invisible user rows never break the
-    /// chain, and every real user row starts a new bubble.
-    ///
-    /// `displayDrafts` is index-aligned with `rawMessages` and `nil` marks an
-    /// internal bridge row (no UI row). History is NOT built here — the model
-    /// transcript is `PreparedDisplayHistory.agentMessages`, complete and
-    /// independent — which is exactly what lets the first screen be built from
-    /// a bounded page without touching the model's context.
-    ///
-    /// Extracted so the paged and full paths are the same code, never two
-    /// implementations that can drift.
-    static func buildDisplayMessages(
-        rawMessages: [RawMessage],
-        displayDrafts: [ChatMessageDraft?],
-        resolver: (MediaRef) -> URL,
-        anchorIdForRawIndex: ((Int) -> UUID?)? = nil
-    ) -> [ChatMessage] {
-        var loadedUIMessages: [ChatMessage] = []
-        var currentAssistant: ChatMessage? = nil
-        for (rawIndex, raw) in rawMessages.enumerated() {
-            if raw.isInternalBridge {
-                continue
-            }
-
-            if raw.role == .user && (raw.isToolResultOnly || raw.isInternalResultCarrier) {
-                // Internal tool-result carriers can include a folded background
-                // summary or system reminder. Keep them in history, never as a
-                // user bubble.
-                if let assistant = currentAssistant {
-                    Self.applyToolResults(from: raw, to: assistant, mediaResolver: resolver)
-                }
-                continue
-            }
-
-            if raw.role == .assistant {
-                if let assistant = currentAssistant {
-                    guard rawIndex < displayDrafts.count,
-                          let continuationDraft = displayDrafts[rawIndex] else { continue }
-                    let continuation = continuationDraft.materialize()
-                    logger.debug(Self.rawMergeDebugLine(raw: raw, continuation: continuation))
-                    for block in continuation.blocks {
-                        assistant.blocks.append(block)
-                    }
-                    if let usage = continuation.usage {
-                        assistant.usage = usage
-                        assistant.completedAt = continuation.completedAt
-                    }
-                    if continuation.error != nil {
-                        logger.info("[ErrorPersist] reload: carrying error from so=\(raw.sortOrder) onto merged message")
-                        assistant.error = continuation.error
-                    } else if assistant.error != nil {
-                        logger.info("[ErrorPersist] reload: clearing stale mid-run error at so=\(raw.sortOrder) — later assistant rows exist")
-                        assistant.error = nil
-                    }
-                    assistant.lastSourceSortOrder = raw.sortOrder
-                } else {
-                    guard rawIndex < displayDrafts.count,
-                          let firstDraft = displayDrafts[rawIndex] else { continue }
-                    let msg = firstDraft.materialize()
-                    msg.sourceSortOrder = raw.sortOrder
-                    msg.lastSourceSortOrder = raw.sortOrder
-                    currentAssistant = msg
-                    loadedUIMessages.append(msg)
-                }
-                continue
-            }
-
-            // [T-invisible-user-row-merge] A user row that renders nothing (the
-            // app's own mid-loop <system-reminder>) is not the user speaking;
-            // skip it BEFORE the chain break so one agent run does not reload as
-            // two messages.
-            guard rawIndex < displayDrafts.count, let userDraft = displayDrafts[rawIndex] else { continue }
-            let msg = userDraft.materialize()
-            if msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               msg.attachments.isEmpty,
-               msg.blocks.isEmpty {
-                if let assistant = currentAssistant {
-                    Self.applyToolResults(from: raw, to: assistant, mediaResolver: resolver)
-                }
-                continue
-            }
-
-            // Real user message — finalize any pending assistant and start fresh
-            if currentAssistant != nil {
-                let chainBreakBlocks = currentAssistant!.blocks.count
-                let lastTextLen = currentAssistant!.blocks.last(where: { $0.kind == .text })?.content.count ?? -1
-                logger.info("[BlocksLost] MERGE-CHAIN-BREAK at so=\(raw.sortOrder) userParts=\(raw.parts.count) isToolResultOnly=\(raw.isToolResultOnly) prevAssistantBlocks=\(chainBreakBlocks) prevLastTextLen=\(lastTextLen)")
-            }
-            currentAssistant = nil
-            msg.sourceSortOrder = raw.sortOrder
-            msg.lastSourceSortOrder = raw.sortOrder
-            // [T-edit-anchor-link] Bubble and entry come from the same row.
-            if let anchorIdForRawIndex { msg.historyAnchorId = anchorIdForRawIndex(rawIndex) }
-            loadedUIMessages.append(msg)
-        }
-        return loadedUIMessages
-    }
-
     /// For UI, we merge consecutive assistant + tool-result turns into a single ChatMessage,
     /// matching how they appeared during the live session.
     func loadSession() async {
@@ -463,20 +362,35 @@ extension AIChatViewModel {
             reason: "loadSession"
         ) else { return }
 
-        // Phase 2: build UI messages and agent history.
+        // Phase 2: build agent history FIRST, then the display array.
         //
-        // R19.2 P2: the DISPLAY merge pass now lives in the shared, pure
-        // `Self.buildDisplayMessages` (extracted verbatim from the inline loop)
-        // so the full path here and the bounded pager share ONE implementation.
-        // The model history still comes from EVERY row via the off-main preparer
-        // (`preparedDisplay.agentMessages`), so paging can never shrink context.
+        // R19.2 P2: the model history is assembled here from EVERY raw row (via
+        // the off-main preparer) BEFORE any display-side skip runs, so a paging
+        // window can never shrink the transcript the model receives. The DISPLAY
+        // merge pass lives in the shared, pure `Self.buildDisplayMessages`
+        // (extracted verbatim from the old inline loop) so the full path here and
+        // the bounded pager share ONE implementation.
         let buildStart = CFAbsoluteTimeGetCurrent()
         let phase2aStart = CFAbsoluteTimeGetCurrent()
+
+        var loadedHistory: [AgentMessage] = []
+        loadedHistory.reserveCapacity(rawMessages.count)
+        for (rawIndex, raw) in rawMessages.enumerated() {
+            // Always rebuild agent history (every message matters for API context).
+            // Phase B: the DB row id is already stamped into dbMessageId by the
+            // preparer, so compact can resolve boundaries by id after restore.
+            // [T-bridge-message-ui-leak] Bridge rows are LLM-context-only: they
+            // belong in history (the …user(tool_result) → assistant(bridge) →
+            // user(queued)… sequence must survive reload) and are skipped ONLY on
+            // the display side below.
+            let agentMsg = preparedDisplay.agentMessages[rawIndex]
+            loadedHistory.append(agentMsg)
+        }
 
         // [T-edit-anchor-link] rawIndex → anchorId: the bubble links to the
         // agentHistory entry exactly as the old inline loop did (`agentMsg
         // .anchorId`, index-aligned with rawMessages).
-        let rawHistoryAnchors = preparedDisplay.agentMessages.map { $0.anchorId }
+        let rawHistoryAnchors = loadedHistory.map { $0.anchorId }
         var loadedUIMessages: [ChatMessage] = Self.buildDisplayMessages(
             rawMessages: rawMessages,
             displayDrafts: preparedDisplay.displayDrafts,
@@ -485,9 +399,6 @@ extension AIChatViewModel {
                 idx >= 0 && idx < rawHistoryAnchors.count ? rawHistoryAnchors[idx] : nil
             }
         )
-
-        // Model history: COMPLETE, every row, unaffected by any display window.
-        let loadedHistory: [AgentMessage] = preparedDisplay.agentMessages
 
         // [T-user-ask-notsent-merge] Not-sent user_ask runs, now that every
         // tool result has set its block's status.
@@ -1034,6 +945,107 @@ extension AIChatViewModel {
         let totalElapsed = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
         let totalSinceAppear = (CFAbsoluteTimeGetCurrent() - Self.onAppearTimestamp) * 1000
         logger.info("[SessionLoad] \(sessionId) — TOTAL: \(String(format: "%.1f", totalElapsed))ms T+\(String(format: "%.0f", totalSinceAppear))ms [DB: \(String(format: "%.1f", dbElapsed)) | Build: \(String(format: "%.1f", buildElapsed)) | Snapshots: \(String(format: "%.1f", snapshotElapsed)) | Mount: \(String(format: "%.1f", mountElapsed))]")
+    }
+
+    /// R19.2 P2: the DISPLAY merge pass, extracted verbatim from `loadSession`'s
+    /// Phase 2 loop. It folds raw rows into the `ChatMessage` array the list
+    /// renders: continuation assistant rows append blocks, tool-result carriers
+    /// fold into their open assistant turn, invisible user rows never break the
+    /// chain, and every real user row starts a new bubble.
+    ///
+    /// `displayDrafts` is index-aligned with `rawMessages` and `nil` marks an
+    /// internal bridge row (no UI row). History is NOT built here — the model
+    /// transcript is `PreparedDisplayHistory.agentMessages`, complete and
+    /// independent — which is exactly what lets the first screen be built from
+    /// a bounded page without touching the model's context.
+    ///
+    /// Extracted so the paged and full paths are the same code, never two
+    /// implementations that can drift.
+    static func buildDisplayMessages(
+        rawMessages: [RawMessage],
+        displayDrafts: [ChatMessageDraft?],
+        resolver: (MediaRef) -> URL,
+        anchorIdForRawIndex: ((Int) -> UUID?)? = nil
+    ) -> [ChatMessage] {
+        var loadedUIMessages: [ChatMessage] = []
+        var currentAssistant: ChatMessage? = nil
+        for (rawIndex, raw) in rawMessages.enumerated() {
+            if raw.isInternalBridge {
+                continue
+            }
+
+            if raw.role == .user && (raw.isToolResultOnly || raw.isInternalResultCarrier) {
+                // Internal tool-result carriers can include a folded background
+                // summary or system reminder. Keep them in history, never as a
+                // user bubble.
+                if let assistant = currentAssistant {
+                    Self.applyToolResults(from: raw, to: assistant, mediaResolver: resolver)
+                }
+                continue
+            }
+
+            if raw.role == .assistant {
+                if let assistant = currentAssistant {
+                    guard rawIndex < displayDrafts.count,
+                          let continuationDraft = displayDrafts[rawIndex] else { continue }
+                    let continuation = continuationDraft.materialize()
+                    logger.debug(Self.rawMergeDebugLine(raw: raw, continuation: continuation))
+                    for block in continuation.blocks {
+                        assistant.blocks.append(block)
+                    }
+                    if let usage = continuation.usage {
+                        assistant.usage = usage
+                        assistant.completedAt = continuation.completedAt
+                    }
+                    if continuation.error != nil {
+                        logger.info("[ErrorPersist] reload: carrying error from so=\(raw.sortOrder) onto merged message")
+                        assistant.error = continuation.error
+                    } else if assistant.error != nil {
+                        logger.info("[ErrorPersist] reload: clearing stale mid-run error at so=\(raw.sortOrder) — later assistant rows exist")
+                        assistant.error = nil
+                    }
+                    assistant.lastSourceSortOrder = raw.sortOrder
+                } else {
+                    guard rawIndex < displayDrafts.count,
+                          let firstDraft = displayDrafts[rawIndex] else { continue }
+                    let msg = firstDraft.materialize()
+                    msg.sourceSortOrder = raw.sortOrder
+                    msg.lastSourceSortOrder = raw.sortOrder
+                    currentAssistant = msg
+                    loadedUIMessages.append(msg)
+                }
+                continue
+            }
+
+            // [T-invisible-user-row-merge] A user row that renders nothing (the
+            // app's own mid-loop <system-reminder>) is not the user speaking;
+            // skip it BEFORE the chain break so one agent run does not reload as
+            // two messages.
+            guard rawIndex < displayDrafts.count, let userDraft = displayDrafts[rawIndex] else { continue }
+            let msg = userDraft.materialize()
+            if msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               msg.attachments.isEmpty,
+               msg.blocks.isEmpty {
+                if let assistant = currentAssistant {
+                    Self.applyToolResults(from: raw, to: assistant, mediaResolver: resolver)
+                }
+                continue
+            }
+
+            // Real user message — finalize any pending assistant and start fresh
+            if currentAssistant != nil {
+                let chainBreakBlocks = currentAssistant!.blocks.count
+                let lastTextLen = currentAssistant!.blocks.last(where: { $0.kind == .text })?.content.count ?? -1
+                logger.info("[BlocksLost] MERGE-CHAIN-BREAK at so=\(raw.sortOrder) userParts=\(raw.parts.count) isToolResultOnly=\(raw.isToolResultOnly) prevAssistantBlocks=\(chainBreakBlocks) prevLastTextLen=\(lastTextLen)")
+            }
+            currentAssistant = nil
+            msg.sourceSortOrder = raw.sortOrder
+            msg.lastSourceSortOrder = raw.sortOrder
+            // [T-edit-anchor-link] Bubble and entry come from the same row.
+            if let anchorIdForRawIndex { msg.historyAnchorId = anchorIdForRawIndex(rawIndex) }
+            loadedUIMessages.append(msg)
+        }
+        return loadedUIMessages
     }
 
     /// [T-ios-paused-badge-desync] Lightweight interrupted-loop tail check.

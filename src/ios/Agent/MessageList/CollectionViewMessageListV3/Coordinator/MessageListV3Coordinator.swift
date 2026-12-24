@@ -119,6 +119,27 @@ extension CollectionViewMessageListV3 {
         var displayHistoryPagePlan: DisplayHistoryPagePlan?
         var displayHistoryPageSize: Int = DisplayHistoryPagePlan.defaultPageSize
         var displayHistoryPageSessionId: String?
+        /// R19.2 P2: EXTRA display rows loaded from SQLite ABOVE the in-memory
+        /// window. These are real DB rows read with `loadDisplayPageBefore`, not
+        /// slices of `vm.messages` — so scrolled-back history stays available
+        /// even while the list itself only renders a bounded window.
+        ///
+        /// Ascending by `sourceSortOrder`; `vm.messages` remains the complete
+        /// transcript for search / export / tool folding. Rows here are only
+        /// PREPENDED to the rendered window.
+        var displayHistoryOlderPages: [ChatMessage] = []
+        /// True when SQLite has no row above `displayHistoryOlderPages.first`
+        /// (or above the in-memory window when the pages are empty).
+        var displayHistoryExhausted = false
+        /// The DB cursor of the OLDEST row currently rendered; the anchor for
+        /// the next `loadDisplayPageBefore`.
+        var displayHistoryOldestCursor: DisplayHistoryCursor?
+        /// Dedupes in-flight DB page loads (a fast scroll fires didScroll many
+        /// times before the first page lands).
+        var displayHistoryPageLoadInFlight = false
+        /// Generation guard: a session switch or reload invalidates a page load
+        /// that was already in flight.
+        var displayHistoryPageLoadGeneration = UUID()
 
         // === Bridges ===
         var cellBridges: [UUID: CellStateBridgeV2] = [:]

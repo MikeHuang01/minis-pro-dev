@@ -54,7 +54,10 @@ enum OpenRouterModelsAPI {
         request.setValue("Minis App", forHTTPHeaderField: "X-Title")
         logger.info("Fetching OpenRouter models \(path)")
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        // [R19.2 E3] Lease only the /models HTTP exchange.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
 

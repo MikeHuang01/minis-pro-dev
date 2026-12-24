@@ -470,7 +470,11 @@ final class SkillFileEditorViewController: UIViewController, UITextViewDelegate 
         textView.alwaysBounceVertical = true
         textView.backgroundColor = .clear
         textView.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 80, right: 8)
+        // Suppress delegate-driven dirty handling for the programmatic seed so
+        // the initial fill can never be mistaken for a user edit.
+        applyingProgrammaticText = true
         textView.text = baselineText
+        applyingProgrammaticText = false
         root.addSubview(textView)
 
         saveButton.translatesAutoresizingMaskIntoConstraints = false

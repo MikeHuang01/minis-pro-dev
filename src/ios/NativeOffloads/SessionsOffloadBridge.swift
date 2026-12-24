@@ -309,7 +309,11 @@ private let logger = AppLogger(category: "SessionsOffload")
             if let sid = sessionId, !sid.isEmpty {
                 let (cached, fresh) = ViewModelCache.shared.getOrCreate(for: sid)
                 vm = cached
-                if fresh { await vm.loadSession() }
+                if fresh {
+                    await vm.loadSession()
+                    // R19.5 P2: the CLI needs the complete transcript for the turn/retry.
+                    _ = await vm.ensureModelHistoryLoaded(reason: "offloadBridge")
+                }
                 isNew = false
             } else {
                 vm = ViewModelCache.shared.createDraft()
@@ -415,7 +419,11 @@ private let logger = AppLogger(category: "SessionsOffload")
 
         Task { @MainActor in
             let (vm, fresh) = ViewModelCache.shared.getOrCreate(for: sessionId)
-            if fresh { await vm.loadSession() }
+            if fresh {
+                    await vm.loadSession()
+                    // R19.5 P2: the CLI needs the complete transcript for the turn/retry.
+                    _ = await vm.ensureModelHistoryLoaded(reason: "offloadBridge")
+                }
 
             // If a prior run is still in flight, wait briefly (capped at 30s)
             // so retry doesn't race the active stream.

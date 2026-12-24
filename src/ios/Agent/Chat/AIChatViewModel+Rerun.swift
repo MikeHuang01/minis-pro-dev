@@ -22,6 +22,10 @@ private let logger = AppLogger(category: "AIChatVM")
 
 extension AIChatViewModel {
     func retryFromMessage(_ messageId: UUID, replacementAttachments: [InputAttachment]? = nil) {
+        // R19.5 P2: truncation indexes into the COMPLETE model history.
+        if deferUntilModelHistoryReady({ [weak self] in
+            self?.retryFromMessage(messageId, replacementAttachments: replacementAttachments)
+        }) { return }
         settlePendingStop(before: "retryFromMessage")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
         // [T-ios-retry-keyboard] Re-running from an existing user message is a
@@ -136,6 +140,8 @@ extension AIChatViewModel {
     /// (`keepUpTo - 1`), so the surviving history ends on the PREVIOUS
     /// assistant turn — still a valid, self-consistent context.
     func deleteFromMessage(_ messageId: UUID) {
+        // R19.5 P2: truncation indexes into the COMPLETE model history.
+        if deferUntilModelHistoryReady({ [weak self] in self?.deleteFromMessage(messageId) }) { return }
         settlePendingStop(before: "deleteFromMessage")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
         // Same truncation guard as retry: a deferred iCloud-sync reload landing
@@ -355,6 +361,8 @@ extension AIChatViewModel {
     /// truncating at the preceding user message — delegate to
     /// retryFromMessage(precedingUser) and skip the sub-message rewrite.
     func retryFromToolBlock(blockId: UUID) {
+        // R19.5 P2: sub-message cuts index into the COMPLETE model history.
+        if deferUntilModelHistoryReady({ [weak self] in self?.retryFromToolBlock(blockId: blockId) }) { return }
         settlePendingStop(before: "retryFromToolBlock")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
 

@@ -40,7 +40,7 @@ struct RootfsManagementView: View {
                     // neutral field name and put the state in the value.
                     Text(AppLocalized("Status"))
                     Spacer()
-                    Text(AppLocalized(Compat14LocalizationValue(viewModel.isInstalled ? "Installed" : "Not Installed")))
+                    Text(AppLocalized(key: viewModel.isInstalled ? "Installed" : "Not Installed"))
                         .foregroundColor(.secondary)
                     Image(systemName: CompatSymbol.resolve(viewModel.isInstalled ? "checkmark.circle.fill" : "xmark.circle.fill"))
                         .foregroundColor(viewModel.isInstalled ? .green : .red)
@@ -132,6 +132,21 @@ struct RootfsManagementView: View {
                     action?()
                 }) {
                     rootfsActionSelector
+                }
+
+                // R19.5: moved out of the MinisDev card into the page's Actions
+                // section. When Linux is already mounted this is the real first
+                // step before offering the archive picker: arm the maintenance
+                // gate, then let the user relaunch. Behaviour and the
+                // in-flight lock are unchanged.
+                if minisDevNeedsColdLaunch {
+                    Button {
+                        armMinisDevColdLaunch()
+                    } label: {
+                        Label(AppLocalized("Prepare Maintenance Launch for MinisDev"),
+                              systemImage: CompatSymbol.resolve("clock.arrow.circlepath"))
+                    }
+                    .disabled(minisDevControlsDisabled)
                 }
 
                 if !viewModel.isInstalled {
@@ -445,23 +460,11 @@ struct RootfsManagementView: View {
                 }, content: {
                      minisDevStatusRow
 
-                     // When Linux is already mounted, make the real first step
-                     // explicit before offering the file picker.
-                     if minisDevNeedsColdLaunch {
-                         Button {
-                             armMinisDevColdLaunch()
-                        } label: {
-                            Label(AppLocalized("Prepare Maintenance Launch for MinisDev"),
-                                  systemImage: CompatSymbol.resolve("clock.arrow.circlepath"))
-                        }
-                        .disabled(minisDevControlsDisabled)
-                    }
-
-                    Button {
-                        beginMinisDevFileImport()
-                    } label: {
-                        Label(AppLocalized("Choose MinisDevOfflineKit.tar.gz from Files"),
-                              systemImage: CompatSymbol.resolve("doc.badge.arrow.up"))
+                     Button {
+                         beginMinisDevFileImport()
+                     } label: {
+                         Label(AppLocalized("Choose MinisDev from Files"),
+                               systemImage: CompatSymbol.resolve("doc.badge.arrow.up"))
                      }
                      .disabled(minisDevControlsDisabled)
 
@@ -478,7 +481,7 @@ struct RootfsManagementView: View {
                          CompatRoleButton(.destructive) {
                              beginMinisDevRemoval()
                          } label: {
-                             Label(AppLocalized(Compat14LocalizationValue(viewModel.hasAnyRootHideMinisDevCopy ? "Remove RootFS MinisDev Copy" : "Remove MinisDev Environment")),
+                             Label(AppLocalized(key: viewModel.hasAnyRootHideMinisDevCopy ? "Remove RootFS MinisDev Copy" : "Remove MinisDev Environment"),
                                    systemImage: CompatSymbol.resolve("trash"))
                          }
                          .disabled(minisDevControlsDisabled)
@@ -545,7 +548,7 @@ struct RootfsManagementView: View {
             Text(verbatim: "URL")
                 .font(.caption2)
                 .foregroundColor(.secondary)
-            TextField(AppLocalized("Authorized HTTPS URL to MinisDevOfflineKit.tar.gz"),
+            TextField(AppLocalized("MinisDev remote link"),
                       text: $viewModel.minisDevDownloadURL)
                 .compat14TextInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -798,6 +801,56 @@ class RootfsManagementViewModel: ObservableObject {
     /// 对一次真正的自动安装尝试只执行一次。暂时被活跃会话/维护队列挡住时不消耗
     /// 这次机会，安装失败后则保持已尝试状态，避免前后台切换形成无限重试。
     private var didAttemptAutomaticRootfsInstallation = false
+
+    /// R19.5: seed the first paint from the last verified snapshot (in-memory,
+    /// or the small persisted envelope on a cold launch) so entering this page
+    /// shows "Deployed · <digest>" immediately instead of "Checking…" or a
+    /// default "Not Deployed". The snapshot is only a paint hint: the background
+    /// producer re-validates it and replaces every field when the verified
+    /// answer differs. A true cache miss sets Checking and never fabricates
+    /// `.installed`.
+    init() {
+        let installedNow = RootfsManager.shared.isInstalled
+        isInstalled = installedNow
+        if let cached = MinisDevEnvironmentInstaller.cachedMinisDevSnapshot() {
+            applyCachedMinisDevSnapshot(cached, installed: installedNow)
+        } else {
+            isCheckingMinisDevState = true
+        }
+    }
+
+    /// Adopt a cached snapshot for immediate display. A cached canonical
+    /// `.installed` is only meaningful while a RootFS is actually installed;
+    /// otherwise canonical is `.absent` while the cached hidden-copy facts stay
+    /// usable. The background scan still overwrites all three fields.
+    private func applyCachedMinisDevSnapshot(_ snapshot: MinisDevEnvironmentInstaller.CachedMinisDevSnapshot,
+                                             installed: Bool) {
+        let canonical: MinisDevEnvironmentInstaller.State = installed ? snapshot.canonicalState : .absent
+        minisDevState = canonical
+        minisDevRootHideState = snapshot.rootHideState
+        minisDevRootHideRemovalPlan = snapshot.rootHideRemovalPlan
+        hasBothMinisDevCopies = RootfsManagementViewModel.hasBothMinisDevCopies(canonical: canonical,
+                                                                                 hidden: snapshot.rootHideState)
+        isCheckingMinisDevState = false
+    }
+
+    /// RootFS-managed AND RootHide Documents copies both present. Shared by the
+    /// cached first paint and the background revalidation so they cannot drift.
+    private static func hasBothMinisDevCopies(canonical: MinisDevEnvironmentInstaller.State,
+                                               hidden: MinisDevEnvironmentInstaller.RootHideDocumentsState) -> Bool {
+        let rootfsManaged: Bool
+        switch canonical {
+        case .installed, .invalidManaged: rootfsManaged = true
+        case .absent, .unmanagedConflict: rootfsManaged = false
+        }
+        let hasHiddenCopy: Bool
+        switch hidden {
+        case .installed, .legacy: hasHiddenCopy = true
+        case .conflict(let path, _): hasHiddenCopy = path != nil
+        case .unavailable, .absent: hasHiddenCopy = false
+        }
+        return rootfsManaged && hasHiddenCopy
+    }
 
     var minisDevIsManaged: Bool {
         switch minisDevState {
@@ -1128,18 +1181,6 @@ class RootfsManagementViewModel: ObservableObject {
         // `willEnterForeground` re-ran the full scan, and the RootHide
         // discovery was the part that showed up in device logs as a repeating
         // `RootHide Documents unresolved:` line.
-        let cached = MinisDevEnvironmentInstaller.cachedRootHideSnapshot()
-        if let cached {
-            minisDevRootHideState = cached.state
-            minisDevRootHideRemovalPlan = cached.plan
-            isCheckingMinisDevState = false
-        } else {
-            isCheckingMinisDevState = true
-            // Show whatever the last successful scan put in the published
-            // slots (possibly empty) and mark the check in flight, so the card
-            // renders immediately with a spinner instead of a blank block.
-        }
-
         // [T-rootfs-installed-first-paint] Answer the ONE cheap question — "is a
         // RootFS installed?" — before the scan, not after it.
         //
@@ -1147,8 +1188,8 @@ class RootfsManagementViewModel: ObservableObject {
         // 8-byte `.arch` tag (`RootfsManager.swift:315-320`); on the device the
         // page's "已安装" row still appeared only after the WHOLE background
         // block below had finished, because that block assigned it last. The
-        // slow part is not `isInstalled`: it is `state()` (walks the RootHide
-        // jbroot parents), `cachedRootHideStateAndPlan()` (fills that cache and
+        // slow part is not `isInstalled`: it is the RootHide Documents scan
+        // behind `cachedRootHideStateAndPlan()` (walks the jbroot parents and
         // SHA-checks the 115 MB toolchain) and `getRootfsSize()` (walks the
         // tree). The user perceived all of that as "waiting for 已安装".
         //
@@ -1158,6 +1199,22 @@ class RootfsManagementViewModel: ObservableObject {
         // generation-guarded block as before.
         let installedNow = RootfsManager.shared.isInstalled
         isInstalled = installedNow
+
+        // [T-r19.5-minisdev-cached-first-paint] Adopt the last verified snapshot
+        // synchronously — memory when warm, the small persisted envelope on a
+        // cold launch — so the card paints "Deployed · <digest>" immediately
+        // and only a true miss paints "Checking…". The background producer
+        // below still re-validates the fingerprint (and rescans when it
+        // changed) and replaces these published fields when the answer differs.
+        if let cached = MinisDevEnvironmentInstaller.cachedMinisDevSnapshot() {
+            applyCachedMinisDevSnapshot(cached, installed: installedNow)
+        } else {
+            isCheckingMinisDevState = true
+            // Show whatever the last successful scan put in the published
+            // slots (possibly empty) and mark the check in flight, so the card
+            // renders immediately with a spinner instead of a blank block.
+        }
+
         DispatchQueue.global(qos: .utility).async {
             // Re-read on the slow queue: a reset/install can complete between
             // the main-thread read and this point, and the values below must
@@ -1169,7 +1226,7 @@ class RootfsManagementViewModel: ObservableObject {
             // keeps re-entering the page from re-walking the jbroot parents.
             MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScanIfNeeded(force: force)
             // [T-minisdev-scan-producer] This used to call only
-            // `cachedRootHideSnapshot()`, which READS the cache and never fills
+            // `cachedMinisDevSnapshot()`, which READS the cache and never fills
             // it, and nothing else in the app ever called
             // `cachedRootHideStateAndPlan()`. The slot therefore stayed nil for
             // the life of the process, the `??` fallback below turned that into
@@ -1185,17 +1242,8 @@ class RootfsManagementViewModel: ObservableObject {
             // because the main-thread path above still only READS the cache.
             let hidden = MinisDevEnvironmentInstaller.cachedRootHideStateAndPlan()
             let rootfsSize = installed ? (try? RootfsManager.shared.getRootfsSize()) : nil
-            let rootfsManaged: Bool
-            switch canonicalState {
-            case .installed, .invalidManaged: rootfsManaged = true
-            case .absent, .unmanagedConflict: rootfsManaged = false
-            }
-            let hasHiddenCopy: Bool
-            switch hidden.state {
-            case .installed, .legacy: hasHiddenCopy = true
-            case .conflict(let path, _): hasHiddenCopy = path != nil
-            case .unavailable, .absent: hasHiddenCopy = false
-            }
+            let hasBothCopies = RootfsManagementViewModel.hasBothMinisDevCopies(canonical: canonicalState,
+                                                                                 hidden: hidden.state)
 
             DispatchQueue.main.async {
                 guard self.refreshGeneration == generation else { return }
@@ -1203,7 +1251,7 @@ class RootfsManagementViewModel: ObservableObject {
                 self.minisDevState = canonicalState
                 self.minisDevRootHideState = hidden.state
                 self.minisDevRootHideRemovalPlan = hidden.plan
-                self.hasBothMinisDevCopies = rootfsManaged && hasHiddenCopy
+                self.hasBothMinisDevCopies = hasBothCopies
                 if let rootfsSize { self.rootfsSize = rootfsSize }
                 self.isCheckingMinisDevState = false
             }

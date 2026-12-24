@@ -22,8 +22,8 @@ import UniformTypeIdentifiers
 /// Save / copy / share / print for chat images, from the ORIGINAL file.
 ///
 /// Every preview decodes its image for the screen: the gallery, the Markdown
-/// renderer and the inline previews cap the longest edge at 2048 px
-/// (`downsampleImageData`). Save used to hand that display bitmap to Photos
+/// renderer and the inline previews cap the longest edge at 2048 px (through
+/// `ThumbnailCache`). Save used to hand that display bitmap to Photos
 /// (`creationRequestForAsset(from: UIImage)`), which re-encoded it at display
 /// resolution: a 2560×7488 PNG (5.3 MB) came out as 700×2048 (546 KB)
 /// (Telegram report, 2026-09-27). Copy, share and print exported the same
@@ -117,7 +117,7 @@ enum ImageExport {
                     }
                     // Photos refused the format (e.g. SVG-rendered or exotic
                     // codecs): save a full-resolution decode instead.
-                    if let full = UIImage(data: original.data) {
+                    if let full = await decodeFullResolution(original.data) {
                         let ok = await perform { PHAssetChangeRequest.creationRequestForAsset(from: full) }
                         logger.info("[ImageExport] original rejected by Photos — saved FULL-RES decode \(Int(full.size.width * full.scale))x\(Int(full.size.height * full.scale)) ok=\(ok)")
                         if ok { finish(true); return }
@@ -157,10 +157,20 @@ enum ImageExport {
 
     /// Full-resolution image for printing, else the displayed bitmap.
     static func printableImage(source: Source?, displayed: UIImage?) async -> UIImage? {
-        if let source, let original = await loadOriginal(source), let full = UIImage(data: original.data) {
+        if let source, let original = await loadOriginal(source),
+           let full = await decodeFullResolution(original.data) {
             return full
         }
         return displayed
+    }
+
+    /// [R19.5] The original-resolution fallback decode (Photos-refused formats
+    /// / printing) is heavy: run it under the shared `.fileDecode` lease. The
+    /// full bitmap is intentionally not put in ThumbnailCache's memory budget.
+    private static func decodeFullResolution(_ data: Data) async -> UIImage? {
+        try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+            UIImage(data: data)
+        }
     }
 
     private static func perform(_ changes: @escaping () -> Void) async -> Bool {

@@ -391,13 +391,9 @@ private class PlayerSession {
         let view = MinisAudioPreviewView(fileURL: session.fileURL)
         let hostingVC = UIHostingController(rootView: view)
         hostingVC.modalPresentationStyle = .pageSheet
-        // `sheetPresentationController` is iOS 15; below that the sheet is a
-        // plain page sheet (still dismissible, just without the large detent).
-        if #available(iOS 15.0, *) {
-            if let sheet = hostingVC.sheetPresentationController {
-                sheet.detents = [.large()]
-                sheet.prefersGrabberVisible = false
-            }
+        if let sheet = hostingVC.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = false
         }
 
         session.presentedController = hostingVC

@@ -302,59 +302,17 @@ private struct AttachmentChip: View {
         }
     }
 
-    private static func loadImage(from url: URL) -> UIImage? {
-        downsampleImage(fileURL: url, maxPixelSize: 256)
-    }
-
-    /// URL-based downsample: lets ImageIO stream the source from disk, so
-    /// thumbnailing a very large image file (Files app allows 100MB+ picks)
-    /// never loads the full bytes into memory the way `Data(contentsOf:)` +
-    /// the data-based `downsampleImage` would.
-    private static func downsampleImage(fileURL: URL, maxPixelSize: CGFloat) -> UIImage? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, sourceOptions as CFDictionary) else {
-            return nil
-        }
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
-            // Fallback for formats ImageIO can't thumbnail directly.
-            return UIImage(contentsOfFile: fileURL.path)
-        }
-        return UIImage(cgImage: cgImage)
-    }
-
-    private static func generateVideoThumbnail(from url: URL) -> UIImage? {
-        let asset = AVAsset(url: url)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 256, height: 256)
-        if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
-            return UIImage(cgImage: cgImage)
-        }
-        return nil
-    }
-
+    /// [R19.5] Input attachment thumbnails (image or video) through the shared
+    /// ThumbnailCache: request coalescing, `.fileDecode` lease and bounded
+    /// memory; the local file is version-fingerprinted off-main.
     private func loadThumbnailIfNeeded() {
-        let key = attachment.cacheURL.path
-        if let cached = MinisMediaCache.shared.thumbnail(for: key) {
-            cachedImage = cached
-            return
-        }
-        Task.detached(priority: .userInitiated) {
-            let image: UIImage?
-            if attachment.kind == .video {
-                image = Self.generateVideoThumbnail(from: attachment.cacheURL)
-            } else {
-                image = Self.downsampleImage(fileURL: attachment.cacheURL, maxPixelSize: 256)
-            }
+        guard cachedImage == nil else { return }
+        let url = attachment.cacheURL
+        Task { @MainActor in
+            let image = await loadSharedThumbnail(for: url, maxSize: 256)
+            guard !Task.isCancelled else { return }
             if let image {
-                MinisMediaCache.shared.setThumbnail(image, for: key)
-                await MainActor.run { cachedImage = image }
+                cachedImage = image
             }
         }
     }
@@ -743,22 +701,9 @@ struct UserAttachmentList: View {
             return GalleryItem(
                 id: fpKey,
                 title: meta.fileName,
-                load: {
-                    // Route through the shared NSCache using the same
-                    // fingerprint key so repeated paging doesn't re-decode
-                    // an unchanged file.
-                    let cacheKey = "gallery:\(fpKey)"
-                    if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-                        return cached
-                    }
-                    guard let url = URL(string: meta.minisURL),
-                          let fileURL = resolveMinisFileURLCached(url: url),
-                          let data = try? Data(contentsOf: fileURL),
-                          let img = downsampleImageData(data, maxPixelSize: 2048)
-                    else { return nil }
-                    NativeMediaImageCache.shared.set(img, for: cacheKey)
-                    return img
-                },
+                // [R19.5] Gallery pages load through ThumbnailCache.shared
+                // (local fingerprint / remote revalidation, shared decode).
+                load: { await loadSharedImage(source: meta.minisURL, maxSize: 2048) },
                 // [T-image-save-original] Save / Copy / Share read the file itself.
                 source: .markdown(meta.minisURL)
             )

@@ -46,11 +46,7 @@ final class WebViewHolder: NSObject, ObservableObject {
         config.processPool = BrowserUseManager.sharedProcessPool
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        // `isElementFullscreenEnabled` is iOS 15.4; below it the fullscreen
-        // API simply stays off (element fullscreen did not exist on 14).
-        if #available(iOS 15.4, *) {
-            config.preferences.isElementFullscreenEnabled = true
-        }
+        config.preferences.isElementFullscreenEnabled = true
         config.setURLSchemeHandler(BrowserUseManager.sharedMinisSchemeHandler, forURLScheme: "minis")
 
         // Bridge JS window.print() to the native print dialog, matching
@@ -209,13 +205,9 @@ final class WebViewHolder: NSObject, ObservableObject {
     /// disk every time the preview is presented. Available iOS 15+.
     private func loadLocalFileBypassingCache(_ url: URL) {
         let readAccess = url.deletingLastPathComponent()
-        if #available(iOS 15.0, *) {
-            var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            webView.loadFileRequest(req, allowingReadAccessTo: readAccess)
-        } else {
-            webView.loadFileURL(url, allowingReadAccessTo: readAccess)
-        }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        webView.loadFileRequest(req, allowingReadAccessTo: readAccess)
     }
 
     func reload() { loadError = nil; webView.reload() }
@@ -817,13 +809,9 @@ struct MinisSafariView: View {
                 // [T-ios-file-preview-stale-cache] Bypass WebKit's cache so a
                 // manual Reload of an in-place-rewritten local file shows the
                 // current disk bytes, not the cached body.
-                if #available(iOS 15.0, *) {
-                    var req = URLRequest(url: url)
-                    req.cachePolicy = .reloadIgnoringLocalCacheData
-                    holder.webView.loadFileRequest(req, allowingReadAccessTo: url.deletingLastPathComponent())
-                } else {
-                    holder.webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
-                }
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                holder.webView.loadFileRequest(req, allowingReadAccessTo: url.deletingLastPathComponent())
             } else {
                 holder.webView.reload()
             }

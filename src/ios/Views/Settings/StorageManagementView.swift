@@ -1036,6 +1036,8 @@ struct StorageManagementView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             } header: {
                 Text(AppLocalized("Storage"))
             }
@@ -1167,12 +1169,12 @@ struct StorageManagementView: View {
         guard let preview = logsCleanupPreview else { return explanation }
         var rows: [String] = [explanation, ""]
         for line in preview.cleanable {
-            let label = AppLocalized(Compat14LocalizationValue(line.kind.titleKey))
+            let label = AppLocalized(key: line.kind.titleKey)
             rows.append("\(label) · \(vm.format(line.allocatedBytes))")
         }
         rows.append("")
         for line in preview.protected {
-            let label = AppLocalized(Compat14LocalizationValue(line.kind.titleKey))
+            let label = AppLocalized(key: line.kind.titleKey)
             rows.append("\(label) · \(vm.format(line.allocatedBytes))")
         }
         return rows.joined(separator: "\n")
@@ -1300,9 +1302,9 @@ struct StorageManagementView: View {
                         .font(.title3)
                     sessionLabel(session, busy: busy)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(busy)
         } else {
             NavigationLink {
@@ -1463,7 +1465,7 @@ struct StorageManagementView: View {
             // [T-storage-orphan-cleanup] `Text(label)` with a String shows the
             // key itself: every overview row was English in every language,
             // although all of them are in the catalog.
-            Text(AppLocalized(Compat14LocalizationValue(label)))
+            Text(AppLocalized(key: label))
             Spacer()
             Text(value)
                 .foregroundColor(.secondary)
@@ -1543,7 +1545,7 @@ private struct StorageUsageDetailSheet: View {
 
     private func usageRow(_ line: StorageUsageLine, showLogical: Bool) -> some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(AppLocalized(Compat14LocalizationValue(line.kind.titleKey)))
+            Text(AppLocalized(key: line.kind.titleKey))
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
                 HStack(spacing: 4) {

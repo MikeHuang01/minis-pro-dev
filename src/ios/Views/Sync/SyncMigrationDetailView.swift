@@ -1157,6 +1157,8 @@ private struct PauseSyncSheet: View {
                                     .foregroundColor(Color(UIColor.tertiaryLabel))
                             }
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 } footer: {
                     Text(AppLocalized("Pending changes are preserved locally and pushed once the pause ends."))

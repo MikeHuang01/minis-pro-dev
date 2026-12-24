@@ -5,15 +5,19 @@
 // each onAppear created a new identity and scheduled another onAppear forever.
 // Refresh must only update snapshots and keep view identity stable.
 //
-// R19.4 re-audit: the R19.3 device log (crash-20261224-214809.log) still hung
-// after the identity loop was removed. `entries=83` there means 83 MODEL
-// entries, not 83 provider instances (only 7 distinct [Provider] instanceIds),
-// and the definition page had likely never installed a definition (D=0). This
-// test therefore pins an empty-state-safe shape (no inline per-instance
-// ForEach, no provider-store observation on the main page, no state writes when
-// snapshots are unchanged, no identity/onAppear recursion) plus a separate
-// searchable/paged association screen for D>0, rate-limited lifecycle
-// diagnostics, and the PROV-SAFETY runtime contracts.
+// R19.4 re-audit: `entries=83` in the R19.3 log means 83 MODEL entries, not 83
+// provider instances (only 7 distinct instanceIds); the page is also pinned to
+// an empty-state-safe shape (no inline per-instance ForEach, no store
+// observation on the main page, idempotent snapshot writes, paged/searchable
+// association screen, rate-limited lifecycle diagnostics).
+//
+// R19.5 PROV-SAFETY / hooks: install must compile without running top-level
+// code; hook execution uses an instrumented worker with JS-side deadline ticks
+// + semaphore backstop (timeout code 7) so `while(true)` cannot pin CPU; multiple
+// definitions chain in install order and any stage error aborts; console is
+// bounded; redaction covers token/secret headers + URL query secrets; host
+// fetch (Promise/await), onResponse (non-stream) and onStreamEvent (SSE live
+// line) are wired into OpenAI/Gemini and all three Anthropic URLProtocol paths.
 import Foundation
 
 let ios = URL(fileURLWithPath: #filePath)
@@ -39,10 +43,16 @@ func check(_ label: String, _ ok: Bool) {
 let view = code(read("Views/Providers/ProviderDefinitionViews.swift"))
 let providersView = code(read("Views/Providers/ProviderInstancesView.swift"))
 let runtime = code(read("Providers/ProviderDefinitionRuntime.swift"))
+let openAI = code(read("Providers/OpenAI/OpenAIProvider.swift"))
+let gemini = code(read("Providers/Gemini/GeminiProvider.swift"))
+let oauth = code(read("Providers/Anthropic/OAuthHTTPClient.swift"))
 let mainView = section(view, from: "struct ProviderDefinitionViews: View", to: "private struct ProviderDefinitionAssociationsView")
 let installBlock = section(runtime, from: "func install(", to: "private static func jsStringLiteral")
-let prepareBlock = section(runtime, from: "func prepare(_ request:", to: "private func apply(")
-let applyBlock = section(runtime, from: "private func apply(", to: "static func isSensitiveHeaderName")
+let prepareBlock = section(runtime, from: "func prepare(_ request:", to: "func hasResponseHook(")
+let responseBlock = section(runtime, from: "func transformResponse(providerId: String?, request: URLRequest?, url: URL?,", to: "func transformResponse(providerId: String?, request: URLRequest, response: URLResponse, data: Data)")
+let streamBlock = section(runtime, from: "final class StreamSession", to: "static func isSensitiveHeaderName")
+let executorBlock = section(runtime, from: "private final class DefinitionJSExecutor", to: "private static let jsPreamble")
+let instrumentBlock = section(runtime, from: "static func instrumentLoopConditions", to: "private static func findMatchingParen")
 
 check("definition page has no identity churn in its refresh path",
       !view.contains(".id(refreshId)") && !view.contains("refreshId = UUID()"))
@@ -89,37 +99,97 @@ check("install syntax check compiles a function body without executing top-level
       && installBlock.contains("throw NSError(domain: \"ProviderDefinition\", code: 1")
       && runtime.contains("private static func jsStringLiteral(_ source: String) -> String"))
 check("multiple enabled definitions run as an ordered request chain",
-      prepareBlock.contains("state.definitions.filter { $0.enabled && $0.providerIds.contains(providerId) }")
-      && prepareBlock.contains("for definition in activeDefinitions")
-      && prepareBlock.contains("try apply(definition, to: current")
-      && prepareBlock.contains("current = next")
+      runtime.contains("state.definitions.filter { $0.enabled && $0.providerIds.contains(providerId) }")
+      && prepareBlock.contains("for definition in active.definitions")
+      && prepareBlock.contains("try executor.performRequest(request: current")
+      && prepareBlock.contains("current = call.value.request")
       && !prepareBlock.contains("state.definitions.first(where:"))
 check("any stage throwing aborts the chain instead of silently bypassing",
-      applyBlock.contains("fn.call(withArguments: [input])")
-      && applyBlock.contains("throw NSError(domain: \"ProviderDefinition\", code: 4")
-      && applyBlock.contains("throw NSError(domain: \"ProviderDefinition\", code: 5"))
-check("JS executes outside the state lock",
-      applyBlock.contains("let context = JSContext()!")
-      && applyBlock.contains("let result = fn.call(withArguments: [input])")
-      && applyBlock.contains("lock.lock(); defer { lock.unlock() }")
-      && !applyBlock.contains("lock.lock(); defer { lock.unlock() }\n        let context = JSContext()!"))
+      executorBlock.contains("fn.call(withArguments: arguments)")
+      && executorBlock.contains("hookError(from:")
+      && executorBlock.contains("errorCode: 4")
+      && executorBlock.contains("code: 5"))
+check("hooks execute on a dedicated instrumented worker, not under the state lock",
+      !executorBlock.isEmpty && !prepareBlock.contains("lock.lock()")
+      && executorBlock.contains("private let condition = NSCondition()")
+      && executorBlock.contains("let ctx = JSContext()!")
+      && executorBlock.contains("instrumentLoopConditions(source)")
+      && instrumentBlock.contains("__minisPdTick()")
+      && executorBlock.contains("done.wait(timeout:")
+      && executorBlock.contains("ProviderDefinitionRuntime.timeoutError")
+      && runtime.contains("__minisPdNoteTimeout")
+      && runtime.contains("timedOut = true")
+      && runtime.contains("__MINIS_PROVIDER_DEFINITION_TIMEOUT__"))
+check("while(true) / for(;;) conditions are tick-instrumented",
+      instrumentBlock.contains("\"(__minisPdTick() && (\\(inner)))\"")
+      && instrumentBlock.contains("\"__minisPdTick()\"")
+      && instrumentBlock.contains("splitTopLevelSemicolons"))
+check("host fetch is a Promise/await bridge with bounded response and http(s)-only",
+      runtime.contains("function fetch(url, options)")
+      && runtime.contains("return Promise.resolve(__minisPdMakeResponse(raw))")
+      && runtime.contains("__minisPdFetchNative")
+      && runtime.contains("func nativeFetch(urlString: String, optionsJSON: String)")
+      && runtime.contains("func performHostFetch(_ request: URLRequest, timeout: TimeInterval)")
+      && runtime.contains("2_000_000") && runtime.contains("scheme == \"http\" || scheme == \"https\""))
+check("non-streaming onResponse hook rewrites status/headers/body",
+      runtime.contains("func hasResponseHook(providerId: String?) -> Bool")
+      && responseBlock.contains("executor.performResponse(current, providerId: providerId, deadline: deadline)")
+      && executorBlock.contains("func runResponseHook(")
+      && executorBlock.contains("object[\"status\"] as? NSNumber")
+      && executorBlock.contains("object[\"headers\"] as? [String: String]")
+      && executorBlock.contains("object[\"body\"] as? String"))
+check("streaming onStreamEvent hook transforms live SSE lines and closes workers",
+      !streamBlock.isEmpty
+      && streamBlock.contains("let call = try binding.executor.performStream(")
+      && streamBlock.contains("func transformData(_ data: Data) throws -> Data")
+      && streamBlock.contains("func finish() throws -> Data")
+      && streamBlock.contains("func cancel()")
+      && executorBlock.contains("func runStreamHook(")
+      && runtime.contains("func makeStreamSession(providerId: String?"))
+check("onRequest/onResponse/onStreamEvent inputs expose the documented fields",
+      executorBlock.contains("\"url\": request.url?.absoluteString ?? \"\", \"method\": request.httpMethod ?? \"GET\"")
+      && executorBlock.contains("\"url\": response.urlString, \"status\": response.statusCode")
+      && executorBlock.contains("\"providerId\": providerId, \"url\": urlString, \"status\": statusCode, \"line\": line"))
+check("Bot class-style shims, metadata extraction and headers/config bridge exist",
+      runtime.contains("private static func extractBotMetadata(from source: String)")
+      && runtime.contains("var OpenAIResponsesProvider = __MinisProviderBase")
+      && runtime.contains("function registerProvider(cls)")
+      && runtime.contains("function __minisPdCallBotHeaders(headersJson, ctxJson)")
+      && runtime.contains("var result = instance.headers(headers, ctx)")
+      && runtime.contains("static func botConfig(for definition: Definition)")
+      && runtime.contains("func runBotHeaders(context: JSContext")
+      && runtime.contains("botFieldsSummary: bot?.fieldsSummary")
+      && view.contains("Bot 定义 ·"))
 check("log redaction covers token/secret headers and sensitive URL query values",
       runtime.contains("static func isSensitiveHeaderName")
       && runtime.contains("\"token\", \"secret\", \"password\"")
       && runtime.contains("static func isSensitiveQueryName")
       && runtime.contains("func addSensitiveQueryValues(from url: URL)")
       && runtime.contains("redactSensitiveQueryParameters(in: result)"))
-check("one invocation's console capture is bounded (64 messages / 8000 chars)",
-      runtime.contains("let consoleMessageLimit = 64")
-      && runtime.contains("let consoleCharacterLimit = 8_000")
-      && runtime.contains("let consoleLineLimit = 500"))
-check("provider list still exposes the definition entry and detail callers keep the runtime API",
-      providersView.contains("ProviderDefinitionViews")
+check("one invocation's console capture is bounded (64 messages / 8000 chars / 500 per line)",
+      runtime.contains("maxConsoleMessages = 64")
+      && runtime.contains("maxConsoleCharacters = 8_000")
+      && runtime.contains("maxConsoleLine = 500"))
+check("OpenAI non-stream + both streaming paths are wired to definition hooks",
+      openAI.contains("ProviderDefinitionRuntime.shared.transformResponse(")
+      && openAI.components(separatedBy: "ProviderDefinitionRuntime.shared.makeStreamSession(").count - 1 >= 2
+      && openAI.components(separatedBy: "definitionStream?.transform(line: line)").count - 1 >= 2)
+check("Gemini non-stream and tool/normal streams are wired to definition hooks",
+      gemini.components(separatedBy: "ProviderDefinitionRuntime.shared.transformResponse(").count - 1 >= 2
+      && gemini.components(separatedBy: "ProviderDefinitionRuntime.shared.makeStreamSession(").count - 1 >= 2
+      && gemini.components(separatedBy: "definitionStream?.transform(line: line)").count - 1 >= 2)
+check("Anthropic OAuth/Eager/DualAuth paths all prepare requests and bridge responses",
+      oauth.contains("private final class ProviderDefinitionResponseBridge")
+      && oauth.contains("private final class OAuthURLProtocol")
+      && oauth.contains("private final class EagerStreamingURLProtocol")
+      && oauth.contains("private final class DualAuthURLProtocol")
+      && oauth.components(separatedBy: "ProviderDefinitionResponseBridge(").count - 1 >= 3
+      && oauth.contains("ProviderDefinitionRuntime.shared.prepare(")
+      && oauth.contains("streamSession.transformData(data)")
+      && oauth.contains("ProviderDefinitionRuntime.shared.transformResponse(")
+      && providersView.contains("ProviderDefinitionViews")
       && code(read("Views/Providers/ProviderInstanceDetailView.swift")).contains("runtime.isLogging(providerId:")
-      && code(read("Views/Providers/ProviderInstanceDetailView.swift")).contains("runtime.setLogging(providerId:")
-      && code(read("Providers/OpenAI/OpenAIProvider.swift")).contains("ProviderDefinitionRuntime.shared.prepare(request, providerId:")
-      && code(read("Providers/Gemini/GeminiProvider.swift")).contains("ProviderDefinitionRuntime.shared.prepare(request, providerId:")
-      && code(read("Providers/Anthropic/OAuthHTTPClient.swift")).contains("ProviderDefinitionRuntime.shared.prepare("))
+      && code(read("Views/Providers/ProviderInstanceDetailView.swift")).contains("runtime.setLogging(providerId:"))
 
 if failures > 0 {
     print("R193ProviderDefinitionHangTests FAILED (\(failures))")

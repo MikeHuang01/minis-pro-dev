@@ -279,9 +279,6 @@ extension CollectionViewMessageListV3 {
 
         // === Session Load ===
         /// When true, contentSize KVO keeps pinning to bottom until layout stabilizes.
-        /// [T-legacy-foreground-pin] Bottom-pinned when the app went to the
-        /// background (iOS 14/15 path only).
-        var legacyWasAtBottom: Bool = true
         var clampAfterSessionLoad: Bool = false
         /// Hard deadline to stop clamping (2s after session load).
         var clampDeadline: Date = .distantPast

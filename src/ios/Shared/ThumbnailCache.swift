@@ -3,6 +3,111 @@ import Foundation
 import ImageIO
 import UIKit
 
+/// [R19.5] Shared image sizing helpers used by `ThumbnailCache`, the chat media
+/// helpers (`NativeMediaImageCache`) and the full-screen previews.
+///
+/// Kept in Shared so the decode cache and the view layer cannot drift on the
+/// display-resolution rule: chat images render at <= 400 pt wide, so the sharp
+/// target is 400 pt x screen scale in pixels, with portrait images scaling the
+/// longest-edge cap up so the WIDTH still reaches the target (bounded at 2048).
+enum ThumbnailSizing {
+    /// Longest-edge cap for a chat transcript image. Falls back to the
+    /// historical generic 2048 cap when the ImageIO header cannot be read.
+    static func displayMaxPixelSize(
+        for data: Data, screenScale: CGFloat, maxWidth: CGFloat = 400, hardCap: CGFloat = 2048
+    ) -> CGFloat {
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithData(data as CFData, opts),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return hardCap }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
+        return displayTargetPixels(pixelWidth: w, pixelHeight: h, orientation: orientation,
+                                   screenScale: screenScale, maxWidth: maxWidth, hardCap: hardCap)
+    }
+
+    /// URL-based counterpart: reads only the ImageIO header, never pixel data.
+    static func displayMaxPixelSize(
+        forFileAt url: URL, screenScale: CGFloat, maxWidth: CGFloat = 400, hardCap: CGFloat = 2048
+    ) -> CGFloat {
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, opts),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return hardCap }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
+        return displayTargetPixels(pixelWidth: w, pixelHeight: h, orientation: orientation,
+                                   screenScale: screenScale, maxWidth: maxWidth, hardCap: hardCap)
+    }
+
+    /// Native displayed longest edge (pixels) of an image, from its header only.
+    /// Used by full-screen previews so they keep decoding the original
+    /// resolution while still going through ThumbnailCache's coalescing/lease.
+    static func maxPixelSize(for data: Data) -> CGFloat? {
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithData(data as CFData, opts),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return nil }
+        return CGFloat(max(w, h))
+    }
+
+    static func maxPixelSize(forFileAt url: URL) -> CGFloat? {
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, opts),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return nil }
+        return CGFloat(max(w, h))
+    }
+
+    private static func displayTargetPixels(
+        pixelWidth w: Double, pixelHeight h: Double, orientation: UInt32?,
+        screenScale: CGFloat, maxWidth: CGFloat, hardCap: CGFloat
+    ) -> CGFloat {
+        let widthTargetPx = maxWidth * max(screenScale, 1)
+        var dispW = w, dispH = h
+        if let o = orientation, (5...8).contains(o) {
+            swap(&dispW, &dispH)
+        }
+        let aspect = dispH / dispW
+        let longestForSharpWidth = aspect > 1 ? widthTargetPx * aspect : widthTargetPx
+        return min(longestForSharpWidth, hardCap)
+    }
+}
+
+/// [R19.5] How a remote image should be decoded once its bytes arrive.
+enum RemoteImageSizing: Sendable {
+    /// Longest-edge cap in pixels (thumbnails, galleries, fixed targets).
+    case maxPixel(CGFloat)
+    /// Chat-transcript display sizing: same rule as `displayTargetPixels(for:screenScale:)`.
+    case display(scale: CGFloat, width: CGFloat = 400)
+    /// Full-screen preview: decode at the original's native longest edge.
+    case original
+
+    fileprivate var token: String {
+        switch self {
+        case .maxPixel(let pixels): return "p\(Int(pixels))"
+        case .display(let scale, let width): return "d\(Int(width))@\(Int((scale * 100).rounded()))"
+        case .original: return "full"
+        }
+    }
+
+    fileprivate func targetPixelSize(for data: Data) -> CGFloat {
+        switch self {
+        case .maxPixel(let pixels): return pixels
+        case .display(let scale, let width):
+            return ThumbnailSizing.displayMaxPixelSize(for: data, screenScale: scale, maxWidth: width)
+        case .original:
+            return ThumbnailSizing.maxPixelSize(for: data) ?? 2048
+        }
+    }
+}
+
 /// Thread-safe thumbnail cache with async loading and downsampling.
 /// [R19.4 P6/E3] The real chat media paths — ImageAttachment, VideoAttachment
 /// and the attachment image/video/preview tiles in MinisMediaViews — load
@@ -73,7 +178,28 @@ final class ThumbnailCache {
         /// `bytesPerRow * height` of the decoded CGImage.
         let cost: Int
         let version: FileVersion
+        /// When a remote entry was last confirmed fresh (0 for local files).
+        /// Remote entries are revalidated after `remoteFreshnessInterval`.
+        let fetchedAt: CFAbsoluteTime
     }
+
+    private struct RemoteValidators {
+        let etag: String?
+        let lastModified: String?
+    }
+
+    private struct RemoteFetchResult {
+        let image: UIImage?
+        let validators: RemoteValidators?
+        let notModified: Bool
+    }
+
+    /// Freshness window for remotely fetched images (seconds). After it, the
+    /// next load for the same URL does a conditional HTTP request: a 304 keeps
+    /// the cached bitmap, a 200 decodes and stores the new bytes (same-URL
+    /// updates cannot stay stale forever). `minisMediaCacheKey` folds a bucket
+    /// of this window into HTTP keys so SwiftUI tasks revisit the image.
+    static let remoteFreshnessInterval: CFAbsoluteTime = 60
 
     /// Identity of the file on disk. `writeGeneration` covers the case the
     /// filesystem cannot: the app itself replacing a file whose mtime has not
@@ -147,6 +273,12 @@ final class ThumbnailCache {
     private var knownVersions: [String: FileVersion] = [:]
     /// App-side write counter per path, folded into `FileVersion`.
     private var writeGenerations: [String: UInt64] = [:]
+    /// App-side invalidation counter for remote URLs, folded into their
+    /// synthetic `FileVersion`.
+    private var remoteGenerations: [String: UInt64] = [:]
+    /// HTTP validators (ETag / Last-Modified) from the last successful fetch
+    /// of each remote URL. Keyed by `url.absoluteString`, under `lock`.
+    private var remoteValidators: [String: RemoteValidators] = [:]
 
     private let coordinator = ThumbnailRequestCoordinator<UIImage>()
 
@@ -320,20 +452,26 @@ final class ThumbnailCache {
         }
     }
 
-    private func store(image: UIImage, key: String, path: String, version: FileVersion) {
+    private func store(
+        image: UIImage, key: String, path: String, version: FileVersion,
+        fetchedAt: CFAbsoluteTime = 0
+    ) {
         let cost = Self.cost(of: image)
         lock.lock()
-        // A freshly decoded version supersedes every older fingerprint-keyed
-        // entry for the same path; drop them now so they cannot linger in the
-        // LRU budget.
-        let superseded = entries.keys.filter { $0 != key && $0.hasSuffix(":\(path)") }
+        // A freshly decoded version supersedes every older entry for the same
+        // path, whatever its size/fingerprint key. Entries of the SAME version
+        // (other thumbnail sizes for this file) stay cached.
+        let superseded = entries.keys.filter { oldKey in
+            oldKey != key && oldKey.hasSuffix(":\(path)")
+                && entries[oldKey].map { $0.version != version } == true
+        }
         for oldKey in superseded { removeLocked(key: oldKey, path: path) }
         if let old = entries[key] {
             totalCost -= old.cost
         } else {
             lru.append(key)
         }
-        entries[key] = Entry(image: image, cost: cost, version: version)
+        entries[key] = Entry(image: image, cost: cost, version: version, fetchedAt: fetchedAt)
         knownVersions[path] = version
         totalCost += cost
         evictLockedIfNeeded()
@@ -451,6 +589,109 @@ final class ThumbnailCache {
         cachedThumbnail(for: url.path, fingerprint: fingerprint, maxSize: maxSize)
     }
 
+    // MARK: - Remote HTTP(S) images
+
+    /// [R19.5] Load a remote image through the same shared cache: the download
+    /// runs under the `.network` lease, the decode (ImageIO downsample, or the
+    /// AVFoundation poster branch for video URLs) runs under `.fileDecode`.
+    /// Same URL + sizing requests share one download+decode via the coordinator.
+    ///
+    /// The entry is considered fresh for `remoteFreshnessInterval`; after that
+    /// the next load revalidates with ETag / Last-Modified. A changed response
+    /// replaces the entry (and supersedes older entries for that URL); a 304
+    /// or a failed revalidation with a previously cached bitmap reuses it.
+    @discardableResult
+    func loadRemoteThumbnail(
+        for url: URL,
+        sizing: RemoteImageSizing = .maxPixel(400),
+        completion: @escaping (UIImage?) -> Void
+    ) -> ThumbnailRequest {
+        let key = remoteCacheKey(url: url, sizing: sizing)
+        if let cached = freshRemoteThumbnail(for: url, sizing: sizing) {
+            completion(cached)
+            let request = ThumbnailRequest(
+                key: key, ticket: ThumbnailRequestCoordinator<UIImage>.Ticket(raw: 0), cache: self)
+            request.markFinished()
+            return request
+        }
+        let joined = coordinator.join(key)
+        let request = ThumbnailRequest(key: key, ticket: joined.ticket, cache: self)
+        guard joined.isLeader else {
+            coordinator.addWaiter(key, ticket: joined.ticket) { image in
+                request.markFinished()
+                completion(image)
+            }
+            return request
+        }
+        coordinator.attachLeaderDelivery(key, ticket: joined.ticket) { image in
+            request.markFinished()
+            completion(image)
+        }
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation, !operation.isCancelled else { return }
+            let done = DispatchSemaphore(value: 0)
+            Task.detached(priority: .userInitiated) {
+                defer { done.signal() }
+                let result = await self.fetchRemote(url: url, key: key, sizing: sizing)
+                self.finishRemoteDecode(url: url, key: key, result: result)
+            }
+            done.wait()
+        }
+        loadQueue.addOperation(operation)
+        return request
+    }
+
+    /// Sync cache-only lookup for a remote image (fresh entries only; never
+    /// hits the network and never blocks). Safe from SwiftUI `body`.
+    func cachedRemoteThumbnail(for url: URL, sizing: RemoteImageSizing = .maxPixel(400)) -> UIImage? {
+        freshRemoteThumbnail(for: url, sizing: sizing)
+    }
+
+    /// Async remote load for SwiftUI `.task` / `.compatTask`.
+    @MainActor
+    func remoteThumbnail(for url: URL, sizing: RemoteImageSizing = .maxPixel(400)) async -> UIImage? {
+        if let cached = freshRemoteThumbnail(for: url, sizing: sizing) {
+            return cached
+        }
+        let box = ResumeBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+                box.arm(continuation)
+                if box.isCancelled {
+                    box.resume(nil)
+                    return
+                }
+                let request = loadRemoteThumbnail(for: url, sizing: sizing) { image in
+                    box.resume(image)
+                }
+                box.attach(request)
+                if box.isCancelled {
+                    request.cancel()
+                    box.resume(nil)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    /// Invalidate a remote URL when the app knows its content changed: drops
+    /// every cached size for the URL, forgets its HTTP validators and
+    /// suppresses in-flight results from storing stale bytes. The next load
+    /// fetches unconditionally.
+    func noteRemoteResourceChanged(at url: URL) {
+        let path = url.absoluteString
+        lock.lock()
+        remoteGenerations[path, default: 0] += 1
+        remoteValidators.removeValue(forKey: path)
+        knownVersions.removeValue(forKey: path)
+        let stale = entries.keys.filter { $0.hasSuffix(":\(path)") }
+        for key in stale { removeLocked(key: key, path: path) }
+        lock.unlock()
+        _ = coordinator.invalidate()
+    }
+
     // MARK: - Opening the original
 
     /// The untouched file behind a tile, for the preview UI the app already
@@ -474,6 +715,7 @@ final class ThumbnailCache {
         entries.removeAll()
         lru.removeAll()
         knownVersions.removeAll()
+        remoteValidators.removeAll()
         totalCost = 0
         lock.unlock()
         let dropped = coordinator.invalidate()
@@ -517,6 +759,10 @@ final class ThumbnailCache {
         return "thumb:\(Int(maxSize)):\(path)"
     }
 
+    private func remoteCacheKey(url: URL, sizing: RemoteImageSizing) -> String {
+        "thumb:remote:\(sizing.token):\(url.absoluteString)"
+    }
+
     /// Cost of the decoded bitmap as the GPU/CPU actually holds it: row bytes
     /// times rows, not `width x height x 4` (those differ whenever the rows are
     /// padded, which they usually are).
@@ -547,6 +793,121 @@ final class ThumbnailCache {
                 totalCost -= entry.cost
             }
             lru.removeFirst()
+        }
+    }
+
+    // MARK: Remote helpers
+
+    private func freshRemoteThumbnail(for url: URL, sizing: RemoteImageSizing) -> UIImage? {
+        let key = remoteCacheKey(url: url, sizing: sizing)
+        lock.lock()
+        guard let entry = entries[key],
+              CFAbsoluteTimeGetCurrent() - entry.fetchedAt <= Self.remoteFreshnessInterval else {
+            lock.unlock()
+            return nil
+        }
+        touchLocked(key)
+        lock.unlock()
+        return entry.image
+    }
+
+    private func remoteVersion(for path: String) -> FileVersion {
+        lock.lock(); defer { lock.unlock() }
+        return FileVersion(
+            size: 0, modSeconds: 0, modNanoseconds: 0, inode: 0,
+            writeGeneration: remoteGenerations[path] ?? 0)
+    }
+
+    /// Download (or revalidate) and decode one remote image. The network lease
+    /// covers only URLSession; the fileDecode lease covers only the bitmap /
+    /// poster decode, so neither is held while waiting on the other.
+    private func fetchRemote(url: URL, key: String, sizing: RemoteImageSizing) async -> RemoteFetchResult {
+        lock.lock()
+        let staleImage = entries[key]?.image
+        let storedAt = entries[key]?.fetchedAt ?? 0
+        let validators = remoteValidators[url.absoluteString]
+        lock.unlock()
+
+        if let staleImage, CFAbsoluteTimeGetCurrent() - storedAt <= Self.remoteFreshnessInterval {
+            return RemoteFetchResult(image: staleImage, validators: validators, notModified: true)
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        // We do our own conditional validation against the cached bitmap;
+        // URLCache must not satisfy the request with an unrevalidated body.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let validators, staleImage != nil {
+            if let etag = validators.etag {
+                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            if let lastModified = validators.lastModified {
+                request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+            }
+        }
+
+        do {
+            let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await URLSession.shared.data(for: request)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                return RemoteFetchResult(image: staleImage, validators: nil, notModified: false)
+            }
+            if http.statusCode == 304, let staleImage {
+                let refreshed = RemoteValidators(
+                    etag: http.value(forHTTPHeaderField: "ETag") ?? validators?.etag,
+                    lastModified: http.value(forHTTPHeaderField: "Last-Modified") ?? validators?.lastModified)
+                return RemoteFetchResult(image: staleImage, validators: refreshed, notModified: true)
+            }
+            guard (200...299).contains(http.statusCode), !data.isEmpty else {
+                return RemoteFetchResult(image: staleImage, validators: nil, notModified: false)
+            }
+            let refreshed = RemoteValidators(
+                etag: http.value(forHTTPHeaderField: "ETag"),
+                lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+            let target = sizing.targetPixelSize(for: data)
+            let ext = url.pathExtension.lowercased()
+            let image: UIImage?
+            if Self.videoExtensions.contains(ext) {
+                // AVFoundation needs a local file for a reliable poster frame:
+                // stage the downloaded bytes, then decode under `.fileDecode`.
+                let temp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("thumb-\(UUID().uuidString).\(ext)")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                if (try? data.write(to: temp, options: .atomic)) != nil {
+                    image = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                        Self.videoPoster(url: temp, maxSize: target)
+                    }
+                } else {
+                    image = nil
+                }
+            } else {
+                image = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                    Self.downsample(data: data, maxPixelSize: target) ?? UIImage(data: data)
+                }
+            }
+            return RemoteFetchResult(image: image ?? staleImage, validators: refreshed, notModified: false)
+        } catch {
+            // Offline / timeout: keep showing a previously cached bitmap instead
+            // of blanking the image. Validators are left untouched so the next
+            // load after the freshness window retries.
+            return RemoteFetchResult(image: staleImage, validators: nil, notModified: false)
+        }
+    }
+
+    private func finishRemoteDecode(url: URL, key: String, result: RemoteFetchResult) {
+        let path = url.absoluteString
+        let version = remoteVersion(for: path)
+        coordinator.finish(key, payload: result.image) { [weak self] payload in
+            guard let self else { return }
+            self.store(
+                image: payload, key: key, path: path, version: version,
+                fetchedAt: CFAbsoluteTimeGetCurrent())
+            if let validators = result.validators {
+                self.lock.lock()
+                self.remoteValidators[path] = validators
+                self.lock.unlock()
+            }
         }
     }
 
@@ -615,9 +976,11 @@ final class ThumbnailCache {
 
     /// Video poster frame. Kept here (rather than only in the players) so a
     /// video attachment and a PDF page go through one cache and one budget.
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "avi", "mkv", "webm"]
+
     private static func videoPoster(url: URL, maxSize: CGFloat) -> UIImage? {
         let ext = url.pathExtension.lowercased()
-        guard ["mp4", "mov", "m4v", "avi", "mkv", "webm"].contains(ext) else { return nil }
+        guard videoExtensions.contains(ext) else { return nil }
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true

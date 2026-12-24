@@ -125,6 +125,19 @@ extension AIChatViewModel {
             logger.warning("\(tag) REJECTED — session is compacting")
             return .rejected(reason: "session_compacting")
         }
+        // R19.5 P2: the complete model history loads lazily. An IDLE prompt for
+        // an existing session is accepted (returns .sent, preserving this sync
+        // entry point's contract for jobs / shortcuts / helper starts) and
+        // replayed through this same method once ensure() has committed the
+        // history. Busy VMs already have the complete history (every turn start
+        // awaits it), so the queue path below needs no gate.
+        if !isProcessing, sessionId != nil,
+           deferProgrammaticPromptUntilModelHistoryReady(
+               text: text, origin: origin, silent: silent,
+               presetToolCall: presetToolCall, bypassContextPrompt: bypassContextPrompt
+           ) {
+            return .sent
+        }
 
         // [T-programmatic-prompt-no-composer] The prompt travels as an
         // argument, NOT through `inputText`.
@@ -337,6 +350,19 @@ extension AIChatViewModel {
     /// stops the run); the caller decides what partial result to hand back.
     @discardableResult
     func awaitProgrammaticTurn(queuedPromptId: UUID?) async -> Bool {
+        // R19.5 P2: a `.sent` prompt accepted while the lazy model history was
+        // still loading starts its turn only after ensure() commits. Wait for
+        // that acceptance flip first — the completion rule below must not treat
+        // the pre-start idle state as a finished turn.
+        if queuedPromptId == nil, !isProcessing,
+           hasPendingProgrammaticPrompt() {
+            while !isProcessing,
+                  hasPendingProgrammaticPrompt() {
+                if Task.isCancelled { return false }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if !isProcessing { return false }
+        }
         let states = Publishers.CombineLatest($isProcessing, $promptQueue)
             .map { processing, queue -> ProgrammaticTurnState in
                 let stillQueued = queuedPromptId.map { id in queue.contains { $0.id == id } } ?? false

@@ -1,6 +1,14 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Route value for the definitions manager. Using a value-based
+/// `NavigationLink` keeps `ProviderDefinitionViews()` lazy — the old closure
+/// destination was constructed on every list render (visible in R19.4 device
+/// diagnostics as repeated `definition.init route constructed`).
+enum ProviderDefinitionsRoute: Hashable {
+    case manager
+}
+
 /// Lists all configured provider instances grouped by provider type.
 /// Replaces the old ProvidersView for the new multi-instance model.
 struct ProviderInstancesView: View {
@@ -111,14 +119,15 @@ struct ProviderInstancesView: View {
                 }
             }
             Section {
-                NavigationLink {
-                    ProviderDefinitionViews()
-                } label: {
+                NavigationLink(value: ProviderDefinitionsRoute.manager) {
                     Label("AI 服务商定义文件", systemImage: "curlybraces")
                 }
             }
         }
         .compatInsetGroupedList()
+        .navigationDestination(for: ProviderDefinitionsRoute.self) { _ in
+            ProviderDefinitionViews()
+        }
         .navigationTitle(LKey("Providers"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

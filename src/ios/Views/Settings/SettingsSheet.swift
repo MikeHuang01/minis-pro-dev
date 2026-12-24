@@ -58,7 +58,6 @@ struct SettingsSheet: View {
     @Binding var showTerminal: Bool
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
     @Environment(\.presentationMode) private var presentationMode
-    @Environment(\.colorScheme) private var settingsColorScheme
     /// [T-ios26-settings-hang] Deliberately NOT `@ObservedObject`: subscribing
     /// to the whole coordinator made every one of its a dozen `@Published`
     /// writes (including the ones this sheet performs in `onAppear`) re-evaluate
@@ -75,17 +74,12 @@ struct SettingsSheet: View {
     /// is created, `onAppear` once its body has been built and laid out, so the
     /// delta is the cost the watchdog was measuring. Logged only when slow.
     nonisolated(unsafe) private static var presentStart: CFAbsoluteTime = 0
-    @State private var pendingRouteName: String?
-    @State private var pendingRouteStartedAt: CFAbsoluteTime = 0
-    /// R19.3: a tap's dark row highlight stays visible briefly after touch-up
-    /// before the (deliberately non-animated) push swaps the page. Without this
-    /// hold, a normal quick tap released and pushed in the same runloop turn,
-    /// so the ButtonStyle's isPressed state lasted less than one frame and the
-    /// feedback was effectively invisible on device.
-    @State private var heldSettingsRowID: String?
-    /// R19.4: reports the physically pressed row so the owning List row can
-    /// paint a full-width Minis Bot style background via `.listRowBackground`.
-    @StateObject private var settingsRowPress = SettingsRowPressTracker()
+    // R19.5: root rows are native NavigationLink(value:) rows again (same
+    // pattern as official OpenMinis). The earlier button + delayed path.push
+    // and global press-state experiment caused grouped card backgrounds to
+    // disappear and continuously re-evaluated destinations while a pushed
+    // page was visible. Native NavigationLink restores white cards, full-row
+    // hit testing and system/Bot-like row feedback with no global press state.
     /// [T-settings-represent-guard] While true, a second "open Settings" request
     /// is dropped instead of cycling the sheet.
     ///
@@ -328,26 +322,12 @@ struct SettingsSheet: View {
                 MCPIntegrationsView(initialEditServerId: serverId)
             }
         }
-        .onAppear { recordDestinationAppearance(dest) }
-    }
-
-    private func recordDestinationAppearance(_ destination: SettingsDestination) {
-        let routeName = String(describing: destination)
-        guard pendingRouteName == routeName, pendingRouteStartedAt > 0 else { return }
-        let elapsedMS = (CFAbsoluteTimeGetCurrent() - pendingRouteStartedAt) * 1000
-        pendingRouteName = nil
-        pendingRouteStartedAt = 0
-        if elapsedMS > 150 {
-            NSLog("[SettingsSheet] route %@ tapToAppear=%.0f ms", routeName, elapsedMS)
-        }
     }
 
     /// Every root settings row drives the same typed path used by the native
     /// NavigationStack and the iOS 14/15 compatibility stack. Keeping the
     /// append in one place avoids mixing path-driven and closure-driven pushes.
     private func pushSettings(_ destination: SettingsDestination) {
-        pendingRouteName = String(describing: destination)
-        pendingRouteStartedAt = CFAbsoluteTimeGetCurrent()
         appendSettingsDestination(destination)
     }
 
@@ -367,42 +347,23 @@ struct SettingsSheet: View {
         }
     }
 
-    /// A full-width, accessible disclosure row. Unlike NavigationLink's
-    /// transient List selection, the custom style can only highlight while the
-    /// button is physically pressed; the highlight is derived from isPressed
-    /// and cannot survive release or a navigation update.
+    /// A native disclosure row. `NavigationLink(value:)` gives the platform's
+    /// full-row hit target and transient row highlight, keeps the inset-grouped
+    /// white card background untouched (no custom `.listRowBackground`), and
+    /// lets NavigationStack own the push. It does not rebuild destination
+    /// views or feed pressed state back into SettingsSheet.body.
     private func settingsNavigationRow<Label: View>(
         _ destination: SettingsDestination,
         id: String,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        Button {
-            guard heldSettingsRowID == nil else { return }
-            heldSettingsRowID = id
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                if heldSettingsRowID == id { heldSettingsRowID = nil }
-                pushSettings(destination)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                label()
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(UIColor.tertiaryLabel))
-                    .accessibilityHidden(true)
-            }
-            .contentShape(Rectangle())
+        NavigationLink(value: destination) {
+            label()
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(SettingsNavigationRowButtonStyle(id: id, tracker: settingsRowPress))
-        .listRowBackground(
-            settingsRowPress.pressedID == id || heldSettingsRowID == id
-                ? PressFeedback.rowFill(settingsColorScheme)
-                : Color.clear
-        )
         .foregroundColor(.primary)
-        .accessibilityAddTraits(.isLink)
         .accessibilityIdentifier(id)
         .id(id)
     }
@@ -909,24 +870,6 @@ struct SettingsSheet: View {
             }
         }
         return id.isEmpty ? UIDevice.current.model : id
-    }
-}
-
-/// Settings-only press reporter. R19.4: the fill is applied by the owning row
-/// with `.listRowBackground`, so it covers the whole card row (icon, label,
-/// chevron and both side margins) like Minis Bot. The old ButtonStyle
-/// background could only paint an inset rectangle behind the label. This
-/// style only reports `isPressed`; it never mutates layout or selection.
-private struct SettingsNavigationRowButtonStyle: ButtonStyle {
-    let id: String
-    let tracker: SettingsRowPressTracker
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .contentShape(Rectangle())
-            .onChange(of: configuration.isPressed) { isPressed in
-                tracker.setPressed(id, isPressed)
-            }
     }
 }
 

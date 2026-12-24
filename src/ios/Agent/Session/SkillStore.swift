@@ -980,7 +980,9 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// Download and parse SKILL.md without importing. Returns (name, id, content) for preflight checks.
     func preflightGitHubImport(urlString: String) async throws -> (name: String, id: String, content: String) {
         let rawURL = try Self.githubToRawURL(urlString)
-        let (data, response) = try await NetworkSessionFactory.plain().data(from: rawURL)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().data(from: rawURL)
+        }
 
         if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
             throw SkillError.downloadFailed(statusCode: httpResponse.statusCode)
@@ -1022,19 +1024,24 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             // only SKILL.md persisted — that's the T152 root cause.
             Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
-                let outcome = await self.downloadSiblingFiles(ghInfo: ghInfo, destDir: skillDir, skill: skill)
-                await MainActor.run {
-                    if let idx = self.skills.firstIndex(where: { $0.id == skill.id }) {
-                        self.skills[idx].updatedAt = Date()
-                        self.dbUpdateSkillMeta(id: skill.id, name: self.skills[idx].name, description: self.skills[idx].description,
-                                               version: self.skills[idx].version, updatedAt: self.skills[idx].updatedAt)
+                // [R19.5 E1] Optional post-import sibling fetch is background
+                // work (SKILL.md is already imported and returned); it yields
+                // to foreground chat/tool work and thermal pressure.
+                _ = try? await LaunchTaskBudget.shared.run(.background) {
+                    let outcome = await self.downloadSiblingFiles(ghInfo: ghInfo, destDir: skillDir, skill: skill)
+                    await MainActor.run {
+                        if let idx = self.skills.firstIndex(where: { $0.id == skill.id }) {
+                            self.skills[idx].updatedAt = Date()
+                            self.dbUpdateSkillMeta(id: skill.id, name: self.skills[idx].name, description: self.skills[idx].description,
+                                                   version: self.skills[idx].version, updatedAt: self.skills[idx].updatedAt)
+                        }
                     }
-                }
-                await ChatStore.shared.markDirty(recordType: "Skill", recordId: skill.id)
-                if !outcome.isComplete {
-                    AppLogger(category: "SkillStore").warning(
-                        "[siblings] importFromGitHub partial for \(skill.id): \(outcome.reason ?? "\(outcome.filesFailed) file(s) failed")"
-                    )
+                    await ChatStore.shared.markDirty(recordType: "Skill", recordId: skill.id)
+                    if !outcome.isComplete {
+                        AppLogger(category: "SkillStore").warning(
+                            "[siblings] importFromGitHub partial for \(skill.id): \(outcome.reason ?? "\(outcome.filesFailed) file(s) failed")"
+                        )
+                    }
                 }
             }
         }
@@ -2380,7 +2387,9 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             var request = URLRequest(url: url)
             request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
             do {
-                let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+                let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                    try await NetworkSessionFactory.plain().compat14Data(for: request)
+                }
                 guard let httpResp = response as? HTTPURLResponse else {
                     lastReason = "GitHub contents API non-HTTP response for \(apiURL)"
                     continue
@@ -2415,7 +2424,9 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         guard let url = URL(string: downloadURL) else { return nil }
         for attempt in 0..<2 {
             do {
-                let (data, response) = try await NetworkSessionFactory.plain().data(from: url)
+                let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                    try await NetworkSessionFactory.plain().data(from: url)
+                }
                 if let http = response as? HTTPURLResponse {
                     if (200..<300).contains(http.statusCode) { return data }
                     let isTransient = http.statusCode == 403 || http.statusCode == 429 || (500..<600).contains(http.statusCode)
@@ -2568,12 +2579,19 @@ extension SkillStore {
     /// background task, the CRC is zlib's, and an unchanged skill reuses the
     /// file built last time (see SkillZipPackager).
     nonisolated static func skillZipFile(skillId: String, skillDir: URL) async -> URL? {
+        // [R19.5 E3] Packing a skill ZIP walks/reads every bundled file and
+        // computes CRCs: background bulk file I/O gated by the fileDecode
+        // lease (the previous detached/off-main shape is kept verbatim so
+        // callers still get the URL after the pack finishes).
+        let url: URL? = try? await HeavyResourceScheduler.shared.withLease(.fileDecode, background: true) {
         await Task.detached(priority: .utility) {
             SkillZipPackager.shared.zipFile(
                 skillId: skillId, skillDir: skillDir,
                 isExcludedDir: { SkillStore.isExcludedDir($0) },
                 log: { AppLogger(category: "SkillSync").info($0) })
         }.value
+        }
+        return url
     }
 
     /// SKILL.md of the skill at `skillDir`, readable off the main thread.

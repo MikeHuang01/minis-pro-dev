@@ -454,28 +454,33 @@ private struct ArtifactThumbnail: View {
                     .foregroundColor(Color(UIColor.tertiaryLabel))
             }
         }
-        .onAppear(perform: load)
+        .compatTask(id: record.hostURL) { await load() }
     }
 
-    private func load() {
+    /// [R19.5] Image artifacts load through ThumbnailCache.shared (shared
+    /// coalescing, `.fileDecode` lease, version invalidation) instead of a
+    /// private global-queue downsample. Page snapshots and text snippets keep
+    /// their existing paths.
+    @MainActor
+    private func load() async {
         guard image == nil, snippet == nil else { return }
         let url = record.hostURL
         switch record.kind {
         case .image:
-            DispatchQueue.global(qos: .userInitiated).async {
-                let img = ArtifactThumbnails.downsample(url, maxPixel: 400)
-                DispatchQueue.main.async { image = img }
-            }
+            let img = await loadSharedThumbnail(for: url, maxSize: 400)
+            guard !Task.isCancelled else { return }
+            if let img { image = img }
         case .page:
             ArtifactThumbnails.shared.pageSnapshot(for: url) { image = $0 }
         default:
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+            let text = await Task.detached(priority: .utility) { () -> String in
+                guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
                 let data = handle.readData(ofLength: 1200)
                 try? handle.close()
-                let text = String(decoding: data, as: UTF8.self)
-                DispatchQueue.main.async { snippet = text.isEmpty ? nil : text }
-            }
+                return String(decoding: data, as: UTF8.self)
+            }.value
+            guard !Task.isCancelled else { return }
+            snippet = text.isEmpty ? nil : text
         }
     }
 }
@@ -488,17 +493,6 @@ final class ArtifactThumbnails: NSObject, WKNavigationDelegate {
     private var queue: [(URL, (UIImage?) -> Void)] = []
     private var webView: WKWebView?
     private var current: (URL, (UIImage?) -> Void)?
-
-    nonisolated static func downsample(_ url: URL, maxPixel: CGFloat) -> UIImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceCreateThumbnailWithTransform: true
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: cg)
-    }
 
     /// One page at a time in an off-screen web view; results are kept for
     /// the life of the process.

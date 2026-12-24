@@ -2,9 +2,10 @@
 //  IntentResponseText.swift
 //  Minis
 //
-//  App Intents support that must stay callable below iOS 16.
+//  App Intents response-text helper shared by intents and background
+//  notifications.
 //
-//  `SendPromptIntent` (iOS 16+) owns `extractResponseText(from:)`, but the same
+//  `SendPromptIntent` owns `extractResponseText(from:)`, but the same
 //  text is needed by the background `delegate_task` progress notifier, which
 //  runs at every deployment target. Rather than duplicating the "skip internal
 //  bridge turns / fall back to a placeholder" rule, it lives here once, in a

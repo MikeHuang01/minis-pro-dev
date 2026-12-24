@@ -22,13 +22,6 @@ import CoreLocation
         longitude lng: Double,
         completion: @escaping (NSDictionary?, Error?) -> Void
     ) {
-        guard #available(iOS 16.0, *) else {
-            completion(nil, NSError(
-                domain: "WeatherOffload",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Weather requires iOS 16 or newer."]))
-            return
-        }
         let location = CLLocation(latitude: lat, longitude: lng)
         let service = WeatherService.shared
 

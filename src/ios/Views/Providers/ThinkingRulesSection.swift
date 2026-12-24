@@ -102,7 +102,8 @@ struct ThinkingRulesSection: View {
                 } label: {
                     ruleRow(rule, isBuiltIn: false)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
             .onDelete(perform: deleteUserRules)
             .onMove(perform: moveUserRules)
@@ -116,7 +117,8 @@ struct ThinkingRulesSection: View {
                     } label: {
                         ruleRow(rule, isBuiltIn: true)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -138,6 +140,8 @@ struct ThinkingRulesSection: View {
             } label: {
                 Label(LKey("Add Rule"), systemImage: CompatSymbol.resolve("plus.circle"))
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
         } header: {
             HStack {
                 Text(AppLocalized("Thinking Rules"))
@@ -205,7 +209,6 @@ struct ThinkingRulesSection: View {
                 .font(.caption)
                 .foregroundColor(Color(UIColor.tertiaryLabel))
         }
-        .contentShape(Rectangle())
     }
 
     // MARK: - Actions

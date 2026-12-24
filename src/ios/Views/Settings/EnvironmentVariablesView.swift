@@ -46,7 +46,7 @@ struct EnvironmentVariablesView: View {
         // position on the first frame, so the transition never shows a
         // shadow/veil over the toggle.
         VStack(spacing: 0) {
-            Compat14SearchBar(text: $searchText, prompt: "Filter by name")
+            Compat14SearchBar(text: $searchText, prompt: AppLocalized("Filter by name"))
                 .frame(height: 44)
                 .padding(.horizontal, 8)
                 .background(Color(UIColor.systemGroupedBackground))
@@ -444,18 +444,18 @@ private struct EnvVarFormSheet: View {
                     }
                 }
 
-                Section(header: Text("Value")) {
+                Section(header: Text(AppLocalized("Value"))) {
                     if EnvVarStore.isShortcutKey(key) {
                         // [T-shortcut-envvar] Shortcut-stored text (an SMS, a
                         // note) can span lines; a single-line field would
                         // flatten it on save.
-                        TextField("Value", text: $value)
+                        TextField(AppLocalized("Value"), text: $value)
                             .lineLimit(8)
                             .font(.system(.body, design: .monospaced))
                             .autocorrectionDisabled()
                             .compat14Focused(Compat14FocusBinding.isFocused($focusedField, equals: .value))
                     } else {
-                        TextField("Value", text: $value)
+                        TextField(AppLocalized("Value"), text: $value)
                             .font(.system(.body, design: .monospaced))
                             .autocorrectionDisabled()
                             .compat14Focused(Compat14FocusBinding.isFocused($focusedField, equals: .value))
@@ -505,14 +505,14 @@ private struct EnvVarFormSheet: View {
                     }
                 }
             }
-            .navigationTitle(mode == .add ? "Add Variable" : "Edit Variable")
+            .navigationTitle(AppLocalized(key: mode == .add ? "Add Variable" : "Edit Variable"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(AppLocalized("Cancel")) { presentationMode.wrappedValue.dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(mode == .add ? "Add" : "Save") {
+                    Button(AppLocalized(key: mode == .add ? "Add" : "Save")) {
                         onSave(key, value, note.trimmingCharacters(in: .whitespacesAndNewlines),
                                initialEnabled == nil ? nil : enabled)
                         presentationMode.wrappedValue.dismiss()

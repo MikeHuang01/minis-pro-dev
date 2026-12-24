@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
-// R19.4 P2: executable policy + source-contract harness for the two-phase,
-// bounded-first-screen session load.
+// R19.5 P2: executable policy + source-contract harness for the LAZY model
+// history (bounded first screen + on-demand complete model transcript).
 //
 // Compiled WITH the shipping Foundation-only `Agent/Chat/DisplayHistoryPolicy.swift`
 // (same pattern as `R18DisplayHistoryPolicyTests` / `R19DisplayHistoryPagePolicyTests`):
@@ -10,20 +10,25 @@
 //   "$tmp/r194-display-p2"
 //
 // What this pins:
-//   1. R19.4 pure window-projection policy used to slice a complete (compacted)
-//      display array back to the bounded first-screen window.
-//   2. The shared commit gate still rejects stale / busy / wrong-session loads
-//      (the new Phase A preview and the Phase B model-only commit both use it).
-//   3. Source contracts of the shipping wiring:
-//        Phase A = loadDisplayTailPage -> display-only off-main drafts -> gated
-//                  bounded `messages` commit (no full decode before first paint);
-//        Phase B = full loadMessages -> MODEL-ONLY off-main conversion ->
-//                  complete agentHistory / token sums / tool snapshots BEFORE
-//                  loadSession() returns; `messages` stays the bounded window.
-//        Compacted sessions keep the proven full-array Phase 2.5 marker math
-//        and slice the marked array back to the window.
-//        V3 Coordinator accepts the preview only through the gated, weak-checked
-//        `hasCommittedDisplayPreview` (never a blanket isLoadingSession bypass).
+//   1. The shared commit gate used by the bounded first-screen preview and by
+//      the lazy full commit (unchanged semantics: generation / session /
+//      fingerprint / idle flags).
+//   2. `loadSession` itself NEVER decodes the complete session or builds
+//      agentHistory: its local path is bounded tail page -> display-only drafts
+//      -> gated preview commit -> light tail -> start background ensure.
+//   3. The complete model history is loaded by `ensureModelHistoryLoaded()`
+//      (single-flight) -> `performFullModelHistoryLoad` (complete loadMessages
+//      + model-only off-main conversion + fingerprint retry) ->
+//      `commitFullModelHistory` (agentHistory from every row, full snapshots,
+//      token sums, pending thought signatures, baselines, marker, canResume,
+//      context usage / calibration / tier).
+//   4. A compact marker is projected on the first screen from a single indexed
+//      sortOrder lookup (never a full parts decode) and healed during the full
+//      load when its anchor is orphaned.
+//   5. Every synchronous entry point that mutates/reads the model history is
+//      gated (deferred replay through `deferUntilModelHistoryReady` /
+//      `deferSendUntilModelHistoryReady` / programmatic deferral) and every
+//      async compaction path awaits `ensureModelHistoryLoaded`.
 import Foundation
 
 var failures = 0
@@ -32,60 +37,7 @@ func check(_ name: String, _ condition: Bool) {
     if !condition { failures += 1 }
 }
 
-// MARK: - 1. Bounded window projection over a complete display array
-
-do {
-    typealias Span = DisplayHistoryPagePolicy.DisplayRowSpan
-    // Complete array: [user 0] [assistant 1..3] [assistant 4..5 folded across
-    // the page boundary] [user 6] [assistant 7..9]
-    let rows: [Span] = [
-        Span(firstSortOrder: 0),
-        Span(firstSortOrder: 1, lastSortOrder: 3),
-        Span(firstSortOrder: 4, lastSortOrder: 5),
-        Span(firstSortOrder: 6),
-        Span(firstSortOrder: 7, lastSortOrder: 9),
-    ]
-    check("window: a row starting exactly at the boundary begins the window",
-          DisplayHistoryPagePolicy.windowStartIndex(in: rows, firstSortOrder: 6) == 3)
-    check("window: boundary inside a folded assistant row keeps that row (tail blocks not dropped)",
-          DisplayHistoryPagePolicy.windowStartIndex(in: rows, firstSortOrder: 4) == 2)
-    check("window: boundary in the middle of a continuation range still maps to the folded row",
-          DisplayHistoryPagePolicy.windowStartIndex(in: rows, firstSortOrder: 5) == 2)
-    check("window: rows entirely above the boundary are dropped",
-          DisplayHistoryPagePolicy.windowStartIndex(in: rows, firstSortOrder: 6).map { $0 > 0 } == true)
-    check("window: session start (0) begins at the first row",
-          DisplayHistoryPagePolicy.windowStartIndex(in: rows, firstSortOrder: 0) == 0)
-    check("window: no row reaches the boundary -> nil (caller keeps the array)",
-          DisplayHistoryPagePolicy.windowStartIndex(in: rows, firstSortOrder: 99) == nil)
-    check("window: empty array -> nil", DisplayHistoryPagePolicy.windowStartIndex(in: [], firstSortOrder: 0) == nil)
-
-    // Divider adjacency. `isDivider` rows never anchor the window.
-    let withDivider: [Span] = [
-        Span(firstSortOrder: 0),
-        Span(firstSortOrder: 1, lastSortOrder: 2),
-        Span(firstSortOrder: 3, isDivider: true),
-        Span(firstSortOrder: 4, lastSortOrder: 8),
-        Span(firstSortOrder: 9),
-    ]
-    let kept = DisplayHistoryPagePolicy.windowStartIndex(in: withDivider, firstSortOrder: 5)
-    check("window: a divider is never itself a window start", kept != 2)
-    check("window: a folded row after the divider is the first kept row", kept == 3)
-    check("window: divider immediately above the first kept row stays at the top of the slice",
-          kept.map { DisplayHistoryPagePolicy.windowIncludesLeadingDivider(in: withDivider, firstKept: $0) } == true)
-    let keptLater = DisplayHistoryPagePolicy.windowStartIndex(in: withDivider, firstSortOrder: 9)
-    check("window: a divider above dropped rows is not included",
-          keptLater == 4 && DisplayHistoryPagePolicy.windowIncludesLeadingDivider(in: withDivider, firstKept: 4) == false)
-    check("window: a divider at index 0 is not included", DisplayHistoryPagePolicy.windowIncludesLeadingDivider(in: withDivider, firstKept: 0) == false)
-    check("window: the divider-only array has no non-divider start",
-          DisplayHistoryPagePolicy.windowStartIndex(in: [Span(firstSortOrder: 1, isDivider: true)], firstSortOrder: 0) == nil)
-
-    // Default-range rows (single raw row) behave exactly as before.
-    let singles: [Span] = (0..<5).map { Span(firstSortOrder: $0) }
-    check("window: single-row spans keep the tail from the boundary",
-          DisplayHistoryPagePolicy.windowStartIndex(in: singles, firstSortOrder: 3) == 3)
-}
-
-// MARK: - 2. Shared commit gate (Phase A preview + Phase B model commit)
+// MARK: - 1. Shared commit gate (preview + full model commit)
 
 do {
     func accepts(
@@ -109,7 +61,7 @@ do {
     check("gate: retry truncation rejects the commit", !accepts(truncating: true))
 }
 
-// MARK: - 3. Source contracts of the shipping wiring
+// MARK: - 2. Source contracts of the shipping wiring
 
 let ios = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -136,191 +88,305 @@ func code(_ text: String) -> String {
 }
 func between(_ text: String, _ start: String, _ end: String) -> String {
     guard let a = text.range(of: start), let b = text.range(of: end, range: a.upperBound..<text.endIndex) else { return "" }
-    return String(text[a.lowerBound..<b.upperBound])
+    return String(text[a.lowerBound..<b.lowerBound])
 }
 
 let persistence = readIOS("Agent/Chat/AIChatViewModel+Persistence.swift")
 let persistenceCode = code(persistence)
-let vmDisplayRaw = readIOS("Agent/Chat/AIChatViewModel+DisplayHistory.swift")
-let vmDisplay = code(vmDisplayRaw)
+let vmDisplay = code(readIOS("Agent/Chat/AIChatViewModel+DisplayHistory.swift"))
 let preparation = readIOS("Agent/Chat/DisplayHistoryPreparation.swift")
 let preparationCode = code(preparation)
-let snapshot = readIOS("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+Snapshot.swift")
-let bindings = readIOS("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+Bindings.swift")
-let scroll = readIOS("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+ScrollViewDelegate.swift")
+let send = readIOS("Agent/Chat/AIChatViewModel+Send.swift")
+let rerun = readIOS("Agent/Chat/AIChatViewModel+Rerun.swift")
+let compaction = readIOS("Agent/Chat/AIChatViewModel+Compaction.swift")
+let userAsk = readIOS("Agent/Chat/AIChatViewModel+UserAsk.swift")
+let programmatic = readIOS("Agent/Chat/AIChatViewModel+ProgrammaticPrompt.swift")
+let backgroundTask = readIOS("Agent/Chat/AIChatViewModel+BackgroundTask.swift")
+let debugDumps = readIOS("Agent/Chat/AIChatViewModel+DebugDumps.swift")
+let chatStoreMessages = readIOS("Agent/Chat/ChatStore+Messages.swift")
+let debugRPC = readIOS("Debug/DebugRPCProviderChat.swift")
+let offloadBridge = readIOS("NativeOffloads/SessionsOffloadBridge.swift")
 
 check("sources readable",
-      !persistence.isEmpty && !vmDisplay.isEmpty && !preparation.isEmpty && !snapshot.isEmpty && !bindings.isEmpty && !scroll.isEmpty)
+      !persistence.isEmpty && !vmDisplay.isEmpty && !preparation.isEmpty && !send.isEmpty
+      && !rerun.isEmpty && !compaction.isEmpty && !programmatic.isEmpty && !chatStoreMessages.isEmpty)
 
-// --- Phase A / Phase B ordering inside loadSession ---
+// --- loadSession: NO full model-history work before it returns (local path) ---
 do {
-    let load = between(persistence, "func loadSession() async {", "// MARK: - R19.4 P2: bounded first-screen display (Phase A)")
-    check("loadSession: Phase A preview helper is called before the complete loadMessages read",
-          load.range(of: "prepareBoundedDisplayPreviewIfStillCurrent(") != nil
-          && load.range(of: "rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)") != nil
-          && load.range(of: "prepareBoundedDisplayPreviewIfStillCurrent(")!.lowerBound
-            < load.range(of: "rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)")!.lowerBound)
-    check("loadSession: Phase B model-only preparation comes after the complete raw read and before Phase 2",
-          load.range(of: "preparedModelHistoryIfStillCurrent(") != nil
-          && load.range(of: "rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)")!.lowerBound
-            < load.range(of: "preparedModelHistoryIfStillCurrent(")!.lowerBound
-          && load.range(of: "preparedModelHistoryIfStillCurrent(")!.lowerBound
-            < load.range(of: "// Phase 2: build agent history FIRST")!.lowerBound)
-    check("loadSession: remote sessions keep the complete read and never use the local tail pager",
-          load.contains("if remoteDeviceId == nil {") && load.contains("loadRemoteMessages(sessionId: sessionId, deviceId: remoteDeviceId)"))
-    check("loadSession: complete agentHistory is still committed from EVERY raw row",
-          load.contains("for (rawIndex, raw) in rawMessages.enumerated() {")
-          && load.contains("let agentMsg = loadedAgentMessages[rawIndex]")
-          && load.contains("loadedHistory.append(agentMsg)")
-          && load.contains("agentHistory = loadedHistory"))
-    check("loadSession: token sums still walk every raw assistant row",
-          load.contains("for raw in rawMessages where raw.role == .assistant {"))
-    check("loadSession: full tool snapshots still come from every raw row",
-          load.contains("let loadedSnapshots = Self.collectToolSnapshots(from: rawMessages, resolver: resolver)"))
-    check("loadSession: model-only path is chosen only when a bounded window exists and no compact marker is present",
-          load.contains("let usesBoundedModelOnlyHistory = boundedWindow != nil && compactMarkerForLoad == nil"))
-    check("loadSession: compact marker still runs the full-array Phase 2.5 code",
-          load.contains("if let marker = compactMarker {") && load.contains("[Compact] ━━━ Phase 2.5: restore (Phase B id-first) ━━━"))
-    check("loadSession: a compacted session slices the marked array back to the bounded window",
-          load.contains("if let window = boundedWindow, compactMarker != nil {")
-          && load.contains("loadedUIMessages = Self.boundedDisplayWindowSlice("))
-    check("loadSession: bounded window is what gets assigned to vm.messages",
-          load.contains("messages = loadedUIMessages"))
-    check("loadSession: preview-committed UI is reused with in-place anchors, otherwise the window is rebuilt",
-          load.contains("if let committedUI = window.committedUI {")
-          && load.contains("Self.stampBoundedWindowAnchors(")
-          && load.contains("Self.buildBoundedDisplayWindow("))
-}
-
-// --- Phase A helper: bounded read, off-main display drafts, gated commit only ---
-do {
-    let helperStart = persistence.range(of: "private func prepareBoundedDisplayPreviewIfStillCurrent(")
-    let helperEnd = persistence.range(of: "private static func buildBoundedDisplayWindow(", range: helperStart!.upperBound..<persistence.endIndex)
-    let helper = String(persistence[helperStart!.lowerBound..<helperEnd!.lowerBound])
-    check("phaseA: reads ONE tail page via loadDisplayTailPage",
-          helper.contains("await ChatStore.shared.loadDisplayTailPage(")
-          && helper.contains("pageRowBudget: DisplayHistoryPagePolicy.defaultPageRowBudget"))
-    check("phaseA: converts ONLY the page's rows, display side only, off the main actor",
-          helper.contains("DisplayHistoryPreparer.prepareDisplayDraftsOffMain(")
-          && helper.contains("rawMessages: page.messages")
-          && !helper.contains("loadMessages("))
-    check("phaseA: never touches the model transcript",
-          !helper.contains("agentHistory") && !helper.contains("prepareModelHistory"))
+    let load = between(persistence, "func loadSession() async {", "    /// R19.5 P2: light, non-model-history tail of a session load")
+    check("loadSession: body found", !load.isEmpty)
+    check("loadSession: never calls loadMessages or prepares the model transcript itself",
+          !load.contains("loadMessages(")
+          && !load.contains("prepareModelHistory")
+          && !load.contains("prepareOffMain(")
+          && !load.contains("agentHistory ="))
+    check("loadSession: reads ONE bounded display tail page via Phase A",
+          load.contains("prepareBoundedDisplayPreviewIfStillCurrent(")
+          && load.contains("sessionMessageFingerprint("))
+    check("loadSession: installs the lazy state and starts the background full load",
+          load.contains("LazyModelHistoryRegistry.shared.reset(")
+          && load.contains("startModelHistoryLoad()"))
+    check("loadSession: remote read-only sessions keep the complete load (awaited inside loadSession)",
+          load.contains("if remoteDeviceId != nil {")
+          && load.contains("_ = await ensureModelHistoryLoaded(reason: \"loadSessionRemote\")"))
+    check("loadSession: light tail does not read agentHistory",
+          !between(persistence, "private func finishSessionLoadPresentationLightweight(", "// MARK: - R19.5 P2: lazy full model history")
+              .contains("agentHistory"))
+    let phaseA = between(persistence, "private func prepareBoundedDisplayPreviewIfStillCurrent(", "/// R19.5 P2: build the bounded window's display messages from its OWN raw")
+    check("phaseA: nested loadMessages/prepareOffMain/agentHistory are absent",
+          !phaseA.isEmpty && !phaseA.contains("loadMessages(") && !phaseA.contains("prepareOffMain(") && !phaseA.contains("agentHistory"))
+    check("phaseA: reads ONE tail page via loadDisplayTailPage and converts ONLY its rows off-main",
+          phaseA.contains("await ChatStore.shared.loadDisplayTailPage(")
+          && phaseA.contains("DisplayHistoryPreparer.prepareDisplayDraftsOffMain(")
+          && phaseA.contains("rawMessages: page.messages"))
     check("phaseA: commit is behind the shared generation/session/fingerprint/idle gate",
-          helper.contains("DisplayHistoryCommitPolicy.accepts(")
-          && helper.contains("fingerprintAfter == loadedFingerprint")
-          && helper.contains("generation: generation,")
-          && helper.contains("currentGeneration: generationNow,")
-          && helper.contains("isProcessing: isProcessing,")
-          && helper.contains("isCompacting: isCompacting,")
-          && helper.contains("isTruncatingForRetry: isTruncatingForRetry"))
-    check("phaseA: a stale snapshot commits nothing",
-          helper.range(of: "guard stillCurrent else {") != nil
-          && helper.range(of: "guard stillCurrent else {")!.lowerBound < helper.range(of: "messages = ui")!.lowerBound)
-    check("phaseA: preview is marked for the coordinator BEFORE messages is published",
-          helper.range(of: "DisplayFirstScreenPreviewTracker.shared.markCommitted(") != nil
-          && helper.range(of: "messages = ui") != nil
-          && helper.range(of: "DisplayFirstScreenPreviewTracker.shared.markCommitted(")!.lowerBound
-            < helper.range(of: "messages = ui")!.lowerBound)
-    check("phaseA: snapshots + official row ids are committed with the preview",
-          helper.contains("toolSnapshots = snapshots")
-          && helper.contains("loadedDisplayRowIds = Set(ui.map { $0.id })"))
-    check("phaseA: buildDisplayMessages is called on the page's raw rows only",
-          helper.contains("rawMessages: state.rawMessages,")
-          && helper.contains("displayDrafts: state.displayDrafts,"))
+          phaseA.contains("DisplayHistoryCommitPolicy.accepts(")
+          && phaseA.contains("fingerprintAfter == loadedFingerprint")
+          && phaseA.contains("generation: generation,")
+          && phaseA.contains("currentGeneration: generationNow,")
+          && phaseA.contains("isProcessing: isProcessing,")
+          && phaseA.contains("isCompacting: isCompacting,")
+          && phaseA.contains("isTruncatingForRetry: isTruncatingForRetry"))
+    check("phaseA: a stale snapshot commits nothing (guard precedes messages = ui)",
+          phaseA.range(of: "guard stillCurrent else {") != nil
+          && phaseA.range(of: "messages = ui") != nil
+          && phaseA.range(of: "guard stillCurrent else {")!.lowerBound < phaseA.range(of: "messages = ui")!.lowerBound)
+    check("phaseA: preview marker is registered BEFORE messages is published",
+          phaseA.range(of: "DisplayFirstScreenPreviewTracker.shared.markCommitted(") != nil
+          && phaseA.range(of: "DisplayFirstScreenPreviewTracker.shared.markCommitted(")!.lowerBound
+            < phaseA.range(of: "messages = ui")!.lowerBound)
 }
 
-// --- Phase B model-only preparation (DisplayHistory.swift + Preparation.swift) ---
+// --- ensureModelHistoryLoaded: single-flight + lazy state ---
 do {
-    let modelGateStart = vmDisplay.range(of: "func preparedModelHistoryIfStillCurrent(")
-    let modelGateEnd = vmDisplayRaw.range(of: "// MARK: - R19.2 P2: DB-backed display pages", range: modelGateStart!.upperBound..<vmDisplayRaw.endIndex)
-    let modelGate = String(vmDisplayRaw[modelGateStart!.lowerBound..<modelGateEnd!.lowerBound])
-    check("modelGate: prepares the complete model history off-main (model-only)",
-          modelGate.contains("DisplayHistoryPreparer.prepareModelHistoryOffMain(")
-          && modelGate.contains("rawMessages: rawMessages"))
-    check("modelGate: re-checks generation / session / fingerprint / idle flags after the await",
-          modelGate.contains("sessionMessageFingerprint(")
-          && modelGate.contains("fingerprintAfter == loadedFingerprint")
-          && modelGate.contains("DisplayHistoryCommitPolicy.accepts(")
-          && modelGate.contains("generation: generation,")
-          && modelGate.contains("currentGeneration: generationNow,")
-          && modelGate.contains("isProcessing: isProcessing,")
-          && modelGate.contains("isCompacting: isCompacting,")
-          && modelGate.contains("isTruncatingForRetry: isTruncatingForRetry"))
-    check("modelGate: stale model preparation abandons + defers/reloads instead of committing",
-          modelGate.contains("guard stillCurrent else {") && modelGate.contains("pendingSyncReloadOnIdle = true"))
-    check("modelGate: logs rows and agent count for the complete model history",
-          modelGate.contains("agent=\\(prepared.agentMessages.count)"))
+    let ensureStart = persistence.range(of: "func ensureModelHistoryLoaded(reason: String = \"ensure\") async -> Bool {")
+    let ensureEnd = persistence.range(of: "    /// R19.5 P2: starts the background full-history load", range: ensureStart!.upperBound..<persistence.endIndex)
+    let ensure = String(persistence[ensureStart!.lowerBound..<ensureEnd!.lowerBound])
+    check("ensure: fast path drains pending replays and returns when loaded",
+          ensure.contains("state.loaded")
+          && ensure.contains("registry.drainPending(for: self, sessionId: sessionId, ok: true)")
+          && ensure.contains("return true"))
+    check("ensure: single-flight joins an in-flight loadTask",
+          ensure.contains("let task = state.loadTask")
+          && ensure.contains("return await task.value"))
+    check("ensure: creates one MainActor Task -> performFullModelHistoryLoad -> finish",
+          ensure.contains("Task { @MainActor [weak self]")
+          && ensure.contains("performFullModelHistoryLoad(")
+          && ensure.contains("LazyModelHistoryRegistry.shared.finish("))
+    check("ensure: registry keeps weak vm identity, loaded flag, loadTask, window and pending queue",
+          persistence.contains("weak var vm: AIChatViewModel?")
+          && persistence.contains("var loaded: Bool = false")
+          && persistence.contains("var loadTask: Task<Bool, Never>?")
+          && persistence.contains("var window: BoundedDisplayWindowState?")
+          && persistence.contains("var actions: [(Bool) -> Void] = []"))
+    check("ensure: deferral helpers queue replays and wait out phase A before ensuring",
+          persistence.contains("func deferUntilModelHistoryReady(")
+          && persistence.contains("func deferSendUntilModelHistoryReady(")
+          && persistence.contains("func deferProgrammaticPromptUntilModelHistoryReady(")
+          && persistence.contains("while self.isLoadingSession, waited < 400 {"))
+    check("ensure: clearChat path resets to loaded-empty with a new generation",
+          persistence.contains("func resetLazyModelHistoryAfterClear()")
+          && persistence.contains("LazyModelHistoryRegistry.shared.resetCleared(for: self, sessionId: sessionId, generation: newGeneration)"))
+}
 
+// --- performFullModelHistoryLoad: complete load + model-only conversion + retry ---
+do {
+    let performStart = persistence.range(of: "private func performFullModelHistoryLoad(sessionId: String, generation: UInt64, reason: String) async -> Bool {")
+    let performEnd = persistence.range(of: "    /// Pre-R19.5 behaviour for read-only remote-device sessions only", range: performStart!.upperBound..<persistence.endIndex)
+    let perform = String(persistence[performStart!.lowerBound..<performEnd!.lowerBound])
+    check("perform: reads the COMPLETE local transcript and converts model-only off-main",
+          perform.contains("await ChatStore.shared.loadMessages(sessionId: sessionId)")
+          && perform.contains("DisplayHistoryPreparer.prepareModelHistoryOffMain(")
+          && perform.contains("rawMessages: rawMessages, mediaBaseURL: mediaBaseURL"))
+    check("perform: fingerprint gate + bounded retry when a writer lands mid-load",
+          perform.contains("let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)")
+          && perform.contains("guard fingerprintAfter == loadedFingerprint else { continue }")
+          && perform.contains("while attempts < 3 {"))
+    check("perform: generation/session/idle guards before AND after the off-main awaits",
+          perform.components(separatedBy: "DisplayHistoryLoadTracker.shared.current(for: self) == generation").count - 1 >= 2
+          && perform.contains("guard self.sessionId == sessionId"))
+    check("perform: never builds a full display array (only the bounded window / raw-suffix fallback)",
+          !perform.contains("buildDisplayMessages(")
+          && perform.contains("Self.buildBoundedDisplayWindow(")
+          && perform.contains("fallbackWindowStartIndex("))
+    check("perform: commits through the single commitFullModelHistory",
+          perform.contains("return await commitFullModelHistory("))
+}
+
+// --- commitFullModelHistory: complete model state, every row ---
+do {
+    let commitStart = persistence.range(of: "private func commitFullModelHistory(")
+    let commitEnd = persistence.range(of: "    // MARK: - R19.5 P2: compact marker projection on the bounded window", range: commitStart!.upperBound..<persistence.endIndex)
+    let commit = String(persistence[commitStart!.lowerBound..<commitEnd!.lowerBound])
+    check("commit: iterates EVERY raw row into loadedHistory and assigns agentHistory = loadedHistory",
+          commit.contains("for (rawIndex, raw) in rawMessages.enumerated() {")
+          && commit.contains("let agentMsg = agentMessages[rawIndex]")
+          && commit.contains("loadedHistory.append(agentMsg)")
+          && commit.contains("agentHistory = loadedHistory"))
+    check("commit: token sums walk every persisted assistant row",
+          commit.contains("for raw in rawMessages where raw.role == .assistant {")
+          && commit.contains("sessionInputTokens = inTokens")
+          && commit.contains("sessionCacheWriteTokens = cacheWriteTokens"))
+    check("commit: full tool snapshots + pending thought signatures from every raw row",
+          commit.contains("let loadedSnapshots = Self.collectToolSnapshots(from: rawMessages, resolver: resolver)")
+          && commit.contains("pendingThoughtSignatures = [:]")
+          && commit.contains("pendingThoughtSignatures[tu.toolUseId] = ToolCallMetadata(thoughtSignature: sig)"))
+    check("commit: marker + count + refresh baselines + unread baseline",
+          commit.contains("self.sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)")
+          && commit.contains("self.cachedLatestMarker = marker")
+          && commit.contains("lastKnownMessageFingerprint = loadedFingerprint")
+          && commit.contains("lastKnownDbSortOrder = rawMessages.last?.sortOrder ?? 0")
+          && commit.contains("lastKnownDbCount = rawMessages.count")
+          && commit.contains("lastKnownDbOrderHash = Self.computeOrderHash(of: rawMessages)")
+          && commit.contains("lastBadgedAssistantTurnCount = loadedHistory.reduce(0)"))
+    check("commit: canResume + context usage + calibration + tier reset run on the COMPLETE history",
+          commit.contains("recheckCanResumeFromHistory()")
+          && commit.contains("publishContextUsage()")
+          && commit.contains("if seedContextCalibration() {")
+          && commit.contains("publishMeasuredContextUsage()")
+          && commit.contains("contextTierTracker.reset(to: contextUsage?.tier ?? .normal)"))
+    check("commit: re-checks generation/session/idle flags before mutating",
+          commit.contains("guard self.sessionId == sessionId,")
+          && commit.contains("DisplayHistoryLoadTracker.shared.current(for: self) == generation,")
+          && commit.contains("!isProcessing, !isCompacting, !isTruncatingForRetry else { return false }"))
+}
+
+// --- compact marker: cursor lookup on first screen, heal on full load ---
+do {
+    let projection = between(persistence, "private func compactProjectionForFirstScreen(", "/// Apply a resolved compact marker to the BOUNDED window")
+    check("marker: first-screen projection uses the page in hand, else ONE indexed sortOrder lookup",
+          projection.contains("rawPage.first(where: { $0.id == lcmId })")
+          && projection.contains("await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: lcmId)")
+          && !projection.contains("loadMessages(")
+          && !projection.contains("agentHistory"))
+    check("marker: v2 / compactAll place the divider after the anchor, legacy compactBefore before it",
+          projection.contains("dividerAfterAnchor: true") && projection.contains("dividerAfterAnchor: false"))
+    let resolve = between(persistence, "private func resolveMarkerForFullLoad(", "/// First-screen projection: resolve the marker's anchor")
+    check("marker: full load heals an orphaned anchor by createdAt + rewrites the marker",
+          resolve.contains("Self.anchorByCreatedAt(")
+          && resolve.contains("Self.rewriteMarkerForHeal(")
+          && resolve.contains("await ChatStore.shared.updateCompactMarker(healed)"))
+    let apply = between(persistence, "private static func applyingCompactProjection(", "/// Start index of the fallback bounded window")
+    check("marker: projection inserts the divider in the window and grays only rows before it",
+          apply.contains("let insertIdx = projection.dividerAfterAnchor ? uiIdx + 1 : uiIdx")
+          && apply.contains("result.insert(divider, at: insertIdx)")
+          && apply.contains("for i in 0..<insertIdx where result[i].role != .systemInfo {"))
+    check("marker: phaseA resolves marker + projection and applies it before finalize/commit",
+          between(persistence, "private func prepareBoundedDisplayPreviewIfStillCurrent(", "/// R19.5 P2: build the bounded window's display messages from its OWN raw")
+              .contains("await ChatStore.shared.latestCompactMarker(sessionId: sessionId)")
+          && between(persistence, "private func prepareBoundedDisplayPreviewIfStillCurrent(", "/// R19.5 P2: build the bounded window's display messages from its OWN raw")
+              .contains("Self.applyingCompactProjection("))
+    check("marker: ChatStore carries the single-row sortOrder lookup",
+          chatStoreMessages.contains("func messageSortOrder(sessionId: String, id: String) -> Int?")
+          && chatStoreMessages.contains("SELECT sort_order FROM messages WHERE session_id = ? AND id = ? LIMIT 1"))
+}
+
+// --- Phase B/full path does not force a full display build for compacted sessions ---
+do {
+    let entries = [
+        between(persistence, "private func performFullModelHistoryLoad(", "    /// Pre-R19.5 behaviour for read-only remote-device sessions only"),
+    ].joined(separator: "\n")
+    check("full load: local compacted sessions reuse/re-project the bounded window (no full display array)",
+          entries.contains("if let committedUI = window.committedUI, !projectionChanged {")
+          && entries.contains("Self.buildBoundedDisplayWindow(")
+          && entries.contains("Self.applyingCompactProjection(")
+          && !entries.contains("DisplayHistoryPreparer.prepareOffMain("))
+    check("full load: remote legacy path is the only caller of the full display preparation",
+          persistence.components(separatedBy: "preparedDisplayHistoryIfStillCurrent(").count - 1 == 1) // remote legacy call only
+}
+
+// --- model-only preparation (DisplayHistoryPreparation.swift) ---
+do {
     let modelStart = preparation.range(of: "static func prepareModelHistory(")
     let modelEnd = preparation.range(of: "static func prepareDisplayDrafts(", range: modelStart!.upperBound..<preparation.endIndex)
     let modelBody = String(preparation[modelStart!.lowerBound..<modelEnd!.lowerBound])
-    check("prep: model-only pass iterates EVERY raw row and stamps dbMessageId",
+    check("prep: model-only pass iterates EVERY raw row + stamps dbMessageId",
           modelBody.contains("for raw in rawMessages {")
           && modelBody.contains("var agentMsg = raw.toAgentMessage(mediaResolver: resolver)")
           && modelBody.contains("agentMsg.dbMessageId = raw.id")
           && modelBody.contains("history.append(agentMsg)"))
-    check("prep: model-only pass builds no display drafts and no full display array",
-          !modelBody.contains("toDisplayDraft") && !modelBody.contains("displayDrafts"))
-    check("prep: model-only pass is on a detached utility-priority task",
-          preparation.contains("static func prepareModelHistoryOffMain(")
-          && between(preparation, "static func prepareModelHistoryOffMain(", "static func prepareDisplayDrafts(")
-               .contains("Task.detached(priority: .utility)"))
-    check("prep: display-draft pass is display-only (no AgentMessage conversion)",
-          !between(preparation, "static func prepareDisplayDrafts(", "static func prepareDisplayDraftsOffMain(")
-               .contains("toAgentMessage"))
-    check("prep: existing full prepare still walks every row with no truncation in code",
+    check("prep: model-only pass builds no display drafts", !modelBody.contains("toDisplayDraft") && !modelBody.contains("displayDrafts"))
+    check("prep: model-only pass is detached at utility priority",
+          between(preparation, "static func prepareModelHistoryOffMain(", "static func prepareDisplayDrafts(")
+              .contains("Task.detached(priority: .utility)"))
+    let draftBody = between(preparation, "static func prepareDisplayDrafts(", "static func prepareDisplayDraftsOffMain(")
+    check("prep: display-draft pass converts display only (no AgentMessage)",
+          draftBody.contains("toDisplayDraft") && !draftBody.contains("toAgentMessage"))
+    check("prep: original full prepare still walks every row, no truncation in code",
           preparation.contains("for raw in rawMessages {") && preparation.contains("history.append(agentMsg)")
           && !preparationCode.contains("LIMIT") && !preparationCode.contains("prefix(") && !preparationCode.contains("suffix("))
 }
 
-// --- Preview tracker + computed gate (DisplayHistory.swift) ---
+// --- consumers: every synchronous mutation entry is gated ---
 do {
-    check("tracker: hasCommittedDisplayPreview requires isLoadingSession + sessionId",
-          vmDisplay.contains("var hasCommittedDisplayPreview: Bool {")
-          && vmDisplay.contains("guard isLoadingSession, let sid = sessionId else { return false }"))
-    check("tracker: eligibility is scoped to the current generation and the exact VM identity",
-          between(vmDisplay, "var hasCommittedDisplayPreview: Bool {", "\n    }\n")
-               .contains("generation: DisplayHistoryLoadTracker.shared.current(for: self)")
-          && vmDisplay.contains("return entry.vm === vm && entry.sessionId == sessionId && entry.generation == generation")
-          && vmDisplay.contains("weak var vm: AIChatViewModel?"))
-    check("tracker: a new load / invalidate / forget clears any preview",
-          vmDisplay.components(separatedBy: "DisplayFirstScreenPreviewTracker.shared.clear(for: vm)").count - 1 >= 3)
-    check("display helpers: model commit never assigns the model history (it lives in Persistence)",
-          !vmDisplay.contains("agentHistory ="))
-    check("display helpers: DB up-scroll still uses the keyset page read + shared merge pass",
-          vmDisplay.contains("await ChatStore.shared.loadDisplayPageBefore(")
-          && vmDisplay.contains("Self.buildDisplayMessages(")
-          && vmDisplay.contains("func loadOlderDisplayPageFromDB("))
-    check("display helpers: DB up-scroll page applies the same display-only post passes",
-          vmDisplay.contains("Self.finalizeOrphanedToolBlocks(in: ui)")
-          && vmDisplay.contains("for msg in ui where msg.role == .assistant {"))
+    let sendFn = between(send, "func send(overrideText: String? = nil) {", "settlePendingStop(before: \"send\")")
+    check("consumer send: deferred-send gate precedes settlePendingStop / context checks",
+          sendFn.contains("if deferSendUntilModelHistoryReady(overrideText: overrideText) { return }"))
+    check("consumer retry/resume/resumeUnansweredUserTurn: gated before any history mutation",
+          between(send, "func retry() {", "settlePendingStop(before: \"retry\")")
+              .contains("deferUntilModelHistoryReady({ [weak self] in self?.retry() })")
+          && between(send, "func resume() {", "settlePendingStop(before: \"resume\")")
+              .contains("deferUntilModelHistoryReady({ [weak self] in self?.resume() })")
+          && between(send, "func resumeUnansweredUserTurn(afterHiddenNudge: Bool = false) {", "settlePendingStop(before: \"resumeUnansweredUserTurn\")")
+              .contains("deferUntilModelHistoryReady({ [weak self] in self?.resumeUnansweredUserTurn(afterHiddenNudge: afterHiddenNudge) })"))
+    check("consumer rerun: retryFromMessage / deleteFromMessage / retryFromToolBlock gated at the top",
+          between(rerun, "func retryFromMessage(_ messageId: UUID, replacementAttachments: [InputAttachment]? = nil) {", "settlePendingStop(before: \"retryFromMessage\")")
+              .contains("deferUntilModelHistoryReady(")
+          && between(rerun, "func deleteFromMessage(_ messageId: UUID) {", "settlePendingStop(before: \"deleteFromMessage\")")
+              .contains("deferUntilModelHistoryReady(")
+          && between(rerun, "func retryFromToolBlock(blockId: UUID) {", "settlePendingStop(before: \"retryFromToolBlock\")")
+              .contains("deferUntilModelHistoryReady("))
+    check("consumer compact: compactAll / compactAndSend deferred, compactBefore awaits ensure",
+          between(compaction, "func compactAll() {", "guard !isProcessing else {")
+              .contains("deferUntilModelHistoryReady({ [weak self] in self?.compactAll() })")
+          && between(compaction, "func compactAndSend() {", "showCompactBeforeSendPrompt = false")
+              .contains("deferUntilModelHistoryReady({ [weak self] in self?.compactAndSend() })")
+          && compaction.contains("guard await ensureModelHistoryLoaded(reason: \"compactBefore\") else {")
+          && between(compaction, "func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,", "let compactMeasuredBefore = measureOutboundContextTokens()")
+              .contains("ensureModelHistoryLoaded(reason: \"compactBefore\")"))
+    check("consumer revertCompact: awaits ensure before reading cachedLatestMarker and again before measuring after loadSession",
+          compaction.range(of: "func revertCompact() async {") != nil
+          && between(compaction, "func revertCompact() async {", "guard let marker = cachedLatestMarker else {")
+              .contains("guard await ensureModelHistoryLoaded(reason: \"revertCompact\") else { return }")
+          && between(compaction, "await loadSession()", "publishMeasuredContextUsage()")
+              .contains("_ = await ensureModelHistoryLoaded(reason: \"revertCompactAfterLoad\")"))
+    check("consumer user_ask: retryNotSentUserAsk awaits ensure before appending the nudge",
+          between(userAsk, "func retryNotSentUserAsk(leadToolUseId: String) async -> Bool {", "let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskRetryNudgeText)])")
+              .contains("guard await ensureModelHistoryLoaded(reason: \"retryNotSentUserAsk\") else { return false }"))
+    check("consumer programmatic prompt: idle prompt deferred BEFORE preset registration; busy path needs no gate",
+          between(programmatic, "if isCompacting {", "// Registered before the hand-off: once send()/enqueuePrompt() accept")
+              .contains("deferProgrammaticPromptUntilModelHistoryReady(")
+          && between(programmatic, "if isCompacting {", "// Registered before the hand-off: once send()/enqueuePrompt() accept")
+              .contains("return .sent"))
+    check("consumer programmatic turn wait: waits for the deferred prompt's acceptance flip before the completion rule",
+          between(programmatic, "func awaitProgrammaticTurn(queuedPromptId: UUID?) async -> Bool {", "let states = Publishers.CombineLatest($isProcessing, $promptQueue)")
+              .contains("while !isProcessing,")
+          && between(programmatic, "func awaitProgrammaticTurn(queuedPromptId: UUID?) async -> Bool {", "let states = Publishers.CombineLatest($isProcessing, $promptQueue)")
+              .contains("hasPendingProgrammaticPrompt()"))
+    check("consumer clearChat: resets lazy state before removing messages/agentHistory",
+          between(backgroundTask, "func clearChat() {", "messages.removeAll()")
+              .contains("resetLazyModelHistoryAfterClear()"))
+    check("consumer debug dumps: pairing dump refuses to print a partial transcript",
+          between(debugDumps, "func dumpHistoryPairing(_ tag: String) {", "var tuIds = Set<String>()")
+              .contains("guard isModelHistoryLoaded else {"))
+    check("consumer debug RPC: every loadSession is followed by ensure so RPC output stays complete",
+          debugRPC.components(separatedBy: "await vm.ensureModelHistoryLoaded(reason: \"debugRPC\")").count - 1 == 4)
+    check("consumer CLI offload bridge: fresh load awaits ensure before send/retry",
+          offloadBridge.components(separatedBy: "await vm.ensureModelHistoryLoaded(reason: \"offloadBridge\")").count - 1 == 2)
+    check("consumer reload SKIP path: interrupted-tail recheck only when model history is loaded",
+          persistence.contains("if isModelHistoryLoaded { recheckCanResumeFromHistory() }"))
 }
 
-// --- V3 Coordinator gates (bounded preview only) ---
+// --- preview tracker / coordinator from R19.4 still scoped ---
 do {
     check("coordinator: applySnapshot admits a still-loading VM only via hasCommittedDisplayPreview",
-          snapshot.contains("guard let vm, !vm.isLoadingSession || vm.hasCommittedDisplayPreview else { return }"))
-    check("coordinator: binding 1 defers messages during a load unless the preview is committed",
-          bindings.contains("if self.vm?.isLoadingSession == true, !vm.hasCommittedDisplayPreview {"))
-    check("coordinator: rebind applies a committed preview during a still-running load",
-          bindings.contains("if !newVM.isLoadingSession || newVM.hasCommittedDisplayPreview {"))
-    check("coordinator: no blanket removal of the isLoadingSession gates elsewhere",
-          scroll.contains("let vm, displayHistoryPagePlan != nil, !vm.isLoadingSession,")
-          && bindings.contains("vm.$isLoadingSession"))
-    check("coordinator: the older-page DB prepend path is untouched",
-          scroll.contains("self.displayHistoryOlderPages = loaded.messages + self.displayHistoryOlderPages")
-          && scroll.contains("self.applySnapshot(messages: vm.messages, caller: \"displayHistoryOlderPageDB\")"))
-    check("coordinator: the bounded-render window over the loaded array is still applied",
-          snapshot.contains("DisplayHistoryPagePolicy.boundedFirstScreenStart(")
-          && snapshot.contains("let windowMessages = Array(messages[pagePlan.loadedRange])"))
+          readIOS("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+Snapshot.swift")
+              .contains("guard let vm, !vm.isLoadingSession || vm.hasCommittedDisplayPreview else { return }"))
+    check("display helpers: model commit never assigns the model history; DB up-scroll path intact",
+          !vmDisplay.contains("agentHistory =")
+          && vmDisplay.contains("await ChatStore.shared.loadDisplayPageBefore(")
+          && vmDisplay.contains("Self.buildDisplayMessages("))
 }
-
-// --- Compiled policy helpers are actually what the app slice calls ---
-check("wiring: app window slice uses the compiled windowStartIndex / leading-divider policy",
-      persistence.contains("DisplayHistoryPagePolicy.windowStartIndex(")
-      && persistence.contains("DisplayHistoryPagePolicy.windowIncludesLeadingDivider(")
-      && persistence.contains("DisplayHistoryPagePolicy.DisplayRowSpan("))
 
 _ = persistenceCode
 if failures > 0 {

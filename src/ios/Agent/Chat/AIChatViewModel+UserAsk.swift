@@ -209,6 +209,8 @@ extension AIChatViewModel {
             userAskLogger.info("\(tag) refused: processing=\(isProcessing) compacting=\(isCompacting)")
             return false
         }
+        // R19.5 P2: appending the hidden nudge indexes into the complete history.
+        guard await ensureModelHistoryLoaded(reason: "retryNotSentUserAsk") else { return false }
         let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskRetryNudgeText)])
         let nudgeIndex = agentHistory.count
         let pid = await persistAgentMessage(nudge, historyIndex: nudgeIndex)

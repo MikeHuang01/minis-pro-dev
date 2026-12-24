@@ -119,35 +119,15 @@ extension AIChatView {
             return GalleryItem(
                 id: "\(index)|\(ref.messageId)|\(fpKey)",
                 title: ref.title,
-                load: { await Self.loadMarkdownImage(source: canonical, fingerprintKey: fpKey) },
+                // [R19.5] Local and remote gallery pages both load through
+                // ThumbnailCache.shared (fingerprinted/coalesced decode under
+                // the scheduler leases; remote URLs revalidate same-URL edits).
+                load: { await loadSharedImage(source: canonical, maxSize: 2048) },
                 // [T-image-save-original] Save / Copy / Share read the file itself.
                 source: .markdown(canonical)
             )
         }
         imageGallery = GalleryPresentation(items: items, startIndex: startIndex)
-    }
-
-    /// Load a markdown image source (already canonicalized to minis:// or
-    /// http(s)://) off the main thread. Caches in the shared
-    /// `NativeMediaImageCache` using a fingerprint-derived key so
-    /// in-place rewrites of local files are picked up on the next render.
-    private static func loadMarkdownImage(source: String, fingerprintKey: String) async -> UIImage? {
-        let cacheKey = "gallery:\(fingerprintKey)"
-        if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-            return cached
-        }
-        guard let url = URL(string: source) else { return nil }
-        let img: UIImage?
-        if url.scheme == "minis" {
-            guard let fileURL = resolveMinisFileURLCached(url: url),
-                  let data = try? Data(contentsOf: fileURL) else { return nil }
-            img = downsampleImageData(data, maxPixelSize: 2048)
-        } else {
-            guard let (data, _) = try? await NetworkSessionFactory.plain().data(from: url) else { return nil }
-            img = downsampleImageData(data, maxPixelSize: 2048)
-        }
-        if let img { NativeMediaImageCache.shared.set(img, for: cacheKey) }
-        return img
     }
 
     func handleMinisURLTap(_ url: URL) -> CompatURLActionResult {

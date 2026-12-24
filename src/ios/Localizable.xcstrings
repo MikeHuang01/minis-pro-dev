@@ -313800,6 +313800,52 @@
           }
         }
       }
+    },
+    "Choose MinisDev from Files" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose MinisDev from Files"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从文件中选择 MinisDev"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從檔案中選擇 MinisDev"
+          }
+        }
+      }
+    },
+    "MinisDev remote link" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MinisDev remote link"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MinisDev远程链接"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MinisDev遠端連結"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

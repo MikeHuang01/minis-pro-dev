@@ -34,6 +34,8 @@ bool realfs_eintr_retry(void);
 ssize_t realfs_read_ready(int real_fd, void *buf, size_t bufsize);
 ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize);
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize);
+/* [R19.5] Used by fakefs_fdops.pwrite (first-write FileGuard recheck). */
+ssize_t realfs_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t off);
 
 int realfs_readdir(struct fd *fd, struct dir_entry *entry);
 unsigned long realfs_telldir(struct fd *fd);

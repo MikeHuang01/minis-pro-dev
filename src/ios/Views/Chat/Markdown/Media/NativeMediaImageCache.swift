@@ -9,14 +9,15 @@
 //  - NativeMediaImageCache: decoded bitmaps plus a persisted record of each
 //    image's pixel size, so ImageAttachment can reserve its final height before
 //    the bitmap loads (no row jump when it arrives).
-//  - downsampleImageData / displayTargetPixels: decode at display resolution.
+//  - displayTargetPixels / loadShared*: size + load media at display resolution
+//    through ThumbnailCache's shared ImageIO / AVFoundation decode path.
 //
-//  [R19.4 P6/E3] ThumbnailCache (Shared/) is the single decode owner for the
-//  main chat image/video/tile paths: request coalescing, versioned entries and
-//  the `.fileDecode` lease all live there. NativeMediaImageCache is kept as
-//  the synchronous fingerprint-keyed mirror (cell-recreation cache hits), the
-//  persisted pixel-size record, the negative cache and the auxiliary media
-//  consumers' cache; it never starts a decode of its own for those main paths.
+//  [R19.4/R19.5 P6/E3] ThumbnailCache (Shared/) is the single decode owner for
+//  every chat image/video/tile/preview/gallery path: request coalescing,
+//  versioned/remote-revalidated entries and the `.network`/`.fileDecode` leases
+//  all live there. NativeMediaImageCache is kept as the synchronous
+//  fingerprint-keyed mirror (cell-recreation cache hits), the persisted
+//  pixel-size record and the negative cache; it never starts a decode itself.
 //
 //  Module map and conventions: Bridge/SelectableMarkdownView.swift.
 //
@@ -137,24 +138,6 @@ final class NativeMediaImageCache {
     }
 }
 
-// MARK: - Downsample Helper
-
-/// Downsample image data. maxPixelSize controls the longest edge in pixels.
-func downsampleImageData(_ data: Data, maxPixelSize: CGFloat = 2048) -> UIImage? {
-    let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
-    guard let source = CGImageSourceCreateWithData(data as CFData, opts as CFDictionary) else { return nil }
-    let downsampleOpts: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceShouldCacheImmediately: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-    ]
-    guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOpts as CFDictionary) else {
-        return UIImage(data: data)
-    }
-    return UIImage(cgImage: cg)
-}
-
 /// [T-ios-image-single-writer] The `maxPixelSize` for decoding a chat-transcript
 /// image at DISPLAY size, computed from the header dimensions in `data`.
 ///
@@ -175,55 +158,73 @@ func downsampleImageData(_ data: Data, maxPixelSize: CGFloat = 2048) -> UIImage?
 ///
 /// `screenScale` is passed in (not read from UIScreen here) so callers off the
 /// main thread stay warning-free; capture it before detaching.
-func displayTargetPixels(for data: Data, screenScale: CGFloat) -> CGFloat {
-    let opts = [kCGImageSourceShouldCache: false] as CFDictionary
-    guard let src = CGImageSourceCreateWithData(data as CFData, opts),
-          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
-          let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
-          let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
-          w > 0, h > 0 else {
-        // Unreadable header — fall back to the historical generic cap.
-        return displayTargetDefaultPixels
-    }
-    let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
-    return displayTargetPixels(pixelWidth: w, pixelHeight: h, orientation: orientation, screenScale: screenScale)
-}
-
-/// [R19.4 P6/E3] URL-based counterpart of `displayTargetPixels(for:screenScale:)`.
+///
+/// [R19.4 P6/E3] URL-based header calculation: reads ONLY the ImageIO header
+/// from the URL, never pixel data.
 ///
 /// The real chat image path now hands the file to `ThumbnailCache` instead of
 /// reading its bytes into `Data` first. Reading ONLY the ImageIO header from
 /// the URL keeps the exact same display-resolution cap (and EXIF handling) as
 /// the old Data-based calculation, without a full read or decode on the caller.
 func displayTargetPixels(forFileAt url: URL, screenScale: CGFloat) -> CGFloat {
-    let opts = [kCGImageSourceShouldCache: false] as CFDictionary
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, opts),
-          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
-          let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
-          let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
-          w > 0, h > 0 else {
-        // Unreadable header — fall back to the historical generic cap.
-        return displayTargetDefaultPixels
-    }
-    let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
-    return displayTargetPixels(pixelWidth: w, pixelHeight: h, orientation: orientation, screenScale: screenScale)
+    ThumbnailSizing.displayMaxPixelSize(forFileAt: url, screenScale: screenScale)
 }
 
-/// Shared longest-edge cap calculation for the two loaders above.
-private func displayTargetPixels(
-    pixelWidth w: Double, pixelHeight h: Double, orientation: UInt32?, screenScale: CGFloat
-) -> CGFloat {
-    let widthTargetPx = 400.0 * max(screenScale, 1)   // ImageAttachment.maxImageWidth
-    let hardCap: CGFloat = 2048
-    // EXIF orientations 5-8 swap displayed axes; use the displayed width.
-    var dispW = w, dispH = h
-    if let o = orientation, (5...8).contains(o) {
-        swap(&dispW, &dispH)
-    }
-    let aspect = dispH / dispW
-    let longestForSharpWidth = aspect > 1 ? widthTargetPx * aspect : widthTargetPx
-    return min(longestForSharpWidth, hardCap)
+// MARK: - Shared media loaders [R19.5 P6/E3]
+
+/// True for remote HTTP(S) media URLs (everything else is treated as local).
+func isRemoteMediaURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased() else { return false }
+    return scheme == "http" || scheme == "https"
 }
 
-/// Longest-edge fallback used when an image header cannot be read.
-private let displayTargetDefaultPixels: CGFloat = 2048
+/// [R19.5] Load a thumbnail for any local or remote media URL through
+/// `ThumbnailCache.shared`: local files are version-fingerprinted off-main;
+/// remote URLs are downloaded/revalidated and decoded under the scheduler's
+/// `.network` / `.fileDecode` leases. This is the single entry point used by
+/// the previews, galleries, tiles and chat input chips.
+@MainActor
+func loadSharedThumbnail(for url: URL, maxSize: CGFloat = 400) async -> UIImage? {
+    if isRemoteMediaURL(url) {
+        return await ThumbnailCache.shared.remoteThumbnail(for: url, sizing: .maxPixel(maxSize))
+    }
+    let path = url.path
+    let fingerprint = await Task.detached(priority: .utility) {
+        mediaFileVersionFingerprint(at: path)
+    }.value
+    guard !Task.isCancelled else { return nil }
+    return await ThumbnailCache.shared.thumbnail(for: path, fingerprint: fingerprint, maxSize: maxSize)
+}
+
+/// [R19.5] Full-screen preview: keep the original resolution while still
+/// coalescing concurrent loads and holding the `.fileDecode` lease for the
+/// actual decode.
+@MainActor
+func loadSharedFullImage(for url: URL) async -> UIImage? {
+    if isRemoteMediaURL(url) {
+        return await ThumbnailCache.shared.remoteThumbnail(for: url, sizing: .original)
+    }
+    let path = url.path
+    let prepared = await Task.detached(priority: .utility) { () -> (String, CGFloat)? in
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let fullSize = ThumbnailSizing.maxPixelSize(forFileAt: url) ?? 2048
+        return (mediaFileVersionFingerprint(at: path), fullSize)
+    }.value
+    guard !Task.isCancelled, let (fingerprint, maxSize) = prepared else { return nil }
+    return await ThumbnailCache.shared.thumbnail(for: path, fingerprint: fingerprint, maxSize: maxSize)
+}
+
+/// [R19.5] Resolve a `minis://`, `file://` or `http(s)://` media source
+/// off-main and load it through the shared cache (galleries and messages).
+@MainActor
+func loadSharedImage(source: String, maxSize: CGFloat = 2048) async -> UIImage? {
+    guard let url = URL(string: source) else { return nil }
+    if url.scheme == "minis" {
+        let resolved = await Task.detached(priority: .utility) {
+            resolveMinisFileURLCached(url: url)
+        }.value
+        guard let fileURL = resolved, !Task.isCancelled else { return nil }
+        return await loadSharedThumbnail(for: fileURL, maxSize: maxSize)
+    }
+    return await loadSharedThumbnail(for: url, maxSize: maxSize)
+}

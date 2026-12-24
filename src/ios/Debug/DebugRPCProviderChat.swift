@@ -929,6 +929,8 @@ enum DebugRPCChat {
         // delete would be a silent no-op.
         let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
         await vm.loadSession()
+        // R19.5 P2: debug RPCs report/act on the complete transcript.
+        _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
         return await MainActor.run {
             let userIds = vm.messages.filter { $0.role == .user }.map(\.id)
             guard userIndex >= 0, userIndex < userIds.count else {
@@ -1134,6 +1136,8 @@ enum DebugRPCChat {
             let (cached, _) = ViewModelCache.shared.getOrCreate(for: sid)
             vm = cached
             await vm.loadSession()
+            // R19.5 P2: debug RPCs report/act on the complete transcript.
+            _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
         } else {
             vm = ViewModelCache.shared.createDraft()
             vm.sessionSource = "debug"
@@ -1723,6 +1727,8 @@ enum DebugRPCChat {
         // back-filled from DB before we try to map dbMsgId → ChatMessage.
         let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
         await vm.loadSession()
+        // R19.5 P2: debug RPCs report/act on the complete transcript.
+        _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
 
         // Map DB message id → sourceSortOrder → ChatMessage.id (UUID).
         // compactBefore expects a UI ChatMessage id.
@@ -2052,6 +2058,8 @@ enum DebugRPCChat {
 
         let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
         await vm.loadSession()
+        // R19.5 P2: debug RPCs report/act on the complete transcript.
+        _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
 
         let beforeMarkers = await ChatStore.shared.compactMarkers(sessionId: sid)
         let beforeLatestId = beforeMarkers.last?.id

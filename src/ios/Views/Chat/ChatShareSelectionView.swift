@@ -673,8 +673,21 @@ private struct ChatExportImagePreview: UIViewRepresentable {
     func updateUIView(_ view: ZoomView, context: Context) {
         guard view.loadedURL != url else { return }
         view.loadedURL = url
-        guard let data = try? Data(contentsOf: url), let image = UIImage(data: data, scale: scale) else { return }
-        view.show(image)
+        // [R19.5] The long exported image is decoded off-main under the shared
+        // `.fileDecode` lease; UI updates stay on the main actor and a newer
+        // url supersedes the load because `loadedURL` is already stamped.
+        let exportScale = scale
+        Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url) else { return }
+            let decoded: UIImage? = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                UIImage(data: data, scale: exportScale)
+            }
+            guard let image = decoded ?? nil else { return }
+            await MainActor.run {
+                guard view.loadedURL == url else { return }
+                view.show(image)
+            }
+        }
     }
 
     final class ZoomView: UIScrollView, UIScrollViewDelegate {

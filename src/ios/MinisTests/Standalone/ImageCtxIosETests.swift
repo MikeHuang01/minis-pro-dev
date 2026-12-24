@@ -160,7 +160,7 @@ check("applyRequestImageBudget and builder stage 2 both call budgetedRequestImag
 check("buildRawMessage converts parts through storedParts",
       persSrc.contains("let parts = await Self.storedParts(for: msg, sessionId: sessionId, snapshots: snapshots,"))
 check("loadSession rebuilds history with toAgentMessage + dbMessageId (mirrored by Session.restart)",
-      persSrc.contains("var agentMsg = raw.toAgentMessage(mediaResolver: resolver)") && persSrc.contains("agentMsg.dbMessageId = raw.id"))
+      persSrc.contains("DisplayHistoryPreparer.prepareModelHistoryOffMain(") && source("Agent/Chat/DisplayHistoryPreparation.swift").contains("var agentMsg = raw.toAgentMessage(mediaResolver: resolver)") && source("Agent/Chat/DisplayHistoryPreparation.swift").contains("agentMsg.dbMessageId = raw.id"))
 check("ChatStore stores parts as JSONEncoder ContentPart JSON (Session.append round-trips the same)",
       source(MSGS).contains("let data = try JSONEncoder().encode(message.parts)") && source(MSGS).contains("JSONDecoder().decode([ContentPart].self, from: data)"))
 let xmlLine = #"xml += "  <file path=\"\(meta.path)\" url=\"\(meta.minisURL)\" size=\"\(meta.size)\" modified=\"\(nowStr)\" />\n""#

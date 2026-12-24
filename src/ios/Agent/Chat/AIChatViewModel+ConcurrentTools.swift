@@ -1161,7 +1161,7 @@ extension AIChatViewModel {
             }
 
         case "memory_write":
-            let memResult = executeMemoryWrite(from: argsJson)
+            let memResult = await executeMemoryWrite(from: argsJson)
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].content = memResult.output
             }

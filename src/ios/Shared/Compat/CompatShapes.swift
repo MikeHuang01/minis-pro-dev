@@ -2,11 +2,11 @@
 //  CompatShapes.swift
 //  Minis
 //
-//  iOS 15 compatibility layer — shapes.
+//  Source-compatible shape wrappers.
 //
-//  `AnyShape` and `UnevenRoundedRectangle` are iOS 16/17. Both are replaced by
-//  real `Shape` conformances here rather than type aliases, so the call sites
-//  keep their `shape.fill(...)`, `.clipShape(shape)` and `.stroke(...)` usage.
+//  Call sites still reference these wrappers for iOS 16 `AnyShape` / iOS 17
+//  `UnevenRoundedRectangle` shapes; they are real `Shape` conformances rather
+//  than availability-gated aliases, so call sites keep their existing usage.
 //
 //  `UnevenRoundedShape` builds the same corner geometry `UnevenRoundedRectangle`
 //  does: four independent radii, drawn with tangent arcs so `style: .continuous`

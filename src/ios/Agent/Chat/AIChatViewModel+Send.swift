@@ -32,6 +32,11 @@ extension AIChatViewModel {
     ///   the text here keeps a background turn from reading, overwriting, or
     ///   emptying whatever the user is typing at that moment.
     func send(overrideText: String? = nil) {
+        // R19.5 P2: the complete model history is loaded lazily. send() must not
+        // read agentHistory / run context checks before it is committed: this
+        // captures the draft (or overrideText), clears the composer like a
+        // normal send and replays send(overrideText:) once ensure() finishes.
+        if deferSendUntilModelHistoryReady(overrideText: overrideText) { return }
         settlePendingStop(before: "send")  // [T-stop-cleanup-before-new-turn]
         // Read-only mode — cannot send messages
         guard remoteDeviceId == nil else { return }
@@ -617,6 +622,8 @@ extension AIChatViewModel {
     /// Retry the next agent loop iteration (continue from where the error occurred,
     /// keeping all previously completed tool blocks and conversation history).
     func retry() {
+        // R19.5 P2: needs the complete model history before trimming it.
+        if deferUntilModelHistoryReady({ [weak self] in self?.retry() }) { return }
         settlePendingStop(before: "retry")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
         guard let lastMsg = messages.last, lastMsg.role == .assistant else { return }
@@ -813,6 +820,8 @@ extension AIChatViewModel {
     /// Resume an interrupted agent loop. Injects a "Continue" user message
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
+        // R19.5 P2: needs the complete model history (Continue injection etc.).
+        if deferUntilModelHistoryReady({ [weak self] in self?.resume() }) { return }
         settlePendingStop(before: "resume")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing, canResume else { return }
         if let sid = sessionId, let decision = TaskCheckpointStore.resumeDecision(taskID: sid, foreground: true) {
@@ -1000,6 +1009,8 @@ extension AIChatViewModel {
     /// hidden user row the caller just appended to agentHistory (the user_ask
     /// Retry), so the visible transcript ends on the assistant instead.
     func resumeUnansweredUserTurn(afterHiddenNudge: Bool = false) {
+        // R19.5 P2: needs the complete model history before starting the loop.
+        if deferUntilModelHistoryReady({ [weak self] in self?.resumeUnansweredUserTurn(afterHiddenNudge: afterHiddenNudge) }) { return }
         settlePendingStop(before: "resumeUnansweredUserTurn")  // [T-stop-cleanup-before-new-turn]
         if !afterHiddenNudge {
             guard let lastUser = messages.last, lastUser.role == .user else { return }

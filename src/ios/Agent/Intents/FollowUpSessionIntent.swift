@@ -2,15 +2,13 @@ import AppIntents
 import Foundation
 import UniformTypeIdentifiers
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is available on the iOS 16 deployment floor; canImport keeps
+// the source portable across SDK configurations.
 #if canImport(AppIntents)
 
 private let logger = AppLogger(category: "FollowUpIntent")
 
 /// Sends a follow-up prompt to an existing session, continuing the conversation.
-@available(iOS 16.0, *)
 struct FollowUpSessionIntent: AppIntent {
     static var title: LocalizedStringResource = "Follow Up Session"
     static var description = IntentDescription("Sends a follow-up prompt to an existing Minis Pro session, continuing the conversation with the AI agent.")

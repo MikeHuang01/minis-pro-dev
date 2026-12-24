@@ -274,7 +274,7 @@ done
 # R19.4 executable policy/source-contract harnesses. Kept deliberately small:
 # R194PerfStallTests is a source-contract audit helper and is not part of the
 # required gate; the behavior-bearing tests below are.
-for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests; do
+for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests ProviderQuotaTests; do
   if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
     run_swift "$name"
   fi
@@ -316,6 +316,44 @@ if [ -f src/ios/Agent/FileGuard/FileGuardCore.swift ] && [ -f src/ios/MinisTests
     failed=1
   fi
   rm -rf "$r194_trash_tmp"
+  echo "::endgroup::"
+fi
+
+# R19.5 FileGuard: host/device precheck, trash limits and fd recheck contracts.
+if [ -f src/ios/Agent/FileGuard/FileGuardCore.swift ] && [ -f src/ios/MinisTests/Standalone/R195FileGuardTests.swift ]; then
+  echo "::group::R195FileGuardTests"
+  r195_fg_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/FileGuard/FileGuardCore.swift "$r195_fg_tmp/FileGuardCore.swift"
+    cp src/ios/MinisTests/Standalone/R195FileGuardTests.swift "$r195_fg_tmp/main.swift"
+    swiftc "$r195_fg_tmp/FileGuardCore.swift" "$r195_fg_tmp/main.swift" -o "$r195_fg_tmp/r195-fileguard"
+    "$r195_fg_tmp/r195-fileguard"
+  ) 2>&1 | tee test-logs/R195FileGuardTests.log; then
+    echo "PASS R195FileGuardTests"
+  else
+    echo "::error::R195FileGuardTests failed"
+    failed=1
+  fi
+  rm -rf "$r195_fg_tmp"
+  echo "::endgroup::"
+fi
+
+# R19.5 ProviderDefinition: real JavaScriptCore timeout/fetch/response/stream harness.
+if [ -f src/ios/Providers/ProviderDefinitionRuntime.swift ] && [ -f src/ios/MinisTests/Standalone/R195ProviderDefinitionRuntimeTests.swift ]; then
+  echo "::group::R195ProviderDefinitionRuntimeTests"
+  r195_pd_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Providers/ProviderDefinitionRuntime.swift "$r195_pd_tmp/ProviderDefinitionRuntime.swift"
+    cp src/ios/MinisTests/Standalone/R195ProviderDefinitionRuntimeTests.swift "$r195_pd_tmp/main.swift"
+    swiftc "$r195_pd_tmp/ProviderDefinitionRuntime.swift" "$r195_pd_tmp/main.swift" -o "$r195_pd_tmp/r195-provider-runtime"
+    "$r195_pd_tmp/r195-provider-runtime"
+  ) 2>&1 | tee test-logs/R195ProviderDefinitionRuntimeTests.log; then
+    echo "PASS R195ProviderDefinitionRuntimeTests"
+  else
+    echo "::error::R195ProviderDefinitionRuntimeTests failed"
+    failed=1
+  fi
+  rm -rf "$r195_pd_tmp"
   echo "::endgroup::"
 fi
 

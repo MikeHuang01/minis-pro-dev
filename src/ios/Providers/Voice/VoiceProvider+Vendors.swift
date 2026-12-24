@@ -322,48 +322,53 @@ final class XunfeiVoiceProvider: VoiceProvider {
         guard let url = URL(string: signedURL) else {
             throw VoiceProviderError.parseError("Failed to build Xunfei TTS URL")
         }
-        // [FEAT-261021-14] Routed like this instance's other requests;
-        // a plain default session when the route is direct.
-        let session = NetworkSessionFactory.makeSession(tag: networkTag, config: .default)
-        let ws = session.webSocketTask(with: url)
-        ws.resume()
-        defer { ws.cancel(with: .normalClosure, reason: nil) }
+        // [R19.5 E3] The Xunfei TTS WebSocket is a network exchange whose
+        // handshake and audio frames share one URLSessionWebSocketTask; the
+        // shared network lease covers the socket until it is cancelled here.
+        return try await HeavyResourceScheduler.shared.withLease(.network) {
+            // [FEAT-261021-14] Routed like this instance's other requests;
+            // a plain default session when the route is direct.
+            let session = NetworkSessionFactory.makeSession(tag: networkTag, config: .default)
+            let ws = session.webSocketTask(with: url)
+            ws.resume()
+            defer { ws.cancel(with: .normalClosure, reason: nil) }
 
-        let voice = (request.voice?.isEmpty == false) ? request.voice! : Self.defaultTTSVoice
-        let textB64 = Data(request.input.utf8).base64EncodedString()
-        let body: [String: Any] = [
-            "common": ["app_id": appId],
-            "business": [
-                "aue": "raw", "auf": "audio/L16;rate=16000",
-                "vcn": voice, "tte": "UTF8"
-            ],
-            "data": ["status": 2, "text": textB64]
-        ]
-        let payload = try JSONSerialization.data(withJSONObject: body)
-        try await ws.send(.string(String(data: payload, encoding: .utf8) ?? ""))
+            let voice = (request.voice?.isEmpty == false) ? request.voice! : Self.defaultTTSVoice
+            let textB64 = Data(request.input.utf8).base64EncodedString()
+            let body: [String: Any] = [
+                "common": ["app_id": appId],
+                "business": [
+                    "aue": "raw", "auf": "audio/L16;rate=16000",
+                    "vcn": voice, "tte": "UTF8"
+                ],
+                "data": ["status": 2, "text": textB64]
+            ]
+            let payload = try JSONSerialization.data(withJSONObject: body)
+            try await ws.send(.string(String(data: payload, encoding: .utf8) ?? ""))
 
-        var pcm = Data()
-        while true {
-            switch try await ws.receive() {
-            case .string(let s):
-                guard let d = s.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
-                if let code = json["code"] as? Int, code != 0 {
-                    throw VoiceProviderError.parseError("Xunfei TTS error code \(code): \(json["message"] as? String ?? "")")
-                }
-                if let data = json["data"] as? [String: Any],
-                   let b64 = data["audio"] as? String,
-                   let chunk = Data(base64Encoded: b64) {
-                    pcm.append(chunk)
-                    if (data["status"] as? Int) == 2 {   // last frame
-                        guard !pcm.isEmpty else { throw VoiceProviderError.parseError("Xunfei TTS empty audio") }
-                        return Self.wrapPCM16WAV(pcm, sampleRate: 16000)
+            var pcm = Data()
+            while true {
+                switch try await ws.receive() {
+                case .string(let s):
+                    guard let d = s.data(using: .utf8),
+                          let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
+                    if let code = json["code"] as? Int, code != 0 {
+                        throw VoiceProviderError.parseError("Xunfei TTS error code \(code): \(json["message"] as? String ?? "")")
                     }
+                    if let data = json["data"] as? [String: Any],
+                       let b64 = data["audio"] as? String,
+                       let chunk = Data(base64Encoded: b64) {
+                        pcm.append(chunk)
+                        if (data["status"] as? Int) == 2 {   // last frame
+                            guard !pcm.isEmpty else { throw VoiceProviderError.parseError("Xunfei TTS empty audio") }
+                            return Self.wrapPCM16WAV(pcm, sampleRate: 16000)
+                        }
+                    }
+                case .data:
+                    continue
+                @unknown default:
+                    break
                 }
-            case .data:
-                continue
-            @unknown default:
-                break
             }
         }
     }
@@ -1100,7 +1105,12 @@ final class OpenRouterVoiceProvider: VoiceProvider {
         ]
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await NetworkSessionFactory.plain(tag: networkTag).compat14Bytes(for: urlRequest)
+        // [R19.5 E3] Opening the voice streaming response holds the shared
+        // network lease; body consumption continues after release, matching
+        // the other LLM streaming providers.
+        let (bytes, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain(tag: networkTag).compat14Bytes(for: urlRequest)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw VoiceProviderError.parseError("Non-HTTP response")
         }

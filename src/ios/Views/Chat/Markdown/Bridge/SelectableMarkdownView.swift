@@ -626,6 +626,14 @@ struct SelectableMarkdownView: UIViewRepresentable {
                     image.invalidateLoadedImage()
                     attachmentChanged = true
                 }
+            } else if let video = value as? VideoAttachment {
+                // [R19.5] Same freshness check as images: a same-path video
+                // overwrite (fingerprint / write generation moved) drops the
+                // stale poster and forces the tile view to rebuild.
+                if let loaded = video.loadedFingerprint, loaded != minisMediaCacheKey(for: video.source) {
+                    video.invalidateThumbnail()
+                    attachmentChanged = true
+                }
             }
         }
 

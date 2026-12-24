@@ -643,14 +643,8 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                 case .began:
                     self.lastAudioInterruption = "began"
                     self.lastAudioInterruptionAt = Date()
-                    // Interruption *reason* is iOS 14.5. Below that the key
-                    // does not exist, so the interruption is still handled but
-                    // the "app was suspended" cause cannot be read.
-                    var wasSuspended = false
-                    if #available(iOS 14.5, *) {
-                        wasSuspended = (note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt)
-                            == AVAudioSession.InterruptionReason.appWasSuspended.rawValue
-                    }
+                    let wasSuspended = (note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt)
+                        == AVAudioSession.InterruptionReason.appWasSuspended.rawValue
                     logger.info("[BKA][Interrupt] began — appWasSuspended=\(wasSuspended) wasPlaying=\(self.silentAudioIsPlaying)")
                     self.recordBKAEvent("Interrupt began")
                 case .ended:
@@ -980,16 +974,10 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     private func refreshActiveTaskBadge(sessions: Set<String>, enabled: Bool) {
         let total = AppBadge.total(runningSessions: sessions.count, notificationsEnabled: enabled,
                                    unseenNotifications: unseenBadgeCount)
-        // `UNUserNotificationCenter.setBadgeCount` is iOS 16; the app icon
-        // badge property is the 14-compatible way to set the same number.
-        if #available(iOS 16.0, *) {
-            UNUserNotificationCenter.current().setBadgeCount(total) { err in
-                if let err {
-                    logger.error("[Badge] setBadgeCount failed: \(err.localizedDescription)")
-                }
+        UNUserNotificationCenter.current().setBadgeCount(total) { err in
+            if let err {
+                logger.error("[Badge] setBadgeCount failed: \(err.localizedDescription)")
             }
-        } else {
-            UIApplication.shared.applicationIconBadgeNumber = total
         }
     }
 
@@ -2545,8 +2533,8 @@ extension BackgroundKeepAliveManager {
             .max { $0.value.lastActivity < $1.value.lastActivity }?.value
         let status = ContinuedCardStatus.text(toolName: latest?.toolName ?? "",
                                               toolStatus: latest?.toolStatus ?? "",
-                                              localize: { AppLocalized(Compat14LocalizationValue($0)) })
-        return (title, ContinuedCardStatus.subtitle(status: status, sessionCount: n, localize: { AppLocalized(Compat14LocalizationValue($0)) }))
+                                              localize: { AppLocalized(key: $0) })
+        return (title, ContinuedCardStatus.subtitle(status: status, sessionCount: n, localize: { AppLocalized(key: $0) }))
     }
 
     var continuedTaskRunning: Bool { continuedTask != nil }

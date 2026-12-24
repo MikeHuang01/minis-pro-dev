@@ -134,7 +134,6 @@ class ISHCommandExecutor {
     }
 
     /// Example: Execute with async/await (Swift 5.5+)
-    @available(iOS 15.0, *)
     static func executeCommandAsync(_ command: String,
                                    timeout: TimeInterval = 30.0) async throws -> String {
         return try await withCheckedThrowingContinuation { continuation in
@@ -145,7 +144,6 @@ class ISHCommandExecutor {
     }
 
     /// Example: Multiple commands with async/await
-    @available(iOS 15.0, *)
     static func exampleAsyncExecution() async {
         do {
             print("🚀 Starting async command execution...")

@@ -163,7 +163,9 @@ extension AIChatViewModel {
     }
 
     /// Execute a memory_write tool call: prepend a timestamped entry to today's daily log.
-    func executeMemoryWrite(from json: String) -> FileToolResult {
+    /// [R19.5] `async` because an existing daily log in the protected memory
+    /// folder goes through the FileDeletionGuard confirmation first.
+    func executeMemoryWrite(from json: String) async -> FileToolResult {
         guard memoryEnabled else {
             return FileToolResult(output: "Memory saving is disabled for this session. Use /memory to re-enable.", success: false)
         }
@@ -199,6 +201,19 @@ extension AIChatViewModel {
             return FileToolResult(output: "Error: Content is not valid UTF-8", success: false)
         }
 
+        // [R19.5 FileGuard] memory_write writes today's log through FileManager
+        // (outside iSH fakefs). If the log already exists, the memory folder is
+        // protected and the write replaces its contents, so ask through the
+        // same FileDeletionGuard prompt and save the old bytes to Recovery
+        // Trash BEFORE writing. A refusal returns here and nothing is written;
+        // a brand-new daily log has no existing content to protect.
+        let linuxPath = "\(Self.minisMemoryLinuxDir)/\(fileName)"
+        if let fileGuardRefusal = await FileDeletionGuard.shared.guardHostToolWrite(
+            guestPath: linuxPath, hostPath: fileURL.path, operation: .overwrite,
+            sessionId: sessionId) {
+            return FileToolResult(output: fileGuardRefusal, success: false)
+        }
+
         do {
             try writeData.write(to: fileURL)
         } catch {
@@ -206,7 +221,6 @@ extension AIChatViewModel {
         }
 
         // Register in meta.db for iSH visibility
-        let linuxPath = "\(Self.minisMemoryLinuxDir)/\(fileName)"
         ensureFakefsMetadata(for: linuxPath, isDirectory: false)
 
         // Enqueue for iCloud v2 sync. Reuse fileName's stem (no second

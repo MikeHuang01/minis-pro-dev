@@ -80,6 +80,13 @@ check("移除 Advanced DisclosureGroup 和旧状态",
       !source.contains("showMinisDevDetails")
         && !minisDev.contains("DisclosureGroup")
         && !minisDev.contains("AppLocalized(\"Advanced\")"))
+check("R19.5 维护启动按钮移到 Actions，文件/链接使用新本地化 key",
+      !minisDev.contains("Prepare Maintenance Launch for MinisDev")
+        && !minisDev.contains("armMinisDevColdLaunch")
+        && source.contains("Label(AppLocalized(\"Choose MinisDev from Files\")")
+        && source.contains("TextField(AppLocalized(\"MinisDev remote link\"),")
+        && !source.contains("AppLocalized(\"Choose MinisDevOfflineKit.tar.gz from Files\")")
+        && !source.contains("AppLocalized(\"Authorized HTTPS URL to MinisDevOfflineKit.tar.gz\")"))
 check("URL、下载、RootFS 移除和 RootHide 移除都在卡片主体",
       minisDevBody.contains("minisDevURLField")
         && minisDevBody.contains("viewModel.downloadMinisDevFromURL()")

@@ -485,6 +485,11 @@ final class AgentJobRegistry: ObservableObject {
     func recordFire(_ jobId: String, sessionId: String?, ok: Bool) {
         guard let job = jobs[jobId] else { return }
         job.recordFire(sessionId: sessionId, ok: ok)
+        if ok, let sessionId, !sessionId.isEmpty {
+            // [R19.5 N2] Top-level scheduled runs don't pass `markRunning`;
+            // seed their ledger row from the same explicit start hook.
+            UsageLedgerStore.shared.recordRunStart(job)
+        }
         logger.info("[Jobs] FIRED \(job.logLabel) session=\(sessionId?.prefix(8) ?? "nil") ok=\(ok) fired=\(job.firedCount) remaining=\(job.remaining.map(String.init) ?? "∞")")
     }
 
@@ -704,6 +709,10 @@ final class AgentJobRegistry: ObservableObject {
             // job id in their read-only snapshot, linking both registries.
             CommandTaskRegistry.shared.linkAgentJob(jobId: jobId, runSessionId: sid)
         }
+        // [R19.5 N2] Explicit run-start hook: the placeholder row exists from
+        // the moment the job is running, independent of observer timing,
+        // message writes or a resident view model, and is flushed to disk now.
+        UsageLedgerStore.shared.recordRunStart(job)
         logger.info("[Jobs] RUNNING \(job.logLabel) session=\(sessionId?.prefix(8) ?? "nil") fired=\(job.firedCount)")
         jobsDidChange()
     }
@@ -743,6 +752,10 @@ final class AgentJobRegistry: ObservableObject {
         if let sid = job.runSessionId, let vm = ViewModelCache.shared.get(for: sid) {
             job.modelIdentity?.merge(vm.lastEffectiveModel)
         }
+        // [R19.5 N2] Explicit terminal hook after state/model identity are
+        // final: every finish path (done/cancelled/failed/timeout), including
+        // a job with no prior snapshot or no VM, still closes its ledger row.
+        UsageLedgerStore.shared.recordRunFinish(job)
         if let sid = job.runSessionId { jobBySession[sid] = nil }
         CommandTaskRegistry.shared.unlinkAgentJob(jobId: jobId)
         JobInsuranceNotification.cancel(jobId: jobId)
@@ -1285,6 +1298,9 @@ final class AgentJobRegistry: ObservableObject {
                 }
                 let (vm, fresh) = ViewModelCache.shared.getOrCreate(for: parent)
                 if fresh { await vm.loadSession() }
+                // R19.5 P2: deliver the follow-up against the complete history
+                // (a fresh/lazy parent would otherwise accept it deferred).
+                _ = await vm.ensureModelHistoryLoaded(reason: "jobFollowUpParent")
                 // [T-stop-sibling-subagent] The stop may have landed while this
                 // sibling was already finishing. `cancel(silent:)` drops the
                 // callback of the job it cancels, but a job that closes on its

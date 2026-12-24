@@ -61,9 +61,7 @@ final class WebAppWebViewController: UIViewController, WKNavigationDelegate, WKU
         // No JS bridge: leave userContentController bare. Don't register
         // any WKScriptMessageHandler, don't inject a WKUserScript that
         // exposes native APIs.
-        if #available(iOS 14.0, *) {
-            cfg.defaultWebpagePreferences.allowsContentJavaScript = true
-        }
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let wv = WKWebView(frame: view.bounds, configuration: cfg)
         wv.translatesAutoresizingMaskIntoConstraints = false

@@ -168,15 +168,7 @@ enum NetTrail {
     static func taskCreated(_ task: URLSessionTask) {
         let host = hostLabel(task.originalRequest?.url?.host)
         // The per-task delegate of bytes(for:delegate:) is already set here.
-        // [ios14] URLSessionTask.delegate is iOS 15+. On iOS 14/15 the trail
-        // still records the task by identifier and timing; only the route tag
-        // from the per-task delegate is unavailable there.
-        let trailTag: String?
-        if #available(iOS 15.0, *) {
-            trailTag = (task.delegate as? NetTrailTagged)?.trailTag
-        } else {
-            trailTag = nil
-        }
+        let trailTag = (task.delegate as? NetTrailTagged)?.trailTag
         let label = taskLabel(id: task.taskIdentifier, tag: trailTag)
         let observation = task.observe(\.state) { t, _ in
             if t.state == .completed { taskEnded(t, error: t.error) }
@@ -446,10 +438,6 @@ final class NetTrailSessionDelegate: NSObject, URLSessionDataDelegate {
         return super.forwardingTarget(for: aSelector)
     }
 
-    /// [ios14] URLSessionTaskDelegate.urlSession(_:didCreateTask:) is iOS 16+.
-    /// On older systems URLSession never calls it; the request path is
-    /// unchanged and only NetTrail's per-task line is skipped.
-    @available(iOS 16.0, *)
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
         NetTrail.taskCreated(task)
         (inner as? URLSessionTaskDelegate)?.urlSession?(session, didCreateTask: task)

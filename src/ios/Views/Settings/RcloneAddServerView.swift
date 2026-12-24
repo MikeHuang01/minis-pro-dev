@@ -201,6 +201,8 @@ struct RcloneAddServerView: View {
                         }
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
         } header: {
             Text(AppLocalized("Type"))
@@ -302,6 +304,8 @@ struct RcloneAddServerView: View {
                     }
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(isConnecting || !requiredFieldsFilled)
 
             if !requiredFieldsFilled && !isConnecting {
@@ -345,6 +349,8 @@ struct RcloneAddServerView: View {
                 } label: {
                     Label(LKey("Up one level"), systemImage: CompatSymbol.resolve("arrow.up.left"))
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
             if isListing {
                 HStack { ProgressView(); Text(AppLocalized("Loading…")).foregroundColor(.secondary) }
@@ -367,6 +373,8 @@ struct RcloneAddServerView: View {
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             }
         } header: {

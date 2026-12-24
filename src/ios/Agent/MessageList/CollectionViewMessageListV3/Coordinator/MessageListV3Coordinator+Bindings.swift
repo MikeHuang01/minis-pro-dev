@@ -519,38 +519,6 @@ extension CollectionViewMessageListV3.Coordinator {
                 }
                 .store(in: &subscriptions)
 
-            // 8b'. [T-legacy-foreground-pin] iOS 14/15 only. The cells there are
-            //     plain hosting controllers (Compat14HostingContentView); after
-            //     a trip to the background they re-render and re-size, and the
-            //     list came back blank for a moment and then sat at the TOP of
-            //     the conversation. Remember whether the reader was at the
-            //     bottom, and if so hold the bottom pin while the rows settle.
-            if #available(iOS 16.0, *) {} else {
-                NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] _ in
-                        guard let self else { return }
-                        self.legacyWasAtBottom = self.scrollMode == .autoScrolling || self.isNearBottom()
-                    }
-                    .store(in: &subscriptions)
-                NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] _ in
-                        guard let self else { return }
-                        let pin = self.legacyWasAtBottom
-                        Task { @MainActor in
-                            await Task.yield()
-                            self.remeasureVisibleCells(reason: "legacy-foreground")
-                            guard pin else { return }
-                            self.scrollMode = .autoScrolling
-                            self.clampAfterSessionLoad = true
-                            self.clampDeadline = Date().addingTimeInterval(3.0)
-                            self.scrollToLastItem()
-                        }
-                    }
-                    .store(in: &subscriptions)
-            }
-
             // 8c. [T-fg-touch-probe] Foreground return - record which view takes
             //     a touch on each visible text block and table.
             //

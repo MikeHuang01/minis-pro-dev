@@ -1,13 +1,11 @@
 import AppIntents
 import Foundation
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is available on the iOS 16 deployment floor; canImport keeps
+// the source portable across SDK configurations.
 #if canImport(AppIntents)
 
 /// Structured status result for a session, usable in Shortcuts conditionals and text blocks.
-@available(iOS 16.0, *)
 struct SessionStatus: AppEntity {
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Session Status")
     static var defaultQuery = SessionStatusQuery()
@@ -55,7 +53,6 @@ struct SessionStatus: AppEntity {
     }
 }
 
-@available(iOS 16.0, *)
 struct SessionStatusQuery: EntityQuery {
     func entities(for identifiers: [String]) async throws -> [SessionStatus] {
         []
@@ -64,7 +61,6 @@ struct SessionStatusQuery: EntityQuery {
 
 /// Queries the current status of a session — whether the agent is still running,
 /// the latest message text, last tool summary, etc. Use after SendPrompt to poll.
-@available(iOS 16.0, *)
 struct GetSessionStatusIntent: AppIntent {
     static var title: LocalizedStringResource = "Get Session Status"
     static var description = IntentDescription("Gets the current status of a Minis Pro session, including whether the agent is still running, the latest message, and last tool call.")

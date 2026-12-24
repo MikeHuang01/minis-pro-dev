@@ -16,16 +16,18 @@ import Foundation
 @objc(FileGuardHook)
 final class FileGuardHook: NSObject {
 
-    /// Returns true to allow the filesystem operation, false to refuse it.
+    /// [R19.5] Returns the hook verdict as an int: 0 = allowed (not a
+    /// protected target), 1 = allowed as a protected target (recovery copy
+    /// saved), 2 = refused (EPERM). Unknown op codes are allowed (0).
     /// Blocks while the user is asked (on the guest thread; see
-    /// FileDeletionGuard.evaluate).
+    /// FileDeletionGuard.evaluateVerdict).
     @objc static func evaluate(guestPath: String,
                                hostPath: String,
                                op: Int,
                                isDirectory: Bool,
-                               fsContext: UInt64) -> Bool {
+                               fsContext: UInt64) -> Int {
         guard let operation = FileGuardOperation(rawValue: op) else {
-            return true   // unknown op: never block a path we do not understand
+            return 0   // unknown op: never block a path we do not understand
         }
         FileDeletionGuard.shared.noteHookCall()
         let request = FileGuardRequest(
@@ -36,6 +38,6 @@ final class FileGuardHook: NSObject {
             fsContext: fsContext,
             sessionId: FileDeletionGuard.shared.sessionId(forFsContext: fsContext),
             commandId: FileDeletionGuard.shared.commandId(forFsContext: fsContext))
-        return FileDeletionGuard.shared.evaluate(request)
+        return Int(FileDeletionGuard.shared.evaluateVerdict(request))
     }
 }

@@ -104,6 +104,8 @@ struct BrowserManagementView: View {
                 }
             }
         }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
         .contextMenu {
             Button {
                 UIPasteboard.general.string = displayUA(for: profile)
@@ -132,12 +134,16 @@ struct BrowserManagementView: View {
                     }
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             // `TextField(axis:)` and `lineLimit(_: ClosedRange)` are iOS 16; a
             // single-line field is the 14 fallback (a UA is one line anyway).
             TextField(AppLocalized("Enter custom user agent..."), text: $customUA)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(.secondary)
                 .lineLimit(2)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 11)
                 .compat14OnSubmit {
                     pool.customUserAgentString = customUA
                     pool.setUserAgentProfile(.custom)
@@ -209,6 +215,8 @@ struct BrowserManagementView: View {
                 }
             }
         }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
     }
 
     private var customViewportRow: some View {
@@ -226,6 +234,8 @@ struct BrowserManagementView: View {
                 }
             }
         }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
     }
 
     /// Common viewport presets shown under the editor. Mix of mobile and

@@ -2,12 +2,11 @@
 //  CompatPhotoPicker.swift
 //  Minis
 //
-//  iOS 15 compatibility layer — `PhotosPicker` / `.photosPicker(...)` (iOS 16).
+//  PHPicker-backed wrapper for `PhotosPicker` / `.photosPicker(...)`.
 //
-//  PhotosUI's SwiftUI picker, `PhotosPickerItem` and the `Transferable`
-//  protocol all arrived in iOS 16. On iOS 15 the same UI is available through
-//  UIKit's `PHPickerViewController` (iOS 14+), so the compat layer is a thin
-//  representable plus a value type that mimics the parts of `PhotosPickerItem`
+//  Call sites still use this wrapper's concrete `loadData()` / `loadFileURL()`
+//  replacement API; it is availability-free and runs on iOS 16+. It is a thin
+//  representable plus a value type that mirrors the parts of `PhotosPickerItem`
 //  the app actually touches:
 //
 //    supportedContentTypes  -> provider.registeredTypeIdentifiers as UTTypes
@@ -15,9 +14,9 @@
 //    loadTransferable(Data) -> loadData()
 //    loadTransferable(URL)  -> loadFileURL()
 //
-//  `Transferable` itself does not exist on 15, so the two call sites that used
-//  `loadTransferable(type: VideoFileTransferable.self)` / `(type: Data.self)`
-//  were rewritten against these two concrete loaders. Byte-for-byte the same
+//  Two call sites used `loadTransferable(type: VideoFileTransferable.self)` /
+//  `(type: Data.self)`; they were rewritten against these two concrete loaders.
+//  Byte-for-byte the same
 //  payloads arrive: `loadDataRepresentation` returns the original encoded
 //  file, and `loadFileRepresentation` is copied out of the sandbox because the
 //  provider deletes its temp file as soon as the handler returns.

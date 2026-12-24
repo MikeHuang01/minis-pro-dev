@@ -974,31 +974,24 @@ private struct UserAskPendingCard: View {
             // A long locale at a large font falls back to the pair on its own
             // right-aligned row with Previous below on the left, then to a stack.
             let showsPrevious = PendingAsk.showsPrevious(at: index)
-            // [ios14] `ViewThatFits` is iOS 16. Below it the compact
-            // two-row variant (the second choice above) is used unconditionally:
-            // Previous on its own row, Cancel + Allow together on the first.
-            if #available(iOS 16.0, *) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        if showsPrevious {
-                            previousButton(fill: false)
-                        }
-                        Spacer(minLength: 12)
-                        cancelButton
-                        allowOnceButton
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    if showsPrevious {
+                        previousButton(fill: false)
                     }
-                    confirmCompactRows(showsPrevious: showsPrevious)
-                    VStack(alignment: .trailing, spacing: 8) {
-                        cancelButton
-                        allowOnceButton
-                        if showsPrevious {
-                            previousButton(fill: false)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                    Spacer(minLength: 12)
+                    cancelButton
+                    allowOnceButton
+                }
+                confirmCompactRows(showsPrevious: showsPrevious)
+                VStack(alignment: .trailing, spacing: 8) {
+                    cancelButton
+                    allowOnceButton
+                    if showsPrevious {
+                        previousButton(fill: false)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-            } else {
-                confirmCompactRows(showsPrevious: showsPrevious)
             }
         }
     }
@@ -1323,7 +1316,7 @@ enum UserAskInputPresenter {
             },
             onCancel: { close() }))
         hostRef = host
-        if #available(iOS 15.0, *), let sheet = host.sheetPresentationController {
+        if let sheet = host.sheetPresentationController {
             // [T-user-ask-dictation-style] One detent. With .medium as well,
             // dropping the keyboard for dictation let the sheet fall back to
             // the medium detent - a height jump - and on iOS 26 a partial-

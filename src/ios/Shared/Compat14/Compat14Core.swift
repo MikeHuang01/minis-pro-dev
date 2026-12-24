@@ -1,22 +1,15 @@
 //
 //  Compat14Core.swift
-//  iOS 14 back-compat layer — part 1: non-UI primitives.
+//  Source-compatible aliases for iOS 15/16 Foundation, UIKit and WebKit APIs.
 //
-//  WHY THIS FILE EXISTS
-//  The app was written against an iOS 15/16/17 API surface. The `ios14-compat`
-//  branch lowers the deployment target to 14.0. Everything in this directory is
-//  a *source-compatible* replacement: call sites keep their shape, only the
-//  symbol name gains a `compat14` prefix (or is fully rewritten by
-//  tools/ios14_migrate.py where a rename cannot express the change).
+//  Call sites keep their historical `compat14...` spelling, but the app deploys
+//  to iOS 16.0 (AgentWidget 16.2). All `#available(iOS 14/15/16.0, *)`
+//  fallbacks have been removed; helpers either forward to the native API or
+//  keep a single non-availability-gated implementation.
 //
-//  RULES FOR THIS DIRECTORY
-//  * Only iOS 13/14 API may be used inside these files.
-//  * Never annotate anything with @available(iOS 15+) — the whole point is that
-//    these symbols exist on 14.
-//  * Do not shadow SDK names (no `struct AttributedString`). Prefix instead.
-//
-//  Coverage: URLSession async, Task.sleep(for:), Date formatting, Font
-//  monospaced, @FocusState bridge, text selection no-op.
+//  Coverage: URLSession async/streaming, Task.sleep(for:), Date formatting,
+//  Font monospaced, @FocusState bridge, localization keys, NotificationCenter
+//  async notifications, key-window lookup and AVFoundation sync accessors.
 //
 
 import Foundation
@@ -46,9 +39,8 @@ final class Compat14TaskBox<T>: @unchecked Sendable {
 }
 
 extension URLSession {
-    /// `URLSession.data(for:)` for iOS 14. The `delegate:` parameter of the iOS 15
-    /// API is intentionally absent: no call site in the app passes one, and
-    /// `URLSessionTaskDelegate` is itself an iOS 15 type.
+    /// `URLSession.data(for:)` alias. The `delegate:` parameter of the native
+    /// API is intentionally absent: no call site passes one.
     func compat14Data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let box = Compat14TaskBox<URLSessionDataTask>()
         return try await withTaskCancellationHandler {
@@ -72,7 +64,7 @@ extension URLSession {
         }
     }
 
-    /// `URLSession.data(from:)` for iOS 14.
+    /// `URLSession.data(from:)` alias.
     func compat14Data(from url: URL) async throws -> (Data, URLResponse) {
         try await compat14Data(for: URLRequest(url: url))
     }
@@ -193,50 +185,34 @@ extension Font {
 
 // MARK: - .textSelection(.enabled) — iOS 15.
 //
-// On iOS 14 there is no SwiftUI text selection at all. The markdown renderer has
-// its own UIKit selection path (SelectableMarkdownView), so dropping the
-// modifier only loses selection on plain `Text` labels. No-op keeps the call
-// site compiling and documents the loss in one place.
+// Call sites use the Bool spelling; the native `.textSelection(_:)` modifier
+// is available at the iOS 16 floor.
 
 extension View {
+    @ViewBuilder
     func compatTextSelection(_ enabled: Bool = true) -> some View {
-        self
+        if enabled {
+            self.textSelection(.enabled)
+        } else {
+            self.textSelection(.disabled)
+        }
     }
 }
 
 // MARK: - @FocusState bridge
 //
-// `@FocusState` + `.focused(_:)` are iOS 15. On iOS 14 programmatic focus has to
-// go through UIKit. Call sites are rewritten as:
-//     @FocusState private var x: Bool        ->  @State private var x: Bool
-//     .focused($x)                           ->  .compat14Focused($x)
-// The bridge looks for the nearest text input in the responder hierarchy and
-// makes it first responder. It is a heuristic (UIKit gives no other option on
-// 14), but the probe sits next to the field it drives, so BFS from the probe's
-// superview finds the right control in practice.
+// Call sites still spell the native iOS 15 `@FocusState` bridge
+// `.compat14Focused(...)`. The iOS 14-only UIKit responder probe that used to
+// back the false branch is gone: the shipping floor is iOS 16.0.
 
 extension View {
-    /// [T-focus-bridge-two-way] iOS 15+ uses the native `@FocusState` again.
-    /// The probe used to run on every OS, and it was one-way and
-    /// level-triggered: a user tap never reached the binding (so setting it
-    /// to false later changed nothing and the keyboard button did nothing),
-    /// and every re-render of a field whose binding was false resigned the
-    /// app-wide first responder — the chat composer included.
+    /// Native `@FocusState` bridge for the `Binding<Bool>` call shape.
     @ViewBuilder
     func compat14Focused(_ isFocused: Binding<Bool>) -> some View {
-        if #available(iOS 15.0, *) {
-            modifier(Compat15FocusBridge(isFocused: isFocused))
-        } else {
-            self.background(
-                Compat14FocusProbe(isFocused: isFocused)
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-            )
-        }
+        modifier(Compat15FocusBridge(isFocused: isFocused))
     }
 }
 
-@available(iOS 15.0, *)
 struct Compat15FocusBridge: ViewModifier {
     @Binding var isFocused: Bool
     @FocusState private var focused: Bool
@@ -257,100 +233,10 @@ struct Compat15FocusBridge: ViewModifier {
     }
 }
 
-/// iOS 14: drives the nearest UIKit text input. Edge-triggered (acts only
-/// when the binding changes) and two-way (begin/end editing on that input is
-/// written back to the binding).
-struct Compat14FocusProbe: UIViewRepresentable {
-    @Binding var isFocused: Bool
-
-    final class Coordinator: NSObject {
-        var lastApplied: Bool?
-        weak var observedInput: UIView?
-        var binding: Binding<Bool>?
-        private var tokens: [NSObjectProtocol] = []
-
-        func observe(_ input: UIView) {
-            guard observedInput !== input else { return }
-            stop()
-            observedInput = input
-            let center = NotificationCenter.default
-            let begin: Notification.Name = input is UITextField
-                ? UITextField.textDidBeginEditingNotification : UITextView.textDidBeginEditingNotification
-            let end: Notification.Name = input is UITextField
-                ? UITextField.textDidEndEditingNotification : UITextView.textDidEndEditingNotification
-            tokens.append(center.addObserver(forName: begin, object: input, queue: .main) { [weak self] _ in
-                self?.lastApplied = true
-                if self?.binding?.wrappedValue == false { self?.binding?.wrappedValue = true }
-            })
-            tokens.append(center.addObserver(forName: end, object: input, queue: .main) { [weak self] _ in
-                self?.lastApplied = false
-                if self?.binding?.wrappedValue == true { self?.binding?.wrappedValue = false }
-            })
-        }
-
-        func stop() {
-            tokens.forEach { NotificationCenter.default.removeObserver($0) }
-            tokens.removeAll()
-        }
-
-        deinit { stop() }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> UIView {
-        let v = Compat14ProbeView()
-        v.isUserInteractionEnabled = false
-        let coordinator = context.coordinator
-        coordinator.binding = $isFocused
-        v.onAttached = { [weak v, weak coordinator] in
-            guard let v, let coordinator else { return }
-            Compat14FocusProbe.apply(isFocused: isFocused, near: v, coordinator: coordinator)
-        }
-        return v
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.binding = $isFocused
-        Compat14FocusProbe.apply(isFocused: isFocused, near: uiView, coordinator: context.coordinator)
-    }
-
-    @MainActor
-    static func apply(isFocused: Bool, near probe: UIView, coordinator: Coordinator) {
-        DispatchQueue.main.async {
-            let field = findTextInput(near: probe)
-            if let field { coordinator.observe(field) }
-            guard coordinator.lastApplied != isFocused else { return }
-            coordinator.lastApplied = isFocused
-            if isFocused {
-                if let field, !field.isFirstResponder { field.becomeFirstResponder() }
-            } else if let field, field.isFirstResponder {
-                // Only ever resign the field this probe drives.
-                field.resignFirstResponder()
-            }
-        }
-    }
-
-    /// Breadth-first search of the sibling/subtree space around the probe.
-    @MainActor
-    static func findTextInput(near probe: UIView) -> UIView? {
-        var level: [UIView] = [probe]
-        var depth = 0
-        while depth < 6 && !level.isEmpty {
-            var next: [UIView] = []
-            for v in level {
-                if v is UITextField || v is UITextView, v.window != nil, v.isUserInteractionEnabled {
-                    return v
-                }
-                next.append(contentsOf: v.subviews)
-                if let sv = v.superview { next.append(sv) }
-            }
-            level = next
-            depth += 1
-        }
-        return nil
-    }
-
+/// First-responder lookup kept for the composer's IME-composition guard.
+/// UIKit has no public current-first-responder property, so this walks the
+/// connected scenes' windows.
+enum Compat14FocusProbe {
     @MainActor
     static func currentFirstResponder() -> UIResponder? {
         for scene in UIApplication.shared.connectedScenes {
@@ -372,21 +258,7 @@ struct Compat14FocusProbe: UIViewRepresentable {
     }
 }
 
-final class Compat14ProbeView: UIView {
-    var onAttached: (() -> Void)?
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if window != nil { onAttached?() }
-    }
-}
-
-/// Bridges `@FocusState`'s `equals:` form (iOS 15) onto the Bool-based probe.
-///
-/// iOS 14 call sites look like:
-///     @State private var focusedField: Field?
-///     .compat14Focused(Compat14FocusBinding.isFocused($focusedField, equals: .key))
-/// The getter answers "is this the focused field", the setter moves focus to it
-/// (or clears it when the field resigns), which is exactly the iOS 15 semantics.
+/// Bridges `@FocusState`'s `equals:` form onto a Bool binding.
 enum Compat14FocusBinding {
     static func isFocused<T: Equatable>(_ selection: Binding<T?>, equals value: T) -> Binding<Bool> {
         Binding(
@@ -402,255 +274,27 @@ enum Compat14FocusBinding {
     }
 }
 
-// MARK: - String.LocalizationValue — iOS 15
-//
-// `AppLocalized(_:)` in Shared/AppLocalization.swift is keyed on
-// `String.LocalizationValue`, which is iOS 15. Its two jobs are (a) accept a
-// plain literal and (b) accept an interpolated literal, turning the
-// interpolation into a format key ("%lld chats") plus arguments. Both are
-// expressible with a custom `ExpressibleByStringInterpolation` type, so call
-// sites keep their exact spelling:
-//
-//     AppLocalized("Chats")            // literal
-//     AppLocalized("\(n) chats")       // interpolation -> key "%lld chats", args [n]
-//
-// Resolution goes through NSLocalizedString on the caller-supplied bundle and
-// then String(format:) — the same two steps `String(localized:)` performs, and
-// the reason the String Catalog entries (which store "%lld chats") keep working.
-
-struct Compat14LocalizationValue {
-    /// The localization key, with `%@`/`%lld`-style placeholders where the
-    /// source had interpolations.
-    let key: String
-    /// Values for those placeholders, in source order.
-    let arguments: [CVarArg]
-
-    init(_ key: String) {
-        self.key = key
-        self.arguments = []
-    }
-
-    init(key: String, arguments: [CVarArg]) {
-        self.key = key
-        self.arguments = arguments
-    }
-
-    /// The resolved string for `bundle`, or `nil` when the table has no entry
-    /// (so callers can fall back to the key itself, like Foundation does).
-    func resolved(in bundle: Bundle, comment: StaticString? = nil) -> String {
-        let table = bundle.localizedString(forKey: key, value: nil, table: nil)
-        // `localizedString(forKey:value:table:)` returns the key when missing;
-        // formatting an unknown key would print the placeholders verbatim,
-        // which is exactly what Foundation does too.
-        guard !arguments.isEmpty else { return table }
-        return String(format: table, arguments: arguments)
-    }
-}
-
-extension Compat14LocalizationValue: ExpressibleByStringLiteral {
-    init(stringLiteral value: String) {
-        self.init(value)
-    }
-}
-
-extension Compat14LocalizationValue: ExpressibleByStringInterpolation {
-    init(stringInterpolation: StringInterpolation) {
-        self.init(key: stringInterpolation.key, arguments: stringInterpolation.arguments)
-    }
-
-    struct StringInterpolation: StringInterpolationProtocol {
-        var key = ""
-        var arguments: [CVarArg] = []
-
-        init(literalCapacity: Int, interpolationCount: Int) {
-            key.reserveCapacity(literalCapacity + interpolationCount * 2)
-            arguments.reserveCapacity(interpolationCount)
-        }
-
-        mutating func appendLiteral(_ literal: String) {
-            key += literal
-        }
-
-        // The overload set mirrors String.LocalizationValue's format
-        // specifiers so the generated keys match the String Catalog.
-        mutating func appendInterpolation(_ value: String) {
-            key += "%@"
-            arguments.append(value)
-        }
-
-        mutating func appendInterpolation(_ value: Substring) {
-            key += "%@"
-            arguments.append(String(value))
-        }
-
-        mutating func appendInterpolation(_ value: Int) {
-            key += "%lld"
-            arguments.append(value)
-        }
-
-        mutating func appendInterpolation(_ value: Int64) {
-            key += "%lld"
-            arguments.append(value)
-        }
-
-        mutating func appendInterpolation(_ value: UInt) {
-            key += "%llu"
-            arguments.append(value)
-        }
-
-        mutating func appendInterpolation(_ value: Double) {
-            key += "%lf"
-            arguments.append(value)
-        }
-
-        mutating func appendInterpolation(_ value: CGFloat) {
-            key += "%lf"
-            arguments.append(Double(value))
-        }
-
-        mutating func appendInterpolation(_ value: Bool) {
-            key += "%@"
-            arguments.append(value ? "true" : "false")
-        }
-
-        /// Anything else (enums, optionals, custom structs) is stringified —
-        /// the same fallback `String(describing:)` gives the SDK path for
-        /// non-CVarArg interpolations.
-        mutating func appendInterpolation<T>(_ value: T) {
-            key += "%@"
-            arguments.append(String(describing: value))
-        }
-    }
-}
-
 // MARK: - WKWebView.callAsyncJavaScript(_:arguments:in:contentWorld:) — iOS 15.
 //
-// `callAsyncJavaScript` is the only API that runs a JS *function body* — with
-// `return`, `await`, and a value handed back through the bridge. It does not
-// exist on 14, and `evaluateJavaScript` (iOS 8) evaluates a *script*: a bare
-// `return` is a syntax error there, and a Promise cannot be awaited across the
-// bridge at all.
-//
-// The shim therefore, on 14:
-//   1. wraps the body in an async IIFE so `return`/`await` are legal,
-//   2. parks the settled {ok, value} in a JS-side table keyed by a per-call
-//      token (a Promise cannot be observed from Swift),
-//   3. polls that table with a 20 ms cadence until it is settled or the
-//      deadline passes.
-// Values cross the bridge JSON-encoded, which matches what the 15+ API returns
-// for the types the app uses (String, numbers, NSDictionary/NSArray). A value
-// JSON cannot represent degrades to `String(value)` instead of throwing.
-enum Compat14WebKitError: LocalizedError {
-    case timeout(TimeInterval)
-    case javascript(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .timeout(let seconds):
-            return "JavaScript did not settle within \(Int(seconds))s"
-        case .javascript(let message):
-            return message
-        }
-    }
-}
-
+// The iOS 14 IIFE + polling fallback was removed at the iOS 16 deployment
+// floor. Call sites keep the compat name and run the native async API.
 extension WKWebView {
-    /// `WKWebView.evaluateJavaScript(_:)` bridged to async/await (the async
-    /// import of the iOS 8 completion-handler form).
-    @MainActor
-    func compatEvaluateJavaScript(_ script: String) async throws -> Any? {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
-            self.evaluateJavaScript(script) { value, error in
-                if let error = error {
-                    cont.resume(throwing: error)
-                } else {
-                    cont.resume(returning: value)
-                }
-            }
-        }
-    }
-
-    /// Drop-in for `callAsyncJavaScript(_:arguments:in:contentWorld:)` with an
+    /// Drop-in for `callAsyncJavaScript(_:arguments:contentWorld:)` with an
     /// empty `arguments` dictionary and `.page` world — the only shape used by
-    /// the app (BrowserUseManager).
+    /// the app. `timeout` is accepted for source compatibility; the native API
+    /// is governed by the surrounding Task's cancellation.
     @MainActor
     func compatCallAsyncJavaScript(_ body: String,
-                                   timeout: TimeInterval = 30) async throws -> Any? {
-        if #available(iOS 15.0, *) {
-            return try await self.callAsyncJavaScript(body, arguments: [:], contentWorld: .page)
-        }
-
-        let token = "c14" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let launch = """
-        window.__minisCompatEval = window.__minisCompatEval || {};
-        (function () {
-            var token = '\(token)';
-            function settle(ok, value) {
-                window.__minisCompatEval[token] = {
-                    done: true,
-                    ok: ok,
-                    value: (value === undefined ? null : value)
-                };
-            }
-            try {
-                var p = (async function () {
-        \(body)
-                })();
-                Promise.resolve(p).then(
-                    function (v) { settle(true, v); },
-                    function (e) { settle(false, String((e && e.message) || e)); }
-                );
-            } catch (e) {
-                settle(false, String((e && e.message) || e));
-            }
-        })();
-        'started';
-        """
-        _ = try? await compatEvaluateJavaScript(launch)
-
-        let read = """
-        (function () {
-            var store = window.__minisCompatEval || {};
-            var r = store['\(token)'];
-            if (!r || !r.done) { return 'PENDING'; }
-            delete store['\(token)'];
-            if (!r.ok) { return 'ERROR:' + r.value; }
-            try { return 'VALUE:' + JSON.stringify(r.value === undefined ? null : r.value); }
-            catch (e) { return 'VALUE:' + JSON.stringify(String(r.value)); }
-        })()
-        """
-
-        let deadline = Date().addingTimeInterval(timeout)
-        while true {
-            let raw = try await compatEvaluateJavaScript(read)
-            if let line = raw as? String {
-                if line == "PENDING" {
-                    // Still running — poll again.
-                } else if line.hasPrefix("ERROR:") {
-                    throw Compat14WebKitError.javascript(String(line.dropFirst("ERROR:".count)))
-                } else if line.hasPrefix("VALUE:") {
-                    let payload = String(line.dropFirst("VALUE:".count))
-                    guard let data = payload.data(using: .utf8) else { return nil }
-                    return try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-                } else {
-                    return line
-                }
-            }
-            if Date() >= deadline {
-                throw Compat14WebKitError.timeout(timeout)
-            }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+                                   timeout _: TimeInterval = 30) async throws -> Any? {
+        return try await self.callAsyncJavaScript(body, arguments: [:], contentWorld: .page)
     }
 }
 
 // MARK: - Locale.Language.languageCode — iOS 16
 //
 // iOS 16 exposes `Locale.language` (a `Locale.Language`) with
-// `.languageCode`/`.script`/`.region`. On 14 the same information has to be
-// taken out of the identifier, which is exactly what the 16 accessors parse
-// anyway. Parsing (rather than the deprecated `Locale.languageCode`) keeps the
-// build warning-free.
+// `.languageCode`/`.script`/`.region`. Parsing the identifier (rather than the
+// deprecated `Locale.languageCode`) keeps the build warning-free.
 
 extension Locale {
     /// Bare language subtag — "en" for "en-US", "zh" for "zh-Hans-CN".
@@ -674,7 +318,9 @@ extension Locale {
 // streaming depends on that — buffering the whole body would stall the chat
 // until the last byte).
 //
-// iOS 14 has no async body stream, so `Compat14BytesLoader` is a
+// `Compat14BytesLoader` is the app's byte-stream transport with an explicit
+// response-head deadline. It is retained on iOS 16+ because native
+// `URLSession.bytes(for:)` has no caller-supplied open timeout. It is a
 // `URLSessionDataDelegate` that splits incoming chunks on `\n` and yields
 // complete lines through an `AsyncThrowingStream`. The stream is single-pass,
 // exactly like `AsyncBytes`, and cancelling the consumer (breaking out of the
@@ -994,9 +640,8 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
 }
 
 extension URLSession {
-    /// `URLSession.bytes(for:delegate:)` for iOS 14. The `delegate:` parameter is
-    /// intentionally absent: no call site passes one and `URLSessionTaskDelegate`
-    /// is itself an iOS 15 type.
+/// `URLSession.bytes(for:delegate:)` alias. The `delegate:` parameter is
+/// intentionally absent: no call site passes one.
     func compat14Bytes(for request: URLRequest) async throws -> (Compat14AsyncBytes, URLResponse) {
         try await compat14OpenedBytes(for: request, openTimeout: nil)
     }
@@ -1055,10 +700,8 @@ extension NotificationCenter {
 
 // MARK: - Key window — `UIWindowScene.keyWindow` is iOS 15
 //
-// Every "present from the top-most window" helper used
-// `connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first`,
-// which is the iOS 15 accessor. On 14 the key window is whatever visible window
-// reports `isKeyWindow`.
+// Every "present from the top-most window" helper uses a connected scene's
+// visible/key window, with a non-hidden-window fallback during transitions.
 
 enum Compat14AppWindow {
     /// The key window across all scenes, or the first visible window when no
@@ -1076,20 +719,15 @@ enum Compat14AppWindow {
 
 extension UIKeyCommand {
     /// Marks the command as outranking the system's own bindings (iOS 15+).
-    /// Below 15 the property does not exist, so the terminal's ctrl/alt
-    /// commands fall back to the pre-15 behaviour: the system wins for keys it
-    /// claims (⌘ shortcuts it does not use are unaffected).
     func compat14PrioritizeOverSystem() {
-        if #available(iOS 15.0, *) {
-            wantsPriorityOverSystemBehavior = true
-        }
+        wantsPriorityOverSystemBehavior = true
     }
 }
 
 // MARK: - Decimal formatting — `FormatStyle` is iOS 15
 //
-// `Decimal.formatted(_:)` does not exist below 15. The three shapes used by
-// the quota UI map straight onto NumberFormatter.
+// The three decimal shapes used by the quota UI map straight onto
+// NumberFormatter.
 
 extension Decimal {
     /// `.number` style with the locale's separators.
@@ -1172,10 +810,9 @@ enum Compat14MediaLoader {
 
 // MARK: - Publisher.values — iOS 15
 //
-// `Publisher.values` (an `AsyncPublisher`) is iOS 15. Bridging through
-// `AsyncStream` + `sink` gives the same element sequence on 14: the
-// subscription is cancelled when the consumer stops (task cancellation, or
-// breaking out of the `for await`).
+// `Publisher.values` (an `AsyncPublisher`) is iOS 15. This alias bridges
+// through `AsyncStream` + `sink`; the subscription is cancelled when the
+// consumer stops (task cancellation, or breaking out of `for await`).
 
 struct Compat14AsyncPublisher<Upstream: Publisher>: AsyncSequence {
     typealias Element = Upstream.Output
@@ -1189,7 +826,7 @@ struct Compat14AsyncPublisher<Upstream: Publisher>: AsyncSequence {
 }
 
 extension Publisher {
-    /// `self.values` for iOS 14. Completion of the upstream finishes the stream.
+/// `self.values` alias implemented through AsyncStream + sink.
     var compat14Values: Compat14AsyncPublisher<Self> {
         // The subscription lives in a box: `onTermination` is a @Sendable
         // closure, so it may not capture a mutable local.

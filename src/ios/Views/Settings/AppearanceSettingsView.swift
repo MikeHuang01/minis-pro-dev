@@ -570,8 +570,9 @@ struct AppearanceSettingsView: View {
                                         .font(.title3)
                                 }
                             }
-                            .padding(.vertical, 4)
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 } header: {
                     Text("App Icon")
@@ -622,6 +623,8 @@ struct AppearanceSettingsView: View {
                             }
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             } header: {
                 Text("Language")

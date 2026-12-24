@@ -128,6 +128,14 @@ struct fd {
     // fs/inode data
     struct mount *mount;
     int real_fd; // seeks on this fd require the lock TODO think about making a special lock just for that
+    // [R19.5 fileguard] Set by fakefs_open once a writable fd has been settled
+    // by the FileGuard (its open was allowed as protected, or there was no
+    // pre-existing file content to protect, or the path can never be
+    // protected). Left false when the folder was unprotected / the hook was
+    // not installed yet, so the first write(2)/pwrite(2)/ftruncate(2) through
+    // this fd re-checks the path (fakefs_write / fakefs_fsetattr). Zeroed by
+    // fd_create. Read/written only with relaxed/acquire-release atomics.
+    _Atomic bool file_guard_checked;
     // [T-ish-flock-proxy] host fd + 1 of this open file's flock proxy (see
     // realfs_flock), 0 if it never took a flock
     _Atomic int flock_proxy;

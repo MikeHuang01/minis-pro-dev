@@ -793,6 +793,24 @@ extension ChatStore {
         }
     }
 
+    /// R19.5 P2: `sort_order` of ONE persisted row, looked up by primary id —
+    /// a single indexed scalar read used to project a compact marker's anchor
+    /// onto the bounded first screen WITHOUT decoding the session's parts.
+    /// Returns nil when the row is gone (orphaned marker anchor).
+    func messageSortOrder(sessionId: String, id: String) -> Int? {
+        let sql = "SELECT sort_order FROM messages WHERE session_id = ? AND id = ? LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        var ok = Self.bindTextChecked(stmt, at: 1, value: sessionId)
+        ok = Self.bindTextChecked(stmt, at: 2, value: id) && ok
+        guard ok, sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
     /// Number of display-visible rows in a session (the same filter the UI
     /// applies: role-alternation bridges are not rendered). Cheap COUNT, used by
     /// the list to decide "does this session even need a second page".

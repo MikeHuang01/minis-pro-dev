@@ -881,13 +881,7 @@ extension UnsafeNode {
         let parser = cmark_parser_new(CMARK_OPT_DEFAULT | CMARK_OPT_STRIKETHROUGH_DOUBLE_TILDE)
         defer { cmark_parser_free(parser) }
 
-        let extensionNames: Set<String>
-
-        if #available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, *) {
-            extensionNames = ["autolink", "strikethrough", "tagfilter", "tasklist", "table"]
-        } else {
-            extensionNames = ["autolink", "strikethrough", "tagfilter", "tasklist"]
-        }
+        let extensionNames: Set<String> = ["autolink", "strikethrough", "tagfilter", "tasklist", "table"]
 
         for extensionName in extensionNames {
             guard let syntaxExtension = cmark_find_syntax_extension(extensionName) else {

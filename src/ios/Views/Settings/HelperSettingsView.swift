@@ -50,7 +50,8 @@ struct HelperSettingsView: View {
                     } label: {
                         row(def)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     // The built-in is the target of every delegation that names
                     // no agent, so it must not be deletable.
                     .deleteDisabled(def.isBuiltIn)
@@ -64,6 +65,8 @@ struct HelperSettingsView: View {
                 } label: {
                     Label(LKey("Add Sub Agent"), systemImage: CompatSymbol.resolve("plus.circle"))
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
                 .disabled(!store.canAddSubAgent)
             } header: {
                 HStack {
@@ -123,7 +126,6 @@ struct HelperSettingsView: View {
                 .font(.caption)
                 .foregroundColor(Color(UIColor.tertiaryLabel))
         }
-        .contentShape(Rectangle())
     }
 
     private func modelLabel(_ def: SubAgentDefinition) -> String {

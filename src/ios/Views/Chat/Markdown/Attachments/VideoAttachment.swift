@@ -23,8 +23,17 @@ final class VideoAttachment: NSTextAttachment {
     let source: String
     let theme: SelectableMarkdownTheme
     private(set) var thumbnail: UIImage?
+    /// [R19.5] Fingerprint of the source that produced `thumbnail`. The renderer
+    /// compares it with `minisMediaCacheKey` so a same-path overwrite (or a
+    /// remote URL freshness-bucket rollover) drops the old poster and a fresh
+    /// VideoAttachment view is built for the new bitmap.
+    private(set) var loadedFingerprint: String?
+    /// Set by `invalidateThumbnail`; the view layer rebuilds the tile instead
+    /// of reusing the UIImageView that still holds the previous poster.
+    var needsViewRebuild: Bool = false
     private var isLoading = false
     private var resolvedURL: URL?
+    private var loadGeneration: Int = 0
     var onLoad: (() -> Void)?
 
     init(source: String, theme: SelectableMarkdownTheme) {
@@ -42,6 +51,17 @@ final class VideoAttachment: NSTextAttachment {
     }()
 
     private static let placeholderHeight: CGFloat = 200
+
+    /// Drop the current poster so the next `beginLoadingIfNeeded` reads the
+    /// new file version. Called by the renderer when the fingerprint changes.
+    func invalidateThumbnail() {
+        thumbnail = nil
+        loadedFingerprint = nil
+        resolvedURL = nil
+        isLoading = false
+        needsViewRebuild = true
+        loadGeneration &+= 1
+    }
 
     /// [T-video-squish-evidence] Last branch `attachmentBounds` answered from,
     /// so the log shows each TRANSITION (placeholder → probed → thumbnail)
@@ -144,6 +164,8 @@ final class VideoAttachment: NSTextAttachment {
     func beginLoadingIfNeeded() {
         guard thumbnail == nil, !isLoading else { return }
         isLoading = true
+        loadGeneration &+= 1
+        let gen = loadGeneration
 
         let src = source
         // [T-video-squish-evidence] START of the async probe+thumbnail work.
@@ -164,33 +186,27 @@ final class VideoAttachment: NSTextAttachment {
                 return
             }
 
-            let asset = AVAsset(url: fileURL)
+            let isRemote = isRemoteMediaURL(fileURL)
+            if !isRemote {
+                let asset = AVAsset(url: fileURL)
+                // [T-ios-video-squish] Probe the video track's display size
+                // BEFORE generating the thumbnail. Track metadata is far
+                // lighter than AVAssetImageGenerator; recording it now lets
+                // attachmentBounds return the true aspect while the poster is
+                // still cooking. Orientation is handled by preferredTransform.
+                await Self.probeAndPublishTrackSize(asset: asset, src: src, via: "thumbnail-load")
+            }
 
-            // [T-ios-video-squish] Probe the video track's display size BEFORE
-            // generating the thumbnail. Track metadata (naturalSize +
-            // preferredTransform) is read from the container header — far
-            // lighter than AVAssetImageGenerator, which spins up a decoder for
-            // a real frame. Recording it now lets attachmentBounds return the
-            // true aspect ratio while the (slow) thumbnail is still cooking —
-            // the 8f9ffc437 header-probe idea applied to video. Orientation is
-            // handled by applying preferredTransform (portrait phone captures
-            // store a landscape naturalSize + 90° transform).
-            await Self.probeAndPublishTrackSize(asset: asset, src: src, via: "thumbnail-load")
-
-            // [R19.4 P6/E3] The poster frame goes through ThumbnailCache.shared
-            // (its AVFoundation branch generates the same 400px poster with
-            // `appliesPreferredTrackTransform`). Requests for the same file
-            // version are coalesced, decoded under the shared `.fileDecode`
-            // lease, and bounded by the shared thumbnail memory budget.
-            let fingerprint = mediaFileVersionFingerprint(at: fileURL.path)
-            ThumbnailCache.shared.loadThumbnail(
-                for: fileURL,
-                fingerprint: fingerprint,
-                maxSize: 400
-            ) { [weak self] thumb in
+            // [R19.4 P6/E3 + R19.5] The poster frame goes through
+            // ThumbnailCache.shared (AVFoundation branch for local videos;
+            // remote URLs are downloaded + staged under the `.network` /
+            // `.fileDecode` leases). Requests for the same version are
+            // coalesced and bounded by the shared thumbnail memory budget.
+            let fingerprint: String? = isRemote ? nil : mediaFileVersionFingerprint(at: fileURL.path)
+            let completion: (UIImage?) -> Void = { [weak self] thumb in
                 guard let self else { return }
                 var adopted: UIImage?
-                if let thumb, mediaFileVersionFingerprint(at: fileURL.path) == fingerprint {
+                if let thumb, isRemote || mediaFileVersionFingerprint(at: fileURL.path) == fingerprint {
                     // Durable size record (the in-memory cache dies on cold
                     // start; the recorded size persists in UserDefaults). Also
                     // covers assets whose track probe failed. Never record the
@@ -198,8 +214,11 @@ final class VideoAttachment: NSTextAttachment {
                     NativeMediaImageCache.shared.recordSize(thumb.size, forSource: src)
                     adopted = thumb
                 }
+                let adoptedFingerprint = adopted == nil ? nil : minisMediaCacheKey(for: src)
                 DispatchQueue.main.async {
+                    guard gen == self.loadGeneration else { return }
                     self.thumbnail = adopted
+                    self.loadedFingerprint = adoptedFingerprint
                     self.resolvedURL = fileURL
                     self.isLoading = false
                     self.onLoad?()
@@ -213,6 +232,13 @@ final class VideoAttachment: NSTextAttachment {
                         NotificationCenter.default.post(name: .minisAttachmentSizeChanged, object: src)
                     }
                 }
+            }
+            if isRemote {
+                ThumbnailCache.shared.loadRemoteThumbnail(
+                    for: fileURL, sizing: .maxPixel(400), completion: completion)
+            } else {
+                ThumbnailCache.shared.loadThumbnail(
+                    for: fileURL, fingerprint: fingerprint, maxSize: 400, completion: completion)
             }
         }
     }

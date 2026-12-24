@@ -1,9 +1,13 @@
 # iOS 14 compatibility (historical R17/R18)
 
-> R19 raises the shipping main app and Share target deployment floor to iOS
-> 16.0. This document remains as the compatibility record for the R17/R18
-> iOS-14 branch and its dedicated package path; it is not a promise that the
-> R19 main package installs on iOS 14.
+> R19 raised the shipping main app and Share target deployment floor to iOS
+> 16.0 (AgentWidget 16.2). R19.5 removed the remaining iOS 14/15 compatibility
+> ladders: there are no `#available(iOS 14/15/16.0, *)` fallbacks in app
+> sources. `Shared/Compat/` and `Shared/Compat14/` now hold source-compatible
+> aliases that forward to native APIs (only genuine iOS 16.4 / 18 / 26
+> capability branches remain). This document is kept as the historical record
+> of the R17/R18 iOS-14 port, not as a promise that the R19 package installs
+> on iOS 14.
 
 The `ios14-on-1.15` branch lowers Minis' deployment target from iOS 16 to
 **iOS 14.0** without dropping any shipped feature except voice-activity
@@ -20,8 +24,8 @@ IPHONEOS_DEPLOYMENT_TARGET = 14.0         # every config in Minis.xcodeproj
 
 | Directory | What it replaces | Notes |
 |---|---|---|
-| `src/ios/Shared/Compat/` | SwiftUI/UIKit API renamed or introduced in iOS 15/16 | drop-in modifiers, same call shape as upstream |
-| `src/ios/Shared/Compat14/` | Value types and behaviours with no runtime analogue on 14 | `Compat14Visibility`, `Font.compat14Monospaced`, focus/alert bridges, VAD stub |
+| `src/ios/Shared/Compat/` | SwiftUI/UIKit API renamed or introduced in iOS 15/16 | drop-in modifiers; R19.5 removed all below-floor fallback branches |
+| `src/ios/Shared/Compat14/` | Source-compatible names for iOS 15/16 helpers | no availability ladder remains; `Compat14VAD` is the active fallback VAD backend |
 
 Both are plain app-target sources — no `@available` ladder at the call site,
 the ladder lives inside the shim.
@@ -128,24 +132,29 @@ must be rebuilt first:
 
 ## VAD
 
-`RealTimeCutVADLibrary` is compiled out of every iOS 14 build:
+`RealTimeCutVADLibrary` is still compiled out of every shipping build:
 
 - Xcode: `SWIFT_ACTIVE_COMPILATION_CONDITIONS = "IOS14_NO_VAD $(inherited)"`
   in both the Debug and Release app configs
 - Theos: `Minis_SWIFTFLAGS ... -DIOS14_NO_VAD` (without it the Theos build
   fails on `import RealTimeCutVADLibrary`, since Theos has no SPM)
 
-The Xcode build phase "Strip Third-Party VAD Framework Symbols" still exists but
-is inert on this branch: it stats `Minis.app/Frameworks/RealTimeCutVADCXXLibrary.framework`,
-prints `not present — nothing to strip` and exits 0.
-
 `VoiceActivityDetector.swift` imports the library only under
-`#if !IOS14_NO_VAD`; `Shared/Compat14/Compat14VAD.swift` supplies `VADWrapper`,
-`VADDelegate`, `SL` and the Silero model enum. `VADWrapper.init?()` returns
-`nil`, which is the same failure the real library reports when its model cannot
-load, so `start()` throws `VoiceProviderError.parseError("Failed to initialize
-VAD")` and the voice panel shows a normal error. Playback, TTS and every other
-voice path are untouched: **mic voice input is the only feature lost on 14.**
+`#if !IOS14_NO_VAD`. With the flag set, `Shared/Compat14/Compat14VAD.swift`
+supplies `VADWrapper`, `VADDelegate`, `SL` and the Silero model enum as an
+**active energy-detector backend** (32 ms frames, tracked noise floor, the
+library's start/end ratio rules). `VADWrapper.init?()` succeeds, so voice
+segments and recognition work on every shipping target, with less robustness
+than Silero in noisy rooms. It is not a dead stub and must not be deleted until
+the real library is wired in.
+
+The prebuilt `RealTimeCutVADCXXLibrary.xcframework` declares
+MinimumOSVersion 15.6, which is below the R19 iOS 16.0 floor, so the old
+"dyld refuses to load" blocker no longer applies; the remaining work is target
+wiring and verification. Upgrade path: add the vendored
+`RealTimeCutVADLibrary` package/product to the app target, verify the
+"Strip Third-Party VAD Framework Symbols" phase on macOS, remove
+`IOS14_NO_VAD` from Xcode and the Makefile, then run a device mic smoke test.
 
 ## Verifying
 
@@ -170,9 +179,11 @@ third-party calls, not Apple API:
 
 ## Known gaps
 
-- No Swift toolchain on the iSH device, so this branch is verified by parse
-  (tree-sitter), pbxproj parse/refs and the API census — not by a real
-  `xcodebuild`. First macOS build is the real acceptance test.
-- VAD (above).
+- No Swift toolchain on the Windows workspace, so R19.5 cleanup is verified by
+  tree-sitter parse, call-site census and source-contract updates — not by a
+  real `xcodebuild`. A Mac/Xcode build and iOS 16.x / 17 / 26 smoke run remain
+  the acceptance gate.
+- VAD still uses the active energy-detector fallback (above) until the vendored
+  library is wired and device-tested.
 - Liquid Glass (`UIGlassEffect`, iOS 26) degrades to the pre-26 chrome below
   26 — expected, not a 14-specific gap.

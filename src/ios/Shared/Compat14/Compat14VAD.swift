@@ -1,34 +1,28 @@
 //
 //  Compat14VAD.swift
-//  iOS 14 back-compat layer — voice activity detection
+//  Energy-detector VAD backend used when `IOS14_NO_VAD` is defined.
 //
-//  WHY THIS FILE EXISTS
-//  `RealTimeCutVADLibrary` declares `platforms: [.iOS(.v15)]` in its
-//  Package.swift, and — worse — its C++ half is a *prebuilt* binary target whose
-//  `RealTimeCutVADCXXLibrary.xcframework` has MinimumOSVersion 15.6. SwiftPM
-//  refuses to resolve the package for a 14.0 deployment target, and even if the
-//  platform declaration were patched, dyld on iOS 14 would refuse the embedded
-//  framework (minos 15.6).
+//  Current shipping state (iOS 16.0 app floor):
+//  * Every Xcode app config sets `SWIFT_ACTIVE_COMPILATION_CONDITIONS =
+//    "IOS14_NO_VAD $(inherited)"` and the Theos build passes `-DIOS14_NO_VAD`.
+//  * `VoiceActivityDetector` imports `RealTimeCutVADLibrary` only under
+//    `#if !IOS14_NO_VAD`; that import path is inactive in every shipping build.
+//  * The real-time library package is vendored but not a target dependency. Its
+//    prebuilt `RealTimeCutVADCXXLibrary.xcframework` has MinimumOSVersion 15.6,
+//    so it can load on iOS 16+, but enabling it still requires wiring the
+//    package/product/embed phase and verifying the strip script on Mac/device.
 //
-//  So the 14 build compiles VAD out: `-D IOS14_NO_VAD` (set in
-//  SWIFT_ACTIVE_COMPILATION_CONDITIONS for the app target in
-//  Minis.xcodeproj/project.pbxproj) swaps the library for the stub below.
+//  The code below is NOT a dead stub: `VoiceActivityDetector` instantiates
+//  `VADWrapper` and feeds it mic audio on every shipping target. It implements
+//  the library's interface as a 32 ms energy detector with a tracked noise
+//  floor and the same start/end ratio rules, reading samples after the
+//  detector's noise-gated AGC. Voice segments and recognition work, with less
+//  robustness than Silero in noisy rooms.
 //
-//  Behaviour when compiled out
-//  ---------------------------
-//  [T-ios14-energy-vad] The stub used to fail `init?()`, so voice input on
-//  iOS 14 always stopped at "Failed to initialize VAD" (iPad iOS 14.7 report).
-//  It is now a small energy detector with the library's interface: frames of
-//  32 ms (the Silero v5 frame), a per-frame speech probability from the level
-//  above a tracked noise floor, and the library's start/end rules (a ratio of
-//  speech frames over the last N frames). It reads the samples after
-//  `VoiceActivityDetector`'s noise-gated AGC, which leaves noise alone and lifts
-//  speech toward 0.12 RMS, so the two are far apart. Less robust than Silero in
-//  loud rooms, but the whole voice path (segments, recognition) works.
-//
-//  Restoring Silero on 14 requires rebuilding the xcframework with
-//  IPHONEOS_DEPLOYMENT_TARGET=14.0 and re-pointing the binaryTarget's checksum
-//  (see tools/ios14_vendor_spm.sh and docs/IOS14_COMPAT.md §SPM).
+//  Upgrade path: add `RealTimeCutVADLibrary` to the app target, verify the
+//  embed/strip phase on macOS, remove `IOS14_NO_VAD` from Xcode and Makefile,
+//  and run a mic smoke test on device. Keep the `#if IOS14_NO_VAD` guard until
+//  that build change lands so the two Wrapper definitions cannot collide.
 //
 
 #if IOS14_NO_VAD

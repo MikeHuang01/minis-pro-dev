@@ -1,8 +1,8 @@
 import Foundation
 import AVFoundation
-// [ios14] RealTimeCutVADLibrary declares .iOS(.v15) and its prebuilt
-// xcframework runs on 15.6+, so the 14 build compiles it out and links the
-// stub in Shared/Compat14/Compat14VAD.swift instead.
+// All shipping builds define IOS14_NO_VAD, which keeps RealTimeCutVADLibrary
+// out of the target and selects the energy-detector backend in
+// Shared/Compat14/Compat14VAD.swift instead.
 #if !IOS14_NO_VAD
 import RealTimeCutVADLibrary
 #endif

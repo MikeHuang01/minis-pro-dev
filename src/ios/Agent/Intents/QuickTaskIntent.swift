@@ -2,14 +2,12 @@ import AppIntents
 import Foundation
 import UserNotifications
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is available on the iOS 16 deployment floor; canImport keeps
+// the source portable across SDK configurations.
 #if canImport(AppIntents)
 
 /// Predefined tasks that Siri can invoke by name in a single utterance.
 /// e.g. "Minis analyze sleep" (or the same phrase pattern in the user's locale).
-@available(iOS 16.0, *)
 enum QuickTask: String, AppEnum {
     case analyzeSleep
     case healthReport
@@ -56,7 +54,6 @@ enum QuickTask: String, AppEnum {
 }
 
 /// Runs a predefined quick task — enables single-utterance Siri invocation.
-@available(iOS 16.0, *)
 struct QuickTaskIntent: AppIntent {
     static var title: LocalizedStringResource = "Quick Task"
     static var description = IntentDescription("Runs a predefined Minis Pro task like sleep analysis, weather check, or morning briefing.")

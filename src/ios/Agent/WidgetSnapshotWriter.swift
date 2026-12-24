@@ -7,6 +7,13 @@ import WidgetKit
 /// Writes the privacy-redacted home-screen widget snapshot in the app target.
 /// The WidgetKit extension only reads `WidgetSnapshotStore.load()` and never
 /// touches ChatStore or the SQLite database.
+///
+/// Snapshot values are gathered on the main actor (they read main-actor
+/// trackers/badge stores); ChatStore is queried on its actor. Encoding, the
+/// atomic App Group file write and `WidgetCenter.reloadTimelines` run on the
+/// serial `WidgetSnapshotDiskWriter` actor. `WidgetSnapshotWriteGate` orders
+/// generation checks against that commit and the synchronous privacy scrub,
+/// so an older/off-main write can never overwrite a newer or redacted snapshot.
 @MainActor
 final class WidgetSnapshotCoordinator {
     static let shared = WidgetSnapshotCoordinator()
@@ -15,12 +22,8 @@ final class WidgetSnapshotCoordinator {
     private var observers: [NSObjectProtocol] = []
     private var cancellables: [AnyCancellable] = []
     private var pendingWrite: DispatchWorkItem?
-    private var writeGeneration = 0
+    private let writeGate = WidgetSnapshotWriteGate()
     private var lastWriteStartedAt: Date?
-    /// Last snapshot actually written in this process. A throttled refresh whose
-    /// content is byte-for-byte equivalent (ignoring `generatedAt`) skips both
-    /// the atomic file write and the WidgetKit timeline reload.
-    private var lastPublishedSnapshot: WidgetSnapshot?
     private var started = false
 
     private init() {}
@@ -93,11 +96,10 @@ final class WidgetSnapshotCoordinator {
         // starve updates; subsequent writes are throttled to 15-second spacing.
         if pendingWrite != nil && !urgent { return }
         pendingWrite?.cancel()
-        writeGeneration &+= 1
-        let generation = writeGeneration
+        let generation = writeGate.advance()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.writeGeneration == generation else { return }
+                guard let self, self.writeGate.isCurrent(generation) else { return }
                 self.pendingWrite = nil
                 self.lastWriteStartedAt = Date()
                 await self.writeSnapshot(reason: reason, generation: generation)
@@ -111,8 +113,15 @@ final class WidgetSnapshotCoordinator {
 
     func privacyDidChange(isHidden: Bool) {
         if isHidden {
-            if WidgetSnapshotStore.scrubExistingSnapshot() {
-                WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
+            // Invalidate any snapshot already being encoded/written BEFORE the
+            // synchronous scrub. The gate lock also makes the scrub and an
+            // in-flight commit mutually exclusive: either the old write
+            // finished before (and the scrub overwrites it with redacted
+            // bytes), or it sees its stale generation and never commits.
+            _ = writeGate.advance()
+            let scrubbed = writeGate.withLock { WidgetSnapshotStore.scrubExistingSnapshot() }
+            if scrubbed {
+                Task { await WidgetSnapshotDiskWriter.shared.reloadTimelines() }
             } else {
                 logger.warning("[Widget] snapshot skipped (privacy scrub failed)")
             }
@@ -197,27 +206,114 @@ final class WidgetSnapshotCoordinator {
 
         // A newer request (most importantly a privacy toggle) supersedes this
         // query. Never allow an older result to overwrite its snapshot.
-        guard generation == writeGeneration else { return }
-        if lastPublishedSnapshot == snapshot, FileManager.default.fileExists(atPath: url.path) {
+        guard writeGate.isCurrent(generation) else { return }
+
+        // Encoding, temp/atomic write and WidgetKit reload are off the main
+        // thread. The gate re-checks the generation under the same lock as the
+        // file write and dedupes unchanged snapshots while the file exists.
+        let outcome = await WidgetSnapshotDiskWriter.shared.publish(
+            snapshot: snapshot, generation: generation, to: url, gate: writeGate
+        )
+        switch outcome {
+        case .written:
+            let runningCount = recent.filter { $0.running }.count
+            let unreadCount = recent.filter { $0.unread }.count
+            logger.info("[Widget] snapshot written (\(recent.count) chats, running=\(runningCount), unread=\(unreadCount), unfinished=\(unfinished.count)) reason=\(reason)")
+        case .failed(let message):
+            logger.error("[Widget] snapshot failed (\(message)) reason=\(reason)")
+        case .unchanged, .stale:
             return
         }
+    }
+}
 
+private enum WidgetSnapshotCommitResult: Sendable {
+    case written
+    case unchanged
+    case stale
+    case failed(String)
+}
+
+/// Lock-protected generation + published-snapshot state shared by the main
+/// actor scheduler/scrub and the background disk writer. Holding this lock
+/// across the atomic write is intentional: a newer generation either observes
+/// the commit completed (and writes/scrubs after it) or prevents the stale
+/// commit before any bytes are replaced. Encoding and all directory creation
+/// happen off the main thread and are not covered by the lock until commit.
+private final class WidgetSnapshotWriteGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation = 0
+    private var lastPublishedSnapshot: WidgetSnapshot?
+
+    func advance() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        generation += 1
+        return generation
+    }
+
+    func isCurrent(_ generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return self.generation == generation
+    }
+
+    func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    /// Called from the disk-writer actor, never the main thread.
+    func commit(data: Data, snapshot: WidgetSnapshot, generation: Int, to url: URL) -> WidgetSnapshotCommitResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.generation == generation else { return .stale }
+        if let lastPublishedSnapshot,
+           lastPublishedSnapshot.hasSamePublishedContent(as: snapshot),
+           FileManager.default.fileExists(atPath: url.path) {
+            return .unchanged
+        }
         do {
-            let data = try JSONEncoder().encode(snapshot)
-            let directory = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             // Explicitly use complete-until-first-authentication protection;
             // NSFileProtectionComplete would make the extension unable to read
             // a valid snapshot when the device is locked after first unlock.
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             lastPublishedSnapshot = snapshot
-            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
-            let runningCount = recent.filter { $0.running }.count
-            let unreadCount = recent.filter { $0.unread }.count
-            logger.info("[Widget] snapshot written (\(recent.count) chats, running=\(runningCount), unread=\(unreadCount), unfinished=\(unfinished.count)) reason=\(reason)")
+            return .written
         } catch {
-            logger.error("[Widget] snapshot failed (\(error.localizedDescription)) reason=\(reason)")
+            return .failed(error.localizedDescription)
         }
+    }
+}
+
+/// Serial background executor for snapshot encoding, atomic file writes and
+/// WidgetKit timeline reloads. Actor isolation keeps one write at a time; the
+/// gate re-checks that the request still owns the latest generation before
+/// and during commit, so a slow old encode can never overwrite a newer result.
+private actor WidgetSnapshotDiskWriter {
+    static let shared = WidgetSnapshotDiskWriter()
+
+    func publish(snapshot: WidgetSnapshot, generation: Int, to url: URL,
+                 gate: WidgetSnapshotWriteGate) -> WidgetSnapshotCommitResult {
+        guard gate.isCurrent(generation) else { return .stale }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(snapshot)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+        let result = gate.commit(data: data, snapshot: snapshot, generation: generation, to: url)
+        if case .written = result {
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
+        }
+        return result
+    }
+
+    func reloadTimelines() {
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
     }
 }
 

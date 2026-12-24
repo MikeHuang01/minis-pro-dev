@@ -68,18 +68,32 @@ struct SoulSettingsView: View {
         return AppBundle.current.localizedString(forKey: en, value: fallback, table: nil)
     }
 
+    /// Exit the pushed page through the unsaved-changes gate. While `isDirty`
+    /// the system back button is hidden (so a swipe/pop cannot silently drop
+    /// edits), and the leading chevron below calls this instead.
+    private func requestExit() {
+        pendingSelection = nil
+        if isDirty { confirmDiscard = true }
+        else { presentationMode.wrappedValue.dismiss() }
+    }
+
     var body: some View {
         settingsForm
             .navigationBarBackButtonHidden(isDirty)
             .compat14InteractiveDismissDisabled(isDirty)
             .toolbar {
+                // R19.5: this is a pushed page, so its leading slot belongs to
+                // the system back button. Only while dirty (when that button is
+                // hidden) do we show a matching chevron that opens the
+                // unsaved-changes confirmation instead of a second "Cancel".
                 ToolbarItem(placement: .compatTopBarLeading) {
-                    Button(AppLocalized("Cancel")) {
-                        pendingSelection = nil
-                        if isDirty { confirmDiscard = true }
-                        else { presentationMode.wrappedValue.dismiss() }
+                    if isDirty {
+                        Button(action: requestExit) {
+                            Image(systemName: CompatSymbol.resolve("chevron.backward"))
+                        }
+                        .accessibilityLabel(AppLocalized("Back"))
+                        .disabled(!didLoad || importing)
                     }
-                    .disabled(!didLoad || importing)
                 }
                 ToolbarItem(placement: .compatTopBarTrailing) {
                     Button(AppLocalized("Save")) { save() }

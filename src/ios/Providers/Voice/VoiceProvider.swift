@@ -195,7 +195,13 @@ class VoiceProvider: VoiceInputCapable, VoiceOutputCapable {
     }
 
     func executeRequest(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await session.compat14Data(for: request)
+        // [R19.5 E3] Voice HTTP exchanges (catalog/transcription/speech) hold
+        // the shared network lease for the request; callers still map errors
+        // and retry exactly as before.
+        let session = self.session
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await session.compat14Data(for: request)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw VoiceProviderError.parseError("Non-HTTP response")
         }

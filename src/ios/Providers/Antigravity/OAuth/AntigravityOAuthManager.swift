@@ -297,7 +297,11 @@ final class AntigravityOAuthManager: NSObject, ObservableObject {
 
         logger.info("\(context) POST \(self.tokenURL)")
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        // [R19.5 E3] Each OAuth/cloud exchange holds the shared network lease
+        // for the HTTP call only.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
         let responseBody = String(data: data, encoding: .utf8) ?? "<binary>"
@@ -343,7 +347,9 @@ final class AntigravityOAuthManager: NSObject, ObservableObject {
         var request = URLRequest(url: URL(string: userInfoURL)!)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, _) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        let (data, _) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         return json?["email"] as? String
     }
@@ -388,7 +394,9 @@ final class AntigravityOAuthManager: NSObject, ObservableObject {
         let body: [String: Any] = ["metadata": setupClientMetadata]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
         let responseBody = String(data: data, encoding: .utf8) ?? ""
@@ -422,7 +430,9 @@ final class AntigravityOAuthManager: NSObject, ObservableObject {
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: onboardBody)
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
 
@@ -457,7 +467,9 @@ final class AntigravityOAuthManager: NSObject, ObservableObject {
             var request = URLRequest(url: URL(string: urlString)!)
             applySetupHeaders(&request, token: token)
 
-            let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+            let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain().compat14Data(for: request)
+            }
             let http = response as? HTTPURLResponse
             guard (200..<300).contains(http?.statusCode ?? -1) else { continue }
 

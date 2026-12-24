@@ -190,6 +190,8 @@ struct NetworkSettingsView: View {
                             if login.phase != .idle { ProgressView() }
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     .disabled(login.phase != .idle)
                     if let failure = login.failure {
                         Label(failure, systemImage: "exclamationmark.triangle.fill")
@@ -202,6 +204,8 @@ struct NetworkSettingsView: View {
                             } label: {
                                 NetworkRowLabel("Copy Login Link", symbol: "doc.on.doc", color: .gray)
                             }
+                            .buttonStyle(SettingsRowButtonStyle())
+                            .listRowInsets(EdgeInsets())
                         }
                     }
                     Button {
@@ -209,6 +213,8 @@ struct NetworkSettingsView: View {
                     } label: {
                         NetworkRowLabel("Log In with Auth Key", symbol: "key.fill", color: .orange)
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
                 // [FEAT-261108-01] Optional self-hosted coordination server
                 // (Headscale). Empty = Tailscale's own, as before.
@@ -270,6 +276,8 @@ struct NetworkSettingsView: View {
                     } label: {
                         NetworkRowLabel("Sign Out", symbol: "rectangle.portrait.and.arrow.right", color: .gray)
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
                 CompatRoleButton(.destructive, action: { confirmClear = true }) {
                     NetworkRowLabel("Sign Out and Clear…", symbol: "trash", color: .red)
@@ -364,6 +372,8 @@ struct NetworkSettingsView: View {
                         NetworkIcon(symbol: "arrow.triangle.branch", color: .orange)
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
             .onDelete { idx in
                 for i in idx { hub.deleteProxy(hub.settings.proxies[i].id) }
@@ -373,6 +383,8 @@ struct NetworkSettingsView: View {
             } label: {
                 NetworkRowLabel("Add Proxy", symbol: "plus", color: .green)
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
         } header: {
             Text("Proxies")
         } footer: {
@@ -443,6 +455,8 @@ struct NetworkSettingsView: View {
                     } label: {
                         NetworkRowLabel("Add Providers", symbol: "plus", color: .green)
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             } header: {
                 Text("LLM Providers")
@@ -560,9 +574,9 @@ private struct AddProviderRoutesView: View {
                                     .font(.system(size: 12, weight: .semibold))
                             }
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             } header: {
                 Text("LLM Providers")
@@ -698,6 +712,8 @@ private struct ProxyEditorView: View {
                         if testing { ProgressView() }
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
                 .disabled(!valid || testing)
                 if let testResult {
                     Text(verbatim: testResult)

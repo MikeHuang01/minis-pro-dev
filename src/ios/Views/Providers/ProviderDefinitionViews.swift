@@ -84,6 +84,13 @@ struct ProviderDefinitionViews: View {
                                 Text(definition.name).font(.body.weight(.medium))
                                 Text("v\(definition.version) · \(definition.source) · SHA-256 \(definition.sha256.prefix(12))…")
                                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                if let botFields = definition.botFieldsSummary, !botFields.isEmpty {
+                                    Text("Bot 定义 · \(definition.botProviderId ?? definition.botClassName ?? "Provider") · 设置：\(botFields)")
+                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                } else if let botId = definition.botProviderId {
+                                    Text("Bot 定义 · \(botId)")
+                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
                                 Text(definition.providerIds.isEmpty ? "未关联服务商" : "已关联 \(definition.providerIds.count) 个服务商")
                                     .font(.caption).foregroundStyle(.secondary)
                             }

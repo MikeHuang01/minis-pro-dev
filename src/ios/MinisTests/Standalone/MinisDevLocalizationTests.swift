@@ -35,8 +35,8 @@ let catalog = try JSONSerialization.jsonObject(with: data) as! [String: Any]
 let strings = catalog["strings"] as! [String: Any]
 
 precondition(catalog["sourceLanguage"] as? String == "en")
-for key in ["MinisDev Build Environment", "Not Deployed", "Choose MinisDevOfflineKit.tar.gz from Files",
-            "Authorized HTTPS URL to MinisDevOfflineKit.tar.gz", "Download and Deploy",
+for key in ["MinisDev Build Environment", "Not Deployed", "Choose MinisDev from Files",
+            "MinisDev remote link", "Download and Deploy",
             "Deploy MinisDev Environment?", "Replace MinisDev Environment?", "Remove MinisDev Environment?",
             "Verifying SHA-256…", "MinisDev environment removed."] {
     precondition(keys.contains(key), "Missing localized MinisDev call site: \(key)")

@@ -2,7 +2,11 @@
 // adapters, persistence.
 //
 //   A. QuotaModels / QuotaRules / QuotaAdapters / QuotaPersistence, compiled
-//      together as shipped:
+//      together verbatim as shipped, with test-only compile shims for the app
+//      seams they reference (NetworkSessionFactory, HeavyResourceScheduler,
+//      URLSession.compat14Data, AppLocalized, Decimal.compat14* formatting).
+//      The behaviour harness drives every adapter with fake in-memory
+//      transports and never opens a network session:
 //      - Decimal parsing never turns junk into 0;
 //      - DeepSeek multi-currency parsing (one pool per currency, never summed,
 //        is_available → verdict);
@@ -25,7 +29,7 @@
 //      - the store starts at launch;
 //      - all files are in the target.
 //
-// Standalone: `swift ProviderQuotaTests.swift` (needs swiftc).
+// Standalone: `swift ProviderQuotaTests.swift` (macOS; shells out to xcrun swiftc).
 
 import Foundation
 
@@ -81,6 +85,7 @@ let pure = ["Providers/Quota/QuotaModels.swift", "Providers/Quota/QuotaRules.swi
 let store = source("Providers/Quota/QuotaStore.swift")
 let section = source("Views/Providers/ProviderQuotaSection.swift")
 let detail = source("Views/Providers/ProviderInstanceDetailView.swift")
+let sheet = source("Views/Providers/QuotaDetailSheet.swift")
 let app = source("MinisApp.swift")
 let pbx = source("Minis.xcodeproj/project.pbxproj")
 
@@ -748,6 +753,98 @@ print("HARNESS failures=\(hFailures)")
 exit(hFailures == 0 ? 0 : 1)
 """#
 
+/// Test-only compile shims for app seams the compiled Quota files reference.
+/// Quota logic itself is compiled from the four shipping files verbatim and
+/// exercised through the fake transports above; no case performs network I/O.
+/// `AppLocalized` returns its key, which IS the English source template in
+/// Localizable.xcstrings; the Decimal helpers mirror
+/// Shared/Compat14/Compat14Core.swift so formatted balance assertions keep the
+/// same currency/number behaviour as the app.
+let compileShims = #"""
+import Foundation
+
+enum NetworkSessionFactory {
+    @TaskLocal static var ambientTag: String = "default"
+
+    static func session(_ purpose: String, tag: String,
+                        make: () -> URLSessionConfiguration,
+                        onCreate: (URLSession) -> Void = { _ in }) -> URLSession {
+        let session = URLSession(configuration: make())
+        onCreate(session)
+        return session
+    }
+}
+
+actor HeavyResourceScheduler {
+    static let shared = HeavyResourceScheduler()
+    enum Resource: Hashable, Sendable { case network, fileDecode, terminal }
+    func withLease<T>(_ resource: Resource,
+                      operation: @Sendable () async throws -> T) async throws -> T {
+        try await operation()
+    }
+}
+
+extension URLSession {
+    func compat14Data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
+            dataTask(with: request) { data, response, error in
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else if let data = data, let response = response {
+                    continuation.resume(returning: (data, response))
+                } else {
+                    continuation.resume(throwing: URLError(.badServerResponse))
+                }
+            }.resume()
+        }
+    }
+}
+
+func AppLocalized(_ key: String) -> String { key }
+
+extension Decimal {
+    func compat14DecimalString(locale: Locale = .current) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = locale
+        return formatter.string(from: self as NSDecimalNumber) ?? "\(self)"
+    }
+
+    func compat14CurrencyString(code: String, locale: Locale = .current) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .currency
+        formatter.currencyCode = code
+        formatter.locale = locale
+        return formatter.string(from: self as NSDecimalNumber) ?? "\(self)"
+    }
+
+    func compat14CompactDecimalString(locale: Locale = .current) -> String {
+        let value = (self as NSDecimalNumber).doubleValue
+        let magnitude = abs(value)
+        let divisor: Double
+        let suffix: String
+        switch magnitude {
+        case 1_000_000_000...:
+            divisor = 1_000_000_000; suffix = "B"
+        case 1_000_000...:
+            divisor = 1_000_000; suffix = "M"
+        case 1_000...:
+            divisor = 1_000; suffix = "K"
+        default:
+            return compat14DecimalString(locale: locale)
+        }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = locale
+        formatter.maximumFractionDigits = 1
+        formatter.minimumFractionDigits = 0
+        let scaled = (value / divisor) as NSNumber
+        let text = formatter.string(from: scaled) ?? "\(value / divisor)"
+        return text + suffix
+    }
+}
+"""#
+
 do {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("quota-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -758,6 +855,9 @@ do {
         try src.write(to: u, atomically: true, encoding: .utf8)
         paths.append(u.path)
     }
+    let shims = tmp.appendingPathComponent("CompileShims.swift")
+    try compileShims.write(to: shims, atomically: true, encoding: .utf8)
+    paths.append(shims.path)
     let main = tmp.appendingPathComponent("main.swift")
     try harness.write(to: main, atomically: true, encoding: .utf8)
     let bin = tmp.appendingPathComponent("t")
@@ -799,7 +899,10 @@ let quotaIdx = detail.range(of: "ProviderQuotaSection(instance: instance, consol
 let thinkIdx = detail.range(of: "// MARK: Thinking Rules")?.lowerBound
 check("detail page: Quota between Status and Thinking Rules",
       statusIdx != nil && quotaIdx != nil && thinkIdx != nil && statusIdx! < quotaIdx! && quotaIdx! < thinkIdx!)
-check("section labels shared pools", section.contains("Text(\"Shared by all models on this account\")"))
+let sharedLabel = "Shared by all models on this account"
+check("shared pools labelled as shared by the account: section label + detail-sheet AppLocalized key",
+      section.contains("Text(\"\(sharedLabel)\")")
+      && sheet.contains("case .subject: return AppLocalized( \"\(sharedLabel)\")"))
 check("manual mapping removed from the product: no entry row, list or editor in the quota section",
       !section.contains("Map a model to a quota pool") && !section.contains("QuotaMappingEditor") && !section.contains("QuotaMappingRow"))
 check("store starts at launch", app.contains("QuotaStore.shared.start()"))
@@ -812,10 +915,13 @@ check("Claude OAuth replies feed the passive sink (OAuthURLProtocol didReceive r
       && oauthHTTP.contains("quotaInstanceId = tokenBox.quotaInstanceId"))
 check("Codex replies feed the passive sink (streamRaw, errors included)",
       openaiProv.contains("if isCodexOAuth, let http = response as? HTTPURLResponse {\n            QuotaObservationSink.recordCodexResponse(instanceId: quotaInstanceId, response: http)"))
-check("both factories tag Claude and Codex OAuth providers with their instance",
-      factory.contains("quotaInstanceId: iid") && agentFactory.contains("quotaInstanceId: iid")
+check("Claude and Codex OAuth providers are instance-tagged in LLMProviderFactory; the chat factory builds them only through it",
+      factory.contains("quotaInstanceId: iid")
       && factory.components(separatedBy: ".quotaInstanceId = iid").count - 1 == 2
-      && agentFactory.components(separatedBy: ".quotaInstanceId = iid").count - 1 == 2)
+      && agentFactory.contains("LLMProviderFactory.makeAnthropicProvider(instance: instance, model: entry.model)")
+      && agentFactory.contains("LLMProviderFactory.makeOpenAIProvider(instance: instance, model: entry.model)")
+      && agentFactory.contains("LLMProviderFactory.makeOpenAIResponsesProvider(instance: instance, model: entry.model)")
+      && !agentFactory.contains("quotaInstanceId"))
 check("subscription subjects keyed by instance (token rotates), token fetched only after the gates",
       store.contains("Self.subscriptionSubject(vendor: adapter.vendor, instanceId: instanceId)")
       && store.contains("guard let credential = await credentialSource() else {"))
@@ -824,9 +930,8 @@ check("header observation counts as a refresh (recordObservation) and merges non
 check("the sink allocates nothing unless the reply carries usage headers",
       store.contains("guard let key = (k as? String)?.lowercased(), key.hasPrefix(\"anthropic-ratelimit-\")"))
 let hints = source("Views/Providers/QuotaPickerHints.swift")
-let sheet = source("Views/Providers/QuotaDetailSheet.swift")
 check("pill: gray capsule in the picker's tag style, with a chevron",
-      hints.contains("case .normal: return Color(UIColor.tertiarySystemFill)") && hints.contains("Image(systemName: \"chevron.right\")"))
+      hints.contains("case .normal: return Color(UIColor.tertiarySystemFill)") && hints.contains("Image(systemName: CompatSymbol.resolve(\"chevron.right\"))"))
 check("pill colour comes from QuotaToneRules.pillTone (never green)", hints.contains("QuotaToneRules.pillTone(head.status)"))
 check("pill is a button that only calls back; no sheet on the header", hints.contains("onTap?()") && !hints.contains(".sheet("))
 check("picker hosts the quota detail sheet at list level",
@@ -841,7 +946,8 @@ check("detail sheet icons use the shared Settings circle badge (BackupActionIcon
       sheet.contains("BackupActionIcon(systemName: \"person.2.fill\", tint: .blue)")
       && !sheet.contains("Image(systemName: binding.target == .subject"))
 check("detail sheet shows no key, not even the masked label",
-      !sheet.contains("accountLabel") && !sheet.contains("String(localized: \"Key\")"))
+      !sheet.contains("accountLabel") && !sheet.contains("String(localized: \"Key\")")
+      && !sheet.contains("AppLocalized( \"Key\")"))
 check("prepaid card says why there is no percentage", section.contains("Prepaid balance — no total cap, so no percentage is shown."))
 let picker = source("Views/Providers/UnifiedModelPicker.swift")
 check("picker section header carries the account badge after the provider name",
@@ -874,7 +980,7 @@ check("attention: header badge, member pill, nav dot, quota sheet and provider p
       && !hints.contains(".onAppear { quota.refreshIfDue"))
 check("attention: watch starts with beginWatching and ends with endWatching when the task is cancelled",
       hints.contains("quota.beginWatching(instanceId: instanceId, reason: reason)") && hints.contains("quota.endWatching(instanceId: instanceId)")
-      && hints.contains("content.task(id: instanceId)"))
+      && hints.contains("content.compatTask(id: instanceId)"))
 check("scheduler: every tick sweeps all instances, attended only while watched; no 30-min recency filter",
       store.contains("attended: isWatched(instance.id)).isAllowed") && store.contains("attended: attended)")
       && !store.contains("recentOnly") && store.contains("guard instanceNotes[instance.id] == nil else { return false }"))
@@ -901,7 +1007,7 @@ check("relay: detected type recorded on the capability (adapterId relay.<kind>, 
 check("relay detection shown in the section footer and the quota sheet",
       section.contains("quota.relayDetection(for: instance)") && sheet.contains("quota.relayDetection(for: instance)"))
 check("header summary pill: 1 pt vertical padding, drawn 2 pt lower (top level with the name's capitals)",
-      hints.contains(".padding(.vertical, 1)\n                    .background(QuotaTagStyle.background(level), in: Capsule())")
+      hints.contains(".padding(.vertical, 1)\n                    .compatBackground(QuotaTagStyle.background(level), in: Capsule())")
       && hints.contains(".offset(y: 2)") && picker.contains("            HStack(spacing: 8) {\n                // [T-picker-provider-edit]"))
 check("group-row member pills stay centred on the name's capitals",
       picker.components(separatedBy: ".alignmentGuide(.quotaCapCenter) { $0.quotaCapCenter }").count - 1 == 1
@@ -913,31 +1019,36 @@ check("chat nav bar dot: ModelQuotaStatusDot for the current entry (orange / yel
       && hints.contains("guard isAuthed else { return .orange }"))
 check("VoiceOver hears the low-quota state", chatView.contains(", quota low"))
 check("picker tags: yellow / red backgrounds by level, header from the whole account",
-      hints.contains(".background(QuotaTagStyle.background(level), in: Capsule())")
-      && hints.contains(".background(QuotaTagStyle.background(pill.level), in: Capsule())")
+      hints.contains(".compatBackground(QuotaTagStyle.background(level), in: Capsule())")
+      && hints.contains(".compatBackground(QuotaTagStyle.background(pill.level), in: Capsule())")
       && hints.contains("case .low: return .yellow") && hints.contains("case .depleted: return .red")
       && store.contains("func subjectLevel(instanceId: String"))
 check("window rows show usage, no direction attribute left", section.contains("QuotaFormat.percentUsedText(util.percent)") && !section.contains("percentDirection"))
 check("model-row member pill: 5 pt sides, 2 pt top/bottom (header pill untouched: 6 / 1 + offset 2)",
-      hints.contains(".padding(.horizontal, 5)\n                    .padding(.vertical, 2)\n                    .background(QuotaTagStyle.background(pill.level), in: Capsule())")
-      && hints.contains(".padding(.horizontal, 6)\n                    .padding(.vertical, 1)\n                    .background(QuotaTagStyle.background(level), in: Capsule())")
+      hints.contains(".padding(.horizontal, 5)\n                    .padding(.vertical, 2)\n                    .compatBackground(QuotaTagStyle.background(pill.level), in: Capsule())")
+      && hints.contains(".padding(.horizontal, 6)\n                    .padding(.vertical, 1)\n                    .compatBackground(QuotaTagStyle.background(level), in: Capsule())")
       && hints.contains(".offset(y: 2)"))
 do {
     let r = picker.range(of: "private func expandedEntryRow(")!
     let body = String(picker[r.lowerBound..<picker.range(of: "quickTestButton(entry)", range: r.upperBound..<picker.endIndex)!.lowerBound])
-    check("group member row: name + tags on one line when they fit, else tags on their own line (ViewThatFits)",
+    let stackedR = picker.range(of: "private func stackedMemberRow(")!
+    let stacked = String(picker[stackedR.lowerBound..<picker.range(of: "private func memberRowTags(", range: stackedR.upperBound..<picker.endIndex)!.lowerBound])
+    check("group member row: name + tags on one line when they fit, else tags on their own line (ViewThatFits + iOS 14 stacked fallback)",
           body.contains("ViewThatFits(in: .horizontal)") && body.contains(".fixedSize(horizontal: true, vertical: false)")
-          && body.components(separatedBy: "memberRowTags(entry,").count - 1 == 2)
+          && body.components(separatedBy: "memberRowTags(entry,").count - 1 == 1
+          && body.components(separatedBy: "stackedMemberRow(entry,").count - 1 == 2
+          && stacked.contains("VStack(alignment: .leading") && stacked.contains("memberRowTags(entry,"))
     check("group member row: the text column takes the free width, no Spacer",
           body.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !body.contains("\n            Spacer()\n"))
     let e = picker.range(of: "private func entryRow(_ entry: ModelEntry)")!
     let ebody = String(picker[e.lowerBound..<picker.range(of: "quickTestButton(entry)", range: e.upperBound..<picker.endIndex)!.lowerBound])
     check("provider-section row: same Spacer fix", ebody.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !ebody.contains("\n                Spacer()\n"))
-    check("provider-section row: id + tags on one line when they fit, else the id keeps the width and tags drop below",
+    check("provider-section row: id + tags on one line when they fit, else the id keeps the width and tags drop below (ViewThatFits + iOS 14 fallback)",
           ebody.contains("ViewThatFits(in: .horizontal)")
-          && ebody.components(separatedBy: "entryRowSubtitle(entry, traits: traits)").count - 1 == 2
-          && ebody.components(separatedBy: "entryRowTags(badges, disabled: disabled)").count - 1 == 2
-          && ebody.contains("entryRowSubtitle(entry, traits: traits)\n                                .fixedSize(horizontal: true, vertical: false)"))
+          && ebody.components(separatedBy: "entryRowSubtitle(entry, traits: traits)").count - 1 == 3
+          && ebody.components(separatedBy: "entryRowTags(badges, disabled: disabled)").count - 1 == 3
+          && ebody.contains("entryRowSubtitle(entry, traits: traits)\n                                    .fixedSize(horizontal: true, vertical: false)")
+          && ebody.contains("} else {\n                        VStack(alignment: .leading, spacing: 2) {"))
 }
 do {
     let chatModelsSrc = source("Agent/Chat/ChatModels.swift")

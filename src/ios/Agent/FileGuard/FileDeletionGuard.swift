@@ -82,7 +82,7 @@ enum FileGuardVerdict {
 
 /// The installed C hook's view of one delete. Mirrors
 /// `fakefs_file_guard_hook_t` (deps/ish/fs/fake.h).
-struct FileGuardRequest {
+struct FileGuardRequest: Sendable {
     let op: FileGuardOperation
     /// Guest path the operation targets (file, dir, or rename destination).
     let guestPath: String
@@ -123,6 +123,12 @@ final class FileDeletionGuard: @unchecked Sendable {
     var uptime: () -> Double = { ProcessInfo.processInfo.systemUptime }
     /// [R19.4] Recoverable trash (injectable for tests; shared by default).
     var trashStore: FileGuardTrashStore = FileGuardTrashStore.shared
+    /// [R19.5] Reads an Int setting (trash capacity limits).
+    var intSettingsReader: (String, Int) -> Int = { key, fallback in
+        let defaults = SharedContainerStore.sharedDefaults ?? .standard
+        if defaults.object(forKey: key) == nil { return fallback }
+        return defaults.integer(forKey: key)
+    }
 
     // MARK: Timing (mirrors the shipped rules)
 
@@ -330,11 +336,22 @@ final class FileDeletionGuard: @unchecked Sendable {
     // MARK: The C hook's synchronous evaluation
 
     /// Called on the iSH worker thread by `FileGuardBridge` before unlink /
-    /// rmdir / rename-onto-existing. Returns true to allow the operation.
+    /// rmdir / rename-onto-existing / write-open / truncate, and by the host
+    /// file-tool guard. Returns true to allow the operation.
     ///
     /// Blocks while the user is asked. Every failure to get an answer is a
     /// refusal — never a silent delete, never a hang.
     func evaluate(_ request: FileGuardRequest) -> Bool {
+        return evaluateVerdict(request) != 2
+    }
+
+    /// [R19.5] The same evaluation, exposing the verdict the C layer needs to
+    /// decide whether a newly opened fd is already settled:
+    ///   0 = allowed, NOT a protected target (or nothing to protect yet)
+    ///   1 = allowed as a protected target (user allowed; recovery copy saved)
+    ///   2 = refused (denied / timeout / interrupted / trash copy failed)
+    /// Must be called OFF the main thread when a question may be shown.
+    func evaluateVerdict(_ request: FileGuardRequest) -> Int32 {
         let config: FileGuardConfiguration
         lock.lock()
         config = configuration
@@ -344,19 +361,18 @@ final class FileDeletionGuard: @unchecked Sendable {
         //    deletes in the guest are under /usr, /tmp, /root and never reach
         //    here (the C side filters to /var/minis before calling us), but a
         //    delete under /var/minis that is not protected must be fast too.
-        let written = FileGuardPaths.tidy(request.guestPath)
-        let canonicalGuest = FileGuardPaths.canonical(written,
-                                                      resolve: FileGuardPaths.realDirectory)
-        let placement = FileGuardClassifier.place(canonicalGuest: canonicalGuest,
-                                                  written: written, config: config)
-        guard placement.isProtected, let root = placement.keyRoot else { return true }
+        //    [R19.5] Both the guest and the host spelling are tried: a host
+        //    file-tool write and a rechecked fd may only know the host path.
+        let placement = FileGuardClassifier.placeForHostChange(
+            guestPath: request.guestPath, hostPath: request.hostPath, config: config)
+        guard placement.isProtected, let root = placement.keyRoot else { return 0 }
 
         // 2. What is never asked about.
         //    Nothing is there: nothing can be lost, and the kernel will answer
         //    "no such file" itself (git unlinks files that may not exist).
-        if !pathExists(request) { return true }
-        if FileGuardExclusions.isGitInternal(placement.relativePath, request.op) { return true }
-        if root.id.isWorkspace, FileGuardExclusions.isExcluded(placement.relativePath) { return true }
+        if !pathExists(request) { return 0 }
+        if FileGuardExclusions.isGitInternal(placement.relativePath, request.op) { return 0 }
+        if root.id.isWorkspace, FileGuardExclusions.isExcluded(placement.relativePath) { return 0 }
 
         // 3. Ask (or reuse this command's answer).
         let sessionKey = request.sessionId ?? ""
@@ -370,9 +386,19 @@ final class FileDeletionGuard: @unchecked Sendable {
                              key: key, sessionKey: sessionKey)
         switch verdict {
         case .allowOnce, .allowForCommand:
-            return commitAllowed(request, root: root, commandKey: key.command)
+            // Record the protected host root for restore. For static roots it
+            // is in the table; for a hook-routed per-session workspace it is
+            // derived from the item's host path minus its guest-relative tail.
+            var rootHost: String? = root.hostPath
+            if rootHost == nil {
+                let relative = placement.relativePath
+                if relative.isEmpty == false, request.hostPath.hasSuffix("/" + relative) {
+                    rootHost = String(request.hostPath.dropLast(relative.count + 1))
+                }
+            }
+            return commitAllowed(request, root: root, commandKey: key.command, rootHost: rootHost) ? 1 : 2
         case .deny:
-            return false
+            return 2
         }
     }
 
@@ -382,16 +408,23 @@ final class FileDeletionGuard: @unchecked Sendable {
     /// The copy is host-side Foundation file I/O — it never re-enters fakefs,
     /// so there is no recursion into the hook.
     private func commitAllowed(_ request: FileGuardRequest, root: FileGuardRoot,
-                               commandKey: String) -> Bool {
+                               commandKey: String, rootHost: String? = nil) -> Bool {
         // A plain virtual fakefs path has no host path to copy; keep the
         // existing allow-only behaviour there.
         guard !request.hostPath.isEmpty else { return true }
         let enabled = settingsReader(FileGuardSettings.trashEnabledKey, true)
         guard enabled else { return true }
         do {
+            let maxBytes = intSettingsReader(FileGuardSettings.trashMaxBytesKey,
+                                             Int(FileGuardSettings.defaultTrashMaxBytes))
+            let maxItems = intSettingsReader(FileGuardSettings.trashMaxItemsKey,
+                                             FileGuardSettings.defaultTrashMaxItems)
+            let limits = FileGuardSettings.trashLimits(maxBytes: Int64(maxBytes), maxItems: maxItems)
             _ = try trashStore.stash(guestPath: request.guestPath,
                                      hostPath: request.hostPath,
-                                     operation: request.op)
+                                     operation: request.op,
+                                     limits: limits,
+                                     allowedRoot: rootHost)
             return true
         } catch {
             lock.lock()
@@ -405,18 +438,73 @@ final class FileDeletionGuard: @unchecked Sendable {
     // MARK: Recovery Trash API
 
     /// Restore one saved item to its original place. Destinations are limited
-    /// to `allowedRoots` (default: the host paths of the current protected
-    /// roots). Workspace/offload files live under per-session host roots that
-    /// are not part of the configuration table; callers restoring those pass
-    /// the session's host workspace root explicitly.
+    /// to `allowedRoots`. Default: the host paths of the current protected
+    /// roots, plus — for an item saved from a hook-routed per-session workspace
+    /// — the host root recorded on that item, and only while its guest path is
+    /// still inside a protected folder in the current table.
     @discardableResult
     func restoreTrashItem(id: String, allowedRoots: [String]? = nil) throws -> FileGuardTrashItem {
-        let roots = allowedRoots ?? currentConfiguration.roots.compactMap(\.hostPath)
+        if let allowedRoots {
+            return try trashStore.restore(id: id, allowedRoots: allowedRoots)
+        }
+        let config = currentConfiguration
+        var roots = config.roots.filter(\.isProtected).compactMap(\.hostPath)
+        if let item = trashStore.list().first(where: { $0.id == id }),
+           let recorded = item.rootHostPath, recorded.isEmpty == false {
+            let placement = FileGuardClassifier.placeForHostChange(
+                guestPath: item.guestPath, hostPath: item.hostPath, config: config)
+            // Only trust a recorded root that is a per-session workspace root
+            // under the app's own minis directory (never "/" or another tree).
+            let base = AIChatViewModel.minisPersistentBase.path
+            if placement.isProtected, placement.keyRoot?.id.isWorkspace == true,
+               recorded.hasPrefix(base + "/"), recorded.hasSuffix("/workspace") {
+                roots.append(recorded)
+            }
+        }
         return try trashStore.restore(id: id, allowedRoots: roots)
     }
 
     /// Items currently kept in the Recovery Trash (newest first).
     func trashItems() -> [FileGuardTrashItem] { trashStore.list() }
+
+    /// [R19.5] Host-side (FileManager) write guard for the file tools. Call
+    /// this BEFORE a tool overwrites/appends/edits an existing file. Returns
+    /// nil when the write may proceed; on refusal returns the text to show the
+    /// model and the caller must not touch the file.
+    ///
+    /// - New targets (lstat fails) and directories are left to the tool: a
+    ///   brand-new file has no existing content to protect or copy.
+    /// - The blocking `evaluate` runs on a background queue, so the main actor
+    ///   (this is awaited from the tool handler) stays free to present the
+    ///   confirmation alert. Each call gets its own command id: one tool call
+    ///   is one question.
+    /// - A user Allow runs the same `commitAllowed`: the original bytes are
+    ///   copied to Recovery Trash before this returns nil.
+    func guardHostToolWrite(guestPath: String, hostPath: String,
+                            operation: FileGuardOperation, sessionId: String?) async -> String? {
+        var st = stat()
+        guard !hostPath.isEmpty, lstat(hostPath, &st) == 0 else { return nil }
+        if (st.st_mode & S_IFMT) == S_IFDIR { return nil }
+        let commandId = "filetool:\(UUID().uuidString)"
+        let request = FileGuardRequest(op: operation, guestPath: guestPath, hostPath: hostPath,
+                                       isDirectory: false, fsContext: 0, sessionId: sessionId,
+                                       commandId: commandId)
+        let allowed: Bool = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = self.evaluate(request)
+                continuation.resume(returning: ok)
+            }
+        }
+        if allowed {
+            commandDidEnd(commandId)
+            return nil
+        }
+        let note = takeNote(commandId: commandId)
+        commandDidEnd(commandId)
+        let refusal = "Error: \(guestPath) was NOT modified — File Deletion Protection stopped the write."
+            + "\n\n" + (note ?? "[minis] CHANGE NOT CONFIRMED. Nothing was written.")
+        return refusal
+    }
 
     /// The note a command's deletes produced, or nil. Removes it.
     func takeNote(commandId: String?) -> String? {

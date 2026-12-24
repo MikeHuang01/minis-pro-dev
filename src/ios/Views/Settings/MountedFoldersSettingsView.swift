@@ -457,6 +457,8 @@ private struct SystemMountSheet: View {
                                     .font(.system(.caption, design: .monospaced))
                             }
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                         .foregroundColor(.primary)
                     }
                 } header: {

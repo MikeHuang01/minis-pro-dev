@@ -94,9 +94,12 @@ final class GeminiProvider: LLMProvider {
         // Use the 600s session — image-generation models (e.g.
         // gemini-3.1-flash-image-preview) routinely take 1–5 min, well past
         // URLSession.shared's 60s timeoutIntervalForRequest.
-        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+        let (rawData, rawResponse) = try await HeavyResourceScheduler.shared.withLease(.network) {
             try await geminiStreamingSession(tag: networkTag).compat14Data(for: request)
         }
+        let (response, data) = try ProviderDefinitionRuntime.shared.transformResponse(
+            providerId: providerInstanceId, request: request,
+            response: rawResponse, data: rawData)
         try checkHTTPResponse(response, data: data)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -131,6 +134,10 @@ final class GeminiProvider: LLMProvider {
         }
         try await checkStreamHTTPResponse(response, bytes: bytes)
 
+        let definitionStream = try ProviderDefinitionRuntime.shared.makeStreamSession(
+            providerId: providerInstanceId, request: request,
+            statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1,
+            headers: ProviderDefinitionRuntime.httpHeaders(from: response))
         return AsyncThrowingStream { continuation in
             let task = Task { [self] in
                 var started = false
@@ -138,8 +145,9 @@ final class GeminiProvider: LLMProvider {
                     for try await line in bytes.lines {
                         guard !Task.isCancelled else { break }
 
-                        guard line.hasPrefix("data: ") else { continue }
-                        let jsonStr = String(line.dropFirst(6))
+                        let effectiveLine = try definitionStream?.transform(line: line) ?? line
+                        guard effectiveLine.hasPrefix("data: ") else { continue }
+                        let jsonStr = String(effectiveLine.dropFirst(6))
                         guard let jsonData = jsonStr.data(using: .utf8),
                               let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { continue }
 
@@ -164,15 +172,20 @@ final class GeminiProvider: LLMProvider {
                         if !events.isEmpty { logStreamChunk(json, events: events) }
                         #endif
                     }
+                    _ = try definitionStream?.finish()
                     continuation.yield(.finished(stopReason: "end_turn"))
                     continuation.finish()
                 } catch {
+                    definitionStream?.cancel()
                     if !Task.isCancelled {
                         continuation.finish(throwing: mapError(error))
                     }
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in
+                task.cancel()
+                definitionStream?.cancel()
+            }
         }
     }
 
@@ -226,14 +239,19 @@ final class GeminiProvider: LLMProvider {
         }
         try await checkStreamHTTPResponse(response, bytes: bytes)
 
+        let definitionStream = try ProviderDefinitionRuntime.shared.makeStreamSession(
+            providerId: providerInstanceId, request: request,
+            statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1,
+            headers: ProviderDefinitionRuntime.httpHeaders(from: response))
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     for try await line in bytes.lines {
                         guard !Task.isCancelled else { break }
-                        guard line.hasPrefix("data: ") else { continue }
+                        let effectiveLine = try definitionStream?.transform(line: line) ?? line
+                        guard effectiveLine.hasPrefix("data: ") else { continue }
 
-                        let jsonStr = String(line.dropFirst(6))
+                        let jsonStr = String(effectiveLine.dropFirst(6))
                         guard let jsonData = jsonStr.data(using: .utf8),
                               let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { continue }
 
@@ -247,15 +265,20 @@ final class GeminiProvider: LLMProvider {
                             continuation.yield(event)
                         }
                     }
+                    _ = try definitionStream?.finish()
                     continuation.yield(.done)
                     continuation.finish()
                 } catch {
+                    definitionStream?.cancel()
                     if !Task.isCancelled {
                         continuation.finish(throwing: self.mapError(error))
                     }
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in
+                task.cancel()
+                definitionStream?.cancel()
+            }
         }
     }
 
@@ -293,9 +316,12 @@ final class GeminiProvider: LLMProvider {
         #endif
 
         // Use the 600s session — same image-generation timeout rationale as sendMessage.
-        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+        let (rawData, rawResponse) = try await HeavyResourceScheduler.shared.withLease(.network) {
             try await geminiStreamingSession(tag: networkTag).compat14Data(for: request)
         }
+        let (response, data) = try ProviderDefinitionRuntime.shared.transformResponse(
+            providerId: providerInstanceId, request: request,
+            response: rawResponse, data: rawData)
         try checkHTTPResponse(response, data: data)
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]

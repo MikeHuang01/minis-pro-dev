@@ -237,7 +237,11 @@ final class XAIOAuthManager: NSObject, ObservableObject {
 
     private func fetchDiscovery() async throws -> Discovery {
         let url = URL(string: discoveryURL)!
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(from: url)
+        // [R19.5 E3] Discovery / OAuth HTTP exchanges hold the shared network
+        // lease for the call itself (timeout and error mapping unchanged).
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(from: url)
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status) else {
             throw LLMError.providerError(message: "xAI discovery failed: HTTP \(status)")
@@ -341,7 +345,9 @@ final class XAIOAuthManager: NSObject, ObservableObject {
 
         logger.info("\(context) POST \(endpoint)")
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
         let responseBody = String(data: data, encoding: .utf8) ?? "<binary>"
         logger.info("\(context) Response status: \(statusCode)")

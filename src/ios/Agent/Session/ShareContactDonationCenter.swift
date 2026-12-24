@@ -7,7 +7,9 @@ import UIKit
 /// donations this center created and enabling donates again unless the
 /// identity is unchanged. Each donated interaction's own `identifier` is
 /// recorded so disabling calls `INInteraction.delete(with:completion:)` only
-/// for our identifiers instead of wiping every donation the app ever made.
+/// for our identifiers. A blanket delete-all is never called: it cannot be
+/// limited to the legacy untracked interaction and could remove donations made
+/// by this center later.
 final class ShareContactDonationCenter {
     static let shared = ShareContactDonationCenter()
     private init() {}
@@ -99,20 +101,24 @@ final class ShareContactDonationCenter {
         }
     }
 
-    /// Disabling path. Tracked donations are removed by id. Only an install
-    /// that donated under the old build has a signature but no recorded id
-    /// (the old code never saved the auto-generated identifier); for that one
-    /// legacy donation there is nothing to address by id, so fall back once to
-    /// `deleteAll`. Every donation made by this build is tracked by id.
+    /// Disabling path. Every donation made by this build is tracked by its own
+    /// identifier and removed by id. An install upgraded from the old build
+    /// may have a signature but no recorded id (old code never saved the
+    /// auto-generated identifier); Intents has no API to enumerate the app's
+    /// donations or delete one by an unknown id, so we only drop that stale
+    /// bookkeeping marker rather than issuing a blanket delete-all (which could
+    /// delete unrelated/newer donations). Such a legacy interaction expires
+    /// with the system's share-sheet ranking cache and is never swept by us.
     private static func revokeOwnDonations(defaults: UserDefaults) {
         let tracked = recordedIdentifiers(defaults)
         if !tracked.isEmpty {
             delete(identifiers: tracked, defaults: defaults)
             return
         }
-        guard defaults.object(forKey: signatureKey) != nil else { return }
-        defaults.removeObject(forKey: signatureKey)
-        INInteraction.deleteAll(completion: nil)
+        if defaults.object(forKey: signatureKey) != nil {
+            defaults.removeObject(forKey: signatureKey)
+            defaults.removeObject(forKey: identifiersKey)
+        }
     }
 
     @MainActor

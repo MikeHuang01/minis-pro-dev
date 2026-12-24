@@ -87,12 +87,11 @@ check("the new Background row follows Skills, preserving existing row positions"
 print("\n[2] Path append, highlight and disclosure invariants")
 let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: some View {") ?? ""
 let appendAction = section(settings, from: "private func appendSettingsDestination(", to: "private func resetSettingsPath()") ?? ""
-let buttonStyle = section(settings, from: "private struct SettingsNavigationRowButtonStyle:", to: "#Preview") ?? ""
-check("shared row button invokes the centralized route helper and keeps a full-width target",
-      sharedRow.contains("Button {") && sharedRow.contains("pushSettings(destination)")
+check("shared row is a native NavigationLink with a full-width target and stable accessibility id",
+      sharedRow.contains("NavigationLink(value: destination) {")
+      && sharedRow.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && sharedRow.contains(".contentShape(Rectangle())")
-      && sharedRow.contains(".accessibilityIdentifier(id)")
-      && sharedRow.contains(".accessibilityAddTraits(.isLink)"))
+      && sharedRow.contains(".accessibilityIdentifier(id)"))
 check("all Settings path appends are centralized through a disabled-animation transaction",
       appendAction.contains("Transaction(animation: nil)")
       && appendAction.contains("transaction.disablesAnimations = true")
@@ -105,26 +104,27 @@ let pendingRoute = section(settings,
 check("deep links use the same centralized append/reset path contract",
       directPathAppends == 1 && pendingRoute.contains("resetSettingsPath()")
       && !pendingRoute.contains("navPath.append("))
-check("rows show native-style disclosure chevron hidden from duplicate accessibility speech",
-      sharedRow.contains("Image(systemName: \"chevron.right\")")
-      && sharedRow.contains(".accessibilityHidden(true)"))
-check("pressed feedback is reported only from Button isPressed without layout mutation",
-       buttonStyle.contains("configuration.isPressed")
-       && buttonStyle.contains("tracker.setPressed(id, isPressed)")
-       && !buttonStyle.contains("scaleEffect") && !buttonStyle.contains("offset("))
-check("the pressed row paints the full-width Bot fill via listRowBackground",
-       sharedRow.contains(".listRowBackground(")
-       && sharedRow.contains("PressFeedback.rowFill(settingsColorScheme)")
-       && sharedRow.contains("settingsRowPress.pressedID == id || heldSettingsRowID == id"))
+check("native NavigationLink supplies the disclosure indicator, without a duplicate manual chevron",
+      !sharedRow.contains("Image(systemName: \"chevron.right\")"))
+check("root rows use native press feedback with no custom state or layout mutation",
+      !sharedRow.contains("configuration.isPressed")
+      && !sharedRow.contains("settingsRowPress")
+      && !sharedRow.contains("heldSettingsRowID")
+      && !sharedRow.contains("scaleEffect")
+      && !sharedRow.contains("offset("))
+check("root rows keep the grouped white card background and no listRowBackground override",
+      !sharedRow.contains(".listRowBackground(")
+      && !settings.contains(".listRowBackground(")
+      && !settings.contains("SettingsRowPressTracker")
+      && !settings.contains("heldSettingsRowID"))
 let settingsBody = section(settings, from: "var body: some View {", to: "/// Settings push destination.") ?? ""
 check("Settings root keeps low-frequency body-build and first-appearance timing markers",
       settingsBody.contains("[SettingsSheet] body build took")
       && settingsBody.contains("initToAppear=")
       && settingsBody.contains("bodyToAppear="))
-check("root-row navigation records tap-to-destination appearance without logging every tap",
-      settings.contains("pendingRouteStartedAt = CFAbsoluteTimeGetCurrent()")
-      && settings.contains("[SettingsSheet] route %@ tapToAppear=%.0f ms")
-      && settings.contains("if elapsedMS > 150"))
+check("root navigation is owned by native NavigationLink and never delayed by a manual asyncAfter push",
+      !settings.contains("DispatchQueue.main.asyncAfter")
+      && !settings.contains("pendingRouteStartedAt"))
 
 print("\n[3] Normal and deep-link routes still reach the same Skills page")
 let skillRow = section(agentSection,

@@ -164,9 +164,11 @@ check("each detail sheet has its own Done button that clears the item",
       occurrenceCount("Button(AppLocalized(\"Done\")) { destinationDetail = nil }", in: sheetSection) == 2
       && occurrenceCount("ToolbarItem(placement: .compatTopBarTrailing)", in: sheetSection) == 2)
 
-let destinationSection = section(backupCode,
-                                 from: "private var destinationSection: some View {",
-                                 to: "private func destinationBinding(for folder: MountedFolderEntry) -> Binding<Bool> {")
+// Strip comments: the section's prose explains why a NavigationLink was
+// removed, and that word must not trip the absence checks below.
+let destinationSection = strippingComments(section(backupCode,
+                                                   from: "private var destinationSection: some View {",
+                                                   to: "private func destinationBinding(for folder: MountedFolderEntry) -> Binding<Bool> {"))
 check("the destination section was found", !destinationSection.isEmpty)
 check("destination rows no longer use a NavigationLink at all",
       !destinationSection.contains("NavigationLink"))
@@ -177,17 +179,21 @@ check("no eager or hidden link plumbing is used for destination rows",
       && !destinationSection.contains("isActive:")
       && !destinationSection.contains("onTapGesture")
       && !destinationSection.contains("first(where:"))
-check("server rows open the sheet from a plain Button setting the captured remote",
+check("server rows open the sheet from a feedback Button setting the captured remote",
       destinationSection.contains("destinationDetail = .remote(r)")
-      && destinationSection.contains(".buttonStyle(.plain)")
+      && destinationSection.contains(".buttonStyle(SettingsRowButtonStyle())")
       && destinationSection.contains("Toggle(AppLocalized(\"\"), isOn: Binding(")
       && destinationSection.contains("RcloneRemoteStore.setEnabled(r.name, on)"))
-check("folder rows open the sheet from a plain Button setting the captured folder",
+check("folder rows open the sheet from a feedback Button setting the captured folder",
       destinationSection.contains("destinationDetail = .folder(folder)")
-      && destinationSection.contains(".buttonStyle(.plain)")
+      && destinationSection.contains(".buttonStyle(SettingsRowButtonStyle())")
       && destinationSection.contains("Toggle(AppLocalized(\"\"), isOn: destinationBinding(for: folder))"))
-check("the row buttons still fill the leading space next to the switches",
-      occurrenceCount(".frame(maxWidth: .infinity, alignment: .leading)", in: destinationSection) == 2
+// The section also owns the "Add Backup Destination…" row, so the shared
+// style appears three times: two Toggle-sibling rows plus that add entry.
+check("the row buttons fill the leading space with whole-row feedback next to the switches",
+      occurrenceCount(".buttonStyle(SettingsRowButtonStyle())", in: destinationSection) == 3
+      && occurrenceCount(".listRowInsets(EdgeInsets())", in: destinationSection) == 3
+      && occurrenceCount(".padding(.trailing, 16)", in: destinationSection) == 2
       && occurrenceCount(".fixedSize()", in: destinationSection) == 2
       && occurrenceCount(".labelsHidden()", in: destinationSection) == 2)
 check("row swipe-remove still works for both destination kinds",

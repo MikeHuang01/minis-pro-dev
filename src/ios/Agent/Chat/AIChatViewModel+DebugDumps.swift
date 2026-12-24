@@ -31,6 +31,11 @@ extension AIChatViewModel {
     /// is the suspected source of the "AI discusses douban but the user prompt
     /// is gone" state).
     func dumpHistoryPairing(_ tag: String) {
+        // R19.5 P2: never dump a partial/empty lazy transcript as if complete.
+        guard isModelHistoryLoaded else {
+            AppLogger(category: "PairDiag").info("[PairDiag] \(tag) skipped — complete model history not loaded yet")
+            return
+        }
         var tuIds = Set<String>()
         var trIds = Set<String>()
         var lines: [String] = []

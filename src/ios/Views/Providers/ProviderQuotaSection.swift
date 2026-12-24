@@ -472,8 +472,8 @@ struct QuotaConsoleLinkRow: View {
                     .foregroundColor(Color(UIColor.tertiaryLabel))
             }
         }
-        .buttonStyle(.plain)
-        .contentShape(Rectangle())
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
         .accessibilityHint(Text("Opens in the in-app browser"))
     }
 }

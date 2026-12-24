@@ -7,38 +7,16 @@ import QuickLook
 private let minisLogger = AppLogger(category: "MinisMedia")
 // MARK: - minis:// Media Provider
 
-// MARK: Media Cache — avoids re-loading/decoding when LazyVStack recycles cells
+// MARK: Media Cache — resolved-URL + short fingerprint caches
+// (bitmap decode/coalescing now lives in ThumbnailCache.shared; R19.5)
 
 final class MinisMediaCache {
     static let shared = MinisMediaCache()
 
-    /// Downsampled UIImage cache keyed by absolute minis:// URL string.
-    private let imageCache = NSCache<NSString, UIImage>()
-    /// Video thumbnail cache keyed by file path.
-    private let thumbnailCache = NSCache<NSString, UIImage>()
     /// Resolved host file URL cache keyed by minis:// URL string.
     private let resolvedURLCache = NSCache<NSString, NSURL>()
 
-    private init() {
-        imageCache.countLimit = 50
-        thumbnailCache.countLimit = 30
-    }
-
-    func image(for key: String) -> UIImage? {
-        imageCache.object(forKey: key as NSString)
-    }
-
-    func setImage(_ image: UIImage, for key: String) {
-        imageCache.setObject(image, forKey: key as NSString)
-    }
-
-    func thumbnail(for key: String) -> UIImage? {
-        thumbnailCache.object(forKey: key as NSString)
-    }
-
-    func setThumbnail(_ image: UIImage, for key: String) {
-        thumbnailCache.setObject(image, forKey: key as NSString)
-    }
+    private init() {}
 
     func resolvedURL(for key: String) -> URL? {
         resolvedURLCache.object(forKey: key as NSString) as URL?
@@ -92,25 +70,6 @@ final class MinisMediaCache {
         defer { fingerprintLock.unlock() }
         fingerprints.removeValue(forKey: path)
     }
-}
-
-/// Downsample an image from data using ImageIO to avoid decoding the full bitmap.
-func downsampleImage(data: Data, maxPixelSize: CGFloat = 2048) -> UIImage? {
-    let options: [CFString: Any] = [
-        kCGImageSourceShouldCache: false
-    ]
-    guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else { return nil }
-    let downsampleOptions: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceShouldCacheImmediately: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-    ]
-    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions as CFDictionary) else {
-        // Fallback: try full decode for formats ImageIO can't thumbnail
-        return UIImage(data: data)
-    }
-    return UIImage(cgImage: cgImage)
 }
 
 /// Resolve a minis:// URL with caching to avoid repeated FileManager lookups.
@@ -173,8 +132,16 @@ func minisMediaCacheKey(for url: URL) -> String {
     } else if url.isFileURL || url.scheme == nil {
         // [R19.4 P6/E3] Local files outside minis:// (file:// or a relative
         // reference) suffer the same in-place rewrite problem; fingerprint
-        // them too. Remote http(s) URLs keep the plain base key.
+        // them too. Remote http(s) URLs get a freshness-bucket key below.
         path = url.path
+    } else if url.scheme == "http" || url.scheme == "https" {
+        // [R19.5] A remote URL can change behind the same address. The cache
+        // revalidates after `remoteFreshnessInterval` (ETag / Last-Modified);
+        // fold the same time bucket into the view key so `.compatTask(id:)`
+        // and the renderer's fingerprint check revisit the image instead of
+        // keeping a stale bitmap for the lifetime of the process.
+        let bucket = Int(CFAbsoluteTimeGetCurrent() / ThumbnailCache.remoteFreshnessInterval)
+        return "\(base)|r\(bucket)"
     } else {
         // Non-local schemes: return as-is, we don't own that file's lifecycle.
         return base
@@ -510,19 +477,11 @@ struct AsyncImageTile: View {
     /// this waiter. The stat/resolve stay off the main thread.
     @MainActor
     private func loadThumbnail() async {
-        guard let url = URL(string: meta.minisURL) else { return }
-        let prepared = await Task.detached(priority: .utility) { () -> (URL, String)? in
-            guard let fileURL = resolveMinisFileURLCached(url: url) else { return nil }
-            return (fileURL, mediaFileVersionFingerprint(at: fileURL.path))
-        }.value
-        guard !Task.isCancelled else { return }
-        guard let (fileURL, fingerprint) = prepared else { return }
         // The tile is `.frame(width: tileSize, height: tileSize)` in BOTH the
         // loaded and the placeholder branch, so this completion does NOT change
         // the cell's height and deliberately triggers no invalidateHeight /
         // clearCachedHeight.
-        let img = await ThumbnailCache.shared.thumbnail(
-            for: fileURL.path, fingerprint: fingerprint, maxSize: 256)
+        let img = await loadSharedImage(source: meta.minisURL, maxSize: 256)
         guard !Task.isCancelled else { return }
         // nil (failed decode) clears a previously shown bitmap after a rewrite
         // rather than leaving the old one behind.
@@ -579,15 +538,7 @@ struct AsyncVideoTile: View {
     /// coalesced and the `.fileDecode` lease bounds heavy decodes).
     @MainActor
     private func loadThumbnail() async {
-        guard let url = URL(string: meta.minisURL) else { return }
-        let prepared = await Task.detached(priority: .utility) { () -> (URL, String)? in
-            guard let fileURL = resolveMinisFileURLCached(url: url) else { return nil }
-            return (fileURL, mediaFileVersionFingerprint(at: fileURL.path))
-        }.value
-        guard !Task.isCancelled else { return }
-        guard let (fileURL, fingerprint) = prepared else { return }
-        let img = await ThumbnailCache.shared.thumbnail(
-            for: fileURL.path, fingerprint: fingerprint, maxSize: 256)
+        let img = await loadSharedImage(source: meta.minisURL, maxSize: 256)
         guard !Task.isCancelled else { return }
         thumbnail = img
     }
@@ -623,7 +574,7 @@ struct AsyncCacheURLImageTile: View {
                 attachmentPlaceholderTile(icon: "photo", size: tileSize)
             }
         }
-        .compatTask(id: cacheURL) { await loadThumbnail() }
+        .compatTask(id: minisMediaCacheKey(for: cacheURL)) { await loadThumbnail() }
     }
 
     /// [R19.4 P6/E3] Queued-attachment previews are local cache files too;
@@ -631,13 +582,7 @@ struct AsyncCacheURLImageTile: View {
     /// request and leave the `.fileDecode` quota to the scheduler.
     @MainActor
     private func loadThumbnail() async {
-        let url = cacheURL
-        let fingerprint = await Task.detached(priority: .utility) {
-            mediaFileVersionFingerprint(at: url.path)
-        }.value
-        guard !Task.isCancelled else { return }
-        let img = await ThumbnailCache.shared.thumbnail(
-            for: url.path, fingerprint: fingerprint, maxSize: 256)
+        let img = await loadSharedThumbnail(for: cacheURL, maxSize: 256)
         guard !Task.isCancelled else { return }
         thumbnail = img
     }
@@ -703,6 +648,8 @@ private struct MinisImageView: View {
     @State private var showFullscreen = false
     @State private var loadedImage: UIImage?
     @State private var loadAttempt = 0
+    @State private var remoteImage: UIImage?
+    @State private var remoteLoadFailed = false
     // [T-attachment-size-invalidate] Guard against re-posting on cell
     // reconfigure / view rebuild — only one invalidate per attachment per
     // view lifetime is needed (size grows once: placeholder → fit).
@@ -736,32 +683,50 @@ private struct MinisImageView: View {
                     }
             }
         } else if let url {
-            // Fall through to default async loading for non-minis URLs
-            let maxH = UIScreen.main.bounds.height / 2
-            Compat14AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: 400, maxHeight: maxH, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color(UIColor.separator).opacity(0.5), lineWidth: 0.5))
-                        .shadow(color: .black.opacity(0.15), radius: 4, x: 0, y: 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onTapGesture { showFullscreen = true }
-                        .fullScreenCover(isPresented: $showFullscreen) {
-                            AsyncImagePreviewView(url: url)
-                        }
-                case .failure:
-                    Label(LKey("Image failed to load"), systemImage: CompatSymbol.resolve("photo"))
-                        .foregroundColor(ChatColors.secondaryText)
-                default:
-                    ProgressView()
+            // [R19.5] Remote images go through ThumbnailCache.shared too
+            // (network + fileDecode leases, same-URL revalidation) instead of
+            // Compat14AsyncImage's uncoordinated URLSession decode.
+            remoteImageContent(url: url)
+                .compatTask(id: minisMediaCacheKey(for: url)) {
+                    await loadRemoteImage(url: url)
                 }
-            }
         }
+    }
+
+    @ViewBuilder
+    private func remoteImageContent(url: URL) -> some View {
+        let maxH = UIScreen.main.bounds.height / 2
+        if let image = remoteImage {
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: 400, maxHeight: maxH, alignment: .leading)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color(UIColor.separator).opacity(0.5), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.15), radius: 4, x: 0, y: 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onTapGesture { showFullscreen = true }
+                .fullScreenCover(isPresented: $showFullscreen) {
+                    AsyncImagePreviewView(url: url)
+                }
+        } else if remoteLoadFailed {
+            Label(LKey("Image failed to load"), systemImage: CompatSymbol.resolve("photo"))
+                .foregroundColor(ChatColors.secondaryText)
+        } else {
+            ProgressView()
+        }
+    }
+
+    /// [R19.5] Shared remote load (download + decode under the scheduler leases,
+    /// conditional revalidation after the freshness window).
+    @MainActor
+    private func loadRemoteImage(url: URL) async {
+        remoteLoadFailed = false
+        let image = await loadSharedThumbnail(for: url, maxSize: 2048)
+        guard !Task.isCancelled else { return }
+        remoteImage = image
+        remoteLoadFailed = (image == nil)
     }
 
     @ViewBuilder
@@ -803,47 +768,30 @@ private struct MinisImageView: View {
         }
     }
 
+    @MainActor
     private func loadWithRetry(url: URL) async {
-        let cacheKey = minisMediaCacheKey(for: url)
         minisLogger.info("[MinisImage][MarkdownUI] loadWithRetry START url=\(url.absoluteString)")
-        // Check memory cache first — instant on cell recycle
-        if let cached = MinisMediaCache.shared.image(for: cacheKey) {
-            minisLogger.info("[MinisImage][MarkdownUI] CACHE HIT url=\(url.absoluteString) size=\(cached.size.width)x\(cached.size.height)")
-            loadedImage = cached
-            // Cache hit still changes the rendered intrinsic size from
-            // mediaPlaceholderHeight to aspect-fit; tell the cell to remeasure.
-            notifySizeChangeOnce()
-            return
-        }
+        // [R19.5] The shared cache is the memory cache: `loadSharedThumbnail`
+        // returns a cached bitmap immediately (no new decode) and otherwise
+        // joins/starts the one coalesced decode under the scheduler leases.
         for attempt in 0..<6 {
+            if Task.isCancelled { return }
             if attempt > 0 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
             loadAttempt = attempt
             if let fileURL = resolveMinisFileURLCached(url: url) {
                 minisLogger.info("[MinisImage][MarkdownUI] attempt=\(attempt) url=\(url.absoluteString) resolved=\(fileURL.path) exists=\(FileManager.default.fileExists(atPath: fileURL.path))")
-                // Load and downsample on background thread to avoid blocking main thread
-                let image = await Task.detached(priority: .userInitiated) {
-                    guard let data = try? Data(contentsOf: fileURL) else {
-                        minisLogger.warning("[MinisImage][MarkdownUI] Data(contentsOf:) FAILED url=\(url.absoluteString) path=\(fileURL.path)")
-                        return nil as UIImage?
-                    }
-                    let fileSize = data.count
-                    let img = downsampleImage(data: data, maxPixelSize: 2048)
-                    if let img {
-                        minisLogger.info("[MinisImage][MarkdownUI] decoded url=\(url.absoluteString) dataSize=\(fileSize) imgSize=\(img.size.width)x\(img.size.height)")
-                    } else {
-                        minisLogger.warning("[MinisImage][MarkdownUI] downsample FAILED url=\(url.absoluteString) dataSize=\(fileSize)")
-                    }
-                    return img
-                }.value
+                let image = await loadSharedThumbnail(for: fileURL, maxSize: 2048)
+                guard !Task.isCancelled else { return }
                 if let image {
-                    MinisMediaCache.shared.setImage(image, for: cacheKey)
                     loadedImage = image
                     minisLogger.info("[MinisImage][MarkdownUI] SUCCESS url=\(url.absoluteString) attempt=\(attempt)")
                     // [T-attachment-size-invalidate] Placeholder (~fixed) → fit (variable, up to half-screen).
                     notifySizeChangeOnce()
                     return
+                } else {
+                    minisLogger.warning("[MinisImage][MarkdownUI] decode FAILED url=\(url.absoluteString) path=\(fileURL.path)")
                 }
             } else {
                 minisLogger.warning("[MinisImage][MarkdownUI] resolve FAILED attempt=\(attempt) url=\(url.absoluteString)")
@@ -897,13 +845,20 @@ struct MinisImageFilePreviewView: View {
                 .padding(.horizontal)
                 .padding(.top, 2)
             }, alignment: .topLeading)
-            .onAppear {
-                if let data = try? Data(contentsOf: fileURL),
-                   let img = UIImage(data: data) {
-                    loadedImage = img
-                }
+            // [R19.5] Full-resolution decode through ThumbnailCache: coalesced,
+            // version-fingerprinted and under the `.fileDecode` lease. The
+            // fingerprint id re-runs the load when the file is rewritten.
+            .compatTask(id: filePreviewFingerprint(fileURL)) {
+                await loadFullImage()
             }
         }
+    }
+
+    @MainActor
+    private func loadFullImage() async {
+        let image = await loadSharedFullImage(for: fileURL)
+        guard !Task.isCancelled else { return }
+        if let image { loadedImage = image }
     }
 }
 
@@ -951,7 +906,8 @@ private func filePreviewFingerprint(_ url: URL) -> String {
     }
     var st = stat()
     guard stat(path, &st) == 0 else { return url.absoluteString }
-    let key = "\(url.absoluteString)|\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+    let generation = ThumbnailCache.shared.writeGeneration(for: path)
+    let key = "\(url.absoluteString)|\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)|g\(generation)"
     MinisMediaCache.shared.setFingerprint(key, for: path)
     return key
 }

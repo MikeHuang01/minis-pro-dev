@@ -77,35 +77,6 @@ final class SelectableMarkdownTextView: UITextView, UIGestureRecognizerDelegate 
             index?.append(tail, key: .attachment)
             indexedAttachments = index
         }
-        legacyIntrinsicCache = nil
-    }
-
-    // MARK: [T-legacy-markdown-width] Sizing below iOS 16
-
-    /// Below iOS 16 SwiftUI never calls `SelectableMarkdownView.sizeThatFits`
-    /// (that API is iOS 16+); it sizes the view from `intrinsicContentSize`
-    /// instead, which for a non-scrolling UITextView is the width of the
-    /// longest UNWRAPPED line. Long replies therefore ran off the screen,
-    /// and their height was wrong so the list could not scroll to the end.
-    /// Report no intrinsic width (take the proposed width) and the wrapped
-    /// height at the current width; `layoutSubviews` invalidates the size
-    /// whenever that width changes.
-    private var legacyIntrinsicCache: (width: CGFloat, length: Int, height: CGFloat)?
-    var legacyIntrinsicWidth: CGFloat = 0
-
-    override var intrinsicContentSize: CGSize {
-        if #available(iOS 16.0, *) { return super.intrinsicContentSize }
-        let width = bounds.width
-        guard width > 1 else {
-            return CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
-        }
-        let length = textStorage.length
-        if let cache = legacyIntrinsicCache, abs(cache.width - width) < 0.5, cache.length == length {
-            return CGSize(width: UIView.noIntrinsicMetric, height: cache.height)
-        }
-        let height = ceil(sizeThatFits(CGSize(width: width, height: Self.textContainerUnboundedHeight)).height)
-        legacyIntrinsicCache = (width, length, height)
-        return CGSize(width: UIView.noIntrinsicMetric, height: height)
     }
 
     override var attributedText: NSAttributedString! {
@@ -122,9 +93,6 @@ final class SelectableMarkdownTextView: UITextView, UIGestureRecognizerDelegate 
         }
         didSet {
             indexedAttachments = nil
-            if #available(iOS 16.0, *) { return }
-            legacyIntrinsicCache = nil
-            invalidateIntrinsicContentSize()
         }
     }
 

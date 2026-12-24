@@ -331,8 +331,7 @@ struct SubAgentStatChips: View {
     }
 }
 
-/// [ios14] Wrapping row. `Layout` is iOS 16, so the packer below is only
-/// declared on 16+; on 14 the chips stay reachable as one scrolling row.
+/// Wrapping row backed by the iOS 16 `Layout` protocol.
 private struct ChipFlow<Content: View>: View {
     var spacing: CGFloat = 6
     private let content: () -> Content
@@ -343,16 +342,11 @@ private struct ChipFlow<Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
-            ChipFlowLayout(spacing: spacing) { content() }
-        } else {
-            Compat14ScrollRow(spacing: spacing) { content() }
-        }
+        ChipFlowLayout(spacing: spacing) { content() }
     }
 }
 
 /// Leading-aligned wrapping row.
-@available(iOS 16.0, *)
 private struct ChipFlowLayout: Layout {
     var spacing: CGFloat = 6
 

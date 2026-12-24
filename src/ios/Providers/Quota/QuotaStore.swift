@@ -267,7 +267,14 @@ final class QuotaStore: ObservableObject {
         if adapter.vendor == .claudeSubscription {
             subjectId = Self.subscriptionSubject(vendor: adapter.vendor, instanceId: instanceId)
             attach(instanceId: instanceId, to: subjectId, maskedKey: "OAuth")
-            credentialSource = { try? await ClaudeOAuthManager.shared.validAccessToken(instanceId: instanceId) }
+            // [R19.5 E3] Quota refresh runs outside the Anthropic exchange
+            // lease, so the credential/OAuth refresh takes the network lease
+            // itself here (never nested inside an outer leased exchange).
+            credentialSource = {
+                try? await HeavyResourceScheduler.shared.withLease(.network) {
+                    try await ClaudeOAuthManager.shared.validAccessToken(instanceId: instanceId)
+                }
+            }
         } else if adapter.vendor == .codexSubscription {
             subjectId = Self.subscriptionSubject(vendor: adapter.vendor, instanceId: instanceId)
             attach(instanceId: instanceId, to: subjectId, maskedKey: "OAuth")

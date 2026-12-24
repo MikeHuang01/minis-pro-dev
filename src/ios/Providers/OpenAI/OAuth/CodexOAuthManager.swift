@@ -292,7 +292,11 @@ final class CodexOAuthManager: NSObject, ObservableObject {
 
         logger.info("\(context) POST \(self.tokenURL)")
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        // [R19.5 E3] OAuth token exchange is a network exchange under the
+        // shared network lease (timeout/body/error mapping unchanged).
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
         let responseBody = String(data: data, encoding: .utf8) ?? "<binary>"

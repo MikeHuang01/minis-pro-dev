@@ -67,7 +67,8 @@ struct CloudSyncSettingsV2View: View {
                             }
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 } header: {
                     Text(AppLocalized("Upload (This Device)"))
                 } footer: {

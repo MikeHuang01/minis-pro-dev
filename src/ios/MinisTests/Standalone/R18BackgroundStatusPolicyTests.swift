@@ -117,7 +117,9 @@ check("terminal burst drain is time-sliced and retains ordered bytes at high wat
        terminal.contains("let backpressure = TerminalOutputBackpressure()")
        && terminal.contains("let outputBuffer = TerminalOutputStagingBuffer")
        && terminal.contains("outputBuffer.append(data)")
-       && terminal.contains("let slice = outputBuffer.nextSlice()")
+       && terminal.contains("let slice = buffer.nextReadySlice()")
+       && terminal.contains("outputBuffer.setReadyHandler")
+       && terminal.contains("diskLimit: backpressure.diskLimit")
        && terminal.contains("output spill failed; retaining queued bytes"))
 
 if failures > 0 { print("R18BackgroundStatusPolicyTests FAILED (\(failures))"); exit(1) }

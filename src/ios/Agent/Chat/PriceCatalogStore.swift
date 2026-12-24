@@ -439,7 +439,14 @@ final class PriceCatalogStore: ObservableObject {
             foregroundObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in await self?.refreshIfNeeded() }
+                // [R19.5 E1] Automatic price-catalog refresh is optional
+                // background work; the manual "Refresh now"/settings appear
+                // path (`refreshOnAppear`) stays direct for the waiting user.
+                Task { @MainActor in
+                    _ = try? await LaunchTaskBudget.shared.run(.background) {
+                        await self?.refreshIfNeeded()
+                    }
+                }
             }
             if observeProviderConfig {
                 // "Follow the app's model catalog refresh": ProviderConfigStore
@@ -449,7 +456,11 @@ final class PriceCatalogStore: ObservableObject {
                 ProviderConfigStore.shared.objectWillChange
                     .debounce(for: .milliseconds(800), scheduler: RunLoop.main)
                     .sink { [weak self] _ in
-                        Task { @MainActor in await self?.refreshIfNeeded() }
+                        Task { @MainActor in
+                            _ = try? await LaunchTaskBudget.shared.run(.background) {
+                                await self?.refreshIfNeeded()
+                            }
+                        }
                     }
                     .store(in: &cancellables)
             }
@@ -601,7 +612,11 @@ final class PriceCatalogStore: ObservableObject {
         request.timeoutInterval = 20
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.compat14Data(for: request)
+        // [R19.5 E3] Price-catalog refresh is a network-heavy exchange; the
+        // lease covers only the HTTP call (timeout/retry semantics unchanged).
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await session.compat14Data(for: request)
+        }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw PriceCatalogFetchError.http((response as? HTTPURLResponse)?.statusCode ?? -1)
         }

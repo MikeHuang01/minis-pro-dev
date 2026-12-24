@@ -302,13 +302,6 @@ extension SelectableMarkdownView {
                 }
                 return false
             }
-            // [T-cell-link-broker] iOS 14 cannot override `\.openURL`, so the
-            // environment action here is the system one; send the app's own
-            // schemes to the broker directly.
-            if #available(iOS 15.0, *) {} else if MinisOpenURLBroker.isSupportedScheme(URL.scheme) {
-                MainActor.assumeIsolated { MinisOpenURLBroker.shared.offer(URL) }
-                return false
-            }
             if let openURL {
                 openURL(URL)
             } else {

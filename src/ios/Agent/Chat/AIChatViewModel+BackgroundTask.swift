@@ -1121,6 +1121,9 @@ extension AIChatViewModel {
     }
 
     func clearChat() {
+        // R19.5 P2: invalidate any in-flight lazy model-history load and mark
+        // the cleared session loaded with an empty history (next send is clean).
+        resetLazyModelHistoryAfterClear()
         messages.removeAll()
         agentHistory.removeAll()
         toolSnapshots.removeAll()

@@ -570,13 +570,20 @@ struct AsyncImagePreviewView: View {
                 .padding(.horizontal)
                 .padding(.top, 2)
             }, alignment: .topLeading)
-            .compatTask {
-                if let (data, _) = try? await NetworkSessionFactory.plain().data(from: url),
-                   let img = UIImage(data: data) {
-                    loadedImage = img
-                }
+            // [R19.5] Remote full-screen preview through ThumbnailCache: full
+            // original resolution, coalesced download+decode under the shared
+            // `.network` / `.fileDecode` leases, revalidated after the
+            // freshness window (or immediately if the bucket id changes).
+            .compatTask(id: minisMediaCacheKey(for: url)) {
+                await loadRemotePreview()
             }
         }
     }
-}
 
+    @MainActor
+    private func loadRemotePreview() async {
+        let img = await loadSharedFullImage(for: url)
+        guard !Task.isCancelled else { return }
+        if let img { loadedImage = img }
+    }
+}

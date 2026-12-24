@@ -2,8 +2,8 @@
 //  CompatShareLink.swift
 //  Minis
 //
-//  UIKit fallback for older releases and for versions affected by the
-//  system AirDrop activity icon crash. Keep native ShareLink on newer iOS.
+//  UIKit fallback for iOS 16.0–16.3, which are affected by the system AirDrop
+//  activity icon crash. Native ShareLink is used on iOS 16.4+.
 //
 
 import SwiftUI
@@ -62,7 +62,7 @@ struct CompatShareLink: View {
     }
 }
 
-/// `UIActivityViewController` bridge used by the iOS 15 share fallback.
+/// `UIActivityViewController` bridge used by the iOS 16.0–16.3 share fallback.
 struct CompatActivityView: UIViewControllerRepresentable {
     let items: [Any]
 

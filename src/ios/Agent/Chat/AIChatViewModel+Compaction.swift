@@ -484,6 +484,9 @@ extension AIChatViewModel {
 
     /// Compact then send the pending message.
     func compactAndSend() {
+        // R19.5 P2: target selection + compaction need the complete history;
+        // defer the whole flow (including its queued bubble) until it is ready.
+        if deferUntilModelHistoryReady({ [weak self] in self?.compactAndSend() }) { return }
         showCompactBeforeSendPrompt = false
         let text = pendingSendText ?? ""
         let atts = pendingSendAttachments
@@ -705,6 +708,8 @@ extension AIChatViewModel {
     /// mutated. The kept tail (live anchor for the next turn) is whatever the
     /// user types next — there is no "auto-keep last N user turns" magic.
     func compactAll() {
+        // R19.5 P2: needs the complete model history (also picks the target).
+        if deferUntilModelHistoryReady({ [weak self] in self?.compactAll() }) { return }
         guard !isProcessing else {
             appendSystemInfo("Cannot compact while processing.", icon: "arrow.down.right.and.arrow.up.left")
             return
@@ -978,6 +983,10 @@ extension AIChatViewModel {
             appendSystemInfo("Cannot revert compact while compaction is in progress.", icon: "arrow.uturn.backward")
             return
         }
+        // R19.5 P2: revert reads cachedLatestMarker + the complete history; the
+        // lazy load fills both. Placed after the refusal guards so their user
+        // notices are unchanged.
+        guard await ensureModelHistoryLoaded(reason: "revertCompact") else { return }
         guard let marker = cachedLatestMarker else {
             logger.info("[Compact] revert: no marker to revert")
             appendSystemInfo("Nothing to revert — no compact marker on this session.", icon: "arrow.uturn.backward")
@@ -1014,6 +1023,9 @@ extension AIChatViewModel {
         // [T-ctx-measure-outbound] The history just grew back. loadSession
         // re-seeded the calibration; show the restored size rather than the
         // report from the compacted context, which would under-read it.
+        // R19.5 P2: loadSession returns after the bounded preview; measure
+        // against the complete model history once it is committed.
+        _ = await ensureModelHistoryLoaded(reason: "revertCompactAfterLoad")
         publishMeasuredContextUsage()
         logger.info("[CtxMeter] reverted marker=\(marker.id.prefix(8)) measured=\(self.measureOutboundContextTokens())")
         if let next {
@@ -1044,6 +1056,12 @@ extension AIChatViewModel {
             return
         }
         guard let sessionId else { return }
+        // R19.5 P2: compact boundaries are agentHistory indexes — await the
+        // complete model history first (fast no-op once loaded).
+        guard await ensureModelHistoryLoaded(reason: "compactBefore") else {
+            logger.error("[Compact] model history not loaded — compaction aborted")
+            return
+        }
         // [T-ios-compact-model-fallback] Per-RUN state: a model that was out of
         // quota an hour ago may be fine now, so the burn list must not persist
         // across compactions. `isCompacting` above makes runs non-overlapping,

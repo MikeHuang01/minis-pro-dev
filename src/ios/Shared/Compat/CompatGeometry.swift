@@ -2,11 +2,11 @@
 //  CompatGeometry.swift
 //  Minis
 //
-//  iOS 15 compatibility layer — `onGeometryChange(for:of:action:)` (iOS 18).
+//  iOS 16–17 fallback for `onGeometryChange(for:of:action:)` (iOS 18).
 //
 //  The app uses it to publish a view's size / global frame / top safe-area
 //  inset into `@State`. The implementation below reproduces the *observable*
-//  contract with primitives that exist on iOS 15: a zero-appearance
+//  contract with primitives available on iOS 16: a zero-appearance
 //  `GeometryReader` in the background writes the measured geometry into a
 //  `PreferenceKey`, and `.onPreferenceChange` (iOS 13+) applies the caller's
 //  transform and forwards only genuine changes.
@@ -85,7 +85,7 @@ private struct CompatGeometryObserver<Observed: View, T: Equatable>: View {
     /// and preferences flow up the tree: without the two resets below an
     /// observer also received the geometry of any NESTED observer in its
     /// content (reduce keeps whichever value is non-zero), and leaked its own
-    /// value to every observer above it. On iOS 14–17 the input bar's height
+    /// value to every observer above it. On iOS 16–17 the input bar's height
     /// came back as its bottom button row's, so the slash popup and the
     /// message list's bottom inset were laid out against the wrong height.
     var body: some View {
@@ -119,7 +119,7 @@ private struct CompatGeometryObserver<Observed: View, T: Equatable>: View {
 // MARK: - Public API
 
 extension View {
-    /// `onGeometryChange(for:of:action:)` (iOS 18) with an iOS 15 fallback.
+    /// `onGeometryChange(for:of:action:)` (iOS 18) with an iOS 16–17 fallback.
     @ViewBuilder
     /// Note the unlabeled `transform` parameter: the SDK's
     /// `onGeometryChange(for:) { proxy in … } action: { … }` call shape puts the
@@ -144,4 +144,3 @@ extension View {
         }
     }
 }
-

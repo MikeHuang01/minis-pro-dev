@@ -1,9 +1,8 @@
 import AppIntents
 import Foundation
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is available on the iOS 16 deployment floor; canImport keeps
+// the source portable across SDK configurations.
 #if canImport(AppIntents)
 
 /// [T-shortcut-envvar] "Save Environment Variable to Minis" — store text a
@@ -26,7 +25,6 @@ import Foundation
 /// Not registered in MinisShortcutsProvider: it is a building block for the
 /// user's own Shortcuts, found under the app's actions, with no Siri phrase
 /// of its own.
-@available(iOS 16.0, *)
 struct SaveEnvVarIntent: AppIntent {
     static var title: LocalizedStringResource = "Save Environment Variable to Minis"
     static var description = IntentDescription("Saves text from Shortcuts, such as a received message, as the environment variable MINIS_SHORTCUT_OPT_ followed by the name suffix. Every Minis session can read it in the shell, saving the same name again updates it, and it can be deleted under Settings → Environment Variables.")

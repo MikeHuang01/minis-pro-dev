@@ -204,6 +204,19 @@ check("kernel restart guidance is localized",
 check("obsolete Prepare Maintenance Restart path is removed",
       !management.contains("Prepare Maintenance Restart")
         && !management.contains("showMaintenanceRestartConfirmation"))
+let minisDevCard = block(after: "private var minisDevSection: some View {", in: management)
+check("R19.5 MinisDev maintenance launch row lives in Actions, not duplicated in the MinisDev card",
+      actions.contains("Prepare Maintenance Launch for MinisDev")
+        && actions.contains("armMinisDevColdLaunch()")
+        && actions.contains(".disabled(minisDevControlsDisabled)")
+        && !minisDevCard.contains("Prepare Maintenance Launch for MinisDev")
+        && !minisDevCard.contains("armMinisDevColdLaunch")
+        && management.components(separatedBy: "armMinisDevColdLaunch()").count - 1 == 2)
+check("R19.5 MinisDev Files and URL controls use the shorter localized keys",
+      management.contains("Label(AppLocalized(\"Choose MinisDev from Files\")")
+        && management.contains("TextField(AppLocalized(\"MinisDev remote link\"),")
+        && !management.contains("AppLocalized(\"Choose MinisDevOfflineKit.tar.gz from Files\")")
+        && !management.contains("AppLocalized(\"Authorized HTTPS URL to MinisDevOfflineKit.tar.gz\")"))
 
 print("\n[2] Persistent backup storage is contained and a real directory")
 let restorePersisted = block(after: "private func restorePersistedBackupIfAvailable()", in: management)
@@ -237,7 +250,7 @@ check("successful restore clears its persisted backup after restoring data",
 print("\n[3] Rootfs status and error messages use localization helpers")
 check("installed/not-installed status is localized",
       management.contains("Text(AppLocalized(\"Status\"))")
-        && management.contains("Text(AppLocalized(Compat14LocalizationValue(viewModel.isInstalled ? \"Installed\" : \"Not Installed\")))"))
+        && management.contains("Text(AppLocalized(key: viewModel.isInstalled ? \"Installed\" : \"Not Installed\"))"))
 localizedAssignments(management, label: "Rootfs Management")
 localizedAssignments(resetButton, label: "RootfsResetButton")
 check("quick-reset progress placeholder uses AppLocalized",

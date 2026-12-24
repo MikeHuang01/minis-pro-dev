@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// R19.4 debt-guard executable harness (N2 usage ledger / Widget / Soul).
+// R19.4/R19.5 debt-guard executable harness (N2 usage ledger / Widget / Soul).
 //
 // Compiles the SHIPPING pure `UsageLedgerPolicy` block extracted verbatim from
 // `Agent/Usage/UsageLedgerStore.swift`, and the SHIPPING Foundation-only
@@ -7,11 +7,13 @@
 //   - placeholder rows (unknown usage flagged `hasUsageSample == false`) that a
 //     real sample/terminal write upgrades without faking a measured zero,
 //   - first terminal outcome/finishedAt preserved, late snapshots never
-//     downgrade, cross-model `modelIds` unioned, legacy JSON still decodes,
+//     downgrade, per-model token buckets split by snapshot delta without
+//     double-counting, legacy JSON migrated, new fields round-trip,
 //   - parent-session deletion pruning children/grandchildren by fixed point,
 //   - Widget snapshot round-trip/redaction keeping running/unread/unfinished.
 // Static checks pin the wiring in UsageLedgerStore, WidgetSnapshotWriter,
-// ChatsWidget and ShareContactDonationCenter plus existing widget l10n keys.
+// AgentJobRegistry, ChatsWidget and ShareContactDonationCenter plus existing
+// widget l10n keys.
 //
 // Foundation-only, standalone; no UIKit, network, or billable request.
 // Run: swift R194DebtGuardTests.swift   (needs swift in PATH, macOS/Linux)
@@ -66,6 +68,7 @@ func runSwiftHarness(_ label: String, _ body: String) {
 }
 
 let ledgerSource = source("Agent/Usage/UsageLedgerStore.swift")
+let jobRegistrySource = source("Agent/Jobs/AgentJobRegistry.swift")
 let contextUsageSource = source("Agent/Chat/AIChatViewModel+ContextUsage.swift")
 let writerSource = source("Agent/WidgetSnapshotWriter.swift")
 let snapshotSource = source("Shared/WidgetSnapshot.swift")
@@ -76,7 +79,7 @@ let catalogSource = source("Localizable.xcstrings")
 
 print("\n[1] N2 wiring — start/placeholder hook, parent cleanup, multi-model ids")
 check("scoped sources readable",
-      !ledgerSource.isEmpty && !contextUsageSource.isEmpty && !writerSource.isEmpty
+      !ledgerSource.isEmpty && !jobRegistrySource.isEmpty && !contextUsageSource.isEmpty && !writerSource.isEmpty
       && !snapshotSource.isEmpty && !widgetViewSource.isEmpty && !soulSource.isEmpty
       && !deletionSource.isEmpty && !catalogSource.isEmpty)
 let observesFinish = ledgerSource.contains("forName: .agentJobDidFinish")
@@ -101,21 +104,34 @@ let placeholderHonest = ledgerSource.contains("hasUsageSample: hasSample")
     && ledgerSource.contains("var hasSample = false")
 check("missing VM/usage writes a placeholder flagged not-sampled, never faked 0",
       placeholderHonest)
+let explicitRegistryHooks = jobRegistrySource.contains("UsageLedgerStore.shared.recordRunStart(job)")
+    && jobRegistrySource.contains("UsageLedgerStore.shared.recordRunFinish(job)")
+    && ledgerSource.contains("func recordRunStart(_ job: AgentJob, flushNow: Bool = true)")
+    && ledgerSource.contains("func recordRunFinish(_ job: AgentJob)")
+    && ledgerSource.contains("if entry.isTerminal || flushNow")
+check("markRunning/recordFire/finish call explicit ledger hooks; start flushes now",
+      explicitRegistryHooks
+      && jobRegistrySource.contains("func markRunning(_ jobId: String, sessionId: String?) {")
+      && jobRegistrySource.contains("func recordFire(_ jobId: String, sessionId: String?, ok: Bool) {"))
 let cleansParent = ledgerSource.contains("func removeSession(sessionId: String)")
     && ledgerSource.contains("UsageLedgerPolicy.removeSession(sessionId, from: &records)")
     && ledgerSource.contains("static func removeSession(_ sessionId: String, from entries: inout [UsageLedgerEntry])")
     && deletionSource.contains("UsageLedgerStore.shared.removeSession(sessionId: id)")
+    && ledgerSource.contains("removedRunIds.formUnion(removed)")
+    && ledgerSource.contains("if removedRunIds.contains(runId) { return }")
 check("UsageLedgerStore exposes removeSession(sessionId:) and ChatStore's delete funnel calls it",
       cleansParent)
-let recordsModels = ledgerSource.contains("var modelIds: [String] = []")
-    && ledgerSource.contains("normalizedModelIds(old.allModelIds + incoming.allModelIds)")
-    && ledgerSource.contains("modelIds: model.map { [$0] } ?? []")
-check("run model ids are recorded and unioned across snapshots", recordsModels)
+let perModelSchema = ledgerSource.contains("struct UsageLedgerModelBucket: Codable, Equatable, Sendable")
+    && ledgerSource.contains("var modelBuckets: [UsageLedgerModelBucket] = []")
+    && ledgerSource.contains("let delta = deltaTotals(targetAggregate, oldAggregate)")
+    && ledgerSource.contains("UsageLedgerModelBucket(model: observedModel, totals: delta)")
+    && ledgerSource.contains("buckets.compactMap(\\.model)")
+check("true per-model buckets split snapshot deltas and union model ids", perModelSchema)
 check("ledger keeps the first terminal outcome and only upgrades sample flag",
       ledgerSource.contains("merged.hasUsageSample = old.hasUsageSample || incoming.hasUsageSample")
       && ledgerSource.contains("if old.isTerminal { merged.status = old.status }"))
 
-print("\n[2] Widget wiring — real running/unread/unfinished fields, privacy, coalescing")
+print("\n[2] Widget wiring — real states, privacy, off-main serialized disk writes")
 let readsLiveStates = writerSource.contains("let activeIds = tracker.activeSessions")
     && writerSource.contains("let delegatingIds = tracker.delegatingSessions")
     && writerSource.contains("let unreadIds = badgeStore.unreadSessionIds")
@@ -133,11 +149,31 @@ let privacyKept = writerSource.contains("let preview = hideContent")
     && writerSource.contains("WidgetSnapshotStore.scrubExistingSnapshot()")
     && !writerSource.contains("unfinished=0")
 check("hideContent redacts preview before encoding; scrub and truthful log kept", privacyKept)
-let coalesced = writerSource.contains("if lastPublishedSnapshot == snapshot, FileManager.default.fileExists(atPath: url.path)")
-    && writerSource.contains("lastPublishedSnapshot = snapshot")
-    && writerSource.contains("SessionBadgeStore.shared.$badgeStates")
-    && writerSource.contains("SessionActivityTracker.shared.$busySessions")
-check("state sinks feed throttled scheduler and identical snapshots skip write/reload", coalesced)
+let coordinatorBody = slice(writerSource, from: "final class WidgetSnapshotCoordinator",
+                            to: "private enum WidgetSnapshotCommitResult") ?? ""
+let diskWriterBody = slice(writerSource, from: "private actor WidgetSnapshotDiskWriter",
+                           to: "private func widgetCategoryIcon") ?? ""
+let gateBody = slice(writerSource, from: "private final class WidgetSnapshotWriteGate",
+                     to: "private actor WidgetSnapshotDiskWriter") ?? ""
+let offMainSerial = !coordinatorBody.isEmpty && !diskWriterBody.isEmpty && !gateBody.isEmpty
+    && coordinatorBody.contains("await WidgetSnapshotDiskWriter.shared.publish(")
+    && coordinatorBody.contains("writeGate.withLock { WidgetSnapshotStore.scrubExistingSnapshot() }")
+    && !coordinatorBody.contains("JSONEncoder().encode")
+    && !coordinatorBody.contains("data.write(")
+    && !coordinatorBody.contains("WidgetCenter.shared.reloadTimelines")
+    && diskWriterBody.contains("JSONEncoder().encode(snapshot)")
+    && diskWriterBody.contains("gate.commit(data: data")
+    && diskWriterBody.contains("WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)")
+    && gateBody.contains("data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])")
+check("encode/atomic write/reload run on background actor; main only gathers/scrubs", offMainSerial)
+let serializedDedupe = gateBody.contains("guard self.generation == generation else { return .stale }")
+    && gateBody.contains("lastPublishedSnapshot.hasSamePublishedContent(as: snapshot)")
+    && gateBody.contains("FileManager.default.fileExists(atPath: url.path)")
+    && gateBody.contains("lastPublishedSnapshot = snapshot")
+    && coordinatorBody.contains("_ = writeGate.advance()")
+    && coordinatorBody.contains("SessionBadgeStore.shared.$badgeStates")
+    && coordinatorBody.contains("SessionActivityTracker.shared.$busySessions")
+check("generation gate guards commit/privacy scrub and dedupes existing snapshots", serializedDedupe)
 let viewShowsStates = widgetViewSource.contains("snapshot.unfinished")
     && widgetViewSource.contains("unfinishedIds.contains(chat.id)")
     && widgetViewSource.contains("visibleRunningCount")
@@ -151,6 +187,7 @@ let modelContract = snapshotSource.contains("struct WidgetSnapshot: Codable, Equ
     && snapshotSource.contains("struct WidgetChat: Codable, Equatable, Identifiable, Sendable")
     && snapshotSource.contains("struct WidgetUnfinished: Codable, Equatable, Identifiable, Sendable")
     && snapshotSource.contains("static let reasonPaused = \"paused\"")
+    && snapshotSource.contains("func hasSamePublishedContent(as other: WidgetSnapshot) -> Bool")
     && snapshotSource.contains("unfinished: unfinished")
 check("snapshot value types stay Equatable/Sendable and redact previews only", modelContract)
 
@@ -168,17 +205,17 @@ if let setRange = soulSource.range(of: "defaults.set(tracked, forKey: Self.ident
 }
 let usesScopedDelete = soulSource.contains("INInteraction.delete(with: identifiers)")
     && !soulSource.contains("INInteraction.delete(withIdentifiers:")
-let deleteAllCount = soulSource.components(separatedBy: "INInteraction.deleteAll").count - 1
 let revokeBody = slice(soulSource, from: "private static func revokeOwnDonations",
                        to: "@MainActor\n    private func heroImage") ?? ""
 let ensureBody = slice(soulSource, from: "private func performDonationIfEnabled",
                        to: "private static let signatureKey") ?? ""
-check("tracked donations are deleted by exact identifiers, not deleteAll",
-      usesScopedDelete && ensureBody.contains("Self.delete(identifiers: previousIdentifiers")
-      && !ensureBody.contains("INInteraction.deleteAll"))
-check("deleteAll survives only as the once-per-install legacy untracked fallback",
-      deleteAllCount == 1 && revokeBody.contains("if !tracked.isEmpty")
-      && revokeBody.contains("INInteraction.deleteAll(completion: nil)"))
+check("tracked donations are deleted by exact identifiers only",
+      usesScopedDelete && ensureBody.contains("Self.delete(identifiers: previousIdentifiers"))
+check("Soul never calls deleteAll; legacy untracked install only drops stale bookkeeping",
+      !soulSource.contains("deleteAll")
+      && revokeBody.contains("if !tracked.isEmpty")
+      && revokeBody.contains("defaults.removeObject(forKey: signatureKey)")
+      && !revokeBody.contains("INInteraction.delete("))
 let soulVisualsPreserved = soulSource.contains("SoulIconImage.decode(icon)")
     && soulSource.contains("image.pngData()")
     && soulSource.contains("INImage(imageData: data)")
@@ -228,11 +265,13 @@ let t0 = Date(timeIntervalSince1970: 1_000_000)
 func entry(_ run: String, parent: String? = "P", job: String = "job", model: String? = "model-x",
            input: Int = 0, output: Int = 0, cacheRead: Int = 0, cacheWrite: Int = 0,
            status: String = "running", updated: Date = t0, finished: Date? = nil,
-           modelIds: [String] = [], hasSample: Bool = true) -> UsageLedgerEntry {
+           modelIds: [String] = [], hasSample: Bool = true,
+           buckets: [UsageLedgerModelBucket] = []) -> UsageLedgerEntry {
     UsageLedgerEntry(parentSessionId: parent, runSessionId: run, jobId: job, model: model,
                      inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead,
                      cacheWriteTokens: cacheWrite, updatedAt: updated, finishedAt: finished,
-                     status: status, modelIds: modelIds, hasUsageSample: hasSample)
+                     status: status, modelIds: modelIds, hasUsageSample: hasSample,
+                     modelBuckets: buckets)
 }
 
 // A. Placeholder at run start: unknown usage is flagged, not a measured zero.
@@ -262,11 +301,39 @@ do {
     UsageLedgerPolicy.upsert(entry("run-ph", model: "model-c", input: 150, output: 45,
                                    status: "running", updated: lateAt, hasSample: false), into: &rows)
     verify(rows[0].status == "done" && rows[0].finishedAt == doneAt, "late running/placeholder cannot downgrade terminal outcome or time")
-    verify(rows[0].inputTokens == 180 && rows[0].outputTokens == 45, "late non-terminal snapshot may only raise buckets")
+    verify(rows[0].inputTokens == 180 && rows[0].outputTokens == 30,
+           "unsampled placeholder cannot inject tokens into the aggregate")
     verify(rows[0].hasUsageSample, "late unsampled placeholder never clears an observed sample flag")
+    verify(rows[0].totals(forModel: "model-a").input == 100
+           && rows[0].totals(forModel: "model-a").output == 20
+           && rows[0].totals(forModel: "model-b").input == 80
+           && rows[0].totals(forModel: "model-b").output == 10
+           && rows[0].totals(forModel: "model-b").cacheRead == 12,
+           "snapshot deltas split per model: A keeps 100/20, B gets 80/10/12")
+    verify(UsageLedgerPolicy.sumBuckets(rows[0].modelBuckets) == rows[0].totals,
+           "per-model buckets always sum to the run aggregate")
+    verify(UsageLedgerPolicy.totals(forParent: "P", in: rows).input == 180
+           && UsageLedgerPolicy.totals(forParent: "P", in: rows).output == 30
+           && UsageLedgerPolicy.totals(forParent: "P", in: rows).cacheRead == 12,
+           "parent totals equal the aggregate once, never the sum of snapshots")
+
+    let resumedAt = lateAt.addingTimeInterval(1)
+    UsageLedgerPolicy.upsert(entry("run-ph", model: "model-c", input: 200, output: 45, cacheRead: 12,
+                                   status: "running", updated: resumedAt), into: &rows)
+    verify(rows[0].status == "done" && rows[0].finishedAt == doneAt,
+           "late real snapshot still cannot downgrade terminal status/time")
+    verify(rows[0].totals(forModel: "model-a").input == 100
+           && rows[0].totals(forModel: "model-b").input == 80
+           && rows[0].totals(forModel: "model-c") == UsageLedgerTotals(input: 20, output: 15),
+           "later model-C delta adds only the new 20 input / 15 output")
+    verify(rows[0].totals == UsageLedgerTotals(input: 200, output: 45, cacheRead: 12)
+           && UsageLedgerPolicy.sumBuckets(rows[0].modelBuckets) == rows[0].totals,
+           "cross-model aggregate is 200/45/12 with no double count")
     verify(rows[0].allModelIds == ["model-a", "model-b", "model-c"], "cross-model run keeps every observed model id once")
     verify(rows[0].model == "model-c", "existing latest-primary model field kept for older readers")
-    verify(UsageLedgerPolicy.totals(forParent: "P", in: rows).input == 180, "cross-model snapshots do not double-add")
+    verify(UsageLedgerPolicy.totals(forParent: "P", in: rows).input == 200
+           && UsageLedgerPolicy.totals(forParent: "P", in: rows).output == 45,
+           "parent totals track the final aggregate, not each model snapshot cumulatively")
 }
 
 // B. Terminal without any snapshot still leaves one row; first outcome wins.
@@ -305,6 +372,8 @@ do {
         return rows
     }
     var parentRows = sample()
+    verify(UsageLedgerPolicy.removedSessionIds("P", in: parentRows) == Set(["P", "c1", "g1", "g2", "c2"]),
+           "deletion tree includes self, children, grandchildren and deeper runs")
     UsageLedgerPolicy.removeSession("P", from: &parentRows)
     verify(Set(parentRows.map(\.runSessionId)) == Set(["d1", "nx"]),
            "deleting parent removes itself, children, grandchildren and deeper runs only")
@@ -315,7 +384,7 @@ do {
     verify(sample().count == 7, "pruning does not mutate unrelated entries")
 }
 
-// D. Legacy JSON without new keys decodes; new fields round-trip.
+// D. Legacy JSON migrates per model; new buckets/fields round-trip.
 do {
     let legacyObject: [String: Any] = [
         "parentSessionId": "P", "runSessionId": "legacy", "jobId": "j-legacy", "model": "m-old",
@@ -326,20 +395,72 @@ do {
     do {
         let decoded = try JSONDecoder().decode(UsageLedgerEntry.self, from: legacyData)
         verify(decoded.inputTokens == 12 && decoded.status == "done", "legacy ledger row decodes unchanged")
-        verify(decoded.hasUsageSample && decoded.modelIds.isEmpty && decoded.allModelIds == ["m-old"],
-               "legacy row counts as sampled and derives model ids from primary model")
+        verify(decoded.hasUsageSample && decoded.allModelIds == ["m-old"]
+               && decoded.totals(forModel: "m-old") == UsageLedgerTotals(input: 12, output: 3, cacheRead: 1, cacheWrite: 2),
+               "single-model legacy aggregate migrates into that model's bucket")
+        verify(decoded.totals == UsageLedgerTotals(input: 12, output: 3, cacheRead: 1, cacheWrite: 2),
+               "legacy migration preserves the parent totals")
     } catch {
         verify(false, "legacy decode threw \(error)")
     }
-    let modern = entry("rt", model: "m-a", input: 7, status: "done", updated: t0, finished: t0,
-                       modelIds: ["m-a", "m-b"], hasSample: false)
+
+    let ambiguousObject: [String: Any] = [
+        "parentSessionId": "P", "runSessionId": "legacy-amb", "jobId": "j-amb", "model": "m-b",
+        "modelIds": ["m-a", "m-b"], "inputTokens": 150, "outputTokens": 20,
+        "updatedAt": 0, "status": "running"
+    ]
+    let ambiguousData = try! JSONSerialization.data(withJSONObject: ambiguousObject)
+    do {
+        let decoded = try JSONDecoder().decode(UsageLedgerEntry.self, from: ambiguousData)
+        verify(decoded.modelBuckets.count == 1 && decoded.modelBuckets[0].model == nil
+               && decoded.modelBuckets[0].totals == UsageLedgerTotals(input: 150, output: 20),
+               "multi-model legacy aggregate is kept unattributed instead of guessed")
+        verify(decoded.allModelIds == ["m-a", "m-b"] && decoded.totals.input == 150,
+               "ambiguous legacy row still lists its model ids and total")
+        var migratedRows: [UsageLedgerEntry] = []
+        UsageLedgerPolicy.upsert(decoded, into: &migratedRows)
+        UsageLedgerPolicy.upsert(entry("legacy-amb", model: "m-b", input: 170, output: 25,
+                                       updated: t0.addingTimeInterval(1), finished: t0.addingTimeInterval(1),
+                                       status: "done"), into: &migratedRows)
+        verify(migratedRows[0].totals(forModel: nil).input == 150
+               && migratedRows[0].totals(forModel: "m-b") == UsageLedgerTotals(input: 20, output: 5)
+               && migratedRows[0].totals == UsageLedgerTotals(input: 170, output: 25),
+               "only the new delta is attributed after legacy migration; no double count")
+    } catch {
+        verify(false, "ambiguous legacy decode threw \(error)")
+    }
+
+    let modern = UsageLedgerEntry(
+        parentSessionId: "P", runSessionId: "rt", jobId: "job", model: "m-b",
+        inputTokens: 150, outputTokens: 25, cacheReadTokens: 5, cacheWriteTokens: 0,
+        updatedAt: t0, finishedAt: t0, status: "done", modelIds: ["m-a", "m-b"], hasUsageSample: true,
+        modelBuckets: [UsageLedgerModelBucket(model: "m-a", inputTokens: 100, outputTokens: 20),
+                       UsageLedgerModelBucket(model: "m-b", inputTokens: 50, outputTokens: 5, cacheReadTokens: 5)]
+    )
     do {
         let data = try JSONEncoder().encode(modern)
         let back = try JSONDecoder().decode(UsageLedgerEntry.self, from: data)
-        verify(back == modern && back.modelIds == ["m-a", "m-b"] && !back.hasUsageSample,
-               "new modelIds/hasUsageSample fields survive JSON round-trip")
+        verify(back == modern && back.modelBuckets == modern.modelBuckets
+               && back.totals(forModel: "m-a") == UsageLedgerTotals(input: 100, output: 20)
+               && back.totals(forModel: "m-b") == UsageLedgerTotals(input: 50, output: 5, cacheRead: 5),
+               "per-model buckets and ids survive JSON round-trip")
+        var explicitMerge: [UsageLedgerEntry] = [modern]
+        UsageLedgerPolicy.upsert(back, into: &explicitMerge)
+        verify(explicitMerge[0].totals(forModel: "m-a") == UsageLedgerTotals(input: 100, output: 20)
+               && explicitMerge[0].totals(forModel: "m-b") == UsageLedgerTotals(input: 50, output: 5, cacheRead: 5),
+               "re-upserting explicit buckets merges by model max without re-attribution")
     } catch {
         verify(false, "modern round-trip threw \(error)")
+    }
+
+    let placeholder = entry("ph-rt", model: "m-a", status: "running", modelIds: ["m-a"], hasSample: false)
+    do {
+        let data = try JSONEncoder().encode(placeholder)
+        let back = try JSONDecoder().decode(UsageLedgerEntry.self, from: data)
+        verify(back == placeholder && !back.hasUsageSample && back.modelBuckets.isEmpty,
+               "unsampled placeholder round-trips without fabricated buckets")
+    } catch {
+        verify(false, "placeholder round-trip threw \(error)")
     }
 }
 
@@ -374,6 +495,15 @@ do {
     let data = try JSONEncoder().encode(sample)
     let decoded = try JSONDecoder().decode(WidgetSnapshot.self, from: data)
     verify(decoded == sample, "snapshot round-trip preserves running/unread/unfinished")
+    let refreshed = WidgetSnapshot(generatedAt: sample.generatedAt + 1,
+                                   hideContent: sample.hideContent, recent: sample.recent,
+                                   unfinished: sample.unfinished)
+    verify(decoded.hasSamePublishedContent(as: refreshed),
+           "content equality ignores generatedAt for throttled dedupe")
+    let changed = WidgetSnapshot(generatedAt: refreshed.generatedAt,
+                                 hideContent: refreshed.hideContent, recent: refreshed.recent,
+                                 unfinished: [])
+    verify(!decoded.hasSamePublishedContent(as: changed), "unfinished count change invalidates dedupe")
     let redacted = decoded.redacted()
     verify(redacted.hideContent, "redacted snapshot is marked hidden")
     verify(redacted.recent[0].preview.isEmpty && redacted.recent[0].previewLines.isEmpty,

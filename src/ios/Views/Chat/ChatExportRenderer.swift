@@ -313,16 +313,9 @@ private struct ChatExportHeaderView: View {
     @ViewBuilder
     private var subtitleLine: some View {
         let font = UIFont.systemFont(ofSize: 13)
-        // [ios14] `ViewThatFits` is iOS 16; below it the one-part-per-line
-        // variant (the second choice above) is used unconditionally — the
-        // single joined line was the wide-header nicety, never the content.
-        if #available(iOS 16.0, *) {
-            ViewThatFits(in: .horizontal) {
-                ExportLabel(text: subtitle.joined(separator: " · "), font: font, color: .secondaryLabel, lines: 1)
-                    .fixedSize()
-                subtitleParts(font: font)
-            }
-        } else {
+        ViewThatFits(in: .horizontal) {
+            ExportLabel(text: subtitle.joined(separator: " · "), font: font, color: .secondaryLabel, lines: 1)
+                .fixedSize()
             subtitleParts(font: font)
         }
     }
@@ -395,7 +388,6 @@ private struct ExportLabel: UIViewRepresentable {
         label.numberOfLines = lines
     }
 
-    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel, context: Context) -> CGSize? {
         let width = proposal.width ?? .greatestFiniteMagnitude
         let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
@@ -495,12 +487,8 @@ final class ChatExportRenderer {
         return Laid(host: host, size: size, breaks: breaks)
     }
 
-    /// `textLayoutManager` is iOS 16; on 14 every text view is TextKit 1.
     private static func usesTextKit1(_ tv: UITextView) -> Bool {
-        if #available(iOS 16.0, *) {
-            return tv.textLayoutManager == nil
-        }
-        return true
+        tv.textLayoutManager == nil
     }
 
     private func collectLineBreaks(in view: UIView, root: UIView, into breaks: inout [CGFloat]) {

@@ -424,11 +424,9 @@ struct ComposerModelSheet: View {
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundColor(Color(UIColor.tertiaryLabel))
                                 }
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 18)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SettingsRowButtonStyle())
+                            .listRowInsets(EdgeInsets())
                         }
                     }
                     card {
@@ -507,11 +505,9 @@ struct ComposerModelSheet: View {
                         .foregroundColor(.accentColor)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
     }
 
     private func select(_ group: ModelGroup) {

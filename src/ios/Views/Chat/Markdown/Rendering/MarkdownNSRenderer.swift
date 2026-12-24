@@ -844,6 +844,14 @@ final class MarkdownNSRenderer {
     private func renderVideoAttachment(source: String) -> NSAttributedString {
         let attachment: VideoAttachment
         if let cached = videoAttachmentCache[source] {
+            // [R19.5] Same-path overwrite (or remote freshness rollover): drop
+            // the old poster + view so the next draw loads the new version.
+            // Mirrors the ImageAttachment fingerprint check above.
+            let currentFp = minisMediaCacheKey(for: source)
+            if let loadedFp = cached.loadedFingerprint, loadedFp != currentFp {
+                imgLogger.info("[MinisVideo][RenderAttach] FINGERPRINT CHANGED src=\(source) old=\(loadedFp) new=\(currentFp) — invalidating cached thumbnail")
+                cached.invalidateThumbnail()
+            }
             attachment = cached
         } else {
             attachment = VideoAttachment(source: source, theme: theme)

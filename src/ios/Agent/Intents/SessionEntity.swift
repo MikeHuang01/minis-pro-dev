@@ -1,13 +1,11 @@
 import AppIntents
 import Foundation
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is available on the iOS 16 deployment floor; canImport keeps
+// the source portable across SDK configurations.
 #if canImport(AppIntents)
 
 /// Wraps a ChatSession as an AppEntity so Shortcuts can reference sessions by name.
-@available(iOS 16.0, *)
 struct SessionEntity: AppEntity {
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "New Session")
     static var defaultQuery = SessionEntityQuery()
@@ -33,7 +31,6 @@ struct SessionEntity: AppEntity {
     }
 }
 
-@available(iOS 16.0, *)
 struct SessionEntityQuery: EntityQuery {
     func entities(for identifiers: [String]) async throws -> [SessionEntity] {
         var results: [SessionEntity] = []

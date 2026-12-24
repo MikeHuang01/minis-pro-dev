@@ -54,7 +54,8 @@ struct OffloadPermissionSettingsView: View {
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
 
             Section {
@@ -202,9 +203,9 @@ struct OffloadPermissionSettingsView: View {
                                 .foregroundColor(.accentColor)
                         }
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
         } header: {
             Text(AppLocalized("Approval Mode"))
@@ -270,6 +271,8 @@ struct OffloadPermissionSettingsView: View {
             } label: {
                 Label(AppLocalized("Probe Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(device.isProbing)
         } header: {
             Text(AppLocalized("Device Capabilities"))

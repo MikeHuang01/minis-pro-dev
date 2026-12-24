@@ -665,9 +665,14 @@ final class OpenAIProvider: LLMProvider {
         // R19 E3: a non-streaming LLM call is a real heavy network request.
         // Only the connect + response body (the actual request) holds the
         // shared `.network` lease; token fetches happen in buildRequest above.
-        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+        let (rawData, rawResponse) = try await HeavyResourceScheduler.shared.withLease(.network) {
             try await NetworkSessionFactory.plain(tag: networkTag).compat14Data(for: request)
         }
+        // [R19.5 PROV-RESPONSE] non-streaming onResponse can replace
+        // status/headers/body before error mapping + JSON parsing.
+        let (response, data) = try ProviderDefinitionRuntime.shared.transformResponse(
+            providerId: providerInstanceId, request: request,
+            response: rawResponse, data: rawData)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
 
         guard (200..<300).contains(statusCode) else {
@@ -758,16 +763,28 @@ final class OpenAIProvider: LLMProvider {
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
 
+        // [R19.5 PROV-STREAM] Live SSE line hook; nil when no active linked
+        // definition declares onStreamEvent, so the normal path is unchanged.
+        let definitionStream: ProviderDefinitionRuntime.StreamSession?
+        do {
+            definitionStream = try ProviderDefinitionRuntime.shared.makeStreamSession(
+                providerId: providerInstanceId, request: request, statusCode: statusCode,
+                headers: ProviderDefinitionRuntime.httpHeaders(from: response))
+        } catch {
+            session.finishTasksAndInvalidate()
+            throw error
+        }
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     continuation.yield(.started)
                     for try await line in byteStream.lines {
+                        let effectiveLine = try definitionStream?.transform(line: line) ?? line
                         // Tolerate `data:` with or without the optional space
                         // — see OpenAIAgentProvider.ssePayload for context
                         // (China Telecom's deepseek-v4-oc endpoint omits it).
-                        guard line.hasPrefix("data:") else { continue }
-                        let after = line.dropFirst(5)
+                        guard effectiveLine.hasPrefix("data:") else { continue }
+                        let after = effectiveLine.dropFirst(5)
                         let payload = after.first == " " ? String(after.dropFirst()) : String(after)
                         if payload == "[DONE]" {
                             continuation.yield(.finished(stopReason: nil))
@@ -794,8 +811,10 @@ final class OpenAIProvider: LLMProvider {
                             }
                         }
                     }
+                    _ = try definitionStream?.finish()
                     continuation.finish()
                 } catch {
+                    definitionStream?.cancel()
                     continuation.finish(throwing: self.mapError(error))
                 }
             }
@@ -805,6 +824,7 @@ final class OpenAIProvider: LLMProvider {
             // to a pool that could hand it to a later request.
             continuation.onTermination = { _ in
                 task.cancel()
+                definitionStream?.cancel()
                 session.finishTasksAndInvalidate()
             }
         }
@@ -1136,14 +1156,25 @@ final class OpenAIProvider: LLMProvider {
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
 
+        let definitionStream: ProviderDefinitionRuntime.StreamSession?
+        do {
+            definitionStream = try ProviderDefinitionRuntime.shared.makeStreamSession(
+                providerId: providerInstanceId, request: request, statusCode: statusCode,
+                headers: ProviderDefinitionRuntime.httpHeaders(from: response))
+        } catch {
+            session.finishTasksAndInvalidate()
+            throw error
+        }
         let lineStream = AsyncThrowingStream<String, Error> { continuation in
             let task = Task {
                 do {
                     for try await line in byteStream.lines {
-                        continuation.yield(line)
+                        continuation.yield(try definitionStream?.transform(line: line) ?? line)
                     }
+                    _ = try definitionStream?.finish()
                     continuation.finish()
                 } catch {
+                    definitionStream?.cancel()
                     continuation.finish(throwing: error)
                 }
             }
@@ -1153,6 +1184,7 @@ final class OpenAIProvider: LLMProvider {
             // to a pool that could hand it to a later request.
             continuation.onTermination = { _ in
                 task.cancel()
+                definitionStream?.cancel()
                 session.finishTasksAndInvalidate()
             }
         }
@@ -1790,7 +1822,12 @@ final class OpenAIProvider: LLMProvider {
         }
         #endif
 
-        let (data, response) = try await sharedSession(tag: networkTag).compat14Data(for: request)
+        // [R19.5 E3] Non-streaming LLM / passthrough exchanges hold the
+        // shared network lease for the HTTP call only.
+        let session = sharedSession(tag: networkTag)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await session.compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         return RawPassthroughResult(
             data: data,
@@ -1909,7 +1946,10 @@ final class OpenAIProvider: LLMProvider {
             // even when the coordinator/CLI budget was 300s. The longer
             // request timeout on streamingSession lets the generation
             // finish.
-            let (data, response) = try await sharedSession(tag: networkTag).compat14Data(for: request)
+            let session = sharedSession(tag: networkTag)
+            let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await session.compat14Data(for: request)
+            }
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
 
             #if DEBUG
@@ -1977,7 +2017,10 @@ final class OpenAIProvider: LLMProvider {
                 // generated image URL can be a large asset and the 60s
                 // default on URLSession.shared can truncate the download.
                 do {
-                    let (imageData, urlResponse) = try await sharedSession(tag: networkTag).compat14Data(from: url)
+                    let session = sharedSession(tag: networkTag)
+                    let (imageData, urlResponse) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                        try await session.compat14Data(from: url)
+                    }
                     let contentType = (urlResponse as? HTTPURLResponse)?
                         .value(forHTTPHeaderField: "Content-Type")
                     let mime = hintMime ?? contentType ?? Self.detectImageMime(imageData)
@@ -2109,7 +2152,10 @@ final class OpenAIProvider: LLMProvider {
         // [T-image-gen-timeout] streamingSession (10-min request timeout)
         // — /images/edits is as slow as /images/generations; the 60s
         // default on URLSession.shared aborts long edits with -1001.
-        let (data, response) = try await sharedSession(tag: networkTag).compat14Data(for: request)
+        let session = sharedSession(tag: networkTag)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await session.compat14Data(for: request)
+        }
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
 
         #if DEBUG

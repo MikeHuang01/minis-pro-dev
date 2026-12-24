@@ -122,8 +122,7 @@ check("no code claims an automatic in-process restart",
 
 check("refresh takes a force flag and paints from cache first",
       view.contains("func refresh(force: Bool = false) {")
-        && view.contains("let cached = MinisDevEnvironmentInstaller.cachedRootHideSnapshot()")
-        && view.contains("if let cached {"))
+        && view.contains("if let cached = MinisDevEnvironmentInstaller.cachedMinisDevSnapshot() {"))
 check("the background scan only re-derives on force",
       view.contains("MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScanIfNeeded(force: force)"))
 // [T-minisdev-scan-producer] Regression guard, fourth device pass.
@@ -139,10 +138,11 @@ check("the background path fills the RootHide cache instead of only reading it",
       view.contains("let hidden = MinisDevEnvironmentInstaller.cachedRootHideStateAndPlan()"))
 // The `?? .unavailable("")` fallback was the thing that swallowed the reason.
 // The `@Published` declaration's `.unavailable("")` initial value is a separate
-// (harmless) placeholder: it is replaced by the first scan before the card can
-// settle, and `isCheckingMinisDevState` covers the frame in between.
+// (harmless) placeholder: R19.5 replaces it from the persisted snapshot in
+// `init` when one exists, and `isCheckingMinisDevState` covers a true miss until
+// the first scan answers.
 check("the empty-reason fallback is gone, so a failure always names its cause",
-      !view.contains("cachedRootHideSnapshot() ?? (state: MinisDevEnvironmentInstaller.RootHideDocumentsState.unavailable(\"\")"))
+      !view.contains("cachedMinisDevSnapshot() ?? (state: MinisDevEnvironmentInstaller.RootHideDocumentsState.unavailable(\"\")"))
 check("onAppear and foreground no longer force a scan",
       view.contains(".onAppear {\n            // [T-rootfs-management-first-paint] Not `force`: the cached scan")
         && view.contains("Foregrounding does NOT re-scan the hidden root"))

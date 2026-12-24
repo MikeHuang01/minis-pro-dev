@@ -542,6 +542,8 @@ struct AddProviderView: View {
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
         } header: {
             Text(AppLocalized("Choose Provider"))
@@ -577,6 +579,8 @@ struct AddProviderView: View {
                         .foregroundColor(Color(UIColor.tertiaryLabel))
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
         } footer: {
             Text(AppLocalized("Import a provider configuration that was exported from another device."))
         }
@@ -617,6 +621,8 @@ struct AddProviderView: View {
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
         } header: {
             Text(AppLocalized("Voice Chat Providers"))
@@ -682,6 +688,8 @@ struct AddProviderView: View {
                                     .foregroundColor(Color(UIColor.tertiaryLabel))
                             }
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 }
             } header: {
@@ -1421,4 +1429,3 @@ struct AddProviderView: View {
         }
     }
 }
-

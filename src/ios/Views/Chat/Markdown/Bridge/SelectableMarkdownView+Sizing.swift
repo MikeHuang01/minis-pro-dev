@@ -47,7 +47,6 @@ extension SelectableMarkdownView {
         return ceil(size.height)
     }
 
-    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectableMarkdownTextView, context: Context) -> CGSize? {
         #if DEBUG
         // [T-scroll-jitter-fold-diag] Slow markdown measurements.

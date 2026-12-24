@@ -78,7 +78,11 @@ final class CopilotOAuthManager: ObservableObject {
             "client_id": CopilotConstants.clientId,
             "scope": CopilotConstants.scope,
         ])
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: req)
+        // [R19.5 E3] Device-flow / GitHub HTTP exchanges hold the shared
+        // network lease for the call itself.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: req)
+        }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CopilotError.deviceFlow(AppLocalized("GitHub did not return a device code."))
@@ -116,7 +120,9 @@ final class CopilotOAuthManager: ObservableObject {
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             ])
 
-            let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: req)
+            let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain().compat14Data(for: req)
+            }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let httpOK = (200...299).contains(status)
             let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -233,7 +239,9 @@ final class CopilotOAuthManager: ObservableObject {
         req.setValue(CopilotConstants.editorPluginVersion, forHTTPHeaderField: "Editor-Plugin-Version")
         req.setValue(CopilotConstants.apiVersion, forHTTPHeaderField: "X-GitHub-Api-Version")
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: req)
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: req)
+        }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

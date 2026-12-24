@@ -142,7 +142,7 @@ final class AudioTapGesture: UITapGestureRecognizer {
         // Playback continues seamlessly — global player is shared with preview
         let preview = MinisAudioPreviewView(fileURL: url)
         let hosting = UIHostingController(rootView: preview)
-        if #available(iOS 15.0, *), let sheet = hosting.sheetPresentationController {
+        if let sheet = hosting.sheetPresentationController {
             sheet.detents = [.large()]
             sheet.prefersGrabberVisible = false
         }

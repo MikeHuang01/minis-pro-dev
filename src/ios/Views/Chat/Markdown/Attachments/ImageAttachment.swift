@@ -408,7 +408,11 @@ final class ImageAttachment: NSTextAttachment {
         // fixes it" report landed in. Fingerprint-keyed so an in-place rewrite
         // of the same minis:// path misses and falls through to a fresh decode.
         let fpKey = minisMediaCacheKey(for: canonicalSrc)
-        if loadedImage == nil, let cached = NativeMediaImageCache.shared.image(for: fpKey) {
+        let isRemoteSource = ["http", "https"].contains(URL(string: canonicalSrc)?.scheme?.lowercased() ?? "")
+        // [R19.5] Remote images must go through ThumbnailCache's freshness /
+        // conditional-revalidation path so a same-URL update is picked up;
+        // the local fingerprint mirror below is only for local files.
+        if loadedImage == nil, !isRemoteSource, let cached = NativeMediaImageCache.shared.image(for: fpKey) {
             adoptLoaded(cached, fingerprint: fpKey, canonicalSrc: canonicalSrc, via: "memory-cache")
             return
         }
@@ -455,11 +459,11 @@ final class ImageAttachment: NSTextAttachment {
         // `displayTargetPixels` needs it off-main where UIScreen is off-limits.
         let screenScale = UIScreen.main.scale
         Task.detached(priority: .userInitiated) {
-            // [R19.4 P6/E3] Local files (minis://, file://, relative) decode
-            // through ThumbnailCache.shared: one decode per file version,
+            // [R19.4/R19.5 P6/E3] Local files (minis://, file://, relative)
+            // decode through ThumbnailCache.shared: one decode per file version,
             // charged to the shared `.fileDecode` lease, bounded by the shared
-            // memory budget. Remote HTTP(S) keeps its direct fetch+decode
-            // below because ThumbnailCache only owns local files.
+            // memory budget. Remote HTTP(S) uses ThumbnailCache's remote path
+            // below (network + fileDecode leases, same-URL revalidation).
             if !isHTTPSource {
                 var localURL: URL?
                 if isMinisURL, let url = URL(string: src) {
@@ -582,8 +586,10 @@ final class ImageAttachment: NSTextAttachment {
                 return
             }
 
-            // Remote HTTP(S) image: ThumbnailCache only decodes local files, so
-            // the existing fetch + downsample stays here (documented residual).
+            // [R19.5] Remote HTTP(S) image: download + decode through
+            // ThumbnailCache.shared under the shared `.network` / `.fileDecode`
+            // leases, coalesced per URL+sizing and conditionally revalidated
+            // against ETag / Last-Modified after the freshness window.
             guard let url = URL(string: src) else {
                 await MainActor.run {
                     guard gen == self.loadGeneration else { return }
@@ -592,45 +598,46 @@ final class ImageAttachment: NSTextAttachment {
                 }
                 return
             }
-            imgLogger.info("[MinisImage][Load] fetching HTTP(S) url=\(src)")
-            let img: UIImage?
-            if let data = try? Data(contentsOf: url) {
-                imgLogger.info("[MinisImage][Load] HTTP fetched \(data.count) bytes src=\(src)")
-                img = downsampleImageData(data, maxPixelSize: displayTargetPixels(for: data, screenScale: screenScale))
-            } else {
-                imgLogger.warning("[MinisImage][Load] HTTP fetch FAILED src=\(src)")
-                img = nil
-            }
-            // Recompute the fingerprint post-load in case the URL changed
-            // state while the fetch was in flight (remote caches are managed
-            // by the URL itself; minis:// now goes through the branch above).
-            let postLoadKey = minisMediaCacheKey(for: src)
-            if let img {
-                imgLogger.info("[MinisImage][Load] SUCCESS src=\(src) finalSize=\(img.size.width)x\(img.size.height) — caching in memory")
-                NativeMediaImageCache.shared.set(img, for: postLoadKey)
-                NativeMediaImageCache.shared.recordSize(img.size, forSource: src)
-                // [T-ios-failed-image-refetch-storm] A previously-failed URL
-                // that now succeeded — clear its negative-cache entry.
-                NativeMediaImageCache.shared.clearFailure(src)
-            } else {
-                imgLogger.warning("[MinisImage][Load] FAILED src=\(src) — no image produced")
-                // [T-ios-failed-image-refetch-storm] Negative-cache remote
-                // failures so cell recycling during scroll doesn't re-fetch the
-                // same broken URL every recycle.
-                NativeMediaImageCache.shared.recordFailure(src)
-            }
-            await MainActor.run {
-                guard gen == self.loadGeneration else {
-                    imgLogger.info("[MinisImage][Load] DROP STALE completion gen=\(gen) current=\(self.loadGeneration) src=\(src)")
-                    return
-                }
-                self.activeThumbnailRequest = nil
-                self.resolvedFileURL = nil
+            imgLogger.info("[MinisImage][Load] requesting remote thumbnail url=\(src)")
+            let request = ThumbnailCache.shared.loadRemoteThumbnail(
+                for: url,
+                sizing: .display(scale: screenScale)
+            ) { [weak self] img in
+                guard let self else { return }
+                let postLoadKey = minisMediaCacheKey(for: src)
                 if let img {
-                    self.adoptLoaded(img, fingerprint: postLoadKey, canonicalSrc: src, via: "http-load")
+                    imgLogger.info("[MinisImage][Load] SUCCESS via ThumbnailCache(remote) src=\(src) finalSize=\(img.size.width)x\(img.size.height)")
+                    NativeMediaImageCache.shared.recordSize(img.size, forSource: src)
+                    // [T-ios-failed-image-refetch-storm] A previously-failed URL
+                    // that now succeeded — clear its negative-cache entry.
+                    NativeMediaImageCache.shared.clearFailure(src)
                 } else {
-                    self.isLoading = false
-                    self.onLoad?()
+                    imgLogger.warning("[MinisImage][Load] FAILED via ThumbnailCache(remote) src=\(src) — no image produced")
+                    // [T-ios-failed-image-refetch-storm] Negative-cache remote
+                    // failures so cell recycling during scroll doesn't re-fetch
+                    // the same broken URL every recycle.
+                    NativeMediaImageCache.shared.recordFailure(src)
+                }
+                DispatchQueue.main.async {
+                    guard gen == self.loadGeneration else {
+                        imgLogger.info("[MinisImage][Load] DROP STALE completion gen=\(gen) current=\(self.loadGeneration) src=\(src)")
+                        return
+                    }
+                    self.activeThumbnailRequest = nil
+                    self.resolvedFileURL = nil
+                    if let img {
+                        self.adoptLoaded(img, fingerprint: postLoadKey, canonicalSrc: src, via: "remote-thumbnail")
+                    } else {
+                        self.isLoading = false
+                        self.onLoad?()
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                if gen == self.loadGeneration, !request.isFinished {
+                    self.activeThumbnailRequest = request
+                } else if gen != self.loadGeneration {
+                    request.cancel()
                 }
             }
         }

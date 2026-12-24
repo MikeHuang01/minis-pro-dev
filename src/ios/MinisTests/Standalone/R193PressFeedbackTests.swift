@@ -19,34 +19,65 @@ func check(_ label: String, _ ok: Bool) {
 let shared = read("Views/Shared/PressHighlightButtonStyle.swift")
 let settings = read("Views/Settings/SettingsSheet.swift")
 let rows = read("Views/ContentView/Sidebar/SessionListRows.swift")
+let tools = read("Views/Settings/ToolsSettingsView.swift")
+let permissions = read("Views/Settings/OffloadPermissionSettingsView.swift")
+func between(_ text: String, _ start: String, _ end: String) -> String {
+    guard let a = text.range(of: start),
+          let b = text.range(of: end, range: a.upperBound..<text.endIndex) else { return "" }
+    return String(text[a.lowerBound..<b.lowerBound])
+}
 
 check("composer/thinking capsules use the Bot-tinted palette and fade only on release",
       shared.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)")
       && shared.contains("PressFeedback.overlayTint(colorScheme)")
       && shared.contains("Color(red: 202.0 / 255.0, green: 201.0 / 255.0, blue: 208.0 / 255.0)")
       && shared.contains(".allowsHitTesting(false)"))
-check("settings rows paint the full-width Bot fill instead of an inset dark rectangle",
-      settings.contains(".listRowBackground(")
-      && settings.contains("settingsRowPress.pressedID == id || heldSettingsRowID == id")
-      && settings.contains("PressFeedback.rowFill(settingsColorScheme)")
-      && settings.contains(".buttonStyle(SettingsNavigationRowButtonStyle(id: id, tracker: settingsRowPress))")
-      && !settings.contains("Color.primary.opacity(heldSettingsRowID == id"))
-check("settings press state is reported strictly from Button isPressed",
-      settings.contains("onChange(of: configuration.isPressed)")
-      && settings.contains("tracker.setPressed(id, isPressed)"))
+check("settings root rows are native NavigationLinks with complete row hit targets",
+      settings.contains("NavigationLink(value: destination) {")
+      && settings.contains("private func settingsNavigationRow<Label: View>(")
+      && settings.contains(".frame(maxWidth: .infinity, alignment: .leading)")
+      && settings.contains(".contentShape(Rectangle())"))
+check("settings root rows keep the grouped card background and have no global press state",
+      !settings.contains(".listRowBackground(")
+      && !settings.contains("SettingsRowPressTracker")
+      && !settings.contains("settingsRowPress")
+      && !settings.contains("heldSettingsRowID")
+      && !settings.contains("SettingsNavigationRowButtonStyle"))
 check("session rows use the same Bot palette and asymmetric timing",
       rows.contains("PressFeedback.overlayTint(colorScheme)")
       && rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))
-check("a quick tap holds the settings row dark for 0.12 s before the push",
-      settings.contains("@State private var heldSettingsRowID: String?")
-      && settings.contains("heldSettingsRowID = id")
-      && settings.contains("deadline: .now() + 0.12")
-      && settings.contains("settingsRowPress.pressedID == id || heldSettingsRowID == id"))
-check("double taps during the hold cannot push twice",
-      settings.contains("guard heldSettingsRowID == nil else { return }"))
-check("the full-row background cannot intercept the tap",
-      settings.contains(".listRowBackground(")
-      && shared.contains(".allowsHitTesting(false)"))
+check("no delayed manual navigation remains in the settings root",
+      !settings.contains("DispatchQueue.main.asyncAfter") && !settings.contains("guard heldSettingsRowID"))
+check("the shared settings row style owns padding, hit shape and pressed fill with no global state",
+      shared.contains("struct SettingsRowButtonStyle: ButtonStyle")
+      && shared.contains(".padding(.horizontal, 16)")
+      && shared.contains(".padding(.vertical, 11)")
+      && shared.contains(".contentShape(Rectangle())")
+      && shared.contains("configuration.isPressed ? PressFeedback.rowFill(colorScheme) : Color.clear")
+      && !shared.contains("@StateObject")
+      && !shared.contains(".listRowBackground("))
+let toolsRuntimeRow = between(tools, "private func runtimeDestinationRow(", "private var environmentOptions")
+check("Tools runtime destination rows use the shared whole-row feedback without label padding",
+      toolsRuntimeRow.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && toolsRuntimeRow.contains(".listRowInsets(EdgeInsets())")
+      && !toolsRuntimeRow.contains(".buttonStyle(.plain)")
+      && !toolsRuntimeRow.contains(".padding("))
+check("Tools search, scheduled-task, tool-loading and system-change rows use whole-row feedback",
+      between(tools, "showWebSearchSettings = true", "} footer: {").contains(".buttonStyle(SettingsRowButtonStyle())")
+      && between(tools, "showScheduledTasks = true", "} footer: {").contains(".buttonStyle(SettingsRowButtonStyle())")
+      && between(tools, "private var toolLoadingSection: some View {", "private var jitReady").contains(".buttonStyle(SettingsRowButtonStyle())")
+      && between(tools, "struct SystemChangesView: View {", "private func reload()").contains(".buttonStyle(SettingsRowButtonStyle())"))
+let permissionsBackgroundRow = between(permissions, "isBackgroundSheetPresented = true\n                } label: {", "Section {\n                Toggle(AppLocalized(\"Allow minis-config\")")
+let permissionsApprovalRows = between(permissions, "private var approvalModeSection: some View {", "// MARK: - Section 2")
+check("Permissions Background, approval-mode and device-capability rows use whole-row feedback",
+      permissionsBackgroundRow.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && permissionsBackgroundRow.contains(".listRowInsets(EdgeInsets())")
+      && permissionsBackgroundRow.contains("voiceCatalog.isReadyForCurrentLanguage")
+      && permissionsApprovalRows.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && permissionsApprovalRows.contains(".listRowInsets(EdgeInsets())")
+      && between(permissions, "device.probe()", "} header: {").contains(".buttonStyle(SettingsRowButtonStyle())")
+      && !permissions.contains("PlainButtonStyle()")
+      && !permissions.contains(".buttonStyle(.plain)"))
 
 if failures > 0 {
     print("R193PressFeedbackTests FAILED (\(failures))")

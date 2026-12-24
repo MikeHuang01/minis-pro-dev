@@ -450,6 +450,8 @@ struct ProviderInstanceDetailView: View {
                 Button(AppLocalized("Add Custom Model")) {
                     showAddCustomModel = true
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
 
             // MARK: Voice Service (shadow)
@@ -1717,7 +1719,8 @@ struct ModelEntryDetailSheet: View {
                     } label: {
                         Label(LKey("Quick Test"), systemImage: CompatSymbol.resolve("bolt.badge.checkmark"))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 } footer: {
                     Text(AppLocalized("Run a quick test matching this model's main capability."))
                 }

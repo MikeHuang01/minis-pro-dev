@@ -2,22 +2,182 @@ import Foundation
 
 private let logger = AppLogger(category: "AIChatVM")
 
-/// R19.4 P2: the bounded first-screen page read by Phase A, kept in memory so
-/// Phase B can finish the display window (history anchors, compact-marker
-/// slice) without a second database read or a full-session display build.
+/// R19.5 P2: projection of the latest compact marker onto the bounded display
+/// window. `anchorSortOrder` is the persisted raw `sort_order` of the marker's
+/// anchor row (nil when it cannot be resolved yet — orphaned anchor before the
+/// full-load heal). `dividerAfterAnchor` is true for v2 / compactAll markers
+/// (divider sits AFTER the anchor's UI row) and false for legacy compactBefore
+/// markers (divider sits BEFORE the boundary row).
+private struct CompactWindowProjection: Equatable {
+    let anchorSortOrder: Int?
+    let dividerAfterAnchor: Bool
+}
+
+/// R19.5 P2: the bounded first-screen page read by Phase A, kept in memory so
+/// the lazy full load can finish the display window (history anchors, marker
+/// heal / re-projection) without a second paginated read or a full display build.
 private struct BoundedDisplayWindowState {
-    /// Raw rows of ONE turn-aligned tail page, ascending (a real SQL LIMIT).
     let rawMessages: [RawMessage]
-    /// Display drafts index-aligned with `rawMessages` (nil = internal bridge).
     let displayDrafts: [ChatMessageDraft?]
-    /// True when `rawMessages` reaches the session's first row.
     let pageStartsAtSessionStart: Bool
-    /// `sortOrder` of the page's first raw row — where the window begins.
     let firstSortOrder: Int
-    /// The bounded `ChatMessage` window Phase A committed, when the commit
-    /// gate accepted it. Phase B reuses these objects so the post-load
-    /// snapshot keeps the same item identities (no needless diff / scroll).
-    var committedUI: [ChatMessage]? = nil
+    /// Latest compact marker at first-screen time (nil = no marker).
+    let marker: CompactMarker?
+    /// Projection applied to `committedUI` (nil when there is no marker).
+    var markerProjection: CompactWindowProjection?
+    /// The bounded `ChatMessage` window Phase A committed, when the gate
+    /// accepted it. The lazy full load reuses these objects (stable item ids).
+    var committedUI: [ChatMessage]?
+
+    init(
+        rawMessages: [RawMessage],
+        displayDrafts: [ChatMessageDraft?],
+        pageStartsAtSessionStart: Bool,
+        firstSortOrder: Int,
+        marker: CompactMarker?,
+        markerProjection: CompactWindowProjection?,
+        committedUI: [ChatMessage]? = nil
+    ) {
+        self.rawMessages = rawMessages
+        self.displayDrafts = displayDrafts
+        self.pageStartsAtSessionStart = pageStartsAtSessionStart
+        self.firstSortOrder = firstSortOrder
+        self.marker = marker
+        self.markerProjection = markerProjection
+        self.committedUI = committedUI
+    }
+}
+
+/// R19.5 P2: per-VM lazy full-model-history state (MainActor only). Holds the
+/// single-flight load task, the loaded flag and the bounded window state; the
+/// deferred action queue survives a loadSession reset for the same session so
+/// a tap during Phase A is replayed once the complete history is committed.
+@MainActor
+private final class LazyModelHistoryRegistry {
+    static let shared = LazyModelHistoryRegistry()
+
+    final class State {
+        weak var vm: AIChatViewModel?
+        let sessionId: String
+        let generation: UInt64
+        var loaded: Bool = false
+        var loadTask: Task<Bool, Never>?
+        var window: BoundedDisplayWindowState?
+
+        init(vm: AIChatViewModel, sessionId: String, generation: UInt64, window: BoundedDisplayWindowState?) {
+            self.vm = vm
+            self.sessionId = sessionId
+            self.generation = generation
+            self.window = window
+        }
+    }
+
+    private struct Pending {
+        weak var vm: AIChatViewModel?
+        let sessionId: String
+        var composerSendPending: Bool = false
+        var programmaticPending: Int = 0
+        var actions: [(Bool) -> Void] = []
+    }
+
+    private var states: [ObjectIdentifier: State] = [:]
+    private var pending: [ObjectIdentifier: Pending] = [:]
+
+    func state(for vm: AIChatViewModel) -> State? {
+        guard let state = states[ObjectIdentifier(vm)], state.vm === vm else { return nil }
+        return state
+    }
+
+    func isLoaded(for vm: AIChatViewModel, sessionId: String, generation: UInt64) -> Bool {
+        guard let state = state(for: vm) else { return false }
+        return state.sessionId == sessionId && state.generation == generation && state.loaded
+    }
+
+    /// Installs a fresh lazy state for a new loadSession generation. Pending
+    /// deferred actions are kept only when they belong to the same session.
+    func reset(for vm: AIChatViewModel, sessionId: String, generation: UInt64, window: BoundedDisplayWindowState?) {
+        let oid = ObjectIdentifier(vm)
+        if let p = pending[oid], p.sessionId != sessionId {
+            pending.removeValue(forKey: oid)
+        }
+        states[oid] = State(vm: vm, sessionId: sessionId, generation: generation, window: window)
+    }
+
+    /// Queues a replay action for after the complete history is committed.
+    /// Returns false only for a duplicate composer send while one is pending.
+    func addDeferred(
+        for vm: AIChatViewModel,
+        sessionId: String,
+        composerSend: Bool,
+        programmatic: Bool = false,
+        action: @escaping (Bool) -> Void
+    ) -> Bool {
+        let oid = ObjectIdentifier(vm)
+        if var p = pending[oid], p.vm === vm, p.sessionId == sessionId {
+            if composerSend, p.composerSendPending { return false }
+            if composerSend { p.composerSendPending = true }
+            if programmatic { p.programmaticPending += 1 }
+            p.actions.append(action)
+            pending[oid] = p
+        } else {
+            var p = Pending(vm: vm, sessionId: sessionId)
+            p.composerSendPending = composerSend
+            p.programmaticPending = programmatic ? 1 : 0
+            p.actions = [action]
+            pending[oid] = p
+        }
+        return true
+    }
+
+    /// True while a programmatic prompt is queued behind the lazy full-history
+    /// load (used by `awaitProgrammaticTurn` so it cannot mistake the pre-start
+    /// idle state for a finished turn).
+    func hasPendingProgrammatic(for vm: AIChatViewModel, sessionId: String?) -> Bool {
+        guard let sessionId, let p = pending[ObjectIdentifier(vm)], p.vm === vm, p.sessionId == sessionId else { return false }
+        return p.programmaticPending > 0
+    }
+
+    /// Drains pending replays (MainActor). Called on the success fast path and
+    /// at the end of every load attempt with its outcome so a failed composer
+    /// send can restore the draft.
+    func drainPending(for vm: AIChatViewModel, sessionId: String, ok: Bool) {
+        let oid = ObjectIdentifier(vm)
+        guard let p = pending[oid], p.vm === vm, p.sessionId == sessionId else { return }
+        pending.removeValue(forKey: oid)
+        for action in p.actions { action(ok) }
+    }
+
+    /// Ends one load attempt: only the generation that is still current may
+    /// mutate the state; stale attempts leave it alone.
+    func finish(for vm: AIChatViewModel, sessionId: String, generation: UInt64, ok: Bool) {
+        guard let state = state(for: vm),
+              state.sessionId == sessionId,
+              state.generation == generation else { return }
+        state.loadTask = nil
+        state.loaded = ok
+        if ok {
+            // The committed window lives in vm.messages now; the page raw rows
+            // and drafts kept only for the lazy commit can be released.
+            state.window = nil
+        }
+        drainPending(for: vm, sessionId: sessionId, ok: ok)
+    }
+
+    /// clearChat: drops any in-flight attempt and marks the session loaded with
+    /// an EMPTY history so the next send starts from a clean transcript.
+    func resetCleared(for vm: AIChatViewModel, sessionId: String, generation: UInt64) {
+        let oid = ObjectIdentifier(vm)
+        let state = State(vm: vm, sessionId: sessionId, generation: generation, window: nil)
+        state.loaded = true
+        states[oid] = state
+        pending.removeValue(forKey: oid)
+    }
+
+    func clear(for vm: AIChatViewModel) {
+        let oid = ObjectIdentifier(vm)
+        states.removeValue(forKey: oid)
+        pending.removeValue(forKey: oid)
+    }
 }
 
 // MARK: - Session Persistence
@@ -196,7 +356,9 @@ extension AIChatViewModel {
             // reconcile) set a .paused badge while this cached VM's canResume
             // is still false, the detail page shows no "Interrupted" banner
             // even though the list shows ⏸. Re-run the lightweight check here.
-            recheckCanResumeFromHistory()
+            // R19.5 P2: only when the complete model history is in memory — the
+            // lazy background ensure() runs this same check when it commits.
+            if isModelHistoryLoaded { recheckCanResumeFromHistory() }
         }
         _ = checkpoint
     }
@@ -305,15 +467,11 @@ extension AIChatViewModel {
             pendingSendIsFromComposer = false
         }
 
-        let loadStart = CFAbsoluteTimeGetCurrent()
-
         // [T-ios-token-usage-reload-per-iteration] Zero the session token
-        // accumulators BEFORE the empty-session early return below, so switching
-        // this vm from a non-empty session to an empty one doesn't leave the old
-        // session's totals stranded in the sheet. Rebuilt from rawMessages further
-        // down for non-empty sessions. loadSession can run repeatedly for one vm
-        // (reopen, sync catch-up), and these are never zeroed elsewhere — without
-        // this a reopened session would double-count on each reload.
+        // accumulators BEFORE any early return below, so switching this vm from
+        // a non-empty session to an empty one doesn't leave the old session's
+        // totals stranded in the sheet. The complete sums are rebuilt lazily by
+        // `ensureModelHistoryLoaded()` from every persisted assistant row.
         sessionInputTokens = 0
         sessionOutputTokens = 0
         sessionCacheReadTokens = 0
@@ -324,196 +482,544 @@ extension AIChatViewModel {
         // 真实测到首输出（它不是持久化数据，不会从数据库恢复）。
         resetFirstTokenLatency()
 
-        // R19.4 P2 (Phase A): bounded first screen.
+        // R19.5 P2 (lazy model history): loadSession's ONLY job is the bounded
+        // first screen + light state. It NEVER calls loadMessages / decodes the
+        // whole session / builds agentHistory before returning.
         //
-        // The first paint is built from ONE turn-aligned tail page read with a
-        // real SQL LIMIT (`loadDisplayTailPage`) plus a display-only off-main
-        // conversion of just those rows. Neither the full `parts_json` decode
-        // (`loadMessages`) nor the full `agentHistory` / full display array is
-        // required before the list can render. Phase B below still loads the
-        // COMPLETE model history and every full-session quantity before
-        // `loadSession()` returns, so callers that await this method keep their
-        // old post-condition (agentHistory / toolSnapshots / token stats are
-        // complete); only `messages` stays bounded to the loaded window.
-        let resolver = await ChatStore.shared.mediaFileURLResolver()
+        //   Phase A (awaited, bounded): ONE turn-aligned SQL tail page
+        //   (`loadDisplayTailPage`, real LIMIT) -> display-only off-main drafts
+        //   for that page -> gated bounded `messages` commit, with the compact
+        //   marker projected from a single indexed cursor lookup (never a full
+        //   decode).
+        //   Phase B (background, on demand): `ensureModelHistoryLoaded()`
+        //   decodes the COMPLETE raw array off the first-screen path and commits
+        //   agentHistory / full snapshots / token sums / marker / context stats
+        //   atomically. Every model-history consumer awaits it (or defers its
+        //   own entry point until it finishes).
+        //
+        // A compact marker no longer forces a full decode before the first
+        // screen: its anchor sortOrder is read by id and mapped onto the loaded
+        // window; an orphaned marker is healed during the full load and the
+        // window is re-projected then.
         let displayGeneration = DisplayHistoryLoadTracker.shared.begin(for: self)
+        // R19.5 P2: from this moment the previous generation's loaded model
+        // history is no longer "current": consumers must defer / await ensure
+        // until this load's bounded preview and lazy state are installed. Any
+        // deferred actions for the SAME session are kept by the registry.
+        LazyModelHistoryRegistry.shared.reset(for: self, sessionId: sessionId, generation: displayGeneration, window: nil)
         let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
         let mediaBaseURL = ChatStore.shared.minisBaseURL
-        var boundedWindow: BoundedDisplayWindowState?
-        if remoteDeviceId == nil {
-            let previewStart = CFAbsoluteTimeGetCurrent()
-            let previewFingerprint = await ChatStore.shared.sessionMessageFingerprint(
-                sessionId: sessionId, deviceId: remoteDeviceId
-            )
-            if previewFingerprint != nil {
-                boundedWindow = await prepareBoundedDisplayPreviewIfStillCurrent(
-                    sessionId: sessionId,
-                    generation: displayGeneration,
-                    loadedFingerprint: previewFingerprint,
-                    showThinking: showThinking,
-                    mediaBaseURL: mediaBaseURL,
-                    resolver: resolver
-                )
-            }
-            let previewElapsed = (CFAbsoluteTimeGetCurrent() - previewStart) * 1000
-            logger.info("[SessionLoad][P2] Phase A sid=\(sessionId.prefix(8)) rawRows=\(boundedWindow?.rawMessages.count ?? 0) previewCommitted=\(boundedWindow?.committedUI != nil) gen=\(displayGeneration) elapsed=\(String(format: "%.1f", previewElapsed))ms")
-            // A newer load took over while the bounded page was being prepared:
-            // that load owns the VM state now, so this older call must not run
-            // Phase B.
-            if DisplayHistoryLoadTracker.shared.current(for: self) != displayGeneration { return }
-            // Give the main run loop a chance to apply / paint the bounded
-            // preview before Phase B starts its full-history work.
-            await Task.yield()
-        }
+        let resolver = await ChatStore.shared.mediaFileURLResolver()
 
-        // Phase 1: Load raw messages from DB (COMPLETE — the model transcript,
-        // usage sums and tool snapshots need every row).
-        let dbStart = CFAbsoluteTimeGetCurrent()
-        // R18 P1: snapshot the body-free baseline BEFORE decoding rows. If a
-        // concurrent writer lands between these two reads, this baseline stays
-        // older than what is on disk, so the next refresh reloads once. Reading
-        // it after the rows could absorb an unseen write into the baseline and
-        // let the unchanged-fingerprint check skip the new/disappeared message.
-        let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(
-            sessionId: sessionId, deviceId: remoteDeviceId
-        )
-        let rawMessages: [RawMessage]
-        if let remoteDeviceId {
-            rawMessages = await ChatStore.shared.loadRemoteMessages(sessionId: sessionId, deviceId: remoteDeviceId)
-        } else {
-            rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
-        }
-        let dbElapsed = (CFAbsoluteTimeGetCurrent() - dbStart) * 1000
-        // Record the pre-read fingerprint (nil on an unhealthy store keeps the
-        // gate conservative by forcing a later reload).
-        lastKnownMessageFingerprint = loadedFingerprint
-        // Track the highest sortOrder and count so iCloud sync reload triggers for new or removed messages.
-        lastKnownDbSortOrder = rawMessages.last?.sortOrder ?? 0
-        lastKnownDbCount = rawMessages.count
-        // ...and the order hash, from the same rows. Left at its old value (0 on
-        // a fresh view model), the first reload after a load could not tell a
-        // reorder from "no baseline yet" (hasReorderedMessages requires != 0).
-        lastKnownDbOrderHash = Self.computeOrderHash(of: rawMessages)
-        guard !rawMessages.isEmpty else {
-            logger.info("[SessionLoad] \(sessionId) — empty session, DB query took \(String(format: "%.1f", dbElapsed))ms")
-            // Still mount minis even for empty sessions so /var/minis works in terminal
-            logger.info("🔍MOUNT loadSession empty-session fallback, still mounting for \(sessionId)")
-            mountMinis(for: sessionId)
+        if remoteDeviceId != nil {
+            // Read-only remote-device sessions have no local display pager:
+            // load the complete remote transcript synchronously inside this
+            // call (the pre-R19.5 behaviour for remote sessions only).
+            _ = await ensureModelHistoryLoaded(reason: "loadSessionRemote")
+            scheduleDisplayRichTextWarmup(loadedUIMessages: messages)
+            await finishSessionLoadPresentationLightweight(sessionId: sessionId, loadStart: loadStart)
             return
         }
 
-        logger.info("[SessionLoad] \(sessionId) — Phase 1 DB load: \(String(format: "%.1f", dbElapsed))ms (\(rawMessages.count) messages)")
-
-        // R19.4 P2 (Phase B preparation): the COMPLETE model transcript.
-        //
-        // A compact marker needs the full display array for its divider math, so
-        // that case (and remote sessions / a failed preview page read) keeps the
-        // proven full `preparedDisplayHistoryIfStillCurrent` path. Everything
-        // else converts ONLY the model side: the full-session display drafts and
-        // full `ChatMessage` array are never built on the hot path.
-        let compactMarkerForLoad = remoteDeviceId == nil
-            ? await ChatStore.shared.latestCompactMarker(sessionId: sessionId)
-            : nil
-        let usesBoundedModelOnlyHistory = boundedWindow != nil && compactMarkerForLoad == nil
-        let loadedAgentMessages: [AgentMessage]
-        let preparedFullDisplay: PreparedDisplayHistory?
-        if usesBoundedModelOnlyHistory {
-            guard let preparedModel = await preparedModelHistoryIfStillCurrent(
-                rawMessages: rawMessages,
-                mediaBaseURL: mediaBaseURL,
-                generation: displayGeneration,
+        let previewStart = CFAbsoluteTimeGetCurrent()
+        let previewFingerprint = await ChatStore.shared.sessionMessageFingerprint(
+            sessionId: sessionId, deviceId: nil
+        )
+        var boundedWindow: BoundedDisplayWindowState?
+        if previewFingerprint != nil {
+            boundedWindow = await prepareBoundedDisplayPreviewIfStillCurrent(
                 sessionId: sessionId,
-                loadedFingerprint: loadedFingerprint,
-                reason: "loadSession"
-            ) else { return }
-            loadedAgentMessages = preparedModel.agentMessages
-            preparedFullDisplay = nil
-        } else {
-            // R18 P2: capture this load's identity, then run the expensive
-            // RawMessage → model/display conversion OFF the main actor. The model
-            // history is still built from every row; only the conversion thread
-            // changes. `preparedDisplayHistoryIfStillCurrent` re-checks generation,
-            // session id, body-free fingerprint and running flags after the await,
-            // and returns nil when the snapshot must not be committed.
-            guard let preparedDisplay = await preparedDisplayHistoryIfStillCurrent(
-                rawMessages: rawMessages,
+                generation: displayGeneration,
+                loadedFingerprint: previewFingerprint,
                 showThinking: showThinking,
                 mediaBaseURL: mediaBaseURL,
-                generation: displayGeneration,
-                sessionId: sessionId,
-                loadedFingerprint: loadedFingerprint,
-                reason: "loadSession"
-            ) else { return }
-            loadedAgentMessages = preparedDisplay.agentMessages
-            preparedFullDisplay = preparedDisplay
+                resolver: resolver
+            )
+        }
+        let previewElapsed = (CFAbsoluteTimeGetCurrent() - previewStart) * 1000
+        // A newer load (or clearChat, which bumps the generation) took over
+        // while the bounded page was being prepared: it owns the lazy state and
+        // the VM's session — this older call must not overwrite anything.
+        guard self.sessionId == sessionId,
+              DisplayHistoryLoadTracker.shared.current(for: self) == displayGeneration else { return }
+        // Light, body-free baselines: enough for the refresh gate to notice a
+        // write while the complete history is still loading. The order hash is
+        // only known after the full read and is set by ensure before any send /
+        // drain epilogue can compare it.
+        lastKnownMessageFingerprint = previewFingerprint
+        lastKnownDbSortOrder = boundedWindow?.rawMessages.last?.sortOrder ?? 0
+        lastKnownDbCount = previewFingerprint?.messageCount ?? 0
+        lastKnownDbOrderHash = 0
+        cachedLatestMarker = boundedWindow?.marker
+        sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)
+
+        // Install the lazy state for this generation and start the background
+        // full load. Pending deferred actions added while the preview was being
+        // prepared are kept across this reset and drained by ensure.
+        LazyModelHistoryRegistry.shared.reset(
+            for: self, sessionId: sessionId, generation: displayGeneration, window: boundedWindow
+        )
+        startModelHistoryLoad()
+
+        if let committed = boundedWindow?.committedUI, !committed.isEmpty {
+            scheduleDisplayRichTextWarmup(loadedUIMessages: committed)
+        }
+        logger.info("[SessionLoad][P2] lazy loadSession sid=\(sessionId.prefix(8)) rawRows=\(boundedWindow?.rawMessages.count ?? 0) previewCommitted=\(boundedWindow?.committedUI != nil) marker=\(boundedWindow?.marker?.id.prefix(8) ?? "nil") gen=\(displayGeneration) elapsed=\(String(format: "%.1f", previewElapsed))ms")
+
+        await finishSessionLoadPresentationLightweight(sessionId: sessionId, loadStart: loadStart)
+    }
+
+    /// R19.5 P2: light, non-model-history tail of a session load — offload
+    /// migration, minis mount, cached model/title facts, default binding. None
+    /// of these read agentHistory, so they stay in the fast first-screen path.
+    private func finishSessionLoadPresentationLightweight(sessionId: String, loadStart: CFAbsoluteTime) async {
+        migrateOffloadsIfNeeded(for: sessionId)
+        mountMinis(for: sessionId)
+        if let session = await ChatStore.shared.getSession(sessionId) {
+            if session.title != nil { titleGenAttempts = 3 }
+            cachedSessionModelId = session.modelId
+        }
+        ensureSessionBindingFromDefaults(sessionId: sessionId)
+        let elapsed = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
+        logger.info("[SessionLoad][P2] light session tail sid=\(sessionId.prefix(8)) TOTAL \(String(format: "%.1f", elapsed))ms modelHistoryLoaded=\(isModelHistoryLoaded)")
+    }
+
+    // MARK: - R19.5 P2: lazy full model history
+
+    /// R19.5 P2: true when the COMPLETE model history for the current session
+    /// (every persisted row converted to an AgentMessage, with full snapshots,
+    /// token sums, compact marker and context stats) is committed in memory.
+    var isModelHistoryLoaded: Bool {
+        guard let sessionId else { return false }
+        return LazyModelHistoryRegistry.shared.isLoaded(
+            for: self, sessionId: sessionId,
+            generation: DisplayHistoryLoadTracker.shared.current(for: self)
+        )
+    }
+
+    /// R19.5 P2: the single async gate every model-history consumer awaits
+    /// before reading `agentHistory` / `effectiveAgentHistory()` / full token
+    /// stats / full tool snapshots. Single-flight; joins an in-flight load; a
+    /// no-op once loaded. Safe to call from any MainActor context.
+    @discardableResult
+    func ensureModelHistoryLoaded(reason: String = "ensure") async -> Bool {
+        guard let sessionId else { return true }
+        let registry = LazyModelHistoryRegistry.shared
+        let currentGeneration = DisplayHistoryLoadTracker.shared.current(for: self)
+        if let state = registry.state(for: self), state.sessionId == sessionId,
+           state.generation == currentGeneration, state.loaded {
+            registry.drainPending(for: self, sessionId: sessionId, ok: true)
+            return true
+        }
+        if let state = registry.state(for: self), state.sessionId == sessionId,
+           state.generation == currentGeneration, let task = state.loadTask {
+            return await task.value
+        }
+        // Never start (and fail, draining deferred actions) while a turn or a
+        // compaction owns the transcript: those paths already awaited a loaded
+        // history before flipping their flags.
+        guard !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+        let generation: UInt64 = currentGeneration
+        if !(registry.state(for: self)?.sessionId == sessionId && registry.state(for: self)?.generation == currentGeneration) {
+            registry.reset(for: self, sessionId: sessionId, generation: currentGeneration, window: nil)
+        }
+        let task: Task<Bool, Never> = Task { @MainActor [weak self] in
+            guard let self else { return false }
+            let ok = await self.performFullModelHistoryLoad(
+                sessionId: sessionId, generation: generation, reason: reason
+            )
+            LazyModelHistoryRegistry.shared.finish(
+                for: self, sessionId: sessionId, generation: generation, ok: ok
+            )
+            return ok
+        }
+        registry.state(for: self)?.loadTask = task
+        return await task.value
+    }
+
+    /// R19.5 P2: starts the background full-history load for the current
+    /// session (no-op when already loaded / no session). Called by loadSession
+    /// after the bounded preview is installed, and by deferred entry points.
+    func startModelHistoryLoad() {
+        guard sessionId != nil, !isModelHistoryLoaded else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.ensureModelHistoryLoaded(reason: "background")
+        }
+    }
+
+    /// R19.5 P2: a synchronous model-history consumer (retry / delete / compact
+    /// button / send / programmatic prompt) calls this first. If the complete
+    /// history is not loaded yet, `replay` is queued to run once it is, and the
+    /// caller returns immediately without touching model state. While a
+    /// loadSession is still finishing its bounded Phase A, the replay waits for
+    /// that load to install the lazy state first.
+    @discardableResult
+    func deferUntilModelHistoryReady(_ replay: @escaping () -> Void) -> Bool {
+        guard let sessionId, !isModelHistoryLoaded else { return false }
+        guard !isProcessing, !isCompacting, !isTruncatingForRetry, remoteDeviceId == nil else { return false }
+        let accepted = LazyModelHistoryRegistry.shared.addDeferred(
+            for: self,
+            sessionId: sessionId,
+            composerSend: false,
+            action: { [weak self] ok in
+                guard ok else {
+                    logger.info("[SessionLoad][P2] deferred action dropped — model history load failed sid=\(sessionId.prefix(8))")
+                    return
+                }
+                _ = self
+                replay()
+            }
+        )
+        guard accepted else { return true }
+        waitForSessionLoadThenEnsure()
+        return true
+    }
+
+    /// R19.5 P2: send()'s synchronous gate. Captures the composer's text (and
+    /// the already-staged attachments, which stay on `attachments` until the
+    /// replay consumes them), clears the composer like a normal send would, and
+    /// replays `send(overrideText:)` after the full history is committed. A
+    /// second tap while pending is swallowed (the first draft was cleared). If
+    /// the load fails the composer draft is restored instead of lost.
+    @discardableResult
+    func deferSendUntilModelHistoryReady(overrideText: String? = nil) -> Bool {
+        guard let sessionId, remoteDeviceId == nil, !isModelHistoryLoaded else { return false }
+        guard !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+        let usingComposer = overrideText == nil
+        let capturedText = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let capturedAttachments = attachments
+        guard !capturedText.isEmpty || !capturedAttachments.isEmpty else { return false }
+        if usingComposer { inputText = "" }
+        let accepted = LazyModelHistoryRegistry.shared.addDeferred(
+            for: self,
+            sessionId: sessionId,
+            composerSend: usingComposer,
+            action: { [weak self] ok in
+                guard let self else { return }
+                if ok {
+                    self.attachments = capturedAttachments
+                    self.send(overrideText: capturedText)
+                } else if usingComposer {
+                    if self.inputText.isEmpty { self.inputText = capturedText }
+                    self.attachments = capturedAttachments
+                    logger.warning("[SessionLoad][P2] send replay failed to load model history — composer draft restored sid=\(sessionId.prefix(8))")
+                }
+            }
+        )
+        guard accepted else {
+            // Already deferred (duplicate tap) or a different session took the
+            // slot: restore what we captured and let the caller proceed/no-op.
+            if usingComposer, inputText.isEmpty { inputText = capturedText }
+            return true
+        }
+        logger.info("[SessionLoad][P2] send deferred until full model history is ready sid=\(sessionId.prefix(8))")
+        waitForSessionLoadThenEnsure()
+        return true
+    }
+
+    /// R19.5 P2: true while an idle programmatic prompt is queued behind the
+    /// lazy full-history load (awaitProgrammaticTurn must wait for its start).
+    func hasPendingProgrammaticPrompt() -> Bool {
+        guard let sessionId else { return false }
+        return LazyModelHistoryRegistry.shared.hasPendingProgrammatic(for: self, sessionId: sessionId)
+    }
+
+    /// R19.5 P2: programmatic prompt gate. Idle programmatic prompts are
+    /// validated by `submitProgrammaticPrompt` BEFORE this is called; the replay
+    /// runs the same entry point again once the complete history is committed,
+    /// so origin / silent / preset / bypassContextPrompt semantics are preserved
+    /// exactly. The caller returns `.sent` (a turn will start) and
+    /// `awaitProgrammaticTurn` waits for the acceptance flip.
+    @discardableResult
+    func deferProgrammaticPromptUntilModelHistoryReady(
+        text: String,
+        origin: ProgrammaticPromptOrigin,
+        silent: Bool,
+        presetToolCall: ScheduledPresetToolCallRequest?,
+        bypassContextPrompt: Bool
+    ) -> Bool {
+        guard let sessionId, remoteDeviceId == nil, !isModelHistoryLoaded else { return false }
+        guard !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+        let capturedAttachments = attachments
+        let accepted = LazyModelHistoryRegistry.shared.addDeferred(
+            for: self,
+            sessionId: sessionId,
+            composerSend: false,
+            programmatic: true,
+            action: { [weak self] ok in
+                guard let self else { return }
+                guard ok else {
+                    logger.warning("[SessionLoad][P2] programmatic prompt dropped — model history load failed sid=\(sessionId.prefix(8))")
+                    return
+                }
+                self.attachments = capturedAttachments
+                _ = self.submitProgrammaticPrompt(
+                    text, origin: origin, silent: silent,
+                    presetToolCall: presetToolCall, bypassContextPrompt: bypassContextPrompt
+                )
+            }
+        )
+        guard accepted else { return true }
+        waitForSessionLoadThenEnsure()
+        return true
+    }
+
+    /// R19.5 P2: called by clearChat() — invalidates any in-flight lazy load
+    /// (a new generation makes its commit gate fail) and marks the cleared
+    /// session loaded with an EMPTY model history so the next send starts clean
+    /// instead of waiting for rows that were just deleted.
+    func resetLazyModelHistoryAfterClear() {
+        let newGeneration = DisplayHistoryLoadTracker.shared.begin(for: self)
+        if let sessionId {
+            LazyModelHistoryRegistry.shared.resetCleared(for: self, sessionId: sessionId, generation: newGeneration)
+        } else {
+            LazyModelHistoryRegistry.shared.clear(for: self)
+        }
+    }
+
+    /// R19.5 P2: deferred replays must not start ensuring while loadSession is
+    /// still in its bounded Phase A (it installs the lazy state right before
+    /// returning). Polls the existing isLoadingSession flag briefly, then joins
+    /// the single-flight ensure.
+    private func waitForSessionLoadThenEnsure() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var waited = 0
+            while self.isLoadingSession, waited < 400 {
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                waited += 1
+            }
+            _ = await self.ensureModelHistoryLoaded(reason: "deferred")
+        }
+    }
+
+    // MARK: - R19.5 P2: complete model-history load & atomic commit
+
+    /// Loads the COMPLETE transcript (local `messages` table only; remote has
+    /// its own read-only path) off the main actor's conversion budget, gates on
+    /// fingerprint/generation/idle flags, and retries a bounded number of times
+    /// when a writer lands mid-load. Never runs while a newer loadSession owns
+    /// the VM.
+    private func performFullModelHistoryLoad(sessionId: String, generation: UInt64, reason: String) async -> Bool {
+        guard self.sessionId == sessionId,
+              DisplayHistoryLoadTracker.shared.current(for: self) == generation,
+              !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+        let mediaBaseURL = ChatStore.shared.minisBaseURL
+        let resolver = await ChatStore.shared.mediaFileURLResolver()
+        let start = CFAbsoluteTimeGetCurrent()
+
+        if remoteDeviceId != nil {
+            // Remote read-only session: complete remote read + full display
+            // array inside the awaited loadSession (unchanged path).
+            let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
+            return await performLegacyRemoteLoad(
+                sessionId: sessionId, generation: generation,
+                showThinking: showThinking, mediaBaseURL: mediaBaseURL,
+                resolver: resolver, reason: reason, start: start
+            )
         }
 
-        // Phase 2: build agent history FIRST, then the display array.
-        //
-        // R19.2 P2: the model history is assembled here from EVERY raw row (via
-        // the off-main preparer) BEFORE any display-side skip runs, so a paging
-        // window can never shrink the transcript the model receives. The DISPLAY
-        // merge pass lives in the shared, pure `Self.buildDisplayMessages`
-        // (extracted verbatim from the old inline loop) so the full path here and
-        // the bounded pager share ONE implementation.
-        //
-        // R19.4 P2: with a bounded window in hand the display side is built for
-        // those rows only (reusing the exact `ChatMessage`s Phase A committed
-        // when there are any); otherwise the full display array is built exactly
-        // as before (remote sessions, a failed page read, compact markers).
-        let buildStart = CFAbsoluteTimeGetCurrent()
-        let phase2aStart = CFAbsoluteTimeGetCurrent()
+        var attempts = 0
+        while attempts < 3 {
+            attempts += 1
+            guard self.sessionId == sessionId,
+                  DisplayHistoryLoadTracker.shared.current(for: self) == generation,
+                  !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+            let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)
+            let rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
+            let prepared = await DisplayHistoryPreparer.prepareModelHistoryOffMain(
+                rawMessages: rawMessages, mediaBaseURL: mediaBaseURL
+            )
+            let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)
+            guard self.sessionId == sessionId,
+                  DisplayHistoryLoadTracker.shared.current(for: self) == generation,
+                  !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+            guard fingerprintAfter == loadedFingerprint else { continue }
 
+            let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
+            guard let state = LazyModelHistoryRegistry.shared.state(for: self), state.generation == generation else { return false }
+            let window = state.window
+
+            var loadedUIMessages: [ChatMessage]
+            var markerForCommit: CompactMarker? = window?.marker
+            if rawMessages.isEmpty {
+                // Session is empty NOW (e.g. rows were deleted while loading):
+                // commit an empty transcript/display instead of re-showing stale
+                // preview rows or an unbacked history.
+                loadedUIMessages = []
+                markerForCommit = nil
+            } else if let window {
+                var projection = window.markerProjection
+                if let marker = window.marker {
+                    let resolved = await resolveMarkerForFullLoad(marker, rawMessages: rawMessages)
+                    markerForCommit = resolved.marker
+                    projection = resolved.projection
+                }
+                let projectionChanged = projection != window.markerProjection
+                if let committedUI = window.committedUI, !projectionChanged {
+                    // Reuse the exact first-screen rows (stable item ids): only
+                    // link user bubbles to full-history entries now that the
+                    // complete agentHistory exists.
+                    Self.stampBoundedWindowAnchors(
+                        in: committedUI, window: window,
+                        fullRawMessages: rawMessages, loadedHistory: prepared.agentMessages
+                    )
+                    loadedUIMessages = committedUI
+                } else {
+                    let rebuilt = Self.buildBoundedDisplayWindow(
+                        window: window, fullRawMessages: rawMessages,
+                        loadedHistory: prepared.agentMessages, resolver: resolver
+                    )
+                    if let marker = markerForCommit, let projection {
+                        loadedUIMessages = Self.applyingCompactProjection(
+                            projection, marker: marker, to: rebuilt,
+                            windowFirstSortOrder: window.firstSortOrder
+                        )
+                    } else {
+                        loadedUIMessages = rebuilt
+                    }
+                    Self.finalizeOrphanedToolBlocks(in: loadedUIMessages)
+                }
+            } else {
+                // No preview window (pager read failed transiently or a VM
+                // never ran loadSession): build a bounded window from the RAW
+                // SUFFIX of the complete array — still no full display array.
+                let startIdx = Self.fallbackWindowStartIndex(
+                    in: rawMessages, pageRowBudget: DisplayHistoryPagePolicy.defaultPageRowBudget
+                )
+                let page = startIdx == 0 ? rawMessages : Array(rawMessages[startIdx...])
+                let drafts = await DisplayHistoryPreparer.prepareDisplayDraftsOffMain(
+                    rawMessages: page, showThinking: showThinking, mediaBaseURL: mediaBaseURL
+                )
+                let fallbackState = BoundedDisplayWindowState(
+                    rawMessages: page, displayDrafts: drafts,
+                    pageStartsAtSessionStart: startIdx == 0,
+                    firstSortOrder: page.first?.sortOrder ?? 0,
+                    marker: nil, markerProjection: nil
+                )
+                var ui = Self.buildBoundedDisplayWindow(
+                    window: fallbackState, fullRawMessages: rawMessages,
+                    loadedHistory: prepared.agentMessages, resolver: resolver
+                )
+                markerForCommit = await ChatStore.shared.latestCompactMarker(sessionId: sessionId)
+                if let marker = markerForCommit {
+                    let resolved = await resolveMarkerForFullLoad(marker, rawMessages: rawMessages)
+                    markerForCommit = resolved.marker
+                    ui = Self.applyingCompactProjection(
+                        resolved.projection, marker: resolved.marker, to: ui,
+                        windowFirstSortOrder: fallbackState.firstSortOrder
+                    )
+                }
+                Self.finalizeOrphanedToolBlocks(in: ui)
+                loadedUIMessages = ui
+            }
+
+            return await commitFullModelHistory(
+                sessionId: sessionId, generation: generation,
+                rawMessages: rawMessages, agentMessages: prepared.agentMessages,
+                loadedUIMessages: loadedUIMessages, loadedFingerprint: loadedFingerprint,
+                marker: markerForCommit, resolver: resolver, reason: reason, start: start,
+                logLabel: "local-lazy"
+            )
+        }
+        logger.warning("[SessionLoad][P2] ensure model history gave up after fingerprint churn sid=\(sessionId.prefix(8)) reason=\(reason)")
+        return false
+    }
+
+    /// Pre-R19.5 behaviour for read-only remote-device sessions only (no local
+    /// display pager / preview exists for `remote_messages`).
+    private func performLegacyRemoteLoad(
+        sessionId: String,
+        generation: UInt64,
+        showThinking: Bool,
+        mediaBaseURL: URL,
+        resolver: @escaping (MediaRef) -> URL,
+        reason: String,
+        start: CFAbsoluteTime
+    ) async -> Bool {
+        guard let remoteDeviceId else { return false }
+        guard self.sessionId == sessionId,
+              DisplayHistoryLoadTracker.shared.current(for: self) == generation,
+              !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+        let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: remoteDeviceId)
+        let rawMessages = await ChatStore.shared.loadRemoteMessages(sessionId: sessionId, deviceId: remoteDeviceId)
+        guard self.sessionId == sessionId,
+              DisplayHistoryLoadTracker.shared.current(for: self) == generation,
+              !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+        if rawMessages.isEmpty {
+            return await commitFullModelHistory(
+                sessionId: sessionId, generation: generation,
+                rawMessages: [], agentMessages: [], loadedUIMessages: [],
+                loadedFingerprint: loadedFingerprint, marker: nil,
+                resolver: resolver, reason: reason, start: start, logLabel: "remote-legacy-empty"
+            )
+        }
+        // Reuse the proven full preparation + commit gate for the remote read.
+        guard let prepared = await preparedDisplayHistoryIfStillCurrent(
+            rawMessages: rawMessages,
+            showThinking: showThinking,
+            mediaBaseURL: mediaBaseURL,
+            generation: generation,
+            sessionId: sessionId,
+            loadedFingerprint: loadedFingerprint,
+            reason: reason
+        ) else { return false }
+        let anchors = prepared.agentMessages.map { $0.anchorId }
+        var ui = Self.buildDisplayMessages(
+            rawMessages: rawMessages,
+            displayDrafts: prepared.displayDrafts,
+            resolver: resolver,
+            anchorIdForRawIndex: { idx in
+                idx >= 0 && idx < anchors.count ? anchors[idx] : nil
+            }
+        )
+        Self.finalizeOrphanedToolBlocks(in: ui)
+        for msg in ui where msg.role == .assistant {
+            UserAskNotSentGrouping.annotate(msg.blocks)
+        }
+        return await commitFullModelHistory(
+            sessionId: sessionId, generation: generation,
+            rawMessages: rawMessages, agentMessages: prepared.agentMessages,
+            loadedUIMessages: ui, loadedFingerprint: loadedFingerprint,
+            marker: nil, resolver: resolver, reason: reason, start: start,
+            logLabel: "remote-legacy"
+        )
+    }
+
+    /// R19.5 P2: the ONE atomic commit of the complete model state. Re-checks
+    /// generation/session/idle flags first. Everything full-session lives here:
+    /// agentHistory (every raw row), full tool snapshots, token sums, pending
+    /// thought signatures, compact marker + count, refresh baselines, unread
+    /// baseline, canResume, context usage / calibration / tier, and the display
+    /// window's anchor links + grouping pass.
+    private func commitFullModelHistory(
+        sessionId: String,
+        generation: UInt64,
+        rawMessages: [RawMessage],
+        agentMessages: [AgentMessage],
+        loadedUIMessages: [ChatMessage],
+        loadedFingerprint: SessionMessageFingerprint?,
+        marker: CompactMarker?,
+        resolver: @escaping (MediaRef) -> URL,
+        reason: String,
+        start: CFAbsoluteTime,
+        logLabel: String
+    ) async -> Bool {
+        guard self.sessionId == sessionId,
+              DisplayHistoryLoadTracker.shared.current(for: self) == generation,
+              !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
+
+        // [T-bridge-message-ui-leak] Bridge rows are LLM-context-only: they
+        // belong in history and are skipped ONLY on the display side.
         var loadedHistory: [AgentMessage] = []
         loadedHistory.reserveCapacity(rawMessages.count)
         for (rawIndex, raw) in rawMessages.enumerated() {
-            // Always rebuild agent history (every message matters for API context).
+            _ = raw
             // Phase B: the DB row id is already stamped into dbMessageId by the
             // preparer, so compact can resolve boundaries by id after restore.
-            // [T-bridge-message-ui-leak] Bridge rows are LLM-context-only: they
-            // belong in history (the …user(tool_result) → assistant(bridge) →
-            // user(queued)… sequence must survive reload) and are skipped ONLY on
-            // the display side below.
-            let agentMsg = loadedAgentMessages[rawIndex]
+            let agentMsg = agentMessages[rawIndex]
             loadedHistory.append(agentMsg)
-        }
-
-        // [T-edit-anchor-link] rawIndex → anchorId: the bubble links to the
-        // agentHistory entry exactly as the old inline loop did (`agentMsg
-        // .anchorId`, index-aligned with rawMessages).
-        let rawHistoryAnchors = loadedHistory.map { $0.anchorId }
-        var loadedUIMessages: [ChatMessage]
-        if let preparedDisplay = preparedFullDisplay {
-            loadedUIMessages = Self.buildDisplayMessages(
-                rawMessages: rawMessages,
-                displayDrafts: preparedDisplay.displayDrafts,
-                resolver: resolver,
-                anchorIdForRawIndex: { idx in
-                    idx >= 0 && idx < rawHistoryAnchors.count ? rawHistoryAnchors[idx] : nil
-                }
-            )
-        } else if let window = boundedWindow {
-            if let committedUI = window.committedUI {
-                // Phase A's bounded rows are already on screen: keep the same
-                // ChatMessage objects (stable item ids) and only link the user
-                // bubbles to the model entries Phase B just built.
-                Self.stampBoundedWindowAnchors(
-                    in: committedUI,
-                    window: window,
-                    fullRawMessages: rawMessages,
-                    loadedHistory: loadedHistory
-                )
-                loadedUIMessages = committedUI
-            } else {
-                loadedUIMessages = Self.buildBoundedDisplayWindow(
-                    window: window,
-                    fullRawMessages: rawMessages,
-                    loadedHistory: loadedHistory,
-                    resolver: resolver
-                )
-            }
-        } else {
-            loadedUIMessages = []
         }
 
         // [T-user-ask-notsent-merge] Not-sent user_ask runs, now that every
@@ -522,295 +1028,27 @@ extension AIChatViewModel {
             UserAskNotSentGrouping.annotate(msg.blocks)
         }
 
-        // Collect this once for the diagnostic count and the Phase 2b tail
-        // pre-cache below. Re-filtering `loadedUIMessages` immediately before
-        // rendering needlessly walked the same long transcript twice.
-        let assistantMessages = loadedUIMessages.filter { $0.role == .assistant }
-        let assistantMsgCount = assistantMessages.count
-        logger.info("[BlocksLost] MERGE totalUIMessages=\(loadedUIMessages.count) assistantMessages=\(assistantMsgCount) sid=\(sessionId.prefix(8))")
-        // [T-log-noise-privacy 2026-07-18] Per-assistant / per-block trace rows
-        // demoted to debug (they fire for EVERY assistant message on EVERY
-        // session load — hundreds of info lines for a long session), and the
-        // block descriptors carry lengths only: the old head/tail excerpts put
-        // 40 chars of message content per block into the log files.
-        // The descriptors and DEBUG log are diagnostic-only. Keep their
-        // allocations and per-block scans out of release session loads.
-        #if DEBUG
-        for (assistantIndex, aMsg) in assistantMessages.enumerated() {
-            let textBlocks = aMsg.blocks.enumerated().compactMap { (i, b) -> String? in
-                guard b.kind == .text else { return nil }
-                return "[\(i)] len=\(b.content.count)"
+        // Token sums from EVERY persisted assistant row (billing semantics).
+        var inTokens = 0
+        var outTokens = 0
+        var cacheReadTokens = 0
+        var cacheWriteTokens = 0
+        for raw in rawMessages where raw.role == .assistant {
+            if let u = raw.tokenUsage {
+                inTokens += u.inputTokens
+                outTokens += u.outputTokens
+                cacheReadTokens += u.cacheReadTokens
+                cacheWriteTokens += u.cacheCreationTokens
             }
-            let toolBlocks = aMsg.blocks.filter { $0.kind != .text && $0.kind != .thinking }.count
-            let isLast = assistantIndex == assistantMessages.count - 1
-            logger.debug("[BlocksLost] MERGE assistant[\(assistantIndex)] totalBlocks=\(aMsg.blocks.count) textBlocks=\(textBlocks.count) toolBlocks=\(toolBlocks) isLast=\(isLast) srcSO=\(aMsg.sourceSortOrder ?? -1)...\(aMsg.lastSourceSortOrder ?? -1) blocks=[\(textBlocks.joined(separator: " "))]")
         }
-        #endif
-
-        // Finalize any tool blocks still seeded as .running / .streaming — these
-        // are orphaned tool_uses whose tool_result user message was never
-        // persisted (app killed / run cancelled mid-flight). Mark them .cancelled
-        // so the UI no longer shows a spinner forever.
-        Self.finalizeOrphanedToolBlocks(in: loadedUIMessages)
-
-        let phase2aElapsed = (CFAbsoluteTimeGetCurrent() - phase2aStart) * 1000
-
-        // Phase 2.5 (Phase B): Apply compact marker if present.
-        //
-        // New model: marker.firstKeptMessageId is the authoritative boundary. agentHistory
-        // is NOT trimmed — it stays full and summary injection is moved to effectiveAgentHistory()
-        // at inference time. Here we only:
-        //   1. Locate the UI boundary for the divider
-        //   2. Gray all UI messages before the divider
-        //
-        // Fallback chain for legacy markers (no firstKeptMessageId):
-        //   firstKeptMessageId → boundaryMessageId → firstKeptSortOrder
-        // R19.4 P2: the marker was read BEFORE Phase B's preparation so the
-        // bounded (no-marker) and full-display (marker) paths could be chosen
-        // before preparing; publish it only now that the gated snapshot is ours.
-        let compactMarker = compactMarkerForLoad
-        self.cachedLatestMarker = compactMarker
+        sessionInputTokens = inTokens
+        sessionOutputTokens = outTokens
+        sessionCacheReadTokens = cacheReadTokens
+        sessionCacheWriteTokens = cacheWriteTokens
         self.sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)
-        if let marker = compactMarker {
-            logger.info("[Compact] ━━━ Phase 2.5: restore (Phase B id-first) ━━━")
-            logger.info("[Compact] marker: id=\(marker.id.prefix(8)) fkmId=\(marker.firstKeptMessageId?.prefix(8) ?? "nil") bmId=\(marker.boundaryMessageId?.prefix(8) ?? "nil") lcmId=\(marker.lastCompactedMessageId?.prefix(8) ?? "nil") fkSO=\(marker.firstKeptSortOrder) compactedCount=\(marker.compactedCount) summary=\(marker.summary.count)chars createdAt=\(marker.createdAt)")
-            logger.info("[Compact] DB: totalRaw=\(rawMessages.count) range=\(rawMessages.first?.sortOrder ?? -1)...\(rawMessages.last?.sortOrder ?? -1)")
-            logger.info("[Compact] Memory: history=\(loadedHistory.count) uiMessages=\(loadedUIMessages.count)")
-            // Diag: locate marker.lcmId in rawMessages so we can see the exact
-            // sortOrder that needs to match a UI msg.sourceSortOrder later.
-            if let lcmId = marker.lastCompactedMessageId,
-               let lcmRaw = rawMessages.first(where: { $0.id == lcmId }) {
-                let uiHit = loadedUIMessages.firstIndex(where: { $0.sourceSortOrder == lcmRaw.sortOrder })
-                logger.info("[Compact] marker.lcmId → raw.sortOrder=\(lcmRaw.sortOrder) role=\(lcmRaw.role) → UIIdx=\(uiHit.map(String.init) ?? "MISS")")
-            } else {
-                logger.info("[Compact] marker.lcmId → \(marker.lastCompactedMessageId == nil ? "nil (marker has no lcmId)" : "NOT in rawMessages — orphaned id")")
-            }
+        self.cachedLatestMarker = marker
 
-            // --- Resolve boundary messageId with priority: firstKeptMessageId → boundaryMessageId → sortOrder ---
-            //
-            // sortOrder fallback is SKIPPED when this is a compactAll-shape
-            // marker (both firstKeptMessageId and boundaryMessageId are nil
-            // but lastCompactedMessageId is set). For those markers,
-            // firstKeptSortOrder was written as a past-end sentinel at
-            // compact time — using it as a real boundary today (after the
-            // session has grown past that sortOrder) silently points at a
-            // coincidental row and bypasses the compactAll/v2 branches that
-            // would otherwise heal via createdAt. Spec: compactAll markers
-            // are anchored by lcmId alone.
-            let isCompactAllShape = marker.firstKeptMessageId == nil
-                && marker.boundaryMessageId == nil
-                && marker.lastCompactedMessageId != nil
-            var boundaryMsgId: String? = marker.firstKeptMessageId ?? marker.boundaryMessageId
-            var boundaryResolutionPath: String = "none"
-            if let mid = boundaryMsgId, rawMessages.contains(where: { $0.id == mid }) {
-                boundaryResolutionPath = (marker.firstKeptMessageId == mid) ? "firstKeptMessageId" : "boundaryMessageId"
-            } else if isCompactAllShape {
-                // Leave boundaryMsgId nil so the compactAll branch (which
-                // resolves via lcmId + createdAt heal) takes over.
-                boundaryResolutionPath = "compactAll(skipLegacySortOrder)"
-            } else {
-                // Legacy fallback: use sort_order. This path is best-effort on broken data.
-                boundaryMsgId = rawMessages.first(where: { $0.sortOrder >= marker.firstKeptSortOrder })?.id
-                if boundaryMsgId != nil {
-                    boundaryResolutionPath = "firstKeptSortOrder(legacy)"
-                } else {
-                    boundaryResolutionPath = "failed"
-                }
-            }
-            logger.info("[Compact] boundary resolution path=\(boundaryResolutionPath) resolvedMsgId=\(boundaryMsgId?.prefix(8) ?? "nil")")
-
-            // --- UI graying: locate divider position. ---
-            //
-            // Resolution order:
-            //   1) compactAll marker (no firstKept/boundaryMessageId): use
-            //      lastCompactedMessageId. The kept tail (last N user turns +
-            //      tool/assistant follow-ups) sits AFTER the divider; only
-            //      messages up to and including lastCompactedMessageId are
-            //      grayed. If lcmId is missing (legacy marker), fall back to
-            //      "gray everything" so behavior matches old builds.
-            //   2) compactBefore marker (firstKept/boundaryMessageId set):
-            //      divider goes BEFORE that boundary message (boundary is
-            //      first kept/active).
-            //   3) Total failure: divider at top, no graying.
-            let insertIdx: Int
-
-            // ─── v2 markers (id-only model) ───────────────────────────
-            // Single source of truth: lastCompactedMessageId. Divider
-            // sits AFTER that UI row; everything before is grayed; the
-            // active anchor + new messages live below.
-            if marker.version >= 2 {
-                // Match by INCLUSIVE source-sort-order range. Phase 2 may have
-                // folded multiple raw assistant continuation rows into a
-                // single UI message — its sourceSortOrder is the FIRST raw's
-                // sortOrder, lastSourceSortOrder is the LAST. The marker's
-                // anchor can sit anywhere inside that range and still belongs
-                // to that UI message.
-                let lcmRaw = marker.lastCompactedMessageId.flatMap { id in rawMessages.first(where: { $0.id == id }) }
-                if let lcmId = marker.lastCompactedMessageId, let lcmRaw,
-                   let lcmUIIdx = Self.uiIndexForAnchorRaw(lcmRaw, in: loadedUIMessages) {
-                    insertIdx = lcmUIIdx + 1
-                    boundaryResolutionPath = "v2(lcmId)"
-                    logger.info("[Compact] Phase2.5 v2 OK: divider after UIIdx=\(lcmUIIdx) (lcmId=\(lcmId.prefix(8)) raw.sortOrder=\(lcmRaw.sortOrder), UI range=[\(loadedUIMessages[lcmUIIdx].sourceSortOrder ?? -1)…\(loadedUIMessages[lcmUIIdx].lastSourceSortOrder ?? -1)]) → insertIdx=\(insertIdx)/uiCount=\(loadedUIMessages.count)")
-                } else if lcmRaw == nil {
-                    // lcmId genuinely orphaned (id not in rawMessages at all).
-                    // Heal by createdAt. We deliberately do NOT heal when
-                    // lcmRaw is present but UI failed to map it — that's a
-                    // UI-fold edge case, not a corrupt marker, and rewriting
-                    // would silently shrink the grayed range.
-                    let historyDbIds = Set(loadedHistory.compactMap { $0.dbMessageId })
-                    let healAnchor = Self.anchorByCreatedAt(in: rawMessages, markerCreatedAt: marker.createdAt, historyDbIds: historyDbIds)
-                    let healUIIdx = healAnchor.flatMap { Self.uiIndexForAnchorRaw($0, in: loadedUIMessages) }
-                    logger.info("[Compact] Phase2.5 v2 self-heal attempt: rawCount=\(rawMessages.count) historyDbIdsCount=\(historyDbIds.count) markerCreatedAt=\(marker.createdAt) → healAnchor=\(healAnchor?.id.prefix(8) ?? "nil") (sortOrder=\(healAnchor?.sortOrder.description ?? "nil"), createdAt=\(healAnchor?.createdAt.description ?? "nil")) → healUIIdx=\(healUIIdx?.description ?? "nil")")
-                    if let healAnchor, let healUIIdx {
-                        insertIdx = healUIIdx + 1
-                        boundaryResolutionPath = "v2(orphan→healByCreatedAt)"
-                        logger.warning("[Compact] Phase2.5 v2 self-heal: orphaned lcmId=\(marker.lastCompactedMessageId?.prefix(8) ?? "nil") → newAnchor=\(healAnchor.id.prefix(8)) (sortOrder=\(healAnchor.sortOrder)) → UIIdx=\(healUIIdx) insertIdx=\(insertIdx)")
-                        let healed = Self.rewriteMarkerForHeal(marker, newAnchor: healAnchor, lastRaw: rawMessages.last)
-                        await ChatStore.shared.updateCompactMarker(healed)
-                        self.cachedLatestMarker = healed
-                        logger.info("[Compact] Phase2.5 v2 self-heal: marker rewritten id=\(marker.id.prefix(8)) lcmId=\(marker.lastCompactedMessageId?.prefix(8) ?? "nil")→\(healAnchor.id.prefix(8)) version=\(marker.version)→2")
-                    } else {
-                        // createdAt fallback failed (no qualifying raw predates
-                        // the marker). Place divider at top, no graying.
-                        logger.warning("[Compact] Phase2.5 v2 unresolved (heal failed): marker.id=\(marker.id.prefix(8)) lcmId=\(marker.lastCompactedMessageId?.prefix(8) ?? "nil") healAnchor=\(healAnchor?.id.prefix(8) ?? "nil") healUIIdx=\(healUIIdx?.description ?? "nil") — placing divider at top, no graying (use revert to clear)")
-                        insertIdx = 0
-                        boundaryResolutionPath = "v2(unresolved→noGray)"
-                    }
-                } else {
-                    // lcmRaw present but UI failed to map it (UI-fold edge
-                    // case, not a corrupt marker). Don't rewrite — that would
-                    // silently shrink grayed range. Place divider at top.
-                    logger.warning("[Compact] Phase2.5 v2 unresolved (UI miss with lcmRaw present): marker.id=\(marker.id.prefix(8)) lcmId=\(marker.lastCompactedMessageId?.prefix(8) ?? "nil") raw.sortOrder=\(lcmRaw?.sortOrder ?? -1) uiCount=\(loadedUIMessages.count) — placing divider at top, no graying")
-                    insertIdx = 0
-                    boundaryResolutionPath = "v2(uiMiss→noGray)"
-                }
-            } else if boundaryMsgId == nil && marker.firstKeptMessageId == nil && marker.boundaryMessageId == nil {
-                // compactAll marker — use lastCompactedMessageId for cutoff.
-                if let lcmId = marker.lastCompactedMessageId,
-                   let lcmRaw = rawMessages.first(where: { $0.id == lcmId }),
-                   let lcmUIIdx = loadedUIMessages.firstIndex(where: { $0.sourceSortOrder == lcmRaw.sortOrder }) {
-                    insertIdx = lcmUIIdx + 1
-                    boundaryResolutionPath = "compactAll(lastCompactedMessageId)"
-                    logger.info("[Compact] Phase2.5 compactAll OK: divider after UIIdx=\(lcmUIIdx) (lcmId=\(lcmId.prefix(8)) raw.sortOrder=\(lcmRaw.sortOrder)) → insertIdx=\(insertIdx)/uiCount=\(loadedUIMessages.count)")
-                } else {
-                    // Diagnostic: explain WHICH stage of resolution failed.
-                    // Used to silently slide divider to messages.count, manifesting
-                    // as "divider drifted to bottom + every UI message grayed."
-                    // Real-world cause (M-team session, marker created 2026-05-06):
-                    // marker.lcmId pointed at a row id that no longer exists in DB
-                    // — the underlying messages were re-indexed by a v1→v2 sync
-                    // migration, leaving the marker's lcmId orphaned.
-                    let lcmIdStr = marker.lastCompactedMessageId?.prefix(8) ?? "nil"
-                    let rawHit = marker.lastCompactedMessageId.flatMap { id in rawMessages.first(where: { $0.id == id }) }
-                    let stage: String
-                    if marker.lastCompactedMessageId == nil {
-                        stage = "marker.lcmId is nil"
-                    } else if rawHit == nil {
-                        stage = "lcmId not in rawMessages(count=\(rawMessages.count))"
-                    } else {
-                        stage = "lcmId raw.sortOrder=\(rawHit!.sortOrder) not matched by any UI msg.sourceSortOrder (loadedUI.count=\(loadedUIMessages.count))"
-                    }
-                    let uiTail = loadedUIMessages.suffix(5).enumerated().map { (off, m) -> String in
-                        let abs = loadedUIMessages.count - 5 + off
-                        return "[\(abs)] role=\(m.role) sortOrder=\(m.sourceSortOrder.map(String.init) ?? "nil")"
-                    }.joined(separator: " | ")
-                    logger.warning("[Compact] Phase2.5 compactAll DIAG: marker.id=\(marker.id.prefix(8)) lcmId=\(lcmIdStr) reason=\(stage) uiTail5=\(uiTail)")
-
-                    // Self-heal: recompute anchor by marker.createdAt — the
-                    // last raw message that predates the marker is the natural
-                    // replacement for the orphaned lcmId. On success, rewrite
-                    // the marker and upgrade to v2 so subsequent loads /
-                    // effectiveAgentHistory() resolve through the corrected id
-                    // without recomputing. Avoids the marker-position drift
-                    // bug where indexOfNthFromLastUserText slides forward as
-                    // new messages arrive.
-                    //
-                    // Anchor candidate is filtered to raw rows whose id is
-                    // present as a dbMessageId in agentHistory — otherwise the
-                    // rewrite would be cosmetic (effectiveAgentHistory still
-                    // can't resolve the new lcmId and stays in degraded mode).
-                    let historyDbIds = Set(loadedHistory.compactMap { $0.dbMessageId })
-                    let healAnchor = Self.anchorByCreatedAt(in: rawMessages, markerCreatedAt: marker.createdAt, historyDbIds: historyDbIds)
-                    let healUIIdx = healAnchor.flatMap { Self.uiIndexForAnchorRaw($0, in: loadedUIMessages) }
-                    logger.info("[Compact] Phase2.5 compactAll self-heal attempt: rawCount=\(rawMessages.count) historyDbIdsCount=\(historyDbIds.count) markerCreatedAt=\(marker.createdAt) → healAnchor=\(healAnchor?.id.prefix(8) ?? "nil") (sortOrder=\(healAnchor?.sortOrder.description ?? "nil"), createdAt=\(healAnchor?.createdAt.description ?? "nil")) → healUIIdx=\(healUIIdx?.description ?? "nil")")
-                    if let healAnchor, let healUIIdx {
-                        insertIdx = healUIIdx + 1
-                        boundaryResolutionPath = "compactAll(orphanedLcm→healByCreatedAt)"
-                        logger.warning("[Compact] Phase2.5 compactAll self-heal: orphaned lcmId → newAnchor=\(healAnchor.id.prefix(8)) (sortOrder=\(healAnchor.sortOrder)) → UIIdx=\(healUIIdx) insertIdx=\(insertIdx)")
-                        let healed = Self.rewriteMarkerForHeal(marker, newAnchor: healAnchor, lastRaw: rawMessages.last)
-                        await ChatStore.shared.updateCompactMarker(healed)
-                        self.cachedLatestMarker = healed
-                        logger.info("[Compact] Phase2.5 compactAll self-heal: marker rewritten id=\(marker.id.prefix(8)) lcmId=\(marker.lastCompactedMessageId?.prefix(8) ?? "nil")→\(healAnchor.id.prefix(8)) version=\(marker.version)→2")
-                    } else {
-                        // createdAt fallback also failed — walk back N user
-                        // turns as last resort. This is the legacy behavior
-                        // that drifts on every send but at least keeps SOME
-                        // active tail rather than graying everything.
-                        let anchor = Self.uiAnchorIndexForKeptTail(
-                            in: loadedUIMessages,
-                            keepUserTurns: Self.compactKeepRecentUserTurns
-                        )
-                        insertIdx = anchor
-                        boundaryResolutionPath = "compactAll(orphanedLcm→tailAnchor)"
-                        logger.warning("[Compact] Phase2.5 compactAll fallback: divider before UIIdx=\(anchor) (kept=\(loadedUIMessages.count - anchor) tail messages active, \(anchor) grayed)")
-                    }
-                }
-            } else if let mid = boundaryMsgId,
-               let bmRaw = rawMessages.first(where: { $0.id == mid }),
-               let bmUIIdx = loadedUIMessages.firstIndex(where: { $0.sourceSortOrder == bmRaw.sortOrder }) {
-                insertIdx = bmUIIdx  // divider BEFORE boundary (boundary message is first active)
-            } else {
-                // Total resolution failure: don't gray anything, but still show divider at top for the summary.
-                logger.warning("[Compact] UI boundary unresolved; placing divider at top. This marker will not render a grayed zone.")
-                insertIdx = 0
-            }
-
-            let compactedUICount = insertIdx
-            logger.info("[Compact] UI: insertIdx=\(insertIdx) compactedUI=\(compactedUICount) totalUI=\(loadedUIMessages.count)")
-
-            let divider = ChatMessage(role: .compactDivider, content: "\(compactedUICount) messages compacted")
-            divider.compactSummary = marker.summary
-            loadedUIMessages.insert(divider, at: insertIdx)
-            for i in 0..<insertIdx {
-                if loadedUIMessages[i].role != .systemInfo {
-                    loadedUIMessages[i].isCompactedHistory = true
-                }
-            }
-
-            let keptUICount = loadedUIMessages.count - insertIdx - 1
-            logger.info("[Compact] History (Phase B): full-retain, loadedHistory=\(loadedHistory.count) (no trim, no summary injection)")
-            logger.info("[Compact] ━━━ Phase 2.5 DONE: \(compactedUICount) compacted + divider + \(keptUICount) active ━━━")
-        }
-
-        // R19.4 P2: a compacted session took the full-display path above so the
-        // proven divider/graying math could run unchanged. Keep what the list
-        // renders bounded: slice the marked array back to the window that starts
-        // at the first-screen page's first raw row. A compact divider sitting
-        // immediately above that row stays at the top of the slice; anything
-        // above it is dropped (the list loads older rows from DB pages).
-        if let window = boundedWindow, compactMarker != nil {
-            loadedUIMessages = Self.boundedDisplayWindowSlice(
-                of: loadedUIMessages,
-                firstSortOrder: window.firstSortOrder,
-                pageStartsAtSessionStart: window.pageStartsAtSessionStart
-            )
-        }
-
-        // Defer assigning messages until after Phase 3 (tool snapshots) so the
-        // UI never sees messages without their corresponding snapshot data.
-        agentHistory = loadedHistory
-
-        // [T-ios-unread-dot-reappears] Opening the session means the user has
-        // now seen every completed assistant turn in it, so align the unread
-        // badge baseline to the current assistant-turn count. Without this, a
-        // late/duplicate endBackgroundProcessing() after read (baseline still
-        // at its -1 init) would see turns > -1 and re-badge with no new content.
-        lastBadgedAssistantTurnCount = loadedHistory.reduce(0) { $0 + ($1.role == .assistant ? 1 : 0) }
-
-        let phase25Elapsed = (CFAbsoluteTimeGetCurrent() - phase2aStart) * 1000 - phase2aElapsed
-        let phase2sigStart = CFAbsoluteTimeGetCurrent()
-
-        // Restore Gemini thought signatures from persisted tool calls
+        // Restore Gemini thought signatures from every persisted tool call.
         pendingThoughtSignatures = [:]
         for raw in rawMessages {
             for part in raw.parts {
@@ -820,242 +1058,191 @@ extension AIChatViewModel {
             }
         }
 
-        let phase2sigElapsed = (CFAbsoluteTimeGetCurrent() - phase2sigStart) * 1000
+        // Complete tool snapshots (every persisted row).
+        let loadedSnapshots = Self.collectToolSnapshots(from: rawMessages, resolver: resolver)
 
-        // Phase 2b: Pre-cache NSAttributedString for completed text blocks.
-        // This ensures the first sizeThatFits call returns the correct height,
-        // eliminating the estimated→actual contentSize oscillation that causes
-        // scroll jitter when cells first enter the viewport.
-        //
-        // [T-ios-longsession-coldload #278] Pre-caching is a MAIN-ACTOR cmark
-        // parse + UIKit render (UIFont/UIColor/NSTextAttachment) per block, so
-        // its cost scales with the session's total text volume, not its message
-        // count. A 547-message agent session measured ~4.2 MB of block text;
-        // rendering all of it before `messages` is even assigned is what makes
-        // the session appear to hang behind a spinner with no way out.
-        //
-        // The render path already handles a nil cache — it falls through to the
-        // same on-demand render the streaming path uses
-        // (SelectableMarkdownView, `if let prebuilt = cachedAttributedString …
-        // else { renderer.render(…) }`) — so skipping it costs a first-scroll
-        // render, not correctness.
-        //
-        // Only the TAIL is pre-cached, because that is what the user actually
-        // lands on (the list opens scrolled to the bottom). Everything above is
-        // rendered lazily by LazyVStack when scrolled to, which is what that
-        // container is for. Deliberately NOT dropped entirely: the prebuilt
-        // string is what lets a recycled cell present a correct first frame
-        // (T-ios-reuse-cachewipe / bea0ecfcf), so the visible region keeps it.
-        //
-        // The tail size is a two-sided trade — a block outside it lays out from
-        // the coarse estimate and visibly settles when first measured. See
-        // `coldLoadPrecacheTailMessages` for why 80 and why prewarming further
-        // ahead is the wrong lever here.
-        //
-        // Sessions at or below the threshold take the identical code path as
-        // before — same blocks, same order, same work — so short and medium
-        // sessions cannot regress.
-        let precacheTail = Self.coldLoadPrecacheTailMessages
-        let precacheTargets = assistantMessages.count > precacheTail
-            ? Array(assistantMessages.suffix(precacheTail))
-            : assistantMessages
-        // [R18-P3] Budgeted warmup (visible -> adjacent -> idle, <=2 ms/slice by
-        // default, oversized blocks staged). Runs after `messages` is assigned
-        // and only fills plain-text / parse / attributed DATA caches; it never
-        // pre-sizes off-screen cells. The old synchronous loop blocked the first
-        // frame behind every text block of the 80-message tail.
-        richTextWarmupCoordinator.schedule(
-            targets: precacheTargets,
-            totalAssistantMessages: assistantMessages.count,
-            tailLimit: precacheTail
-        )
-        if assistantMessages.count > precacheTail {
-            logger.info("[SessionLoad] Phase 2b tail-limited: pre-cached \(precacheTargets.count)/\(assistantMessages.count) assistant messages (older ones render lazily on scroll)")
+        // Baselines (refresh gate / reorder detection / send epilogues).
+        lastKnownMessageFingerprint = loadedFingerprint
+        lastKnownDbSortOrder = rawMessages.last?.sortOrder ?? 0
+        lastKnownDbCount = rawMessages.count
+        lastKnownDbOrderHash = Self.computeOrderHash(of: rawMessages)
+        lastBadgedAssistantTurnCount = loadedHistory.reduce(0) { $0 + ($1.role == .assistant ? 1 : 0) }
+
+        // Assign the model transcript, then publish display + snapshots.
+        agentHistory = loadedHistory
+        toolSnapshots = loadedSnapshots
+        loadedDisplayRowIds = Set(loadedUIMessages.map { $0.id })
+        let displayChanged = loadedUIMessages.count != messages.count
+            || zip(loadedUIMessages, messages).contains(where: { pair in pair.0.id != pair.1.id })
+        messages = loadedUIMessages
+        if displayChanged {
+            // Rebuilt window (marker heal / re-projection) or no preview was
+            // committed: run the same tail scan + rich-text warmup now.
+            scheduleDisplayRichTextWarmup(loadedUIMessages: loadedUIMessages)
         }
 
-        let phase2bElapsed = (CFAbsoluteTimeGetCurrent() - buildStart) * 1000 - phase2aElapsed - phase25Elapsed - phase2sigElapsed
-        let buildElapsed = (CFAbsoluteTimeGetCurrent() - buildStart) * 1000
-        let restoredEstimate = estimateContextTokens()
-        logger.info("[SessionLoad] \(sessionId) — Phase 2 build messages: \(String(format: "%.1f", buildElapsed))ms (\(loadedUIMessages.count) UI messages, \(loadedHistory.count) history entries, estimated ~\(restoredEstimate) context tokens)")
-        logger.info("[SessionLoad] \(sessionId) — Phase 2 breakdown: [2a iterate: \(String(format: "%.1f", phase2aElapsed)) | 2.5 compact: \(String(format: "%.1f", phase25Elapsed)) | 2sig thoughts: \(String(format: "%.1f", phase2sigElapsed)) | 2b attrStr: \(String(format: "%.1f", phase2bElapsed))]ms")
-
-        // Phase 3: Extract tool snapshots (complete — every persisted row).
-        let snapshotStart = CFAbsoluteTimeGetCurrent()
-        // R19.4 P2: shared with Phase A, which builds the same snapshots for
-        // the bounded first-screen page from that page's raw rows only.
-        // [T-ios-longsession-coldload #278] Index toolUseId → name ONCE instead
-        // of calling findToolName() per tool result, which rescanned every
-        // message and every part each time — O(n²) on exactly the tool-heavy
-        // sessions this issue is about (547 messages ≈ 447 rescans).
-        //
-        // Semantics are identical to the old linear scan: it returned the FIRST
-        // match in message order, so the index keeps the first write for a
-        // duplicate id (`if index[id] == nil`) rather than letting a later one
-        // win. Unmatched ids still fall back to "tool" below.
-        let loadedSnapshots = Self.collectToolSnapshots(from: rawMessages, resolver: resolver)
-        // Assign snapshots and messages together so the UI renders with
-        // complete data — prevents tables/images from rendering without snapshots.
-        toolSnapshots = loadedSnapshots
-        messages = loadedUIMessages
-        // [T-bridge-message-ui-leak] Record the OFFICIAL display row set this
-        // load produced. The list's window plan is pruned/truncated ONLY against
-        // rows in this set, so a bounded window can never hide a row that the
-        // full model history still holds (see `displayRowsOutsideCurrentLoad`).
-        loadedDisplayRowIds = Set(loadedUIMessages.map { $0.id })
         markLostQueuedDelegations()
-        // [T-user-ask-notsent-retry] Offer Retry on the last not-sent run.
         if loadedUIMessages.contains(where: { m in m.blocks.contains { b in
             if case .lead = UserAskNotSentStore.shared.role(b.id) { return true }; return false } }) {
             trackUserAskRetry()
         }
-
-        // [T-ios-scroll-suspend-leak] UI/DB consistency snapshot. `rawMessages` is
-        // the source of truth (one row per persisted turn/iteration); `messages`
-        // is the merged UI view (tool-result rows fold into their assistant turn,
-        // so UI count is normally ≤ raw count). Log both plus the last UI message's
-        // preview so a "UI shows old content but DB is fresh" report can be pinned
-        // to whether loadSession itself under-loaded, vs the snapshot never flushing.
-        // [T-log-noise-privacy 2026-07-18] Length instead of a 40-char content
-        // preview — the consistency check only needs "is the last message the
-        // fresh one", which the length + counts answer without putting user
-        // text into the log files.
-        let lastTextLen = loadedUIMessages.last.map { m in
-            m.blocks.compactMap { b -> String? in
-                if case .text = b.kind { return b.content }; return nil
-            }.joined(separator: " ").count
-        } ?? -1
-        logger.info("[SessionLoad] DB raw=\(rawMessages.count) → VM messages=\(loadedUIMessages.count) suspended=\(self.streamingUIUpdatesSuspended) lastTextLen=\(lastTextLen)")
-
-        if let lastAssistant = loadedUIMessages.last(where: { $0.role == .assistant }) {
-            let lastTextBlock = lastAssistant.blocks.last(where: { $0.kind == .text })
-            let lastRawSO = rawMessages.last(where: { $0.role == .assistant })?.sortOrder ?? -1
-            let lastRawTextLen = rawMessages.last(where: { $0.role == .assistant })?.parts.compactMap {
-                if case .text(let s) = $0 { return s }; return nil
-            }.joined().count ?? 0
-            // [T-log-noise-privacy 2026-07-18] Tail excerpt dropped — the
-            // UI-vs-raw length pair already answers "did the final block
-            // survive the merge" without logging message content.
-            logger.info("[BlocksLost] POST-ASSIGN lastAssistant totalBlocks=\(lastAssistant.blocks.count) lastTextLen=\(lastTextBlock?.content.count ?? -1) lastRawSO=\(lastRawSO) lastRawTextLen=\(lastRawTextLen) sid=\(sessionId.prefix(8))")
-        }
-
-        // [T-ios-token-usage-reload-per-iteration] Rebuild the session token
-        // accumulators from EVERY persisted assistant turn (rawMessages), not
-        // the merged UI messages. One agent loop persists a separate assistant
-        // row per iteration (each with its own tokenUsage), but the UI build
-        // above MERGES those iterations into a single ChatMessage and OVERWRITES
-        // `.usage` with only the last iteration's value (see the merge at
-        // `assistant.usage = usage`). Summing loadedUIMessages therefore counted
-        // just the final iteration of each turn — e.g. a 30-iteration session
-        // whose per-turn cache_read is ~46k reported only ~tens of k instead of
-        // the billed cumulative total. The Token Usage sheet uses billing
-        // semantics (every iteration is charged), so sum the raw per-iteration
-        // usage. Runtime totals were already correct via the per-iteration `+=`.
-        // (Accumulators were already zeroed above, before the empty-session guard.)
-        for raw in rawMessages where raw.role == .assistant {
-            if let u = raw.tokenUsage {
-                sessionInputTokens += u.inputTokens
-                sessionOutputTokens += u.outputTokens
-                sessionCacheReadTokens += u.cacheReadTokens
-                sessionCacheWriteTokens += u.cacheCreationTokens
-            }
-        }
-
-        let snapshotElapsed = (CFAbsoluteTimeGetCurrent() - snapshotStart) * 1000
-        logger.info("[SessionLoad] \(sessionId) — Phase 3 tool snapshots: \(String(format: "%.1f", snapshotElapsed))ms (\(loadedSnapshots.count) snapshots)")
-
-        // Phase 4: Migrate offloads + mount minis
-        let mountStart = CFAbsoluteTimeGetCurrent()
-        migrateOffloadsIfNeeded(for: sessionId)
-        let migrateElapsed = (CFAbsoluteTimeGetCurrent() - mountStart) * 1000
-        logger.info("🔍MOUNT loadSession Phase4 calling mountMinis for \(sessionId) (msgs=\(rawMessages.count))")
-        mountMinis(for: sessionId)
-        let mountElapsed = (CFAbsoluteTimeGetCurrent() - mountStart) * 1000
-        logger.info("🔍MOUNT loadSession Phase4 done in \(String(format: "%.1f", mountElapsed))ms")
-
-        // If the session already has a title, skip further generation attempts.
-        // Also cache `session.modelId` so resolveCurrentEntry can fall back to
-        // the session's persisted model when no in-memory binding exists
-        // (e.g. iCloud-synced sessions where SessionModelBinding doesn't carry
-        // across devices). Without this, compact / title gen silently jumps
-        // to the global default group, running on a different model than the
-        // one the chat header is showing.
-        if let session = await ChatStore.shared.getSession(sessionId) {
-            if session.title != nil {
-                titleGenAttempts = 3 // max out so no more attempts
-            }
-            cachedSessionModelId = session.modelId
-        }
-
-        // iCloud-synced sessions never went through ensureSession() on this
-        // device, so createInitialBinding() was never called and the local
-        // store has no SessionModelBinding for them. Without a binding, the
-        // resolver falls into step 2 (cachedSessionModelId lookup), which can
-        // pick an entry that lives outside the default group — observed bug:
-        // synced session routes to Anthropic(account A) whose OAuth token is
-        // org-blocked, even though Default Model group's only sonnet-4-6
-        // member is Anthropic(53) (and that's what the UI subtitle showed).
-        //
-        // Build the binding the same way ensureSession does, so that loading
-        // a synced session converges to the exact same state as creating a
-        // local one: a group-bound binding pointing into the default primary
-        // group. If the cached modelId matches a specific member of the
-        // default group, route the binding to THAT member (so synced session
-        // sticks to the user-visible model). Otherwise fall back to the
-        // group's normal resolve (first available member).
-        ensureSessionBindingFromDefaults(sessionId: sessionId)
-
-        // Detect interrupted agent loop:
-        // Case A: last history entry is user with all toolResult parts → tools completed, next model call never happened
-        // Case B: last history entry is assistant with toolUse parts → model called tools, but they never executed
-        // Case C: last history entry is user with synthetic "Continue" message → text streaming was cancelled
         recheckCanResumeFromHistory()
-        // [T-ios-context-usage-hint] The glow reflects the loaded history's
-        // last reported usage as soon as the session is on screen.
         publishContextUsage()
-        // [T-ctx-measure-outbound] Re-seed the size meter's calibration from the
-        // loaded transcript. Only the ratio (report ÷ our estimate of the same
-        // request) is carried over, never a raw size: a raw size here is what
-        // used to keep a compacted session judged at its pre-compaction size
-        // forever, since the last stamped turn predates the compaction. Also
-        // runs after a revert (revertCompact → loadSession), which is what
-        // lets the restored full history be measured at its real size.
-        //
-        // When the transcript carries a calibration pair the glow switches to
-        // the measurement too; rows written before the pair existed keep the
-        // stamped report until the next response, rather than showing an
-        // uncalibrated number.
         if seedContextCalibration() {
             publishMeasuredContextUsage()
         }
-        // [T-ios-context-usage-realtime-crossing] Adopt the loaded tier as the
-        // baseline: opening a session that is already at 75% is not a
-        // crossing, and the previous session's rate-limit state must not
-        // leak into this one.
         contextTierTracker.reset(to: contextUsage?.tier ?? .normal)
 
-        let totalElapsed = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
-        let totalSinceAppear = (CFAbsoluteTimeGetCurrent() - Self.onAppearTimestamp) * 1000
-        logger.info("[SessionLoad] \(sessionId) — TOTAL: \(String(format: "%.1f", totalElapsed))ms T+\(String(format: "%.0f", totalSinceAppear))ms [DB: \(String(format: "%.1f", dbElapsed)) | Build: \(String(format: "%.1f", buildElapsed)) | Snapshots: \(String(format: "%.1f", snapshotElapsed)) | Mount: \(String(format: "%.1f", mountElapsed))]")
+        let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        logger.info("[SessionLoad][P2] FULL model history committed [\(logLabel)] reason=\(reason) sid=\(sessionId.prefix(8)) raw=\(rawMessages.count) history=\(loadedHistory.count) ui=\(loadedUIMessages.count) snapshots=\(loadedSnapshots.count) marker=\(marker?.id.prefix(8) ?? "nil") displayChanged=\(displayChanged) gen=\(generation) elapsed=\(String(format: "%.1f", elapsed))ms")
+        return true
     }
 
-    // MARK: - R19.4 P2: bounded first-screen display (Phase A)
+    // MARK: - R19.5 P2: compact marker projection on the bounded window
 
-    /// Phase A of the two-phase session load: read ONE turn-aligned tail page
-    /// straight from SQLite (a real keyset `LIMIT` inside `loadDisplayTailPage`
-    /// — never the whole session), convert ONLY those rows to display drafts
-    /// off the main actor, and — when the commit gate still accepts the
-    /// snapshot — commit a bounded `messages` window so the list can paint its
-    /// first screen while Phase B builds the complete model history.
+    /// Resolve the compact marker's anchor in the COMPLETE raw array (or heal
+    /// an orphaned v2 / compactAll marker by createdAt, exactly like the old
+    /// Phase 2.5 self-heal did) and return the window projection for it.
+    private func resolveMarkerForFullLoad(
+        _ marker: CompactMarker,
+        rawMessages: [RawMessage]
+    ) async -> (marker: CompactMarker, projection: CompactWindowProjection) {
+        let isCompactAllShape = marker.version < 2
+            && marker.firstKeptMessageId == nil
+            && marker.boundaryMessageId == nil
+            && marker.lastCompactedMessageId != nil
+        let isLcmAnchored = marker.version >= 2 || isCompactAllShape
+        if isLcmAnchored {
+            if let lcmId = marker.lastCompactedMessageId,
+               let raw = rawMessages.first(where: { $0.id == lcmId }) {
+                return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true))
+            }
+            // Orphaned anchor id (or a v2 marker without one): heal by createdAt
+            // over the complete raw rows and rewrite the marker, as before.
+            let allIds = Set(rawMessages.map { $0.id })
+            if let healAnchor = Self.anchorByCreatedAt(
+                in: rawMessages, markerCreatedAt: marker.createdAt, historyDbIds: allIds
+            ) {
+                let healed = Self.rewriteMarkerForHeal(marker, newAnchor: healAnchor, lastRaw: rawMessages.last)
+                await ChatStore.shared.updateCompactMarker(healed)
+                logger.info("[Compact][P2] healed marker id=\(marker.id.prefix(8)) → anchor=\(healAnchor.id.prefix(8)) sortOrder=\(healAnchor.sortOrder)")
+                return (healed, CompactWindowProjection(anchorSortOrder: healAnchor.sortOrder, dividerAfterAnchor: true))
+            }
+            return (marker, CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: true))
+        }
+        // Legacy compactBefore: boundary id first, then the sortOrder fallback.
+        if let mid = marker.boundaryMessageId ?? marker.firstKeptMessageId,
+           let raw = rawMessages.first(where: { $0.id == mid }) {
+            return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false))
+        }
+        if let raw = rawMessages.first(where: { $0.sortOrder >= marker.firstKeptSortOrder }) {
+            return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false))
+        }
+        return (marker, CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: false))
+    }
+
+    /// First-screen projection: resolve the marker's anchor from the page in
+    /// hand, else from ONE indexed sortOrder lookup by id. No parts decode, no
+    /// session scan. An unresolvable (orphaned) anchor yields nil → no divider
+    /// is drawn now; the full load heals it and re-projects the window.
+    private func compactProjectionForFirstScreen(
+        _ marker: CompactMarker,
+        rawPage: [RawMessage],
+        sessionId: String
+    ) async -> CompactWindowProjection {
+        if marker.version >= 2 {
+            guard let lcmId = marker.lastCompactedMessageId else {
+                return CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: true)
+            }
+            if let raw = rawPage.first(where: { $0.id == lcmId }) {
+                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true)
+            }
+            let so = await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: lcmId)
+            return CompactWindowProjection(anchorSortOrder: so, dividerAfterAnchor: true)
+        }
+        let isCompactAllShape = marker.firstKeptMessageId == nil
+            && marker.boundaryMessageId == nil
+            && marker.lastCompactedMessageId != nil
+        if isCompactAllShape {
+            guard let lcmId = marker.lastCompactedMessageId else {
+                return CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: true)
+            }
+            if let raw = rawPage.first(where: { $0.id == lcmId }) {
+                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true)
+            }
+            let so = await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: lcmId)
+            return CompactWindowProjection(anchorSortOrder: so, dividerAfterAnchor: true)
+        }
+        if let mid = marker.boundaryMessageId ?? marker.firstKeptMessageId {
+            if let raw = rawPage.first(where: { $0.id == mid }) {
+                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false)
+            }
+            if let so = await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: mid) {
+                return CompactWindowProjection(anchorSortOrder: so, dividerAfterAnchor: false)
+            }
+        }
+        return CompactWindowProjection(anchorSortOrder: marker.firstKeptSortOrder, dividerAfterAnchor: false)
+    }
+
+    /// Apply a resolved compact marker to the BOUNDED window: insert the
+    /// divider at its anchor (if the anchor is inside this window) and gray the
+    /// window rows before it. An anchor above the window leaves the window
+    /// untouched (all its rows are after the divider). The divider count is the
+    /// number of loaded window rows before the divider — the same count the
+    /// live `compactBefore` path uses on a bounded window.
+    private static func applyingCompactProjection(
+        _ projection: CompactWindowProjection,
+        marker: CompactMarker,
+        to uiMessages: [ChatMessage],
+        windowFirstSortOrder: Int
+    ) -> [ChatMessage] {
+        guard let anchorSort = projection.anchorSortOrder, anchorSort >= windowFirstSortOrder else { return uiMessages }
+        guard let uiIdx = uiMessages.firstIndex(where: { msg in
+            guard msg.role != .compactDivider, let first = msg.sourceSortOrder else { return false }
+            let last = msg.lastSourceSortOrder ?? first
+            return anchorSort >= first && anchorSort <= last
+        }) else { return uiMessages }
+        let insertIdx = projection.dividerAfterAnchor ? uiIdx + 1 : uiIdx
+        guard insertIdx >= 0, insertIdx <= uiMessages.count else { return uiMessages }
+        var result = uiMessages
+        let divider = ChatMessage(role: .compactDivider, content: "\(insertIdx) messages compacted")
+        divider.compactSummary = marker.summary
+        result.insert(divider, at: insertIdx)
+        for i in 0..<insertIdx where result[i].role != .systemInfo {
+            result[i].isCompactedHistory = true
+        }
+        return result
+    }
+
+    /// Start index of the fallback bounded window over a COMPLETE raw array
+    /// (used only when the local tail-page read produced no window): the last
+    /// `pageRowBudget` rows, walked back (bounded) to a visible user turn.
+    private static func fallbackWindowStartIndex(in rawMessages: [RawMessage], pageRowBudget: Int) -> Int {
+        let budget = max(1, pageRowBudget)
+        guard rawMessages.count > budget else { return 0 }
+        var index = rawMessages.count - budget
+        while index > 0 {
+            let raw = rawMessages[index]
+            let isVisibleUserTurn = raw.role == .user
+                && !raw.isInternalBridge
+                && !raw.isToolResultOnly
+                && !raw.isInternalResultCarrier
+            if isVisibleUserTurn { break }
+            index -= 1
+        }
+        return index
+    }
+
+    // MARK: - R19.5 P2: bounded first screen (Phase A)
+
+    /// Phase A: read ONE turn-aligned tail page straight from SQLite (real
+    /// keyset `LIMIT` inside `loadDisplayTailPage`), convert ONLY those rows to
+    /// display drafts off the main actor, project the latest compact marker
+    /// from a single indexed cursor lookup, and — when the commit gate still
+    /// accepts the snapshot — commit the bounded `messages` window.
     ///
-    /// Nothing here touches `agentHistory`: the model transcript is Phase B's
-    /// job and is still built from every row before `loadSession()` returns.
-    ///
-    /// The commit gate is the same `DisplayHistoryCommitPolicy` the full load
-    /// uses (generation, session id, body-free fingerprint, idle flags). If a
-    /// writer, a newer load or a running turn makes the snapshot stale, nothing
-    /// is committed and Phase B's own gate decides what may land. The read page
-    /// is returned either way so Phase B can build the bounded window from it
-    /// without a second database read.
+    /// Nothing here touches `agentHistory` or decodes the session: the complete
+    /// model transcript is `ensureModelHistoryLoaded()`'s job.
     private func prepareBoundedDisplayPreviewIfStillCurrent(
         sessionId: String,
         generation: UInt64,
@@ -1074,12 +1261,19 @@ extension AIChatViewModel {
         let drafts = await DisplayHistoryPreparer.prepareDisplayDraftsOffMain(
             rawMessages: page.messages, showThinking: showThinking, mediaBaseURL: mediaBaseURL
         )
+        let marker = await ChatStore.shared.latestCompactMarker(sessionId: sessionId)
+        var projection: CompactWindowProjection?
+        if let marker {
+            projection = await compactProjectionForFirstScreen(marker, rawPage: page.messages, sessionId: sessionId)
+        }
         let prepElapsed = (CFAbsoluteTimeGetCurrent() - prepStart) * 1000
         var state = BoundedDisplayWindowState(
             rawMessages: page.messages,
             displayDrafts: drafts,
             pageStartsAtSessionStart: !page.hasEarlier,
-            firstSortOrder: firstRaw.sortOrder
+            firstSortOrder: firstRaw.sortOrder,
+            marker: marker,
+            markerProjection: projection
         )
         // Re-read the body-free fingerprint after the off-main window: a write
         // that completed meanwhile must not be hidden behind the older page.
@@ -1100,19 +1294,34 @@ extension AIChatViewModel {
         )
         guard stillCurrent else {
             logger.info("[SessionLoad][P2] preview ABANDON stale reason=loadSession sid=\(sessionId.prefix(8)) gen=\(generation)/\(generationNow) sameSession=\(self.sessionId == sessionId) fpUnchanged=\(fingerprintUnchanged) processing=\(self.isProcessing) compacting=\(self.isCompacting) truncating=\(self.isTruncatingForRetry)")
+            if self.sessionId == sessionId,
+               isProcessing || isCompacting || isTruncatingForRetry {
+                // A running turn / compaction owns the transcript now: the
+                // lazy background load is blocked by the same flags, so ask the
+                // existing idle-drain path for a fresh reload once idle.
+                pendingSyncReloadOnIdle = true
+            }
             return state
         }
-        let ui = Self.buildDisplayMessages(
+        var ui = Self.buildDisplayMessages(
             rawMessages: state.rawMessages,
             displayDrafts: state.displayDrafts,
             resolver: resolver,
             anchorIdForRawIndex: nil
         )
+        if let marker, let projection {
+            ui = Self.applyingCompactProjection(
+                projection, marker: marker, to: ui, windowFirstSortOrder: state.firstSortOrder
+            )
+        }
         guard !ui.isEmpty else { return state }
         Self.finalizeOrphanedToolBlocks(in: ui)
+        for msg in ui where msg.role == .assistant {
+            UserAskNotSentGrouping.annotate(msg.blocks)
+        }
         let snapshots = Self.collectToolSnapshots(from: state.rawMessages, resolver: resolver)
         // Snapshot + messages are committed together so a preview cell never
-        // renders without its tool-snapshot data (same invariant as Phase 3).
+        // renders without its tool-snapshot data (same invariant as before).
         toolSnapshots = snapshots
         loadedDisplayRowIds = Set(ui.map { $0.id })
         // Mark the preview BEFORE publishing `messages`: the coordinator asks
@@ -1122,13 +1331,13 @@ extension AIChatViewModel {
         )
         messages = ui
         state.committedUI = ui
-        logger.info("[SessionLoad][P2] preview COMMIT sid=\(sessionId.prefix(8)) rawRows=\(state.rawMessages.count) ui=\(ui.count) snapshots=\(snapshots.count) firstSO=\(state.firstSortOrder) lastSO=\(lastSortOrder) offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
+        logger.info("[SessionLoad][P2] preview COMMIT sid=\(sessionId.prefix(8)) rawRows=\(state.rawMessages.count) ui=\(ui.count) snapshots=\(snapshots.count) firstSO=\(state.firstSortOrder) lastSO=\(lastSortOrder) marker=\(marker?.id.prefix(8) ?? "nil") divider=\(projection?.anchorSortOrder.map(String.init) ?? "nil") offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
         return state
     }
 
-    /// R19.4 P2: build the bounded window's display messages from its OWN raw
+    /// R19.5 P2: build the bounded window's display messages from its OWN raw
     /// page (never the full session), linking each user bubble to the matching
-    /// full-history entry now that Phase B has built `loadedHistory`.
+    /// full-history entry of `loadedHistory`.
     private static func buildBoundedDisplayWindow(
         window: BoundedDisplayWindowState,
         fullRawMessages: [RawMessage],
@@ -1154,12 +1363,9 @@ extension AIChatViewModel {
         )
     }
 
-    /// R19.4 P2: re-link the first-screen bubbles Phase A committed (anchors
-    /// were deliberately left nil there — the model entries did not exist yet)
-    /// to the full `agentHistory` entries Phase B just built. Bubbles are
-    /// matched in order to the page's visible user rows by raw row id, so even
-    /// a (defensive) duplicate sortOrder maps to the same entry the full build
-    /// would have chosen for that row.
+    /// R19.5 P2: re-link the first-screen bubbles (anchors were deliberately
+    /// left nil there — the model entries did not exist yet) to the complete
+    /// `agentHistory` entries, in order, by raw row id.
     private static func stampBoundedWindowAnchors(
         in uiMessages: [ChatMessage],
         window: BoundedDisplayWindowState,
@@ -1175,10 +1381,6 @@ extension AIChatViewModel {
         let page = window.rawMessages
         var uiCursor = 0
         for (pageIndex, raw) in page.enumerated() {
-            // Mirror the visibility rule `buildDisplayMessages` applies before it
-            // starts a real user bubble: bridges, tool-result carriers and rows
-            // whose draft renders nothing (empty text, no attachments/blocks)
-            // never produce one.
             guard raw.role == .user,
                   !raw.isInternalBridge,
                   !raw.isToolResultOnly,
@@ -1202,47 +1404,9 @@ extension AIChatViewModel {
         }
     }
 
-    /// R19.4 P2: slice a COMPLETE display array (built only for a compacted
-    /// session, because the divider math needs the full array) back to the
-    /// bounded window that starts at the first-screen page's first raw row.
-    ///
-    /// A UI row belongs to the window when its inclusive raw range
-    /// `[sourceSortOrder, lastSourceSortOrder]` reaches `firstSortOrder` — this
-    /// keeps an assistant message that was folded from rows on both sides of a
-    /// turn-aligned page boundary instead of dropping its tail blocks. A compact
-    /// divider sitting immediately above the first kept row stays at the top of
-    /// the slice.
-    private static func boundedDisplayWindowSlice(
-        of fullDisplay: [ChatMessage],
-        firstSortOrder: Int,
-        pageStartsAtSessionStart: Bool
-    ) -> [ChatMessage] {
-        guard !pageStartsAtSessionStart else { return fullDisplay }
-        let spans: [DisplayHistoryPagePolicy.DisplayRowSpan] = fullDisplay.map { msg -> DisplayHistoryPagePolicy.DisplayRowSpan in
-            if msg.role == .compactDivider {
-                return DisplayHistoryPagePolicy.DisplayRowSpan(firstSortOrder: Int.min, isDivider: true)
-            }
-            guard let first = msg.sourceSortOrder else {
-                // Rows with no raw sortOrder (UI-only rows) never anchor a window.
-                return DisplayHistoryPagePolicy.DisplayRowSpan(firstSortOrder: Int.min, lastSortOrder: Int.min)
-            }
-            return DisplayHistoryPagePolicy.DisplayRowSpan(
-                firstSortOrder: first, lastSortOrder: msg.lastSourceSortOrder ?? first
-            )
-        }
-        guard let firstKept = DisplayHistoryPagePolicy.windowStartIndex(
-            in: spans, firstSortOrder: firstSortOrder
-        ) else { return fullDisplay }
-        var start = firstKept
-        if DisplayHistoryPagePolicy.windowIncludesLeadingDivider(in: spans, firstKept: firstKept) {
-            start -= 1
-        }
-        return Array(fullDisplay[start...])
-    }
-
-    /// R19.4 P2: the one tool-snapshot projection, shared by Phase A (bounded
-    /// page rows) and Phase 3 (complete raw array) so a paged and a full load
-    /// produce identical `ToolSnapshotItem`s for the same row.
+    /// R19.5 P2: the one tool-snapshot projection, shared by Phase A (bounded
+    /// page rows) and the complete commit, so a paged and a full load produce
+    /// identical `ToolSnapshotItem`s for the same row.
     ///
     /// [T-ios-longsession-coldload #278] Index toolUseId → name ONCE instead
     /// of calling findToolName() per tool result, which rescanned every
@@ -1255,7 +1419,7 @@ extension AIChatViewModel {
     /// win. Unmatched ids still fall back to "tool" below.
     private static func collectToolSnapshots(
         from sourceMessages: [RawMessage],
-        resolver: @escaping (MediaRef) -> URL
+        resolver: (MediaRef) -> URL
     ) -> [ToolSnapshotItem] {
         var loadedSnapshots: [ToolSnapshotItem] = []
         var toolNameById: [String: String] = [:]
@@ -1293,6 +1457,55 @@ extension AIChatViewModel {
             }
         }
         return loadedSnapshots
+    }
+
+    /// R19.5 P2: first-screen rich-text warmup + the diagnostic scan, kept as
+    /// one helper so both the bounded preview and the lazy commit can schedule
+    /// it with the same tail limit. Also finalizes orphaned tool blocks.
+    private func scheduleDisplayRichTextWarmup(loadedUIMessages: [ChatMessage]) {
+        guard !loadedUIMessages.isEmpty else { return }
+        // [T-user-ask-notsent-merge] Not-sent user_ask runs, now that every
+        // tool result has set its block's status.
+        for msg in loadedUIMessages where msg.role == .assistant {
+            UserAskNotSentGrouping.annotate(msg.blocks)
+        }
+        // Collect this once for the diagnostic count and the tail pre-cache
+        // below. Re-filtering `loadedUIMessages` immediately before rendering
+        // needlessly walked the same transcript twice.
+        let assistantMessages = loadedUIMessages.filter { $0.role == .assistant }
+        let assistantMsgCount = assistantMessages.count
+        logger.info("[BlocksLost] MERGE totalUIMessages=\(loadedUIMessages.count) assistantMessages=\(assistantMsgCount) sid=\(sessionId?.prefix(8) ?? "nil")")
+        // [T-log-noise-privacy 2026-07-18] Per-assistant / per-block trace rows
+        // are diagnostic-only and stay out of Release builds.
+        #if DEBUG
+        for (assistantIndex, aMsg) in assistantMessages.enumerated() {
+            let textBlocks = aMsg.blocks.enumerated().compactMap { (i, b) -> String? in
+                guard b.kind == .text else { return nil }
+                return "[\(i)] len=\(b.content.count)"
+            }
+            let toolBlocks = aMsg.blocks.filter { $0.kind != .text && $0.kind != .thinking }.count
+            let isLast = assistantIndex == assistantMessages.count - 1
+            logger.debug("[BlocksLost] MERGE assistant[\(assistantIndex)] totalBlocks=\(aMsg.blocks.count) textBlocks=\(textBlocks.count) toolBlocks=\(toolBlocks) isLast=\(isLast) srcSO=\(aMsg.sourceSortOrder ?? -1)...\(aMsg.lastSourceSortOrder ?? -1) blocks=[\(textBlocks.joined(separator: " "))]")
+        }
+        #endif
+
+        // Finalize any tool blocks still seeded as .running / .streaming — these
+        // are orphaned tool_uses whose tool_result user message was never
+        // persisted (app killed / run cancelled mid-flight). Mark them .cancelled
+        // so the UI no longer shows a spinner forever.
+        Self.finalizeOrphanedToolBlocks(in: loadedUIMessages)
+        let precacheTail = Self.coldLoadPrecacheTailMessages
+        let precacheTargets = assistantMessages.count > precacheTail
+            ? Array(assistantMessages.suffix(precacheTail))
+            : assistantMessages
+        richTextWarmupCoordinator.schedule(
+            targets: precacheTargets,
+            totalAssistantMessages: assistantMessages.count,
+            tailLimit: precacheTail
+        )
+        if assistantMessages.count > precacheTail {
+            logger.info("[SessionLoad] Phase 2b tail-limited: pre-cached \(precacheTargets.count)/\(assistantMessages.count) assistant messages (older ones render lazily on scroll)")
+        }
     }
 
     /// R19.2 P2: the DISPLAY merge pass, extracted verbatim from `loadSession`'s

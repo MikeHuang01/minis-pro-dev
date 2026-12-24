@@ -2953,7 +2953,7 @@ enum TopSheetPresenter {
         weak var hostRef: UIViewController?
         let host = UIHostingController(rootView: content { hostRef?.dismiss(animated: true) })
         hostRef = host
-        if #available(iOS 15.0, *), let sheet = host.sheetPresentationController {
+        if let sheet = host.sheetPresentationController {
             sheet.detents = [.medium(), .large()]
             sheet.prefersGrabberVisible = true
         }

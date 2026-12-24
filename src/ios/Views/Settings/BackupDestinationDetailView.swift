@@ -315,7 +315,8 @@ struct BackupDestinationDetailView: View {
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
 
             Button {
                 showFolderBrowser = true
@@ -331,7 +332,8 @@ struct BackupDestinationDetailView: View {
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
 
             // Everything the user typed in, except the secret — and except
             // keys no longer part of the backend's form. A pre-existing SMB
@@ -359,6 +361,8 @@ struct BackupDestinationDetailView: View {
                     BackupActionIcon(systemName: "pencil", tint: .blue)
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
         } header: {
             Text(AppLocalized("Configuration"))
         } footer: {
@@ -402,6 +406,8 @@ struct BackupDestinationDetailView: View {
                     }
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(isTesting)
 
             // Failures stay on their own line. Success is one short word, but
@@ -667,6 +673,8 @@ struct RcloneFolderBrowser: View {
                         } label: {
                             Label(LKey("Up one level"), systemImage: CompatSymbol.resolve("arrow.up.left"))
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                     if isListing {
                         HStack { ProgressView(); Text(AppLocalized("Loading…")).foregroundColor(.secondary) }
@@ -687,6 +695,8 @@ struct RcloneFolderBrowser: View {
                                             .font(.caption2).foregroundColor(Color(UIColor.tertiaryLabel))
                                     }
                                 }
+                                .buttonStyle(SettingsRowButtonStyle())
+                                .listRowInsets(EdgeInsets())
                             } else {
                                 Label(e.name, systemImage: CompatSymbol.resolve("doc"))
                                     .foregroundColor(.secondary)

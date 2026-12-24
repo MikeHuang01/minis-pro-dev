@@ -47,6 +47,12 @@ struct WidgetSnapshot: Codable, Equatable, Sendable {
         WidgetSnapshot(hideContent: true, recent: [])
     }
 
+    /// Content equality ignoring `generatedAt`/`v`: a throttled refresh whose
+    /// visible snapshot did not change skips the disk write and timeline reload.
+    func hasSamePublishedContent(as other: WidgetSnapshot) -> Bool {
+        hideContent == other.hideContent && recent == other.recent && unfinished == other.unfinished
+    }
+
     /// A second privacy boundary for extension code.  Even if an old file was
     /// written before the switch was enabled, no preview reaches the view.
     func redacted() -> WidgetSnapshot {

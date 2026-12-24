@@ -329,38 +329,44 @@ struct MinisAudioPreviewView: View {
     private func loadArtwork() {
         let url = fileURL
         Task.detached(priority: .userInitiated) {
-            let asset = AVAsset(url: url)
-            let formats: [AVMetadataFormat] = [.iTunesMetadata, .id3Metadata, .isoUserData]
-            var foundImage: UIImage? = nil
-            for format in formats {
-                guard foundImage == nil else { break }
-                if let items = await Compat14MediaLoading.metadataItems(of: asset, format: format) {
-                    for item in items {
-                        if item.commonKey == .commonKeyArtwork {
-                            if let data = await Compat14MediaLoading.dataValue(of: item),
-                               let img = UIImage(data: data) {
-                                foundImage = img
-                                break
+            // [R19.5] Reading embedded artwork metadata + decoding the image
+            // blob is a heavy file decode; keep it under the shared `.fileDecode`
+            // lease so it shares the quota with thumbnails / read_image.
+            let foundImage: UIImage? = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                let asset = AVAsset(url: url)
+                let formats: [AVMetadataFormat] = [.iTunesMetadata, .id3Metadata, .isoUserData]
+                var image: UIImage? = nil
+                for format in formats {
+                    guard image == nil else { break }
+                    if let items = await Compat14MediaLoading.metadataItems(of: asset, format: format) {
+                        for item in items {
+                            if item.commonKey == .commonKeyArtwork {
+                                if let data = await Compat14MediaLoading.dataValue(of: item),
+                                   let img = UIImage(data: data) {
+                                    image = img
+                                    break
+                                }
                             }
                         }
                     }
                 }
-            }
-            if foundImage == nil {
-                if let items = await Compat14MediaLoading.commonMetadata(of: asset) {
-                    for item in items {
-                        if item.commonKey == .commonKeyArtwork {
-                            if let data = await Compat14MediaLoading.dataValue(of: item),
-                               let img = UIImage(data: data) {
-                                foundImage = img
-                                break
+                if image == nil {
+                    if let items = await Compat14MediaLoading.commonMetadata(of: asset) {
+                        for item in items {
+                            if item.commonKey == .commonKeyArtwork {
+                                if let data = await Compat14MediaLoading.dataValue(of: item),
+                                   let img = UIImage(data: data) {
+                                    image = img
+                                    break
+                                }
                             }
                         }
                     }
                 }
+                return image
             }
             await MainActor.run {
-                if let img = foundImage {
+                if let img = foundImage ?? nil {
                     artworkImage = img
                     dominantColor = img.dominantSwiftUIColor()
                 }

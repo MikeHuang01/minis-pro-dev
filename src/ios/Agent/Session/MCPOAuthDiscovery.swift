@@ -246,7 +246,9 @@ enum MCPOAuthDiscovery {
 
         let (_, response): (Data, URLResponse)
         do {
-            (_, response) = try await NetworkSessionFactory.plain(tag: NetworkScope.mcp.tag).compat14Data(for: req)
+            (_, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain(tag: NetworkScope.mcp.tag).compat14Data(for: req)
+            }
         } catch {
             throw DiscoveryError.network(error.localizedDescription)
         }
@@ -322,7 +324,9 @@ enum MCPOAuthDiscovery {
 
         let (respData, response): (Data, URLResponse)
         do {
-            (respData, response) = try await NetworkSessionFactory.plain(tag: NetworkScope.mcp.tag).compat14Data(for: req)
+            (respData, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain(tag: NetworkScope.mcp.tag).compat14Data(for: req)
+            }
         } catch {
             throw DiscoveryError.network(error.localizedDescription)
         }
@@ -347,7 +351,9 @@ enum MCPOAuthDiscovery {
         req.timeoutInterval = 20
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await NetworkSessionFactory.plain(tag: NetworkScope.mcp.tag).compat14Data(for: req)
+            (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain(tag: NetworkScope.mcp.tag).compat14Data(for: req)
+            }
         } catch {
             throw DiscoveryError.network(error.localizedDescription)
         }

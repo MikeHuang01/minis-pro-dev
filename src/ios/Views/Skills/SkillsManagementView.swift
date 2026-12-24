@@ -113,9 +113,9 @@ struct SkillsManagementView: View {
                             }
                             Spacer(minLength: 8)
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     Toggle(AppLocalized(""), isOn: Binding(
                         get: { skill.isEnabled },
                         set: { store.setEnabled(skill.id, enabled: $0) }
@@ -132,6 +132,7 @@ struct SkillsManagementView: View {
                         .onTapGesture { onOpenSkill?(skill.id) }
                         .accessibilityHidden(true)
                 }
+                .padding(.trailing, 16)
                 .modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {
                     showToast(AppLocalized("Source URL copied"))
                 })
@@ -359,6 +360,8 @@ private struct ImportSkillSheet: View {
                         Button(AppLocalized("Choose File…")) {
                             showFilePicker = true
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 }
 
@@ -642,6 +645,8 @@ struct SkillDetailView: View {
                                 }
                             }
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                         .disabled(isUpdating)
                     }
 
@@ -652,6 +657,8 @@ struct SkillDetailView: View {
                             SettingsActionIcon(systemImage: CompatSymbol.resolve("doc.badge.arrow.up"), color: .blue)
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
 
                     Button {
                         store.rescanFromDisk(skillId)
@@ -672,6 +679,8 @@ struct SkillDetailView: View {
                             }
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
 
                     // Same iCloud-toggle gate the parent SkillsManagementView
                     // plus-menu uses (47fd61ef). Hide the button outright
@@ -696,6 +705,8 @@ struct SkillDetailView: View {
                                 }
                             }
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 }
 
@@ -737,7 +748,8 @@ struct SkillDetailView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 }
 

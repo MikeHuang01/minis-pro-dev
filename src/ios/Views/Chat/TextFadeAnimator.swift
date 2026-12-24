@@ -189,11 +189,7 @@ final class TextFadeAnimator {
         let link = CADisplayLink(target: self, selector: #selector(tick))
         // Allow the system to pick within 30–120Hz, preferring 60. The fade is
         // smooth at 30 and we don't need to force 120Hz battery cost.
-        // `preferredFrameRateRange` is iOS 15; on 14 the display link keeps
-        // the system default cadence (60Hz on the devices that run it).
-        if #available(iOS 15.0, *) {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
-        }
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }

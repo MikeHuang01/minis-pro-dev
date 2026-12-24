@@ -900,6 +900,17 @@ extension AIChatViewModel {
             }
         }
 
+        // [R19.5 FileGuard] This host-side FileManager write never enters the
+        // iSH fakefs, so the syscall hook cannot see it. When the target
+        // already exists (overwrite or append), ask through the same
+        // FileDeletionGuard prompt and save the original bytes to Recovery
+        // Trash BEFORE anything is written. A refusal or a failed recovery
+        // copy returns an error result and the file is left untouched.
+        if let fileGuardRefusal = await FileDeletionGuard.shared.guardHostToolWrite(
+            guestPath: path, hostPath: hostURL.path, operation: .overwrite, sessionId: sessionId) {
+            return FileToolResult(output: fileGuardRefusal, success: false)
+        }
+
         // [T-filetool-io-offmain] Create the parent directory (if needed) and
         // write off the main thread with a timeout; an iCloud target is
         // written under file coordination. The directory is now created after
@@ -1046,6 +1057,14 @@ extension AIChatViewModel {
 
         guard !oldString.isEmpty else {
             return FileToolResult(output: "Error: old_string must not be empty. Use file_write to create or overwrite files.", success: false)
+        }
+
+        // [R19.5 FileGuard] file_edit rewrites an existing file through
+        // FileManager (outside fakefs). Confirm + save the pre-edit bytes to
+        // Recovery Trash first; a refusal returns here and nothing is edited.
+        if let fileGuardRefusal = await FileDeletionGuard.shared.guardHostToolWrite(
+            guestPath: path, hostPath: hostURL.path, operation: .overwrite, sessionId: sessionId) {
+            return FileToolResult(output: fileGuardRefusal, success: false)
         }
 
         let replaceAll = (dict["replace_all"] as? Bool) ?? false

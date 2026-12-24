@@ -510,6 +510,10 @@ extension AIChatViewModel {
         // cannot evict the conversations the user is actually working in.
         let (child, _) = ViewModelCache.shared.getOrCreate(for: childId, kind: .child)
         await child.loadSession()
+        // R19.5 P2: starts/resumes of a helper must have the complete history so
+        // submitProgrammaticPrompt() accepts synchronously and `while child.isProcessing`
+        // below cannot mistake the lazy-load window for a finished run.
+        _ = await child.ensureModelHistoryLoaded(reason: "helperStart")
         child.sessionSource = sessionSource
         child.helperConfig = HelperConfig(parentSessionId: parentSid, parentToolUseId: toolUseId,
                                           jobId: job.id, maxTurns: Self.helperMaxTurns,
@@ -1878,6 +1882,8 @@ extension AIChatViewModel {
         // The notice goes in as a normal programmatic prompt, so the child
         // reads it at the top of its next turn like any other injected text.
         child.helperStoppedForTimeout = false   // [T-subagent-timeout-reason] fresh run
+        // R19.5 P2: complete history before the synchronous acceptance + wait loop.
+        _ = await child.ensureModelHistoryLoaded(reason: "helperResume")
         let outcome = child.submitProgrammaticPrompt(Self.helperResumeNotice,
                                                      origin: .job(jobId: job.id), silent: true)
         guard outcome == .sent else {

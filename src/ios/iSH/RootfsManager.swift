@@ -2547,9 +2547,10 @@ enum MinisDevEnvironmentInstaller {
     // only in process memory still repeated it on every cold launch, and two
     // page appearances could enter the producer together and both scan.
     //
-    // The verified state + removal plan now live in a small, versioned on-disk
-    // envelope together with a cheap fingerprint of everything that can change
-    // the answer (app version/build, RootFS identity/files, markers/payload
+    // The verified state + removal plan (plus, since R19.5, the canonical
+    // RootFS deployment fields) now live in a small, versioned on-disk envelope
+    // together with a cheap fingerprint of everything that can change the
+    // answer (app version/build, RootFS identity/files, markers/payload
     // metadata, RootHide parents and active Documents). A matching fingerprint
     // reuses the verification; any mismatch, corrupt/oversized document, old
     // schema or app upgrade falls back to a real scan. Explicit deploy/remove/
@@ -2568,6 +2569,14 @@ enum MinisDevEnvironmentInstaller {
         let planDirectoryPath: String?
         let planDocumentsPath: String?
         let planDetail: String?
+        // R19.5: the same verified snapshot also carries the canonical
+        // `/root/MinisDev` deployment, so first paint can show the last
+        // verified "Deployed · <digest>" before the background revalidation.
+        // Optional so the R19.4 envelope (schema v1, no canonical keys) stays
+        // readable; missing fields fall back to a cheap live `state()` read.
+        let canonicalKind: String?
+        let canonicalDigest: String?
+        let canonicalDetail: String?
     }
 
     private struct CachedRootHideScan {
@@ -2576,6 +2585,17 @@ enum MinisDevEnvironmentInstaller {
         let documentsPath: String?
         let state: RootHideDocumentsState
         let plan: RootHideRemovalPlan?
+        let canonicalState: State
+    }
+
+    /// Last verified MinisDev deployment for an instant first paint: canonical
+    /// `/root/MinisDev` state (with its digest), the RootHide Documents copy and
+    /// its removal plan. Delivered by `cachedMinisDevSnapshot()` from memory or
+    /// the small persisted envelope; never fabricated on a cache miss.
+    struct CachedMinisDevSnapshot {
+        let canonicalState: State
+        let rootHideState: RootHideDocumentsState
+        let rootHideRemovalPlan: RootHideRemovalPlan?
     }
 
     private static let scanCacheLock = NSLock()
@@ -2593,6 +2613,9 @@ enum MinisDevEnvironmentInstaller {
                                                   build: info?["CFBundleVersion"] as? String)
     }
 
+    /// The v1 filename predates the R19.5 canonical fields. The schema stays 1
+    /// and those fields are optional, so an R19.4 document remains readable
+    /// (missing canonical fields are filled by a cheap live `state()` read).
     private static var scanCacheURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MinisDevCache", isDirectory: true)
@@ -2601,7 +2624,8 @@ enum MinisDevEnvironmentInstaller {
     }
 
     private static func storedRootHideScan(state: RootHideDocumentsState,
-                                           plan: RootHideRemovalPlan?) -> StoredRootHideScan? {
+                                           plan: RootHideRemovalPlan?,
+                                           canonical: State) -> StoredRootHideScan? {
         func targetDocuments(_ target: URL) -> String? {
             let documents = target.deletingLastPathComponent().standardizedFileURL
             guard rootHideDocumentsPath(fromResolvedPath: documents.path) == documents.path,
@@ -2610,12 +2634,27 @@ enum MinisDevEnvironmentInstaller {
             }
             return documents.path
         }
+        let canonicalKind: String
+        let canonicalDigest: String?
+        let canonicalDetail: String?
+        switch canonical {
+        case .absent:
+            canonicalKind = "absent"; canonicalDigest = nil; canonicalDetail = nil
+        case .installed(let digest):
+            canonicalKind = "installed"; canonicalDigest = digest; canonicalDetail = nil
+        case .unmanagedConflict:
+            canonicalKind = "unmanagedConflict"; canonicalDigest = nil; canonicalDetail = nil
+        case .invalidManaged(let detail):
+            canonicalKind = "invalidManaged"; canonicalDigest = nil; canonicalDetail = detail
+        }
         switch state {
         case .absent(let target):
             guard plan == nil, let documentsPath = targetDocuments(target) else { return nil }
             return StoredRootHideScan(kind: "absent", targetPath: target.path, digest: nil, detail: nil,
                                       documentsPath: documentsPath, planKind: nil, planDirectoryPath: nil,
-                                      planDocumentsPath: nil, planDetail: nil)
+                                      planDocumentsPath: nil, planDetail: nil,
+                                      canonicalKind: canonicalKind, canonicalDigest: canonicalDigest,
+                                      canonicalDetail: canonicalDetail)
         case .installed(let target, let digest):
             guard let plan, plan.kind == .managed,
                   let documentsPath = targetDocuments(target),
@@ -2624,7 +2663,9 @@ enum MinisDevEnvironmentInstaller {
             return StoredRootHideScan(kind: "installed", targetPath: target.path, digest: digest, detail: nil,
                                       documentsPath: documentsPath, planKind: plan.kind.rawValue,
                                       planDirectoryPath: plan.directory.path,
-                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail)
+                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail,
+                                      canonicalKind: canonicalKind, canonicalDigest: canonicalDigest,
+                                      canonicalDetail: canonicalDetail)
         case .legacy(let target):
             guard let plan, plan.kind == .legacy,
                   let documentsPath = targetDocuments(target),
@@ -2633,7 +2674,9 @@ enum MinisDevEnvironmentInstaller {
             return StoredRootHideScan(kind: "legacy", targetPath: target.path, digest: nil, detail: nil,
                                       documentsPath: documentsPath, planKind: plan.kind.rawValue,
                                       planDirectoryPath: plan.directory.path,
-                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail)
+                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail,
+                                      canonicalKind: canonicalKind, canonicalDigest: canonicalDigest,
+                                      canonicalDetail: canonicalDetail)
         case .conflict(let target, let reason):
             guard let target, let plan, plan.kind == .unmanagedConflict,
                   let documentsPath = targetDocuments(target),
@@ -2642,18 +2685,50 @@ enum MinisDevEnvironmentInstaller {
             return StoredRootHideScan(kind: "conflict", targetPath: target.path, digest: nil, detail: reason,
                                       documentsPath: documentsPath, planKind: plan.kind.rawValue,
                                       planDirectoryPath: plan.directory.path,
-                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail)
+                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail,
+                                      canonicalKind: canonicalKind, canonicalDigest: canonicalDigest,
+                                      canonicalDetail: canonicalDetail)
         case .unavailable:
             // A transient discovery failure is never persisted as a fact.
             return nil
         }
     }
 
+    /// Decode the canonical RootFS half of a persisted snapshot. Unknown kinds
+    /// or mismatched payload fields reject the whole snapshot (cache miss).
+    private static func restoredCanonicalState(_ stored: StoredRootHideScan) -> State? {
+        guard let kind = stored.canonicalKind else { return nil }
+        switch kind {
+        case "absent":
+            guard stored.canonicalDigest == nil, stored.canonicalDetail == nil else { return nil }
+            return .absent
+        case "installed":
+            guard let digest = stored.canonicalDigest, !digest.isEmpty,
+                  stored.canonicalDetail == nil else { return nil }
+            return .installed(digest)
+        case "unmanagedConflict":
+            guard stored.canonicalDigest == nil, stored.canonicalDetail == nil else { return nil }
+            return .unmanagedConflict
+        case "invalidManaged":
+            guard let detail = stored.canonicalDetail, !detail.isEmpty,
+                  stored.canonicalDigest == nil else { return nil }
+            return .invalidManaged(detail)
+        default:
+            return nil
+        }
+    }
+
     private static func restoreStoredRootHideScan(_ stored: StoredRootHideScan) -> (state: RootHideDocumentsState,
                                                                                    plan: RootHideRemovalPlan?,
-                                                                                   documentsPath: String)? {
+                                                                                   documentsPath: String,
+                                                                                   canonicalState: State?)? {
         guard let targetPath = stored.targetPath, !targetPath.isEmpty,
               let documentsPath = stored.documentsPath, !documentsPath.isEmpty else { return nil }
+        // A legacy envelope has no canonical keys at all (nil kind → allowed,
+        // caller fills the live state); a present-but-invalid canonical record
+        // rejects the snapshot.
+        let canonicalState = restoredCanonicalState(stored)
+        guard stored.canonicalKind == nil || canonicalState != nil else { return nil }
         let target = URL(fileURLWithPath: targetPath, isDirectory: true).standardizedFileURL
         let documents = URL(fileURLWithPath: documentsPath, isDirectory: true).standardizedFileURL
         guard rootHideDocumentsPath(fromResolvedPath: documents.path) == documents.path,
@@ -2677,19 +2752,19 @@ enum MinisDevEnvironmentInstaller {
         case "absent":
             guard stored.planKind == nil, stored.planDirectoryPath == nil,
                   stored.planDocumentsPath == nil, stored.digest == nil, stored.detail == nil else { return nil }
-            return (.absent(path: target), nil, documents.path)
+            return (.absent(path: target), nil, documents.path, canonicalState)
         case "installed":
             guard let digest = stored.digest, !digest.isEmpty, let plan = restoredPlan(.managed, detail: stored.planDetail) else {
                 return nil
             }
-            return (.installed(path: target, digest: digest), plan, documents.path)
+            return (.installed(path: target, digest: digest), plan, documents.path, canonicalState)
         case "legacy":
             guard let plan = restoredPlan(.legacy, detail: stored.planDetail) else { return nil }
-            return (.legacy(path: target), plan, documents.path)
+            return (.legacy(path: target), plan, documents.path, canonicalState)
         case "conflict":
             guard let reason = stored.detail, !reason.isEmpty,
                   let plan = restoredPlan(.unmanagedConflict, detail: stored.planDetail) else { return nil }
-            return (.conflict(path: target, reason: reason), plan, documents.path)
+            return (.conflict(path: target, reason: reason), plan, documents.path, canonicalState)
         default:
             return nil
         }
@@ -2862,7 +2937,9 @@ enum MinisDevEnvironmentInstaller {
                                                         envelope: envelope,
                                                         documentsPath: restored.documentsPath,
                                                         state: restored.state,
-                                                        plan: restored.plan)
+                                                        plan: restored.plan,
+                                                        canonicalState: restored.canonicalState
+                                                            ?? (RootfsManager.shared.isInstalled ? state() : .absent))
                         let answer = (state: restored.state, plan: restored.plan)
                         scanCacheLock.unlock()
                         return answer
@@ -2880,8 +2957,13 @@ enum MinisDevEnvironmentInstaller {
             if !stillWanted { continue }
             let fingerprintBefore = rootHideCacheFingerprint(documentsPath: nil)
             let fresh = rootHideStateAndRemovalPlan()
+            // Cheap marker/lstat read, captured inside the same before/after
+            // fingerprint window so a canonical change makes the scan unstable
+            // and prevents persisting it. Mirrors the UI: no installed RootFS
+            // means no canonical deployment to report.
+            let canonical = RootfsManager.shared.isInstalled ? state() : .absent
             let documentsPath = cachedDocumentsPath(for: fresh.state)
-            let stored = storedRootHideScan(state: fresh.state, plan: fresh.plan)
+            let stored = storedRootHideScan(state: fresh.state, plan: fresh.plan, canonical: canonical)
             let fingerprintAfter = rootHideCacheFingerprint(documentsPath: nil)
             let fingerprint = stored == nil ? "" : rootHideCacheFingerprint(documentsPath: documentsPath)
             let stable = fingerprintBefore == fingerprintAfter
@@ -2897,7 +2979,8 @@ enum MinisDevEnvironmentInstaller {
                                                 envelope: envelope,
                                                 documentsPath: documentsPath,
                                                 state: fresh.state,
-                                                plan: fresh.plan)
+                                                plan: fresh.plan,
+                                                canonicalState: canonical)
                 if let data = MinisDevScanCachePolicy.encode(stored, fingerprint: fingerprint,
                                                               appVersion: appVersion) {
                     persistRootHideCacheLocked(data)
@@ -2910,6 +2993,10 @@ enum MinisDevEnvironmentInstaller {
             if accepted {
                 // Unavailable or changed-during-scan: answer honestly from the
                 // fresh scan but do not persist an unverifiable result.
+                // Any previously persisted snapshot is now stale relative to
+                // this scan, so drop it too: the next first paint is an honest
+                // cache miss instead of reviving an outdated answer.
+                try? FileManager.default.removeItem(at: scanCacheURL)
                 return (state: fresh.state, plan: fresh.plan)
             }
             // Invalidated while scanning: discard and produce the new state.
@@ -2940,16 +3027,38 @@ enum MinisDevEnvironmentInstaller {
         invalidateRootHideDocumentsScan()
     }
 
-    /// The cached state + removal plan, or nil when nothing has been scanned
-    /// yet in this process. Never triggers a scan; callers that must have an
-    /// answer use `cachedRootHideStateAndPlan()`. The producer revalidates the
-    /// returned memory value against the current fingerprint before reusing it.
-    static func cachedRootHideSnapshot() -> (state: RootHideDocumentsState,
-                                             plan: RootHideRemovalPlan?)? {
+    /// Last verified MinisDev deployment snapshot — canonical `/root/MinisDev`
+    /// state and digest plus the RootHide Documents copy and removal plan.
+    ///
+    /// R19.5: reads the in-process slot first and otherwise the small persisted
+    /// envelope synchronously (so a cold launch still paints the previous
+    /// verified "Deployed · <digest>" immediately). This reader never triggers
+    /// a scan, never hashes a payload and deliberately does NOT validate the
+    /// fingerprint: the background producer does that and the UI updates when
+    /// the verified answer changes. A missing, corrupt, oversized or
+    /// older-schema document returns nil — a cache miss is never turned into an
+    /// "installed" answer. Callers that must have a freshly verified answer use
+    /// `cachedRootHideStateAndPlan()` off the main thread.
+    static func cachedMinisDevSnapshot() -> CachedMinisDevSnapshot? {
         scanCacheLock.lock()
-        defer { scanCacheLock.unlock() }
-        guard let cached = cachedScan else { return nil }
-        return (cached.state, cached.plan)
+        if let cached = cachedScan {
+            let answer = CachedMinisDevSnapshot(canonicalState: cached.canonicalState,
+                                                rootHideState: cached.state,
+                                                rootHideRemovalPlan: cached.plan)
+            scanCacheLock.unlock()
+            return answer
+        }
+        scanCacheLock.unlock()
+        guard let envelope = loadStoredRootHideEnvelope(),
+              let restored = restoreStoredRootHideScan(envelope.value) else { return nil }
+        // R19.4 envelopes predate the canonical fields: supplement them with
+        // the cheap marker read instead of treating the whole snapshot as a
+        // miss (which would flash "Checking…" after upgrading the app).
+        let canonical = restored.canonicalState
+            ?? (RootfsManager.shared.isInstalled ? state() : .absent)
+        return CachedMinisDevSnapshot(canonicalState: canonical,
+                                      rootHideState: restored.state,
+                                      rootHideRemovalPlan: restored.plan)
     }
 
     /// Report the legacy hidden Documents copy without ever treating an

@@ -244,44 +244,67 @@ class ISHTerminalViewModel: ObservableObject {
         // Coalesce TTY output bursts with bounded, time-sliced draining. Never
         // feed the whole pending buffer in one main-queue turn: large output
         // must yield to touch/keyboard events while preserving byte order.
+        //
+        // [R19.5 E4] The staging buffer now copies bytes into its front
+        // memory window on append and spills/prefetches on a private serial
+        // I/O queue; this callback and the drain below never touch the disk.
+        // The spool is hard-capped per terminal (diskLimit) and drops+counts
+        // the oldest spooled bytes if a flood outruns the main-thread drain
+        // (blocking here would deadlock, because the drain also runs on main).
         let pendingLock = NSLock()
         var drainScheduled = false
+        // Capture the logger, not `self`: the global callback must stay valid
+        // independently of the VM lifetime (deinit clears it only if we still
+        // own the slot), and the ready handler must not retain the VM.
+        let outputLog = self.logger
         let backpressure = TerminalOutputBackpressure()
         let outputBuffer = TerminalOutputStagingBuffer(memoryLimit: backpressure.highWatermark,
-                                                       sliceBytes: backpressure.sliceBytes)
-        func scheduleDrain() {
+                                                       sliceBytes: backpressure.sliceBytes,
+                                                       diskLimit: backpressure.diskLimit)
+        func scheduleDrain(_ buffer: TerminalOutputStagingBuffer) {
             pendingLock.lock()
             guard !drainScheduled else { pendingLock.unlock(); return }
             drainScheduled = true
             pendingLock.unlock()
             DispatchQueue.main.async {
                 pendingLock.lock()
-                let slice = outputBuffer.nextSlice()
-                let readFailed = outputBuffer.didLastReadFail
-                if outputBuffer.bufferedByteCount == 0 || readFailed { drainScheduled = false }
+                drainScheduled = false
+                let slice = buffer.nextReadySlice()
+                let readFailed = buffer.didLastReadFail
+                let remaining = buffer.bufferedByteCount
                 pendingLock.unlock()
                 if readFailed {
-                    self.logger.error("[Terminal] output spill read failed; queued bytes retained for retry")
+                    outputLog.error("[Terminal] output spill read failed; queued bytes retained for retry")
                     return
                 }
                 if !slice.isEmpty { emulator.feed(slice) }
-                pendingLock.lock()
-                let more = outputBuffer.bufferedByteCount > 0
-                if more { drainScheduled = false }
-                pendingLock.unlock()
-                if more { scheduleDrain() }
+                // A non-empty slice re-yields one main turn so touch/keyboard
+                // events interleave. An empty slice while bytes remain means
+                // the background I/O queue is still preparing read-ahead; its
+                // ready handler schedules the next drain when data lands.
+                if remaining > 0 && !slice.isEmpty { scheduleDrain(buffer) }
             }
+        }
+        outputBuffer.setReadyHandler { [weak outputBuffer] in
+            guard let outputBuffer else { return }
+            scheduleDrain(outputBuffer)
         }
         ISHKernel.shared.outputCallback = { (data: Data) in
             pendingLock.lock()
+            let droppedBefore = outputBuffer.droppedByteCount
             let spillFailed = outputBuffer.append(data)
+            let writeFailed = outputBuffer.didLastWriteFail
+            let droppedNow = outputBuffer.droppedByteCount - droppedBefore
             let shouldSchedule = backpressure.shouldSchedule(
                 bufferedBytes: outputBuffer.bufferedByteCount, drainScheduled: drainScheduled)
             pendingLock.unlock()
-            if spillFailed {
-                self.logger.error("[Terminal] output spill failed; retaining queued bytes in fallback memory")
+            if droppedNow > 0 {
+                outputLog.error("[Terminal] output backlog exceeded \(backpressure.diskLimit) bytes; dropped \(droppedNow) oldest spooled bytes (total dropped=\(outputBuffer.droppedByteCount))")
             }
-            if shouldSchedule { scheduleDrain() }
+            if spillFailed || writeFailed {
+                outputLog.error("[Terminal] output spill failed; retaining queued bytes in fallback memory")
+            }
+            if shouldSchedule { scheduleDrain(outputBuffer) }
         }
         // Wire up the terminal → TTY response path so the emulator can reply
         // to queries like DSR (ESC[6n → ESC[row;colR). Without this, programs

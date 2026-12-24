@@ -2,7 +2,7 @@
 //  CompatLabeledContent.swift
 //  Minis
 //
-//  iOS 15 compatibility layer — `LabeledContent` (iOS 16).
+//  Source-compatible `LabeledContent` wrapper.
 //
 //  Renders the same shape as the system control: the label keeps its natural
 //  width, the value is pushed to the trailing edge and drawn in the secondary
@@ -58,7 +58,7 @@ extension CompatLabeledContent where Label == Text, Content == Text {
     }
 }
 
-// MARK: - iOS 14 additions
+// MARK: - LocalizedStringKey initializer
 
 extension CompatLabeledContent {
     /// `LabeledContent("Name", value: LocalizedStringKey)`-ish call sites: the

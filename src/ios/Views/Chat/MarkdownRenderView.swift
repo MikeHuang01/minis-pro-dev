@@ -340,12 +340,17 @@ final class MarkdownRenderView: UIView, UIGestureRecognizerDelegate {
                         stale = !existingView.subviews.contains(where: { $0 is UIImageView || ($0.subviews.contains(where: { $0 is UIImageView })) })
                     }
                 } else if let videoAttach = attachment as? VideoAttachment {
+                    // [R19.5] Fingerprint invalidation of a cached video poster.
+                    if videoAttach.needsViewRebuild {
+                        stale = true
+                        videoAttach.needsViewRebuild = false
+                    }
                     videoAttach.onLoad = { [weak self] in
                         DispatchQueue.main.async { self?.refreshAttachmentViews() }
                     }
                     videoAttach.beginLoadingIfNeeded()
                     if videoAttach.thumbnail != nil {
-                        stale = !existingView.subviews.contains(where: { $0 is UIImageView || ($0.subviews.contains(where: { $0 is UIImageView })) })
+                        stale = stale || !existingView.subviews.contains(where: { $0 is UIImageView || ($0.subviews.contains(where: { $0 is UIImageView })) })
                     }
                 } else if let mathAttach = attachment as? MathAttachment {
                     mathAttach.onLoad = { [weak self] in
@@ -776,4 +781,3 @@ final class MarkdownRenderView: UIView, UIGestureRecognizerDelegate {
         return nil
     }
 }
-

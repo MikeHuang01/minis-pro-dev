@@ -229,6 +229,8 @@ struct ModelGroupDetailView: View {
                     Label(LKey("Add Models"), systemImage: CompatSymbol.resolve("plus.circle"))
                         .font(.subheadline)
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             } header: {
                 HStack {
                     Text(AppLocalized("Models"))

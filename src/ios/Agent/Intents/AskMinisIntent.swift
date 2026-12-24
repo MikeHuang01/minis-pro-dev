@@ -1,9 +1,8 @@
 import AppIntents
 import Foundation
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is available on the iOS 16 deployment floor; canImport keeps
+// the source portable across SDK configurations.
 #if canImport(AppIntents)
 
 private let logger = AppLogger(category: "AskMinisIntent")
@@ -16,7 +15,6 @@ private let logger = AppLogger(category: "AskMinisIntent")
 /// It reuses the exact normal send pipeline (`AIChatViewModel.send()`) and the
 /// existing `.openSessionFromIntent` navigation path — no separate agent logic.
 /// New session when `session` is nil; follow-up when a `SessionEntity` is given.
-@available(iOS 16.0, *)
 struct AskMinisIntent: AppIntent {
     static var title: LocalizedStringResource = "Ask Minis Pro"
     static var description = IntentDescription("Opens Minis Pro, sends your prompt, and shows the conversation. Starts a new session, or continues an existing one when you pick a session.")

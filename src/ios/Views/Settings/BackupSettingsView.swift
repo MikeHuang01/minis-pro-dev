@@ -410,11 +410,15 @@ struct BackupSettingsView: View {
                         } label: {
                             Label(LKey("Share…"), systemImage: CompatSymbol.resolve("square.and.arrow.up"))
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                         Button {
                             showSaveToFiles = true
                         } label: {
                             Label(LKey("Save to Files…"), systemImage: CompatSymbol.resolve("folder"))
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
 
                     // Per-destination outcome. Reported individually rather
@@ -872,21 +876,19 @@ struct BackupSettingsView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
-                            // Fills the flexible width so the whole left side
-                            // of the row — text, icon, trailing gap — is the
-                            // detail button's tap target.
+                            // The shared row style expands the label over the
+                            // flexible leading space next to the switch.
                             Spacer(minLength: 8)
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     // The button takes the flexible space and the switch keeps
                     // the trailing edge. Same shape as the session Memory rows
                     // (`SessionMemoryView`): a sibling row action + Toggle,
                     // never a Toggle nested inside the button's label — so
                     // tapping the switch can only flip the switch and tapping
                     // the row body can only open the detail sheet.
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     Toggle(AppLocalized(""), isOn: Binding(
                         get: { r.enabled },
                         set: { on in
@@ -896,6 +898,7 @@ struct BackupSettingsView: View {
                     ))
                     .labelsHidden()
                     .fixedSize()
+                    .padding(.trailing, 16)
                 }
                 .compatSwipeActions(edge: .trailing) {
 
@@ -945,17 +948,17 @@ struct BackupSettingsView: View {
                                 }
                                 Spacer(minLength: 8)
                             }
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                         // Same sibling layout as the server rows above: the
                         // detail button flexes, the switch owns the trailing
                         // edge, and the switch is outside the button so it
                         // cannot open the detail.
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         Toggle(AppLocalized(""), isOn: destinationBinding(for: folder))
                             .labelsHidden()
                             .fixedSize()
+                            .padding(.trailing, 16)
                     }
                     .compatSwipeActions(edge: .trailing) {
                         // Removes it from THIS list only. The underlying mount
@@ -986,6 +989,8 @@ struct BackupSettingsView: View {
                     Text(AppLocalized("Add Backup Destination…"))
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
 
             if let destinationWarning {
                 Text(destinationWarning)

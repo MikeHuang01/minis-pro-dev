@@ -87,8 +87,11 @@ struct MinisVideoPlayerView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear {
-            loadThumbnail()
+        // [R19.5] Poster through ThumbnailCache (coalesced + `.fileDecode`
+        // lease). The fingerprint id re-runs the load when the file is
+        // overwritten at the same path, so a cached bubble refreshes too.
+        .compatTask(id: minisMediaCacheKey(for: fileURL)) {
+            await loadThumbnail()
         }
         .fullScreenCover(isPresented: $showPlayer) {
             MinisVideoFullscreenPlayer(fileURL: fileURL)
@@ -131,33 +134,16 @@ struct MinisVideoPlayerView: View {
         NotificationCenter.default.post(name: .minisAttachmentSizeChanged, object: url.absoluteString)
     }
 
-    private func loadThumbnail() {
-        let cacheKey = fileURL.path
-        // Check cache first — avoids regenerating on cell recycle
-        if let cached = MinisMediaCache.shared.thumbnail(for: cacheKey) {
-            thumbnail = cached
-            // [T-attachment-size-invalidate] Even cache hit changes layout
-            // (placeholder fixed height → aspect-fit thumbnail).
-            notifyThumbnailOnce()
-            return
-        }
-        let asset = AVAsset(url: fileURL)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 400, height: 400)
-        generator.generateCGImagesAsynchronously(
-            forTimes: [NSValue(time: .zero)]
-        ) { _, cgImage, _, _, _ in
-            if let cgImage {
-                let img = UIImage(cgImage: cgImage)
-                MinisMediaCache.shared.setThumbnail(img, for: cacheKey)
-                DispatchQueue.main.async {
-                    self.thumbnail = img
-                    self.notifyThumbnailOnce()
-                }
-            }
-        }
+    @MainActor
+    private func loadThumbnail() async {
+        let img = await loadSharedThumbnail(for: fileURL, maxSize: 400)
+        guard !Task.isCancelled, let img else { return }
+        thumbnail = img
+        // [T-attachment-size-invalidate] Cache hit and late arrival both change
+        // layout (placeholder fixed height → aspect-fit thumbnail).
+        notifyThumbnailOnce()
     }
+
 }
 
 // MARK: - Fullscreen Video Player

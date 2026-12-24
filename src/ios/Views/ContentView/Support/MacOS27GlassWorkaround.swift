@@ -91,17 +91,10 @@ enum MacOS27GlassWorkaround {
 ///   in the foreground (the runaway blur is itself the proof), and the material
 ///   blends with the Mac sidebar's system grey without leaving a colour seam.
 extension View {
-    /// `MacOS27OpaqueNavigationBar` without naming an iOS 15 `Material` at the
-    /// call site: on 15+ the bar keeps `.bar`, below it the opaque system
-    /// background is passed instead (the modifier is a no-op before iOS 26
-    /// anyway, so the value never reaches the screen there).
-    @ViewBuilder
+    /// `MacOS27OpaqueNavigationBar` with the sidebar's `Material.bar`
+    /// background. The modifier is a no-op before iOS 26.
     func macos27OpaqueNavigationBar() -> some View {
-        if #available(iOS 15.0, *) {
-            self.modifier(MacOS27OpaqueNavigationBar(background: Material.bar))
-        } else {
-            self.modifier(MacOS27OpaqueNavigationBar(background: Color(UIColor.systemBackground)))
-        }
+        self.modifier(MacOS27OpaqueNavigationBar(background: Material.bar))
     }
 }
 

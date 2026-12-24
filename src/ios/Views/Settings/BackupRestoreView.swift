@@ -226,6 +226,8 @@ struct BackupRestoreView: View {
                     BackupActionIcon(systemName: "folder.fill", tint: .blue)
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(isWorking)
 
             Button {
@@ -237,6 +239,8 @@ struct BackupRestoreView: View {
                     BackupActionIcon(systemName: "globe", tint: .purple)
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(isWorking)
         } header: {
             Text(AppLocalized("Other Sources"))
@@ -356,6 +360,8 @@ struct BackupRestoreView: View {
                     BackupActionIcon(systemName: "arrow.triangle.2.circlepath", tint: .gray)
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .disabled(isWorking)
         } header: {
             Text(AppLocalized("Selected Backup"))
@@ -935,6 +941,8 @@ struct FolderPackageListView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
                 // [T-restore-list-swipe-delete] Same gesture and safeguards as
                 // the destination detail screen: reveal, then a named
                 // confirmation; no full swipe, since the file is really gone.
@@ -1061,6 +1069,8 @@ struct ServerRestorePickerSheet: View {
                     } label: {
                         Label(LKey("Add Server…"), systemImage: CompatSymbol.resolve("plus"))
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 } footer: {
                     Text(AppLocalized("Add the server your backups were saved to. Servers added here are also available as backup destinations."))
                 }
@@ -1427,6 +1437,8 @@ struct ServerPackageListView: View {
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     .disabled(downloadingKey != nil || loading)
                 } else {
                     Button {
@@ -1447,6 +1459,8 @@ struct ServerPackageListView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     .disabled(downloadingKey != nil)
                     // [T-restore-list-swipe-delete] Swipe to delete the file
                     // on the server, as in the destination detail screen:
@@ -1642,17 +1656,22 @@ struct ServerPackageListView: View {
                 let flag = cancelFlag
                 let cancelled: @Sendable () -> Bool = { flag.value }
                 try await Task.detached(priority: .userInitiated) {
-                    try RcloneTransfer.download(pkg, from: r, to: dest,
-                                                isCancelled: cancelled) { p in
-                        let done = ByteCountFormatter.string(fromByteCount: p.bytesSent, countStyle: .file)
-                        let total = ByteCountFormatter.string(fromByteCount: p.totalBytes, countStyle: .file)
-                        let rate = p.bytesPerSecond
-                        let remaining = p.secondsRemaining
-                        Task { @MainActor in
-                            progressText = "\(done) / \(total)"
-                            downloadFraction = p.fraction
-                            speedText = Self.speedLine(bytesPerSecond: rate,
-                                                       secondsRemaining: remaining)
+                    // [R19.5 E3] A restore download is a foreground network
+                    // exchange; the lease covers only the transfer and is
+                    // released on success, error and cancellation.
+                    try await HeavyResourceScheduler.shared.withLease(.network) {
+                        try RcloneTransfer.download(pkg, from: r, to: dest,
+                                                    isCancelled: cancelled) { p in
+                            let done = ByteCountFormatter.string(fromByteCount: p.bytesSent, countStyle: .file)
+                            let total = ByteCountFormatter.string(fromByteCount: p.totalBytes, countStyle: .file)
+                            let rate = p.bytesPerSecond
+                            let remaining = p.secondsRemaining
+                            Task { @MainActor in
+                                progressText = "\(done) / \(total)"
+                                downloadFraction = p.fraction
+                                speedText = Self.speedLine(bytesPerSecond: rate,
+                                                           secondsRemaining: remaining)
+                            }
                         }
                     }
                 }.value

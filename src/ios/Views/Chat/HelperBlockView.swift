@@ -1243,6 +1243,9 @@ struct HelperThumbnailView: View {
 struct HelperDetailCard: View {
     @ObservedObject var block: AssistantBlock
     @State private var latestImagePath: String?
+    /// [R19.5] Latest screenshot decoded asynchronously through ThumbnailCache
+    /// (never synchronous UIImage(contentsOfFile:) in `body`).
+    @State private var latestScreenshotImage: UIImage?
     /// [T-subagent-detail-rich] What the child's session shows of the run;
     /// nil until that session has been read (and when there is none).
     @State private var digest: SubAgentRunDigest?
@@ -1276,7 +1279,7 @@ struct HelperDetailCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(AppLocalized(Compat14LocalizationValue(copied ? "Copied" : "Copy result")))
+            .accessibilityLabel(AppLocalized(key: copied ? "Copied" : "Copy result"))
         }
     }
 
@@ -1327,7 +1330,7 @@ struct HelperDetailCard: View {
                     SubAgentToolTimelineCard(digest: digest)
                 }
 
-                if let path = latestImagePath, let img = UIImage(contentsOfFile: path) {
+                if latestImagePath != nil, let img = latestScreenshotImage {
                     AgentDetailCard(title: AppLocalized("Latest screenshot"), icon: "photo") {
                         Image(uiImage: img)
                             .resizable()
@@ -1437,6 +1440,27 @@ struct HelperDetailCard: View {
         .onChange(of: info.isRunning) { running in
             if !running { Task { await loadChildFacts() } }
         }
+        // [R19.5] Decode the child's latest screenshot through ThumbnailCache;
+        // the fingerprint id also refreshes when the file is overwritten.
+        .compatTask(id: latestScreenshotImageLoadID) {
+            await loadLatestScreenshotIfNeeded()
+        }
+    }
+
+    private var latestScreenshotImageLoadID: String {
+        guard let path = latestImagePath else { return "" }
+        return minisMediaCacheKey(for: path)
+    }
+
+    @MainActor
+    private func loadLatestScreenshotIfNeeded() async {
+        guard let path = latestImagePath, !path.isEmpty else {
+            latestScreenshotImage = nil
+            return
+        }
+        let image = await loadSharedFullImage(for: URL(fileURLWithPath: path))
+        guard !Task.isCancelled else { return }
+        latestScreenshotImage = image
     }
 
     /// The minutes the run was given: its own start record when the block

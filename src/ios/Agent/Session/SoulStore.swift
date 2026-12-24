@@ -381,7 +381,9 @@ enum SoulIconSource {
 
         let data: Data, response: URLResponse
         do {
-            (data, response) = try await session.compat14Data(for: req)
+            (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await session.compat14Data(for: req)
+            }
         } catch {
             throw SourceError.network(error.localizedDescription)
         }

@@ -92,22 +92,10 @@ extension ContentView {
         }
     }
 
-    /// [T-ios14-list-delete-crash] Removing rows while the delete sheet is
-    /// still dismissing, with an animation, made iOS 14's UITableView-backed
-    /// List apply a batch update whose row counts did not match the data
-    /// source (NSInternalInconsistencyException → SIGABRT, crash log
-    /// 2026-10-27, iPad iOS 14.7.1). Below iOS 15 the rows go without
-    /// animation after the sheet has gone; 15+ keeps the animated removal.
+    /// Remove rows with the native animated batch update. The old delayed
+    /// no-animation path existed only for the iOS 14 table-view crash.
     static func removeRows(from sessions: Binding<[ChatSession]>, where shouldRemove: @escaping (ChatSession) -> Bool) {
-        if #available(iOS 15.0, *) {
-            withAnimation { sessions.wrappedValue.removeAll(where: shouldRemove) }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { sessions.wrappedValue.removeAll(where: shouldRemove) }
-            }
-        }
+        withAnimation { sessions.wrappedValue.removeAll(where: shouldRemove) }
     }
 
     /// [T-storage-session-cache] See `.sessionsDeletedElsewhere`.

@@ -47,18 +47,19 @@ check("SkillsManagementView uses the enclosing route callback and holds no modal
       && !root.contains("selectedSkillForDetail"))
 check("the skill row no longer pushes a closure NavigationLink destination",
       !row.contains("NavigationLink {") && !row.contains("NavigationLink(destination:"))
-check("the row's detail opener is a plain Button that routes the skill id",
+check("the row's detail opener is a whole-row feedback Button that routes the skill id",
       row.contains("Button {")
       && row.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
       && row.contains("} label: {")
-      && row.contains(".buttonStyle(.plain)"))
+      && row.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && row.contains(".listRowInsets(EdgeInsets())"))
 check("the row keeps the name, source badge, 2-line description and the Toggle",
       row.contains("Text(skill.name).font(.body)")
       && row.contains("importSourceBadge(skill.importSource)")
       && row.contains(".lineLimit(2)")
       && row.contains("Toggle(AppLocalized(\"\"), isOn: Binding("))
-check("the Toggle is a sibling after the Button (not inside its label) and still writes the store",
-      row.contains("                    .buttonStyle(.plain)\n                    Toggle(AppLocalized(\"\"), isOn: Binding(\n                        get: { skill.isEnabled },\n                        set: { store.setEnabled(skill.id, enabled: $0) }\n                    ))\n                    .labelsHidden()"))
+check("the Toggle is a sibling after the style's Button (not inside its label) and still writes the store",
+      row.contains("                    .buttonStyle(SettingsRowButtonStyle())\n                    .listRowInsets(EdgeInsets())\n                    Toggle(AppLocalized(\"\"), isOn: Binding(\n                        get: { skill.isEnabled },\n                        set: { store.setEnabled(skill.id, enabled: $0) }\n                    ))\n                    .labelsHidden()"))
 check("the disclosure chevron stays for sighted users, is hidden from VoiceOver and opens the detail",
       row.contains("Image(systemName: CompatSymbol.resolve(\"chevron.right\"))")
       && row.contains(".onTapGesture { onOpenSkill?(skill.id) }")

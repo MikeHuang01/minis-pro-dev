@@ -50,6 +50,17 @@ let minisMediaSource = source("Views/Chat/MinisMediaViews.swift")
 let imageAttachmentSource = source("Views/Chat/Markdown/Attachments/ImageAttachment.swift")
 let videoAttachmentSource = source("Views/Chat/Markdown/Attachments/VideoAttachment.swift")
 let fileToolsSource = source("Agent/Chat/AIChatViewModel+FileTools.swift")
+let mediaHelperSource = source("Views/Chat/Markdown/Media/NativeMediaImageCache.swift")
+let chatInputSource = source("Views/Chat/ChatInputBar.swift")
+let toolLiveSheetSource = source("Views/Chat/ToolLiveSheet.swift")
+let linkAndDropSource = source("Views/Chat/AIChatView/AIChatView+LinkAndDrop.swift")
+let imagePreviewSource = source("Views/Chat/Media/ImagePreview.swift")
+let videoPlayerSource = source("Views/Chat/Media/VideoPlayer.swift")
+let helperBlockSource = source("Views/Chat/HelperBlockView.swift")
+let artifactsSource = source("Views/ContentView/ArtifactsGallery.swift")
+let markdownRendererSource = source("Views/Chat/Markdown/Rendering/MarkdownNSRenderer.swift")
+let attachmentViewsSource = source("Views/Chat/Markdown/TextKit/SelectableMarkdownTextView+AttachmentViews.swift")
+let markdownRenderSource = source("Views/Chat/MarkdownRenderView.swift")
 let concurrentToolsSource = source("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
 let ishCommandSource = source("Agent/Chat/AIChatViewModel+ISHCommand.swift")
 let coordinatorSource = source("Agent/ISH/ISHExecutionCoordinator.swift")
@@ -62,6 +73,7 @@ let antigravitySource = source("Providers/Antigravity/AntigravityProvider.swift"
 let backgroundTaskSource = source("Agent/Chat/AIChatViewModel+BackgroundTask.swift")
 let agentLoopSource = source("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let pbxprojSource = source("Minis.xcodeproj/project.pbxproj")
+let terminalViewSource = source("Views/Rootfs/ISHTerminalView.swift")
 
 if schedulerSource.isEmpty || registrySource.isEmpty {
     print("❌ cannot read shipping scheduler/registry sources"); exit(1)
@@ -299,6 +311,69 @@ do {
 }
 
 // 8. CommandTaskRegistry: per-job isolation, PID ownership, late callbacks.
+// 7b. [R19.5 E4] TerminalOutputStagingBuffer: serial background I/O, hard
+//     disk cap, drop-oldest marking, exact byte order across slices.
+do {
+    let staging = TerminalOutputStagingBuffer(memoryLimit: 4, sliceBytes: 3, diskLimit: 64)
+    let input = Data((0..<37).map(UInt8.init))
+    expect("terminal staging accepts append without fallback", staging.append(input) == false)
+    expect("terminal front memory respects its cap", staging.residentByteCount == 4)
+    expect("terminal spooled byte count is reported immediately", staging.spilledByteCount > 0)
+    var output = Data()
+    let deadline = Date().addingTimeInterval(3)
+    while staging.bufferedByteCount > 0 && Date() < deadline {
+        let slice = staging.nextReadySlice()
+        if slice.isEmpty { await sleepMs(1); continue }
+        expect("terminal slice size is bounded", slice.count <= 3)
+        output.append(slice)
+    }
+    expect("terminal staging preserves exact byte order", output == input && staging.droppedByteCount == 0)
+    expect("terminal staging reports no I/O failure on normal drain",
+           !staging.didLastReadFail && !staging.didLastWriteFail)
+
+    let flood = TerminalOutputStagingBuffer(memoryLimit: 2, sliceBytes: 4, diskLimit: 16)
+    let floodInput = Data((0..<40).map(UInt8.init))
+    expect("flood append enters normal staging", flood.append(floodInput) == false)
+    expect("flood drops oldest spooled bytes and marks it",
+           flood.didDropOutput && flood.droppedByteCount == 22)
+    expect("flood bounds staged backlog to memory + diskLimit", flood.bufferedByteCount <= 18)
+    var kept = Data()
+    let floodDeadline = Date().addingTimeInterval(3)
+    while flood.bufferedByteCount > 0 && Date() < floodDeadline {
+        let slice = flood.nextReadySlice()
+        if slice.isEmpty { await sleepMs(1); continue }
+        kept.append(slice)
+    }
+    expect("flood retains front memory then newest spooled tail",
+           kept == Data(floodInput.prefix(2)) + Data(floodInput.dropFirst(24)))
+
+    let emoji = TerminalOutputStagingBuffer(memoryLimit: 2, sliceBytes: 2, diskLimit: 64)
+    let controls = Data([0x1b, 0x5b, 0x36, 0x6e]) + Data("🌊🐋".utf8)
+    expect("ANSI + emoji append enters normal staging", emoji.append(controls) == false)
+    var emojiOut = Data()
+    let emojiDeadline = Date().addingTimeInterval(3)
+    while emoji.bufferedByteCount > 0 && Date() < emojiDeadline {
+        let slice = emoji.nextReadySlice()
+        if slice.isEmpty { await sleepMs(1); continue }
+        emojiOut.append(slice)
+    }
+    expect("ANSI + emoji bytes survive slicing unchanged", emojiOut == controls)
+
+    expect("main-thread appendWithBackpressure never blocks",
+           flood.appendWithBackpressure(Data([1, 2]), timeout: 0.01))
+    let legacy = TerminalOutputStagingBuffer(memoryLimit: 2, sliceBytes: 2, diskLimit: 64)
+    _ = legacy.append(Data([9, 8, 7, 6, 5, 4]))
+    var legacyOut = Data()
+    while legacy.bufferedByteCount > 0 {
+        let slice = legacy.nextSlice()
+        if slice.isEmpty { break }
+        legacyOut.append(slice)
+    }
+    expect("legacy blocking nextSlice drains exact content",
+           legacyOut == Data([9, 8, 7, 6, 5, 4]))
+}
+
+// 8. CommandTaskRegistry: per-job isolation, PID ownership, late callbacks.
 do {
     let r = CommandTaskRegistry(retentionLimit: 8)
     let t0 = Date(timeIntervalSince1970: 1000)
@@ -471,10 +546,38 @@ check("thumbnail decode lease is limited to the synchronous decode (no await ins
       !thumbnailSource.contains("withLease(.fileDecode) {\n                    await"))
 check("real chat image/video/tile paths decode through ThumbnailCache (not an orphan component)",
       imageAttachmentSource.contains("ThumbnailCache.shared.loadThumbnail(")
+      && imageAttachmentSource.contains("ThumbnailCache.shared.loadRemoteThumbnail(")
       && imageAttachmentSource.contains("displayTargetPixels(forFileAt: fileURL, screenScale: screenScale)")
       && videoAttachmentSource.contains("ThumbnailCache.shared.loadThumbnail(")
+      && videoAttachmentSource.contains("ThumbnailCache.shared.loadRemoteThumbnail(")
       && !videoAttachmentSource.contains("AVAssetImageGenerator(asset: asset)")
-      && minisMediaSource.components(separatedBy: "ThumbnailCache.shared.thumbnail(").count - 1 >= 3)
+      && minisMediaSource.contains("loadSharedThumbnail(")
+      && mediaHelperSource.contains("func loadSharedThumbnail(for url: URL, maxSize: CGFloat = 400) async -> UIImage?")
+      && mediaHelperSource.contains("func loadSharedImage(source: String, maxSize: CGFloat = 2048) async -> UIImage?"))
+check("remaining chat media consumers use the shared helpers (no direct image decode)",
+      chatInputSource.contains("loadSharedThumbnail(for: url, maxSize: 256)")
+      && chatInputSource.contains("loadSharedImage(source: meta.minisURL, maxSize: 2048)")
+      && toolLiveSheetSource.contains("loadSharedThumbnail(for: url, maxSize: 200)")
+      && toolLiveSheetSource.contains("loadSharedFullImage(for: URL(fileURLWithPath: path))")
+      && !toolLiveSheetSource.contains("UIImage(contentsOfFile: ")
+      && linkAndDropSource.contains("loadSharedImage(source: canonical, maxSize: 2048)")
+      && imagePreviewSource.contains("loadSharedFullImage(for: url)")
+      && videoPlayerSource.contains("loadSharedThumbnail(for: fileURL, maxSize: 400)")
+      && helperBlockSource.contains("loadSharedFullImage(for: URL(fileURLWithPath: path))")
+      && artifactsSource.contains("loadSharedThumbnail(for: url, maxSize: 400)"))
+check("remote images download/decode under network + fileDecode leases and revalidate same-URL updates",
+      thumbnailSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && thumbnailSource.contains("URLSession.shared.data(for: request)")
+      && thumbnailSource.contains("Self.downsample(data: data, maxPixelSize: target)")
+      && thumbnailSource.contains("If-None-Match")
+      && thumbnailSource.contains("If-Modified-Since")
+      && thumbnailSource.contains("func noteRemoteResourceChanged(at url: URL)"))
+check("video poster overwrite invalidates and rebuilds the cached attachment view",
+      videoAttachmentSource.contains("func invalidateThumbnail()")
+      && videoAttachmentSource.contains("var needsViewRebuild: Bool = false")
+      && markdownRendererSource.contains("cached.invalidateThumbnail()")
+      && attachmentViewsSource.contains("videoAttach.needsViewRebuild")
+      && markdownRenderSource.contains("videoAttach.needsViewRebuild"))
 check("ThumbnailCache keys requests by caller fingerprint and app-side write generation",
       thumbnailSource.contains("fingerprint: String?, maxSize: CGFloat = 400")
       && thumbnailSource.contains("let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)")
@@ -538,6 +641,22 @@ check("running tasks UI shows unified job/session/status snapshots and target st
       toolSheetSource.contains("CommandTaskRegistry.shared.runtimeSnapshots(sessionId: sessionId)")
       && toolSheetSource.contains("jobId=\\(jobId) state=")
       && toolSheetSource.contains("AIChatViewModel.stopShellJob(commandID)"))
+
+print("\n3b. [R19.5 E4] terminal output staging: async I/O + bounded spool")
+check("terminal output callback no longer drains via synchronous nextSlice()",
+      !terminalViewSource.contains("outputBuffer.nextSlice()")
+      && terminalViewSource.contains("buffer.nextReadySlice()")
+      && terminalViewSource.contains("setReadyHandler"))
+check("terminal view passes the per-terminal disk cap and logs overflow",
+      terminalViewSource.contains("diskLimit: backpressure.diskLimit")
+      && terminalViewSource.contains("backpressure.diskLimit")
+      && terminalViewSource.contains("droppedByteCount"))
+check("staging buffer exposes bounded off-main producer backpressure + explicit drop markers",
+      schedulerSource.contains("func appendWithBackpressure(")
+      && schedulerSource.contains("var didDropOutput: Bool")
+      && schedulerSource.contains("var droppedByteCount: Int")
+      && schedulerSource.contains("ioQueue.async")
+      && schedulerSource.contains("diskLimit: Int = 64 * 1024 * 1024"))
 
 print("\n4. Project registration")
 check("CommandTaskRegistry.swift is registered in app Sources, file refs and group",

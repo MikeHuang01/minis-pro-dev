@@ -726,7 +726,20 @@ enum ModelsDevAPI {
         cacheLock.unlock()
         guard !alreadyRefreshing else { return }
         Task.detached(priority: .utility) {
-            await refreshFromNetwork()
+            // [R19.5 E1] The optional models.dev catalog refresh is background
+            // work: it yields to foreground chat/tool work and thermal
+            // pressure. If the budget cancels/refuses admission before the
+            // operation runs, clear the single-flight flag so a later access
+            // can try again (refreshFromNetwork's defer otherwise owns it).
+            do {
+                try await LaunchTaskBudget.shared.run(.background) {
+                    await refreshFromNetwork()
+                }
+            } catch {
+                cacheLock.lock()
+                isRefreshing = false
+                cacheLock.unlock()
+            }
         }
     }
 

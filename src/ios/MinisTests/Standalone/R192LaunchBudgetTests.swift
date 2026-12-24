@@ -36,6 +36,11 @@ let providerStoreSource = source("Providers/ProviderConfigStore.swift")
 let chatVMSource = source("Agent/Chat/AIChatViewModel.swift")
 let backgroundSettingsSource = source("Views/Settings/EnhancedBackgroundSettingsView.swift")
 let providerDetailSource = source("Views/Providers/ProviderInstanceDetailView.swift")
+let modelsDevSource = source("Providers/ModelsDevAPI.swift")
+let skillStoreSource = source("Agent/Session/SkillStore.swift")
+let cacheKeepAliveSource = source("Agent/Background/CacheKeepAliveManager.swift")
+let networkHubSource = source("Agent/Network/NetworkHub.swift")
+let priceCatalogSource = source("Agent/Chat/PriceCatalogStore.swift")
 check("LaunchTaskBudget.swift readable", !budgetSource.isEmpty)
 check("MinisApp.swift readable", !appSource.isEmpty)
 check("ProviderConfigStore.swift readable", !providerStoreSource.isEmpty)
@@ -68,6 +73,34 @@ let voicePrefetchBudgeted = backgroundSettingsSource.contains("LaunchTaskBudget.
 check("TTS voice catalog warm-up runs as budgeted prefetch", voicePrefetchBudgeted)
 let ledgerHookInstalled = appSource.contains("UsageLedgerStore.shared.installObservers()")
 check("MinisApp installs the persisted usage-ledger observers at launch", ledgerHookInstalled)
+// [R19.5 E1] Remaining optional launch/background work is routed through the
+// shared budget, while routing-critical / health-repair paths stay direct.
+let modelsDevPrewarmBudgeted = appSource.contains("LaunchTaskBudget.shared.run(.prefetch)")
+    && appSource.contains("ModelsDevAPI.prewarmReleaseIndex()")
+    && appSource.contains("Task.detached(priority: .utility)")
+    && appSource.components(separatedBy: "LaunchTaskBudget.shared.run(.prefetch)").count - 1 >= 2
+check("models.dev release-index warm-up and launch credential diagnostic are budgeted prefetch",
+      modelsDevPrewarmBudgeted)
+let modelsDevRefreshBudgeted = modelsDevSource.contains("LaunchTaskBudget.shared.run(.background)")
+    && modelsDevSource.contains("await refreshFromNetwork()")
+    && modelsDevSource.contains("isRefreshing = false")
+    && modelsDevSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+check("models.dev background catalog refresh is budgeted background work and clears single-flight on refusal",
+      modelsDevRefreshBudgeted)
+let skillSiblingBudgeted = skillStoreSource.contains("LaunchTaskBudget.shared.run(.background)")
+    && skillStoreSource.contains("await self.downloadSiblingFiles(ghInfo: ghInfo, destDir: skillDir, skill: skill)")
+check("post-import skill sibling download yields as budgeted background work", skillSiblingBudgeted)
+let cacheKeepAliveBudgeted = cacheKeepAliveSource.contains("LaunchTaskBudget.shared.run(.prefetch)")
+    && cacheKeepAliveSource.contains("await sendWarmup(sessionId: sessionId, vm: vm)")
+check("prompt-cache keep-alive warm-up is prefetch-budgeted", cacheKeepAliveBudgeted)
+let priceCatalogAutoBudgeted = priceCatalogSource.contains("LaunchTaskBudget.shared.run(.background)")
+    && priceCatalogSource.components(separatedBy: "LaunchTaskBudget.shared.run(.background)").count - 1 >= 2
+    && priceCatalogSource.contains("func refreshOnAppear() async")
+    && priceCatalogSource.contains("await refreshIfNeeded()")
+check("automatic price-catalog refresh is budgeted background work while manual refresh stays direct",
+      priceCatalogAutoBudgeted)
+check("network routing / dead-entry repair stays outside the non-critical budget",
+      !networkHubSource.contains("LaunchTaskBudget"))
 
 let temporary = FileManager.default.temporaryDirectory
     .appendingPathComponent("r192-launch-budget-\(UUID().uuidString)")

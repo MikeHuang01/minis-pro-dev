@@ -244,7 +244,7 @@ check("the removal UI names the detected kind and the exact directory",
         && view.contains("canRemoveRootHideMinisDevCopy"))
 check("the discovery scan is cached and only re-derived on an explicit refresh",
       rootfs.contains("static func cachedRootHideStateAndPlan()")
-        && rootfs.contains("static func cachedRootHideSnapshot()")
+        && rootfs.contains("static func cachedMinisDevSnapshot()")
         && rootfs.contains("static func invalidateRootHideDocumentsScanIfNeeded(force: Bool) {")
         && rootfs.contains("guard force else { return }")
         && view.contains("func refresh(force: Bool = false) {"))

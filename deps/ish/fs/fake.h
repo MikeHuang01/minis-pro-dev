@@ -162,13 +162,25 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
  *   - truncate(2) / truncate64(2) on an existing regular file
  *                                                     (op FAKEFS_GUARD_TRUNCATE)
  * Opening read-only, creating a NEW file, or a write-intent open of a
- * directory/special file never reaches the host hook. Once a writable open has
- * been allowed, later write()/pwrite()/ftruncate()/mmap() calls on THAT fd are
- * not re-checked: ftruncate(2) (and writable MAP_SHARED mmap) require the fd to
- * have been opened for writing first, so they are covered by the open guard.
- * An fd opened for writing BEFORE a folder became protected (or received over
- * a unix socket) is not re-validated. Plain fakefs paths (no host path) are
- * guarded for the veto but cannot be copied to the host-side recovery trash.
+ * directory/special file never reaches the host hook.
+ *
+ * [R19.5] First write / ftruncate re-check: an fd whose open was NOT settled
+ * as protected (typically opened for writing while its folder was unprotected,
+ * or before the hook was installed) is re-checked on its first write(2) /
+ * pwrite(2) / pwritev(2) / ftruncate(2) (fakefs_write / fakefs_pwrite /
+ * fakefs_fsetattr). The host fd is resolved back to a guest path with
+ * F_GETPATH + fakefs_bind_mount_resolve_path and handed to the same hook. Once
+ * allowed, or when nothing can be protected through it, the fd is marked
+ * settled and later writes pay one relaxed atomic load. Limits: plain fakefs
+ * paths (no bind mount / translate hook) are not reverse-mapped for the fd
+ * re-check (they remain covered by the path-level open guard); a writable
+ * MAP_SHARED mmap() on a still-unsettled fd is not re-checked at mmap time
+ * (the mapping writes memory directly after that); a fd opened before the
+ * folder was protected that only ever mmaps stays unguarded. Hard-link aliases
+ * (another unprotected path to the same inode) are not detected. A fd
+ * received over a unix socket is re-checked on first write like any other
+ * unsettled fd. Plain fakefs paths are guarded for the veto but cannot be
+ * copied to the host-side recovery trash.
  *
  * Contract:
  *   - `guest_path` is the absolute guest path (leading slash, normalised) the
@@ -179,9 +191,12 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
  *     (then only `guest_path` is meaningful).
  *   - `fs_context` is current->group->fs_context (opaque; the host assigns
  *     meaning, e.g. which chat is asking). 0 when none.
- *   - Return true to let the operation proceed, false to REFUSE it. A refusal
- *     makes the syscall fail with EPERM (Operation not permitted) and nothing
- *     is removed.
+ *   - Return a verdict: FAKEFS_GUARD_ALLOW (0) to allow a target that is not
+ *     protected, FAKEFS_GUARD_ALLOW_PROTECTED (1) when the target was protected
+ *     and the user allowed it (the host has saved the recovery copy), or
+ *     FAKEFS_GUARD_DENY (2) to REFUSE it. A refusal makes the syscall fail with
+ *     EPERM (Operation not permitted) and nothing is removed. Any other value
+ *     is treated as a denial by fakefs (fail closed).
  *
  * SYNC / BLOCKING: the hook runs on the guest thread that issued the syscall,
  * before anything is deleted, and it MAY BLOCK (the host waits for the user to
@@ -201,7 +216,14 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
 #define FAKEFS_GUARD_WRITE    4
 #define FAKEFS_GUARD_TRUNCATE 5
 
-typedef bool (*fakefs_file_guard_hook_t)(
+/* [R19.5] Hook verdicts. ALLOW_PROTECTED tells fakefs the opening of this
+ * existing protected file was already confirmed and its recovery copy saved,
+ * so the resulting writable fd does not need a first-write re-check. */
+#define FAKEFS_GUARD_ALLOW            0
+#define FAKEFS_GUARD_ALLOW_PROTECTED  1
+#define FAKEFS_GUARD_DENY             2
+
+typedef int (*fakefs_file_guard_hook_t)(
     const char *guest_path,
     const char *host_abs,
     int op,

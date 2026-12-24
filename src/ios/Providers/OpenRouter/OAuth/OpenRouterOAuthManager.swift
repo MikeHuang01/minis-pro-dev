@@ -136,7 +136,10 @@ final class OpenRouterOAuthManager: NSObject, ObservableObject {
 
         logger.info("POST \(self.keysURL)")
 
-        let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+        // [R19.5 E3] OAuth key exchange holds the shared network lease.
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1
         let responseBody = String(data: data, encoding: .utf8) ?? "<binary>"

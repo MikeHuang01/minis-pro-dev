@@ -113,7 +113,13 @@ final class CacheKeepAliveManager {
         logger.info("🔥 cache keep-alive: FIRING warmup #\(state.keepAliveCount)/\(self.maxKeepAlives) session=\(sessionId.prefix(8)) elapsed=\(elapsedStr) historyMsgs=\(vm.keepAliveHistory.count) tools=\(vm.keepAliveTools.count)")
 
         Task {
-            await sendWarmup(sessionId: sessionId, vm: vm)
+            // [R19.5 E1] Prompt-cache keep-alive is optional prefetch work: it
+            // yields to foreground chat/tool work and pauses on thermal
+            // pressure (in addition to the existing low-power/thermal check
+            // above) instead of competing with an active turn.
+            _ = try? await LaunchTaskBudget.shared.run(.prefetch) {
+                await sendWarmup(sessionId: sessionId, vm: vm)
+            }
         }
     }
 

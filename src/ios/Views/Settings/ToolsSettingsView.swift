@@ -287,6 +287,8 @@ struct ToolsSettingsView: View {
                         } label: {
                             Label(LKey("Set Up JIT…"), systemImage: CompatSymbol.resolve("bolt.fill"))
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 }
             } header: {
@@ -375,9 +377,9 @@ struct ToolsSettingsView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.secondary)
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             } footer: {
                 Text(AppLocalized("Searches the public web with Tavily, Brave Search, or Exa. The API key is kept in the Keychain and is not sent to the chat model. When off, web_search is removed from the tool schema."))
             }
@@ -393,6 +395,8 @@ struct ToolsSettingsView: View {
                     } label: {
                         Label(AppLocalized("All Scheduled Tasks"), systemImage: CompatSymbol.resolve("list.bullet"))
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             } footer: {
                 Text(AppLocalized("Lets the assistant schedule prompts to run later or on a schedule (minis-scheduled). When off, the assistant is not told about it, existing tasks pause (they are kept), and the Scheduled Tasks button on the chat list is hidden."))
@@ -497,9 +501,9 @@ struct ToolsSettingsView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.secondary)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
     }
 
     /// [T-device-shell] Options the picker may show on this device.
@@ -600,9 +604,9 @@ struct ToolsSettingsView: View {
                                 .foregroundColor(Color.accentColor)
                         }
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
         } header: {
             Text(AppLocalized("Tool Loading"))
@@ -1258,7 +1262,8 @@ struct JITSetupSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     step(2, AppLocalized("Import this device's pairing file into StikDebug."))
                     step(3, AppLocalized("Connect LocalDevVPN if StikDebug asks for it."))
                     step(4, AppLocalized("Tap “Attach with StikDebug” below. The app will switch away and come back."))
@@ -1282,6 +1287,8 @@ struct JITSetupSheet: View {
                     } label: {
                         Label(LKey("Attach with StikDebug"), systemImage: CompatSymbol.resolve("ant"))
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     Button {
                         if JITBootstrap.requestTrollStoreAttach() {
                             message = AppLocalized("Asking TrollStore to enable JIT…")
@@ -1291,6 +1298,8 @@ struct JITSetupSheet: View {
                     } label: {
                         Label(LKey("Enable with TrollStore (alternative)"), systemImage: CompatSymbol.resolve("sparkles"))
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     Button {
                         attached = JITBootstrap.debuggerAttached
                         // [T-jit-husk-parity] Take the region while it is there.
@@ -1301,6 +1310,8 @@ struct JITSetupSheet: View {
                     } label: {
                         Label(LKey("Check Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 } footer: {
                     if let message { Text(message) }
                 }
@@ -1511,9 +1522,9 @@ struct ModelOptimizationSettingsView: View {
                                         Image(systemName: CompatSymbol.resolve("plus.circle.fill"))
                                             .foregroundColor(.accentColor)
                                     }
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SettingsRowButtonStyle())
+                                .listRowInsets(EdgeInsets())
                             }
                         } footer: {
                             Text(AppLocalized("Restored models follow the global default until you choose a per-model mode."))
@@ -1661,6 +1672,8 @@ struct SystemChangesView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                     }
                 }
             }

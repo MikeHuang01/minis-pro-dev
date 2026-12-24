@@ -53,9 +53,11 @@ let snapshot = source(coordDir + "MessageListV3Coordinator+Snapshot.swift")
 print("[1] Width purge: clear → re-seed → invalidate")
 let purge = between(layout, "private func scheduleWidthPurge(for targetWidth: CGFloat) {", "var onWidthCachesPurged: (() -> Void)?") ?? ""
 check("purge body found", !purge.isEmpty)
-check("all four width-dependent stores still cleared",
+check("all three width-dependent stores still cleared",
       purge.contains("self.heightCache.removeAll()") && purge.contains("self.precalcHeights.removeAll()")
-      && purge.contains("self.estimatedHeights.removeAll()") && purge.contains("self.geometryReaderConfirmed.removeAll()"))
+      && purge.contains("self.estimatedHeights.removeAll()"))
+check("dead GeometryReader-confirmed chain removed",
+      !layout.contains("geometryReaderConfirmed") && !layout.contains("func setCachedHeight("))
 check("order: clear, settle width, hook, invalidate",
       ordered(purge, ["self.estimatedHeights.removeAll()", "self.lastSettledWidth = cv.bounds.width",
                       "self.onWidthCachesPurged?()", "self.invalidateLayout()"]))

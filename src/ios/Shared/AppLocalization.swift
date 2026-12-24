@@ -89,20 +89,30 @@ func LKey(_ key: String, comment: StaticString? = nil) -> LocalizedStringKey {
 }
 
 @_disfavoredOverload
-func AppLocalized(_ key: Compat14LocalizationValue, comment: StaticString? = nil) -> String {
+func AppLocalized(_ key: String.LocalizationValue, comment: StaticString? = nil) -> String {
     // Interpolated keys ("\(n) chats") and LocalizationValue variables land
     // here; plain literals take the cached StaticString overload below.
     AppLocalized( key, bundle: AppBundle.current, comment: comment)
 }
 
-/// [ios14] Bundle-aware resolver. `Compat14LocalizationValue` + `String(localized:)`
-/// are iOS 15, so the whole lookup is done with `NSLocalizedString` on the
-/// caller's bundle (the in-app language override) plus `String(format:)` for
-/// interpolated keys. Same two steps Foundation performs, same table entries.
-func AppLocalized(_ key: Compat14LocalizationValue,
+/// Bundle-aware resolver. `String(localized:bundle:)` honours the explicit
+/// bundle (the in-app language override) and handles interpolated keys the
+/// same way Foundation's native lookup does.
+func AppLocalized(_ key: String.LocalizationValue,
                   bundle: Bundle,
                   comment: StaticString? = nil) -> String {
-    key.resolved(in: bundle, comment: comment)
+    String(localized: key, bundle: bundle, comment: comment)
+}
+
+/// Bundle-aware lookup for a runtime-built key (no interpolation arguments).
+/// Uses the same bundle and memo as the plain-literal overload so a language
+/// switch still invalidates the cache.
+func AppLocalized(key: String, comment: StaticString? = nil) -> String {
+    let bundle = AppBundle.current
+    if let hit = LocalizedStringCache.lookup(key, bundle: bundle) { return hit }
+    let value = bundle.localizedString(forKey: key, value: nil, table: nil)
+    LocalizedStringCache.store(value, for: key, bundle: bundle)
+    return value
 }
 
 /// [T-composer-typing-lag] Plain-literal keys — the vast majority of call
@@ -120,7 +130,7 @@ func AppLocalized(_ key: StaticString, comment: StaticString? = nil) -> String {
     let bundle = AppBundle.current
     let plain = key.description
     if let hit = LocalizedStringCache.lookup(plain, bundle: bundle) { return hit }
-    let value = AppLocalized( Compat14LocalizationValue(plain), bundle: bundle, comment: comment)
+    let value = AppLocalized(String.LocalizationValue(stringLiteral: plain), bundle: bundle, comment: comment)
     LocalizedStringCache.store(value, for: plain, bundle: bundle)
     return value
 }
@@ -162,7 +172,6 @@ enum LocalizedStringCache {
 /// still showed AppLocalized at 18% of the main thread while merely typing)
 /// and the in-app language bundle alike. With the label, literals can only
 /// reach the StaticString (plain) or LocalizationValue (interpolated) forms.
-@available(iOS 16.0, *)
 func AppLocalized(resource: LocalizedStringResource) -> String {
     // A LocalizedStringResource carries its own bundle reference, so it cannot
     // be re-pointed the way a literal key can. Resolve it as-is rather than

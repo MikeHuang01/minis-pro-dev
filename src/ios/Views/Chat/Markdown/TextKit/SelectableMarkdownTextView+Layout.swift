@@ -122,16 +122,9 @@ extension SelectableMarkdownTextView {
         reportTableCellShortIfNeeded()
         #endif
 
-        // [T-legacy-markdown-width] Re-query the wrapped height for the new
-        // width (iOS 14/15 only — see intrinsicContentSize).
-        if #available(iOS 16.0, *) {} else if abs(bounds.width - legacyIntrinsicWidth) > 0.5 {
-            legacyIntrinsicWidth = bounds.width
-            invalidateIntrinsicContentSize()
-        }
-
         // [T-layout-width-finite] A non-finite width would poison every width
-        // comparison below (lastLayoutWidth, the attachment rebuild threshold,
-        // the legacy intrinsic width) and make them fire on every pass. UIKit
+        // comparison below (lastLayoutWidth, the attachment rebuild threshold)
+        // and make them fire on every pass. UIKit
         // can hand this view a transient frame during cell reuse; skip the
         // width-dependent work for that one pass instead of caching a NaN.
         guard textContainer.size.width.isFinite else { return }

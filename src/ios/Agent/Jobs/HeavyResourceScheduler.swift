@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 
 /// Foundation-only cooperative scheduler for scarce heavy resources.
 ///
@@ -292,8 +293,16 @@ struct TerminalOutputBackpressure {
     let highWatermark: Int
     let lowWatermark: Int
     let sliceBytes: Int
-    init(highWatermark: Int = 256 * 1024, lowWatermark: Int = 64 * 1024, sliceBytes: Int = 16 * 1024) {
-        self.highWatermark = max(lowWatermark, highWatermark); self.lowWatermark = max(1, lowWatermark); self.sliceBytes = max(1, sliceBytes)
+    /// [R19.5 E4] Hard cap on bytes staged outside the front memory window
+    /// (read-ahead + spool ring + pending writes) for one terminal.
+    let diskLimit: Int
+    init(highWatermark: Int = 256 * 1024, lowWatermark: Int = 64 * 1024, sliceBytes: Int = 16 * 1024,
+         diskLimit: Int = 64 * 1024 * 1024) {
+        let slice = max(1, sliceBytes)
+        self.highWatermark = max(lowWatermark, highWatermark)
+        self.lowWatermark = max(1, lowWatermark)
+        self.sliceBytes = slice
+        self.diskLimit = max(slice, diskLimit)
     }
     func shouldSchedule(bufferedBytes: Int, drainScheduled: Bool) -> Bool { !drainScheduled && bufferedBytes > 0 }
     func nextSlice(from data: Data) -> (Data, Data) {
@@ -304,130 +313,374 @@ struct TerminalOutputBackpressure {
     func shouldResume(bufferedBytes: Int) -> Bool { bufferedBytes <= lowWatermark }
 }
 
-/// FIFO staging for the terminal's main-queue output callback. Memory usage is
-/// bounded by `memoryLimit`; later bytes spill to a private temporary file
-/// until all earlier in-memory bytes have been consumed. Data is always treated
-/// as opaque bytes so UTF-8, ANSI and terminal control sequences remain intact.
+/// [R19.5 E4] Bounded FIFO staging for terminal output with asynchronous,
+/// serial disk I/O and a hard per-terminal staging cap.
+///
+/// Producer side (`append`) never performs disk I/O on its caller: bytes fill
+/// the front `memory` window first and everything beyond it is copied into a
+/// pending buffer handled by a private serial utility queue. That queue owns
+/// the spool ring file and a bounded read-ahead buffer. The main-thread drain
+/// (`nextReadySlice`) only copies bytes already in memory, so neither callback
+/// direction touches the disk on the main thread. The legacy `nextSlice()`
+/// waits for the I/O queue and is kept for tests / non-main callers.
+///
+/// The spool is a ring file whose unconsumed backlog (read-ahead + ring +
+/// pending writes) never exceeds `diskLimit` (64 MiB by default), so one
+/// terminal cannot grow the temporary directory without bound. If a fast
+/// producer outruns the consumer, the OLDEST spooled bytes are dropped —
+/// never bytes still in the front memory window — and `droppedByteCount` /
+/// `didDropOutput` record the loss so the UI can log it. Off-main producers
+/// can use `appendWithBackpressure` to wait for space instead of overflowing.
+/// The main thread never waits (it also drains, so blocking there would
+/// deadlock); the current iSH TTY callback is delivered on the main queue, so
+/// the production producer uses the bounded drop-oldest path.
+///
+/// A spool I/O failure keeps the failed bytes in fallback memory in order
+/// after the already-spooled bytes (same safety-first contract as before).
+/// Bytes are opaque and returned in exact append order during normal
+/// operation, so UTF-8 / emoji / ANSI sequences split across slices reassemble
+/// unchanged.
 final class TerminalOutputStagingBuffer {
-    private let lock = NSLock()
     private let memoryLimit: Int
     private let sliceBytes: Int
+    private let diskLimit: Int
+    private let readAheadLimit: Int
+    private let condition = NSCondition()
+    private let ioQueue = DispatchQueue(label: "com.openminis.terminal-output-staging.io", qos: .utility)
     private var memory = Data()
+    private var readAhead = Data()
+    private var pendingWrites = Data()
+    private var fallbackMemory = Data()
     private var spillURL: URL?
     private var spillHandle: FileHandle?
-    private var spillReadOffset: UInt64 = 0
-    private var spillWriteOffset: UInt64 = 0
-    private var fallbackMemory = Data()
+    private var spoolStarted = false
+    /// Absolute ring positions. Unread ring bytes are [readAbs, writtenAbs).
+    private var readAbs: UInt64 = 0
+    private var writtenAbs: UInt64 = 0
     private var readFailed = false
+    private var writeFailed = false
+    private var droppedBytes = 0
+    private var ioQueueScheduled = false
+    private var notifyScheduled = false
+    private var onReady: (() -> Void)?
 
-    init(memoryLimit: Int = 256 * 1024, sliceBytes: Int = 16 * 1024) {
-        self.memoryLimit = max(1, memoryLimit)
-        self.sliceBytes = max(1, sliceBytes)
+    init(memoryLimit: Int = 256 * 1024, sliceBytes: Int = 16 * 1024,
+         diskLimit: Int = 64 * 1024 * 1024) {
+        let memory = max(1, memoryLimit)
+        let slice = max(1, sliceBytes)
+        let cap = max(slice, diskLimit)
+        self.memoryLimit = memory
+        self.sliceBytes = slice
+        self.diskLimit = cap
+        self.readAheadLimit = max(slice, min(slice * 4, cap / 2))
     }
 
-    deinit { closeAndRemoveSpill() }
+    deinit { closeAndRemoveSpillLocked() }
+
+    // MARK: - Diagnostics
 
     var bufferedByteCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return memory.count + Int(spillWriteOffset - spillReadOffset) + fallbackMemory.count
+        condition.lock(); defer { condition.unlock() }
+        return memory.count + fallbackMemory.count + spilledByteCountLocked()
     }
 
+    /// Front memory + exceptional fallback only; read-ahead is bounded by
+    /// `readAheadLimit` and is accounted as staged output, not resident cap.
     var residentByteCount: Int {
-        lock.lock(); defer { lock.unlock() }
+        condition.lock(); defer { condition.unlock() }
         return memory.count + fallbackMemory.count
     }
 
     var spilledByteCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return Int(spillWriteOffset - spillReadOffset)
+        condition.lock(); defer { condition.unlock() }
+        return spilledByteCountLocked()
     }
 
     var didLastReadFail: Bool {
-        lock.lock(); defer { lock.unlock() }
+        condition.lock(); defer { condition.unlock() }
         return readFailed
     }
 
-    /// A spill I/O failure is reported to the caller. The failed bytes are
-    /// retained in fallback memory rather than silently lost; this exceptional
-    /// path can exceed the normal memory cap, which is safer than corrupting a
-    /// terminal session. Successful spooling keeps resident memory at or below
-    /// the configured cap; disk usage follows the unconsumed output backlog.
+    var didLastWriteFail: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return writeFailed
+    }
+
+    var didDropOutput: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return droppedBytes > 0
+    }
+
+    var droppedByteCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return droppedBytes
+    }
+
+    /// Invoked on the main queue when read-ahead bytes become ready or a
+    /// background read fails. Must not retain this buffer strongly.
+    func setReadyHandler(_ handler: (() -> Void)?) {
+        condition.lock(); onReady = handler; condition.unlock()
+    }
+
+    // MARK: - Producer
+
+    /// Non-blocking append; never performs disk I/O on the calling thread.
+    /// Returns `true` when the buffer is in the spill-failure fallback path
+    /// (bytes retained in fallback memory). A background I/O failure is
+    /// reported through `didLastWriteFail` and the ready handler.
     @discardableResult
     func append(_ data: Data) -> Bool {
         guard !data.isEmpty else { return false }
-        lock.lock(); defer { lock.unlock() }
-        // Once fallback mode is entered after a spool I/O failure, keep later
-        // bytes behind the failed tail instead of inserting them into the
-        // spool ahead of it.
-        if !fallbackMemory.isEmpty {
+        condition.lock(); defer { condition.unlock() }
+        if writeFailed || !fallbackMemory.isEmpty {
             fallbackMemory.append(data)
             return true
         }
         var offset = 0
-        if spillHandle == nil, fallbackMemory.isEmpty, memory.count < memoryLimit {
+        if spillHandle == nil, !spoolStarted, memory.count < memoryLimit {
             let count = min(data.count, memoryLimit - memory.count)
             memory.append(data.prefix(count))
             offset = count
         }
         guard offset < data.count else { return false }
-        let tail = Data(data.dropFirst(offset))
-        var written = 0
-        do {
-            try ensureSpillFile()
-            guard let spillHandle else { throw CocoaError(.fileWriteUnknown) }
-            try spillHandle.seekToEnd()
-            while written < tail.count {
-                let end = min(tail.count, written + sliceBytes)
-                try spillHandle.write(contentsOf: tail.subdata(in: written..<end))
-                spillWriteOffset += UInt64(end - written)
-                written = end
-            }
-            return false
-        } catch {
-            fallbackMemory.append(contentsOf: tail.dropFirst(written))
+        appendSpoolLocked(Data(data.dropFirst(offset)))
+        return false
+    }
+
+    /// Off-main producer throttle: waits while the spool backlog is above the
+    /// 75% watermark, then appends. Returns false on timeout. On the main
+    /// thread it never blocks (main also drains) and uses bounded drop-oldest.
+    @discardableResult
+    func appendWithBackpressure(_ data: Data, timeout: TimeInterval = 5) -> Bool {
+        guard !data.isEmpty else { return true }
+        guard !Thread.isMainThread else {
+            _ = append(data)
             return true
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        condition.lock()
+        let low = diskLimit * 3 / 4
+        while spilledByteCountLocked() > low && !writeFailed {
+            if !condition.wait(until: deadline) { condition.unlock(); return false }
+        }
+        if writeFailed || !fallbackMemory.isEmpty {
+            fallbackMemory.append(data)
+            condition.broadcast()
+            condition.unlock()
+            return true
+        }
+        var offset = 0
+        if spillHandle == nil, !spoolStarted, memory.count < memoryLimit {
+            let count = min(data.count, memoryLimit - memory.count)
+            memory.append(data.prefix(count))
+            offset = count
+        }
+        if offset < data.count { appendSpoolLocked(Data(data.dropFirst(offset))) }
+        condition.unlock()
+        return true
+    }
+
+    private func appendSpoolLocked(_ data: Data) {
+        var tail = data
+        if tail.count > diskLimit {
+            let drop = tail.count - diskLimit
+            droppedBytes += drop
+            tail = Data(tail.suffix(diskLimit))
+        }
+        let projected = spilledByteCountLocked() + tail.count
+        if projected > diskLimit { dropOldestSpoolLocked(projected - diskLimit) }
+        pendingWrites.append(tail)
+        spoolStarted = true
+        scheduleIOLocked()
+    }
+
+    /// Drop the oldest spooled bytes: read-ahead first (already removed from
+    /// the ring), then the unread ring range, then unwritten pending bytes.
+    /// Front `memory` is never part of the spool order ahead of nothing.
+    private func dropOldestSpoolLocked(_ count: Int) {
+        var remaining = count
+        let fromReadAhead = min(remaining, readAhead.count)
+        if fromReadAhead > 0 {
+            readAhead.removeFirst(fromReadAhead)
+            remaining -= fromReadAhead
+        }
+        let ringUnread = Int(writtenAbs - readAbs)
+        let fromRing = min(remaining, ringUnread)
+        if fromRing > 0 {
+            readAbs += UInt64(fromRing)
+            remaining -= fromRing
+        }
+        let fromPending = min(remaining, pendingWrites.count)
+        if fromPending > 0 {
+            pendingWrites.removeFirst(fromPending)
+            remaining -= fromPending
+        }
+        droppedBytes += count - remaining
+    }
+
+    // MARK: - Consumer
+
+    /// Non-blocking main-thread drain step: returns the next ready slice from
+    /// memory / read-ahead / fallback, or empty while the serial I/O queue is
+    /// still preparing spool bytes (the ready handler fires when it lands).
+    func nextReadySlice() -> Data {
+        condition.lock(); defer { condition.unlock() }
+        let slice = popReadyLocked()
+        if !slice.isEmpty {
+            readFailed = false
+            condition.broadcast()
+            return slice
+        }
+        if hasSpoolWorkLocked { scheduleIOLocked() }
+        return Data()
+    }
+
+    /// Blocking compatibility read (tests / non-main callers). Waits for the
+    /// background I/O queue; never use from the main-thread terminal drain.
+    func nextSlice() -> Data {
+        let deadline = Date().addingTimeInterval(5)
+        condition.lock(); defer { condition.unlock() }
+        while true {
+            let slice = popReadyLocked()
+            if !slice.isEmpty {
+                readFailed = false
+                condition.broadcast()
+                return slice
+            }
+            if readFailed { return Data() }
+            if !hasSpoolWorkLocked && fallbackMemory.isEmpty { return Data() }
+            if hasSpoolWorkLocked { scheduleIOLocked() }
+            if !condition.wait(until: deadline) { return Data() }
         }
     }
 
-    func nextSlice() -> Data {
-        lock.lock(); defer { lock.unlock() }
-        readFailed = false
+    private func popReadyLocked() -> Data {
         if !memory.isEmpty {
             let count = min(sliceBytes, memory.count)
             let slice = Data(memory.prefix(count))
             memory.removeFirst(count)
+            if hasSpoolWorkLocked && readAhead.count < readAheadLimit { scheduleIOLocked() }
             return slice
         }
-        if spillReadOffset < spillWriteOffset, let spillURL,
-           let reader = try? FileHandle(forReadingFrom: spillURL) {
-            defer { try? reader.close() }
-            do {
-                try reader.seek(toOffset: spillReadOffset)
-                let count = min(UInt64(sliceBytes), spillWriteOffset - spillReadOffset)
-                guard let slice = try reader.read(upToCount: Int(count)), !slice.isEmpty else {
-                    // Keep offsets unchanged on read failure; the queue is not
-                    // silently advanced and the caller can log/diagnose it.
-                    readFailed = true
-                    return Data()
-                }
-                spillReadOffset += UInt64(slice.count)
-                if spillReadOffset == spillWriteOffset { closeAndRemoveSpill() }
-                return slice
-            } catch {
-                readFailed = true
-                return Data()
+        if !readAhead.isEmpty {
+            let count = min(sliceBytes, readAhead.count)
+            let slice = Data(readAhead.prefix(count))
+            readAhead.removeFirst(count)
+            if hasSpoolWorkLocked && readAhead.count < readAheadLimit { scheduleIOLocked() }
+            if readAhead.isEmpty && pendingWrites.isEmpty && writtenAbs == readAbs {
+                closeAndRemoveSpillLocked()
             }
+            return slice
+        }
+        if hasSpoolWorkLocked {
+            scheduleIOLocked()
+            return Data()
         }
         if !fallbackMemory.isEmpty {
             let count = min(sliceBytes, fallbackMemory.count)
             let slice = Data(fallbackMemory.prefix(count))
             fallbackMemory.removeFirst(count)
+            if fallbackMemory.isEmpty && memory.isEmpty {
+                closeAndRemoveSpillLocked()
+                writeFailed = false
+            }
             return slice
         }
+        closeAndRemoveSpillLocked()
         return Data()
     }
 
-    private func ensureSpillFile() throws {
+    private func spilledByteCountLocked() -> Int {
+        readAhead.count + Int(writtenAbs - readAbs) + pendingWrites.count
+    }
+
+    private func hasSpoolWorkLocked() -> Bool {
+        writtenAbs > readAbs || !pendingWrites.isEmpty
+    }
+
+    // MARK: - Serial background I/O
+
+    private func scheduleIOLocked() {
+        guard !ioQueueScheduled else { return }
+        ioQueueScheduled = true
+        ioQueue.async { [weak self] in self?.drainIO() }
+    }
+
+    /// One worker pass: flush pending writes in bounded chunks, prefetch from
+    /// the ring while there is read-ahead room, then publish readiness. Disk
+    /// calls happen only here. The condition is held per chunk so the main
+    /// thread's memory copies can interleave.
+    private func drainIO() {
+        var readyToNotify = false
+        while true {
+            condition.lock()
+            if !writeFailed, !pendingWrites.isEmpty {
+                // Bound each lock hold to one small write (default 16 KiB) so
+                // main-thread memory copies never wait on a large disk chunk.
+                let chunkSize = min(diskLimit, max(4096, min(sliceBytes, 64 * 1024)))
+                let n = min(chunkSize, pendingWrites.count)
+                let chunk = Data(pendingWrites.prefix(n))
+                do {
+                    try ensureSpillFileLocked()
+                    try writeRingLocked(chunk, at: writtenAbs)
+                    pendingWrites.removeFirst(n)
+                    writtenAbs += UInt64(n)
+                } catch {
+                    writeFailed = true
+                    if !pendingWrites.isEmpty {
+                        fallbackMemory.append(pendingWrites)
+                        pendingWrites.removeAll(keepingCapacity: false)
+                    }
+                    readyToNotify = true
+                }
+            }
+            let available = Int(writtenAbs - readAbs)
+            let room = readAheadLimit - readAhead.count
+            if available > 0, room > 0 {
+                let n = min(available, room)
+                do {
+                    let data = try readRingLocked(count: n)
+                    readAhead.append(data)
+                    readAbs += UInt64(n)
+                    readFailed = false
+                    readyToNotify = true
+                } catch {
+                    readFailed = true
+                    readyToNotify = true
+                }
+            }
+            let moreWrites = !writeFailed && !pendingWrites.isEmpty
+            let moreReads = Int(writtenAbs - readAbs) > 0 && readAhead.count < readAheadLimit && !readFailed
+            if !moreWrites && !moreReads { ioQueueScheduled = false }
+            if pendingWrites.isEmpty && writtenAbs == readAbs && readAhead.isEmpty {
+                closeAndRemoveSpillLocked()
+            }
+            condition.broadcast()
+            condition.unlock()
+            if !moreWrites && !moreReads {
+                if readyToNotify { notifyReady() }
+                return
+            }
+        }
+    }
+
+    private func notifyReady() {
+        condition.lock()
+        let handler = onReady
+        if notifyScheduled || handler == nil { condition.unlock(); return }
+        notifyScheduled = true
+        condition.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.condition.lock()
+            self.notifyScheduled = false
+            let handler = self.onReady
+            self.condition.unlock()
+            handler?()
+        }
+    }
+
+    private func ensureSpillFileLocked() throws {
         guard spillHandle == nil else { return }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("minis-terminal-\(UUID().uuidString).spool")
@@ -435,22 +688,64 @@ final class TerminalOutputStagingBuffer {
             throw CocoaError(.fileWriteUnknown)
         }
         do {
-            spillHandle = try FileHandle(forWritingTo: url)
+            spillHandle = try FileHandle(forUpdating: url)
             spillURL = url
-            spillReadOffset = 0
-            spillWriteOffset = 0
+            readAbs = 0
+            writtenAbs = 0
         } catch {
             try? FileManager.default.removeItem(at: url)
             throw error
         }
     }
 
-    private func closeAndRemoveSpill() {
+    /// Writes `data` into the ring at `start`, wrapping at `diskLimit`.
+    private func writeRingLocked(_ data: Data, at start: UInt64) throws {
+        guard let handle = spillHandle else { throw CocoaError(.fileWriteUnknown) }
+        let capacity = UInt64(diskLimit)
+        var offset = 0
+        while offset < data.count {
+            let position = (start + UInt64(offset)) % capacity
+            let room = Int(capacity - position)
+            let count = min(data.count - offset, room)
+            try handle.seek(toOffset: position)
+            try handle.write(contentsOf: data.subdata(in: offset..<(offset + count)))
+            offset += count
+        }
+    }
+
+    /// Reads up to `count` bytes starting at `readAbs`, wrapping at
+    /// `diskLimit`. Offsets are advanced only after a complete read.
+    private func readRingLocked(count: Int) throws -> Data {
+        guard let handle = spillHandle else { throw CocoaError(.fileReadUnknown) }
+        let capacity = UInt64(diskLimit)
+        var out = Data()
+        out.reserveCapacity(count)
+        var offset = 0
+        while offset < count {
+            let position = (readAbs + UInt64(offset)) % capacity
+            let room = Int(capacity - position)
+            let want = min(count - offset, room)
+            try handle.seek(toOffset: position)
+            var got = 0
+            while got < want {
+                guard let chunk = try handle.read(upToCount: want - got), !chunk.isEmpty else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                out.append(chunk)
+                got += chunk.count
+            }
+            offset += got
+        }
+        return out
+    }
+
+    private func closeAndRemoveSpillLocked() {
         try? spillHandle?.close()
         spillHandle = nil
         if let spillURL { try? FileManager.default.removeItem(at: spillURL) }
         spillURL = nil
-        spillReadOffset = 0
-        spillWriteOffset = 0
+        readAbs = 0
+        writtenAbs = 0
+        spoolStarted = false
     }
 }

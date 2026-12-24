@@ -88,7 +88,12 @@ enum MarketplaceNet {
         if let accept = accept {
             request.setValue(accept, forHTTPHeaderField: "Accept")
         }
-        let (data, response) = try await URLSession.shared.compat14Data(for: request)
+        // [R19.5 E3] Marketplace discovery/skill fetches follow the shared
+        // network lease and the configured route (plain() == shared when
+        // direct, so behaviour is unchanged on a direct network).
+        let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            try await NetworkSessionFactory.plain().compat14Data(for: request)
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }

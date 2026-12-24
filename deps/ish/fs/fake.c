@@ -384,8 +384,8 @@ static bool fakefs_file_guard_should_block(const char *path, int op, bool is_dir
         host_abs[0] = '\0';
     uint64_t fs_context = (current != NULL && current->group != NULL)
         ? current->group->fs_context : 0;
-    /* true = allow, false = refuse → invert. */
-    return !hook(guest, host_abs, op, is_dir, fs_context);
+    /* [R19.5] 0/1 = allow, 2 = refuse. */
+    return hook(guest, host_abs, op, is_dir, fs_context) == FAKEFS_GUARD_DENY;
 }
 
 /* [R19.4] In-place write / truncate guard (ops FAKEFS_GUARD_WRITE and
@@ -408,12 +408,15 @@ static bool fakefs_file_guard_path_is_monitored(const char *path) {
            (guest[10] == '/' || guest[10] == '\0');
 }
 
-static bool fakefs_file_guard_should_block_write(const char *path, int op) {
+/* [R19.5] Ask the hook for a verdict (0 allow, 1 allow-protected, 2 deny) on
+ * a guest path. Returns 0 when there is no hook or the path is not under
+ * /var/minis; an unexpected verdict is treated as a denial (fail closed). */
+static int fakefs_file_guard_call_hook(const char *path, int op) {
     fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
     if (hook == NULL || path == NULL)
-        return false;
+        return FAKEFS_GUARD_ALLOW;
     if (!fakefs_file_guard_path_is_monitored(path))
-        return false;
+        return FAKEFS_GUARD_ALLOW;
     char normalized[MAX_PATH];
     const char *guest = path;
     if (path[0] != '/') {
@@ -426,63 +429,161 @@ static bool fakefs_file_guard_should_block_write(const char *path, int op) {
         host_abs[0] = '\0';
     uint64_t fs_context = (current != NULL && current->group != NULL)
         ? current->group->fs_context : 0;
-    /* true = allow, false = refuse → invert. */
-    return !hook(guest, host_abs, op, false, fs_context);
+    int verdict = hook(guest, host_abs, op, false, fs_context);
+    if (verdict == FAKEFS_GUARD_ALLOW || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
+        return verdict;
+    return FAKEFS_GUARD_DENY;
 }
 
 /* open(2): the file already exists (stat succeeded) and the open may change
  * its contents (O_WRONLY / O_RDWR / O_TRUNC / O_APPEND). `translated` is true
  * when host_abs is a valid host absolute path (bind mount / path-translate
- * hook); otherwise the existence probe goes through the fakefs root fd. */
-static bool fakefs_file_guard_should_block_open(struct mount *mount, const char *path,
-                                                int flags, bool translated,
-                                                const char *host_abs) {
+ * hook); otherwise the existence probe goes through the fakefs root fd.
+ *
+ * Returns the hook verdict (FAKEFS_GUARD_DENY blocks the open). *out_checked
+ * tells fakefs_open whether the resulting fd is already SETTLED for the
+ * first-write recheck [R19.5]:
+ *   - read-only / non-write-intent opens: yes (they cannot write);
+ *   - paths outside /var/minis: yes (never protected);
+ *   - brand-new files, O_CREAT|O_EXCL, or non-regular targets: yes (nothing
+ *     pre-existing whose content could change);
+ *   - an existing regular file ALLOWED as protected: yes (user allowed and
+ *     the recovery copy was saved by the host);
+ *   - an existing regular file allowed as NOT protected (folder switch off):
+ *     NO — the folder may become protected while this fd is open, so the
+ *     first write/ftruncate re-checks the path through the hook;
+ *   - no hook installed yet: NO (the first write re-checks once installed). */
+static int fakefs_file_guard_open_check(struct mount *mount, const char *path,
+                                        int flags, bool translated,
+                                        const char *host_abs, bool *out_checked) {
+    *out_checked = false;
     if (path == NULL)
-        return false;
+        return FAKEFS_GUARD_ALLOW;
+    bool writable = (flags & (O_WRONLY_ | O_RDWR_)) != 0;
+    bool write_intent = (flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_ | O_APPEND_)) != 0;
+    if (!write_intent) {
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
+    if (!fakefs_file_guard_path_is_monitored(path)) {
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
+    /* O_CREAT|O_EXCL either fails EEXIST on an existing name (nothing is
+     * touched) or creates a brand-new file. */
+    if ((flags & O_CREAT_) && (flags & O_EXCL_)) {
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
+    struct stat guard_st;
+    bool exists = false;
+    if (translated) {
+        if (host_abs != NULL && host_abs[0] != '\0' && stat(host_abs, &guard_st) == 0)
+            exists = true;
+    } else {
+        if (fstatat(mount->root_fd, fix_path(path), &guard_st, 0) == 0)
+            exists = true;
+    }
+    if (!exists || !S_ISREG(guard_st.st_mode)) {
+        /* New file creation, or a non-regular target (pipe/device/dir). */
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
     fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
     if (hook == NULL)
-        return false;
-    if (!(flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_ | O_APPEND_)))
-        return false;
-    /* O_CREAT|O_EXCL on an existing name fails EEXIST and touches nothing. */
-    if ((flags & O_CREAT_) && (flags & O_EXCL_))
-        return false;
-    if (!fakefs_file_guard_path_is_monitored(path))
-        return false;
-    struct stat guard_st;
-    if (translated) {
-        if (host_abs == NULL || stat(host_abs, &guard_st) != 0)
-            return false;
-    } else {
-        if (fstatat(mount->root_fd, fix_path(path), &guard_st, 0) != 0)
-            return false;
-    }
-    if (!S_ISREG(guard_st.st_mode))
-        return false;
-    return fakefs_file_guard_should_block_write(path, FAKEFS_GUARD_WRITE);
+        return FAKEFS_GUARD_ALLOW;      /* re-check at first write */
+    int verdict = fakefs_file_guard_call_hook(path, FAKEFS_GUARD_WRITE);
+    if (verdict == FAKEFS_GUARD_DENY)
+        return verdict;
+    if (!writable || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
+        *out_checked = true;
+    return verdict;
 }
 
 /* truncate(2)/truncate64(2) -> fakefs_setattr(attr_size). */
-static bool fakefs_file_guard_should_block_truncate(struct mount *mount, const char *path) {
+static int fakefs_file_guard_truncate_verdict(struct mount *mount, const char *path) {
     if (path == NULL)
-        return false;
+        return FAKEFS_GUARD_ALLOW;
     fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
     if (hook == NULL)
-        return false;
+        return FAKEFS_GUARD_ALLOW;
     if (!fakefs_file_guard_path_is_monitored(path))
-        return false;
+        return FAKEFS_GUARD_ALLOW;
     char guard_host[MAX_PATH];
     struct stat guard_st;
     if (bind_mount_translate_path_ex(path, guard_host, sizeof(guard_host), NULL)) {
         if (stat(guard_host, &guard_st) != 0)
-            return false;
+            return FAKEFS_GUARD_ALLOW;
     } else {
         if (fstatat(mount->root_fd, fix_path(path), &guard_st, 0) != 0)
-            return false;
+            return FAKEFS_GUARD_ALLOW;
     }
     if (!S_ISREG(guard_st.st_mode))
+        return FAKEFS_GUARD_ALLOW;
+    return fakefs_file_guard_call_hook(path, FAKEFS_GUARD_TRUNCATE);
+}
+
+/* [R19.5] First write / ftruncate on a descriptor that was NOT settled at
+ * open (opened while its folder was unprotected, or before the hook was
+ * installed). The host fd is resolved back to a guest path and handed to the
+ * same hook. Once allowed (or once nothing can be protected through it) the
+ * fd is marked settled, so later writes pay one relaxed atomic load only. */
+#define FAKEFS_GUARD_FD_NO_HOOK    (-2)
+static int fakefs_file_guard_fd_check(struct fd *fd, int op) {
+    if (fd == NULL || fd->real_fd < 0)
+        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* nothing can be resolved: settle */
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (hook == NULL)
+        return FAKEFS_GUARD_FD_NO_HOOK;
+    int host_flags = fcntl(fd->real_fd, F_GETFL, 0);
+    if (host_flags >= 0 && (host_flags & O_ACCMODE) == O_RDONLY)
+        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* cannot write through it */
+    char host_path[PATH_MAX];
+    host_path[0] = '\0';
+    if (fcntl(fd->real_fd, F_GETPATH, host_path) != 0) {
+        host_path[0] = '\0';
+        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* unlinked/anon: no named file */
+    }
+    host_path[PATH_MAX - 1] = '\0';
+    char guest[MAX_PATH];
+    guest[0] = '\0';
+    if (!fakefs_bind_mount_resolve_path(host_path, guest, sizeof(guest))) {
+        /* Not a bind-mount / path-translate host path. A plain fakefs file is
+         * not reverse-mapped here: rely on the path-level open guard. */
+        return FAKEFS_GUARD_ALLOW_PROTECTED;
+    }
+    uint64_t fs_context = (current != NULL && current->group != NULL)
+        ? current->group->fs_context : 0;
+    int verdict = hook(guest, host_path, op, false, fs_context);
+    if (verdict == FAKEFS_GUARD_ALLOW || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
+        return verdict;
+    return FAKEFS_GUARD_DENY;
+}
+
+/* Shared by the write/pwrite wrappers. */
+static bool fakefs_file_guard_before_write(struct fd *fd) {
+    if (atomic_load_explicit(&fd->file_guard_checked, memory_order_acquire))
+        return true;
+    int verdict = fakefs_file_guard_fd_check(fd, FAKEFS_GUARD_WRITE);
+    if (verdict == FAKEFS_GUARD_DENY)
         return false;
-    return fakefs_file_guard_should_block_write(path, FAKEFS_GUARD_TRUNCATE);
+    if (verdict != FAKEFS_GUARD_FD_NO_HOOK)
+        atomic_store_explicit(&fd->file_guard_checked, true, memory_order_release);
+    return true;
+}
+
+/* fakefs_fdops.write / .pwrite [R19.5]. The realfs implementations are one
+ * write(2)/pwrite(2) on fd->real_fd and are declared in fs/real.h. */
+static ssize_t fakefs_write(struct fd *fd, const void *buf, size_t bufsize) {
+    if (!fakefs_file_guard_before_write(fd))
+        return _EPERM;
+    return realfs_write(fd, buf, bufsize);
+}
+
+static ssize_t fakefs_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t off) {
+    if (!fakefs_file_guard_before_write(fd))
+        return _EPERM;
+    return realfs_pwrite(fd, buf, bufsize, off);
 }
 
 /* Auto-create a meta.db entry for a path under a bind mount.
@@ -541,10 +642,14 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
     struct fd *fd;
     bool via_hook = false;
     bool via_bind = bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook);
-    /* [R19.4] In-place write guard: a write-intent open of an existing regular
-     * file asks the host BEFORE anything is opened or truncated. Runs outside
-     * the fakefs db lock. A refusal returns EPERM and the file is untouched. */
-    if (fakefs_file_guard_should_block_open(mount, path, flags, via_bind, host_abs))
+    /* [R19.4/R19.5] In-place write guard: a write-intent open of an existing
+     * regular file asks the host BEFORE anything is opened or truncated. Runs
+     * outside the fakefs db lock. A refusal returns EPERM and the file is
+     * untouched. `guard_checked` marks the fd as settled for the first-write
+     * recheck (see fakefs_file_guard_open_check). */
+    bool guard_checked = false;
+    if (fakefs_file_guard_open_check(mount, path, flags, via_bind, host_abs, &guard_checked)
+            == FAKEFS_GUARD_DENY)
         return ERR_PTR(_EPERM);
     if (via_bind) {
         int real_flags = 0;
@@ -590,6 +695,8 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
             fd->fake_inode = (ino_t)host_stat.st_ino;
         else
             fd->fake_inode = 1;  /* non-zero so the ENOENT branch below is skipped */
+        if (guard_checked)
+            atomic_store_explicit(&fd->file_guard_checked, true, memory_order_relaxed);
         return fd;
     }
     // [T-ish-open-read-txn] A deferred (read) transaction does not take the
@@ -642,6 +749,8 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         }
     }
     fd->ops = &fakefs_fdops;
+    if (guard_checked)
+        atomic_store_explicit(&fd->file_guard_checked, true, memory_order_relaxed);
     // [T-ish-openat-inode-early-ref] Take the inode reference NOW, before
     // generic_openat's fstat. With it held, an unlink racing this open finds
     // the inode live in inode_check_orphaned and defers the metadata
@@ -1108,7 +1217,7 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
      * asks the host before the size is changed. (ftruncate(2) needs a fd
      * opened for writing, which the open guard above has already asked about.) */
     if (attr.type == attr_size &&
-        fakefs_file_guard_should_block_truncate(mount, path))
+        fakefs_file_guard_truncate_verdict(mount, path) == FAKEFS_GUARD_DENY)
         return _EPERM;
     /* Hook-routed paths bypass meta.db (see fakefs_open). Apply size and
      * mode/owner changes directly on the host abs path; ignore the meta.db
@@ -1166,8 +1275,21 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
 
 static int fakefs_fsetattr(struct fd *fd, struct attr attr) {
     struct fakefs_db *fs = &fd->mount->fakefs;
-    if (attr.type == attr_size)
+    if (attr.type == attr_size) {
+        /* [R19.5] ftruncate(2) on an fd that was not settled at open (opened
+         * for writing while the folder was unprotected) re-checks now. */
+        if (!atomic_load_explicit(&fd->file_guard_checked, memory_order_acquire)) {
+            int host_flags = fcntl(fd->real_fd, F_GETFL, 0);
+            if (host_flags >= 0 && (host_flags & O_ACCMODE) != O_RDONLY) {
+                int verdict = fakefs_file_guard_fd_check(fd, FAKEFS_GUARD_TRUNCATE);
+                if (verdict == FAKEFS_GUARD_DENY)
+                    return _EPERM;
+                if (verdict != FAKEFS_GUARD_FD_NO_HOOK)
+                    atomic_store_explicit(&fd->file_guard_checked, true, memory_order_release);
+            }
+        }
         return realfs.fsetattr(fd, attr);
+    }
     /* If this fd was opened on a hook-routed path, its fake_inode is the
      * host inode and won't be in meta.db. Detect that by probing meta.db;
      * if absent, apply attr directly to the host fd. */
@@ -1324,6 +1446,9 @@ static struct fd_ops fakefs_fdops;
 static void __attribute__((constructor)) init_fake_fdops() {
     fakefs_fdops = realfs_fdops;
     fakefs_fdops.readdir = fakefs_readdir;
+    /* [R19.5] First write / pwrite on an unsettled fd re-checks the FileGuard. */
+    fakefs_fdops.write = fakefs_write;
+    fakefs_fdops.pwrite = fakefs_pwrite;
 }
 
 /* ===== Public Bind Mount API ===== */

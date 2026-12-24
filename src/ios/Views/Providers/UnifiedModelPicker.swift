@@ -678,6 +678,8 @@ struct UnifiedModelPicker: View {
                         Label(LKey("Create group from models…"), systemImage: CompatSymbol.resolve("plus.rectangle.on.folder"))
                             .font(.subheadline)
                     }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                 }
             }
         }

@@ -189,18 +189,23 @@ final class MirrorSpeedTestViewModel: ObservableObject {
         logger.info("Fresh rootfs detected — running auto mirror detection")
 
         Task {
-            // Reuse the normal test flow
-            await runAllTestsAndWait()
+            // [R19.5 E1] Automatic fresh-install mirror detection is optional
+            // background work: it yields to foreground chat/tool work and
+            // thermal pressure instead of competing with first-use activity.
+            _ = try? await LaunchTaskBudget.shared.run(.background) {
+                // Reuse the normal test flow
+                await runAllTestsAndWait()
 
-            // Enable custom mirror and apply for every category that got a successful result
-            for cat in MirrorCategory.allCases {
-                guard let fastest = results[cat]?.first(where: { $0.isSuccess }),
-                      !fastest.mirror.isOfficial else { continue }
-                // Only apply if the fastest is NOT the official — otherwise no benefit
-                selectedMirrorId[cat] = fastest.mirror.id
-                useCustomMirror[cat] = true
-                persistSelection(for: cat)
-                applyMirror(for: cat)
+                // Enable custom mirror and apply for every category that got a successful result
+                for cat in MirrorCategory.allCases {
+                    guard let fastest = results[cat]?.first(where: { $0.isSuccess }),
+                          !fastest.mirror.isOfficial else { continue }
+                    // Only apply if the fastest is NOT the official — otherwise no benefit
+                    selectedMirrorId[cat] = fastest.mirror.id
+                    useCustomMirror[cat] = true
+                    persistSelection(for: cat)
+                    applyMirror(for: cat)
+                }
             }
             logger.info("Auto mirror detection applied")
         }
@@ -333,10 +338,16 @@ final class MirrorSpeedTestViewModel: ObservableObject {
         request.httpMethod = "HEAD"
         request.timeoutInterval = 8
 
-        let start = CFAbsoluteTimeGetCurrent()
         do {
-            let (_, response) = try await URLSession.shared.compat14Data(for: request)
-            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            // [R19.5 E3] Mirror latency probes are network exchanges; keep
+            // the 8 s timeout and route through the shared network lease.
+            // Measure only the leased exchange, not time spent queued behind
+            // other probes (otherwise parallel mirror ranking would be skewed).
+            let (response, elapsed) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                let started = CFAbsoluteTimeGetCurrent()
+                let (_, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
+                return (response, CFAbsoluteTimeGetCurrent() - started)
+            }
             let ms = Int(elapsed * 1000)
             let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
             if httpStatus >= 400 {

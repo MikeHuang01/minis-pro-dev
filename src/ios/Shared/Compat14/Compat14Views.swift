@@ -1,10 +1,10 @@
 //
 //  Compat14Views.swift
-//  iOS 14 back-compat layer — part 4: the view helpers the Views/ tree needs.
+//  Source-compatible aliases for iOS 15/16 SwiftUI and AVFoundation APIs.
 //
-//  Every symbol here is a `compat...` twin of an iOS 15/16 modifier. The iOS 15+
-//  path calls the SDK API verbatim (so shipping behaviour on 15+ is unchanged);
-//  the iOS 14 path is the documented downgrade in the comment above each one.
+//  The app deploys to iOS 16.0 (AgentWidget 16.2). Every iOS 14-only fallback
+//  that used to live behind `#available(iOS 15/16.0, *)` has been removed;
+//  call sites keep the `compat...` spelling and reach the native API directly.
 //
 
 import AVFoundation
@@ -13,10 +13,8 @@ import UIKit
 
 // MARK: - Button(role:) — ButtonRole is iOS 15
 //
-// `Role` only ever changes *emphasis*: `.destructive` paints the title red,
-// `.cancel` bolds it. That is reproducible with `.compatTint(.red)` on 14, so the
-// three `Button(role:...)` initialisers get one stand-in type instead of a
-// hand-appended modifier at every call site.
+// `CompatRoleButton` keeps the historical data-driven button shape used by
+// call sites; `CompatButtonRole` mirrors the three role spellings.
 
 extension CompatButtonRole {
     /// The colour the system would paint the title with.
@@ -57,14 +55,9 @@ extension CompatRoleButton where Label == Text {
 
 // MARK: - .controlSize(_:) — iOS 15
 //
-// `ControlSize` has no effect this app depends on for layout (it only shrinks
-// system controls such as ProgressView and Button); on 14 the control keeps its
-// regular metrics. Behaviour, not content, so the loss is cosmetic.
-
 enum CompatControlSize {
     case mini, small, regular, large, extraLarge
 
-    @available(iOS 15.0, *)
     var native: ControlSize {
         switch self {
         case .mini: return .mini
@@ -77,51 +70,28 @@ enum CompatControlSize {
 }
 
 extension View {
-    @ViewBuilder
     func compatControlSize(_ size: CompatControlSize) -> some View {
-        if #available(iOS 15.0, *) {
-            self.controlSize(size.native)
-        } else {
-            self
-        }
+        self.controlSize(size.native)
     }
 }
 
 // MARK: - .overlay(alignment:content:) / .background(alignment:content:) /
 //         .mask(alignment:_:) — iOS 15
 //
-// The alignment-taking closure forms are 15; the 13-era forms take a plain
-// View, so the closure is simply built first on 14.
-
 extension View {
-    @ViewBuilder
     func compatOverlay<V: View>(alignment: Alignment = .center,
                                 @ViewBuilder content: () -> V) -> some View {
-        if #available(iOS 15.0, *) {
-            self.overlay(alignment: alignment, content: content)
-        } else {
-            self.overlay(content(), alignment: alignment)
-        }
+        self.overlay(alignment: alignment, content: content)
     }
 
-    @ViewBuilder
     func compatBackground<V: View>(alignment: Alignment = .center,
                                    @ViewBuilder content: () -> V) -> some View {
-        if #available(iOS 15.0, *) {
-            self.background(alignment: alignment, content: content)
-        } else {
-            self.background(content(), alignment: alignment)
-        }
+        self.background(alignment: alignment, content: content)
     }
 
-    @ViewBuilder
     func compatMask<V: View>(alignment: Alignment = .center,
                              @ViewBuilder content: () -> V) -> some View {
-        if #available(iOS 15.0, *) {
-            self.mask(alignment: alignment) { content() }
-        } else {
-            self.mask(content())
-        }
+        self.mask(alignment: alignment) { content() }
     }
 
     /// `.background(_:)` — without this the leading-dot colour overloads resolve
@@ -149,30 +119,17 @@ extension Color {
         }
     }
 
-    /// The hierarchical styles (`.quaternary`) are 15; on 14 the same tone is
-    /// available as a system fill colour.
+    /// Hierarchical quaternary tone via the system label colour.
     static var compat14Quaternary: Color {
         Color(UIColor.quaternaryLabel)
     }
 }
 
 // MARK: - LabelStyle.titleAndIcon — iOS 14.5
-//
-// `.titleAndIcon` only says "always show both"; on 14.0 the same body is an
-// HStack of the label's icon and title.
-
-struct Compat14TitleAndIconLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon
-            configuration.title
-        }
-    }
-}
 
 extension View {
     func compatTitleAndIconLabelStyle() -> some View {
-        self.labelStyle(Compat14TitleAndIconLabelStyle())
+        self.labelStyle(.titleAndIcon)
     }
 }
 
@@ -180,109 +137,59 @@ extension View {
 
 extension UIWindowScene {
     var compat14KeyWindow: UIWindow? {
-        if #available(iOS 15.0, *) {
-            return keyWindow
-        } else {
-            return windows.first { $0.isKeyWindow }
-        }
+        keyWindow
     }
 }
 
 // MARK: - UITextView(usingTextLayoutManager:) — iOS 16
 //
-// TextKit 2 is the 16 default; on 14 the plain initialiser (TextKit 1) is the
-// only one that exists — and it is what the app used before the port.
-
 enum Compat14TextViewFactory {
     static func make() -> UITextView {
-        if #available(iOS 16.0, *) {
-            return UITextView(usingTextLayoutManager: true)
-        } else {
-            return UITextView()
-        }
+        UITextView(usingTextLayoutManager: true)
     }
 }
 
 // MARK: - Accessibility modifiers — iOS 15 / 16
 //
-// Neither changes layout: `.accessibilityRespondsToUserInteraction` is a hint to
-// VoiceOver's hit testing and `.accessibilityActions` adds rotor actions on top
-// of the ones the buttons already carry. Both are no-ops on 14.
-
 extension View {
     func compatAccessibilityRespondsToUserInteraction(_ enabled: Bool = true) -> some View {
-        if #available(iOS 15.0, *) {
-            return AnyView(self.accessibilityRespondsToUserInteraction(enabled))
-        }
-        return AnyView(self)
+        self.accessibilityRespondsToUserInteraction(enabled)
     }
 
-    @ViewBuilder
     func compatAccessibilityActions<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if #available(iOS 16.0, *) {
-            self.accessibilityActions { content() }
-        } else {
-            self
-        }
+        self.accessibilityActions { content() }
     }
 
     /// `.persistentSystemOverlays(.hidden)` — iOS 16.
-    @ViewBuilder
     func compatPersistentSystemOverlaysHidden() -> some View {
-        if #available(iOS 16.0, *) {
-            self.persistentSystemOverlays(.hidden)
-        } else {
-            self
-        }
+        self.persistentSystemOverlays(.hidden)
     }
 
-    /// `.contentShape(.contextMenuPreview, shape)` — the interaction shape is 15;
-    /// on 14 the plain hit-test shape is the closest equivalent (the context
-    /// menu preview itself does not exist there).
+    /// `.contentShape(.contextMenuPreview, shape)` — iOS 15.
     func compatContextMenuPreviewShape<S: Shape>(_ shape: S) -> some View {
-        if #available(iOS 15.0, *) {
-            return AnyView(self.contentShape(.contextMenuPreview, shape))
-        }
-        return AnyView(self.contentShape(shape))
+        self.contentShape(.contextMenuPreview, shape)
     }
 }
 
 // MARK: - ToolbarItemPlacement.secondaryAction / .keyboard — iOS 15/16
 //
-// `.secondaryAction` puts the item in the overflow menu; on 14 the closest slot
-// is the trailing navigation-bar group. `.keyboard` is the shortcut bar above the
-// keyboard — 14 has no SwiftUI placement for it, so the item stays in the bar.
-
 extension ToolbarItemPlacement {
     static var compatSecondaryAction: ToolbarItemPlacement {
-        if #available(iOS 16.0, *) {
-            return .secondaryAction
-        } else {
-            return .navigationBarTrailing
-        }
+        .secondaryAction
     }
 
     static var compatKeyboard: ToolbarItemPlacement {
-        if #available(iOS 15.0, *) {
-            return .keyboard
-        } else {
-            return .bottomBar
-        }
+        .keyboard
     }
 }
 
 // MARK: - .navigationSplitViewColumnWidth — iOS 16
 
 extension View {
-    @ViewBuilder
     func compatNavigationSplitViewColumnWidth(min: CGFloat? = nil,
                                              ideal: CGFloat,
                                              max: CGFloat? = nil) -> some View {
-        if #available(iOS 16.0, *) {
-            self.navigationSplitViewColumnWidth(min: min, ideal: ideal, max: max)
-        } else {
-            self
-        }
+        self.navigationSplitViewColumnWidth(min: min, ideal: ideal, max: max)
     }
 }
 
@@ -291,25 +198,18 @@ extension View {
 
 extension View {
     func compat14ScrollDismissesKeyboardImmediately() -> some View {
-        if #available(iOS 16.0, *) {
-            return AnyView(self.scrollDismissesKeyboard(.immediately))
-        }
-        return AnyView(self)
+        self.scrollDismissesKeyboard(.immediately)
     }
 }
 
 // MARK: - OpenURLAction.Result — iOS 15
 //
-// iOS 14's `OpenURLAction` handler returns nothing, so the "did I handle it?"
-// answer cannot even be expressed there, and `EnvironmentValues.openURL` is
-// get-only (the `environment(_:_:)` overload for read-only key paths is 16).
-// Call sites therefore talk to this mirror type; on 14 the handler still runs,
-// it just cannot suppress the system's own open.
+// Call sites keep the mirror types; the handler reaches the native iOS 15
+// `OpenURLAction.Result` directly.
 
 enum CompatURLActionResult {
     case handled, discarded, systemAction
 
-    @available(iOS 15.0, *)
     var native: OpenURLAction.Result {
         switch self {
         case .handled: return .handled
@@ -336,215 +236,85 @@ struct CompatOpenURLAction {
 }
 
 extension View {
-    @ViewBuilder
     func compatOpenURL(_ action: CompatOpenURLAction) -> some View {
-        if #available(iOS 15.0, *) {
-            self.environment(\.openURL, OpenURLAction { url in action.callAsFunction(url).native })
-        } else {
-            self
-        }
-    }
-}
-
-// MARK: - Single-line row of chips (replacement for a `Layout` container)
-//
-// `Layout` is iOS 16, so a wrapping flow container cannot be written for 14.
-// The chips stay reachable by scrolling instead of wrapping whenever the flow
-// container is not available.
-
-struct Compat14ScrollRow<Content: View>: View {
-    var spacing: CGFloat = 6
-
-    private let content: () -> Content
-
-    init(spacing: CGFloat = 6, @ViewBuilder content: @escaping () -> Content) {
-        self.spacing = spacing
-        self.content = content
-    }
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: spacing) {
-                content()
-            }
-        }
-    }
-}
-
-// MARK: - NavigationSplitView column visibility — iOS 16
-//
-// `NavigationSplitView` does not exist on 14 (the fallback is a two-column
-// `NavigationView`), but the state that drives it still has to be declared, so
-// the enum is a mirror of `NavigationSplitViewVisibility`.
-
-enum Compat14SplitColumnVisibility: Equatable {
-    case automatic, all, doubleColumn, detailOnly
-
-    @available(iOS 16.0, *)
-    var native: NavigationSplitViewVisibility {
-        switch self {
-        case .automatic: return .automatic
-        case .all: return .all
-        case .doubleColumn: return .doubleColumn
-        case .detailOnly: return .detailOnly
-        }
-    }
-
-    @available(iOS 16.0, *)
-    init(_ native: NavigationSplitViewVisibility) {
-        switch native {
-        case .all: self = .all
-        case .doubleColumn: self = .doubleColumn
-        case .detailOnly: self = .detailOnly
-        default: self = .automatic
-        }
+        self.environment(\.openURL, OpenURLAction { url in action.callAsFunction(url).native })
     }
 }
 
 // MARK: - AVFoundation async loaders — iOS 15 / 16
 //
-// `load(_:)` / `loadTracks(withMediaType:)` / `loadMetadata(for:)` and
-// `AVAssetImageGenerator.image(at:)` are 15/16. The synchronous properties they
-// replace are still readable on 14 (deprecated from 16, but present), so the
-// media views keep the exact same numbers.
+// Call sites keep the async loader shape. The sync-property fallbacks were
+// reachable only below iOS 15/16 and are gone at the iOS 16.0 floor.
 
 enum Compat14MediaLoading {
     static func firstVideoTrack(of asset: AVAsset) async -> AVAssetTrack? {
-        if #available(iOS 15.0, *) {
-            return try? await asset.loadTracks(withMediaType: .video).first
-        }
-        return asset.tracks(withMediaType: .video).first
+        try? await asset.loadTracks(withMediaType: .video).first
     }
 
     static func naturalSizeAndTransform(of track: AVAssetTrack) async -> (CGSize, CGAffineTransform)? {
-        if #available(iOS 15.0, *) {
-            return try? await track.load(.naturalSize, .preferredTransform)
-        }
-        return (track.naturalSize, track.preferredTransform)
+        try? await track.load(.naturalSize, .preferredTransform)
     }
 
     static func metadataItems(of asset: AVAsset, format: AVMetadataFormat) async -> [AVMetadataItem]? {
-        if #available(iOS 15.0, *) {
-            return try? await asset.loadMetadata(for: format)
-        }
-        return asset.metadata(forFormat: format)
+        try? await asset.loadMetadata(for: format)
     }
 
     static func commonMetadata(of asset: AVAsset) async -> [AVMetadataItem]? {
-        if #available(iOS 15.0, *) {
-            return try? await asset.load(.commonMetadata)
-        }
-        return asset.commonMetadata
+        try? await asset.load(.commonMetadata)
     }
 
     static func dataValue(of item: AVMetadataItem) async -> Data? {
-        if #available(iOS 15.0, *) {
-            return try? await item.load(.dataValue)
-        }
-        return item.dataValue
+        try? await item.load(.dataValue)
     }
 
     static func duration(of asset: AVAsset) async -> CMTime? {
-        if #available(iOS 15.0, *) {
-            return try? await asset.load(.duration)
-        }
-        return asset.duration
+        try? await asset.load(.duration)
     }
 
     static func image(at time: CMTime, from generator: AVAssetImageGenerator) async -> CGImage? {
-        if #available(iOS 16.0, *) {
-            return try? await generator.image(at: time).image
-        }
-        var actual = CMTime.zero
-        return try? generator.copyCGImage(at: time, actualTime: &actual)
+        try? await generator.image(at: time).image
     }
 }
 
 // MARK: - `.dropDestination(for:action:isTargeted:)` — iOS 16
 //
-// The 14-era API is `.onDrop(of:isTargeted:perform:)`, which carries the same
-// payload (`String` session ids travel as plain text). The helper keeps the
-// call-site shape of the 16 modifier — payload closure first, `isTargeted`
-// second — so only the leading dot changes.
+// `String` session ids travel as plain text/Transferable. The helper keeps the
+// call-site shape — payload closure first, `isTargeted` second.
 
 extension View {
     func compatDropDestinationOfText(_ action: @escaping ([String], CGPoint) -> Bool,
                                      isTargeted: @escaping (Bool) -> Void) -> some View {
-        modifier(Compat14DropTargetModifier(action: action, onTargeted: isTargeted))
+        self.dropDestination(for: String.self) { items, location in
+            action(items, location)
+        } isTargeted: { targeted in
+            isTargeted(targeted)
+        }
     }
 
     /// `.draggable(_:)` (iOS 16) for a plain string payload.
     func compatDraggableText(_ text: String) -> some View {
-        self.onDrag { NSItemProvider(object: text as NSString) }
+        self.draggable(text)
     }
 
-    /// `.contextMenu(menuItems:preview:)` (iOS 16); before 16 the menu is shown
-    /// without the lifted preview card.
-    @ViewBuilder
+    /// `.contextMenu(menuItems:preview:)` (iOS 16).
     func compatContextMenu<M: View, P: View>(@ViewBuilder menu: @escaping () -> M,
                                             @ViewBuilder preview: @escaping () -> P) -> some View {
-        if #available(iOS 16.0, *) {
-            self.contextMenu(menuItems: menu, preview: preview)
-        } else {
-            self.contextMenu(menuItems: menu)
-        }
+        self.contextMenu(menuItems: menu, preview: preview)
     }
 }
 
-struct Compat14DropTargetModifier: ViewModifier {
-    let action: ([String], CGPoint) -> Bool
-    let onTargeted: (Bool) -> Void
-
-    @State private var isTargeted = false
-
-    func body(content: Content) -> some View {
-        content.onDrop(of: [.text],
-                       isTargeted: Binding(get: { isTargeted },
-                                           set: { value in
-                                               isTargeted = value
-                                               onTargeted(value)
-                                           })) { providers, location in
-            var payload: [String] = []
-            let group = DispatchGroup()
-            for provider in providers {
-                group.enter()
-                _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-                    if let text = object as? NSString {
-                        payload.append(text as String)
-                    }
-                    group.leave()
-                }
-            }
-            group.wait()
-            guard !payload.isEmpty else { return false }
-            return action(payload, location)
-        }
-    }
-}
-
-
-// MARK: - iOS 15 system colours
-
-// `UIColor.systemCyan` / `.systemMint` / `.systemBrown` are iOS 15; the other
-// system colours the app uses (indigo, teal, …) are iOS 13 and stay direct.
+// MARK: - System colours (iOS 15)
 //
-// [T-compat-color-recursion] These three used to return THEMSELVES on iOS 15+
-// (`return Color.compatCyan` — the `.cyan` → `.compatCyan` migration rewrote the
-// shim's own body). The tail call compiled to an endless loop of availability
-// checks, so any view showing one of these colours froze the main thread until
-// the 10 s watchdog killed the app: Settings on iOS 17+ (the iCloud row), file
-// tool capsules in chat, the translation/finance/support session icons, …
+// [T-compat-color-recursion] These three used to return themselves on iOS 15+
+// and froze the main thread; they now forward to the native colours directly.
 extension Color {
     static var compatCyan: Color {
-        if #available(iOS 15.0, *) { return Color.cyan }
-        return Color(red: 0.196, green: 0.678, blue: 0.902)   // light-mode systemCyan
+        Color.cyan
     }
     static var compatMint: Color {
-        if #available(iOS 15.0, *) { return Color.mint }
-        return Color(red: 0.0, green: 0.780, blue: 0.745)
+        Color.mint
     }
     static var compatBrown: Color {
-        if #available(iOS 15.0, *) { return Color.brown }
-        return Color(red: 0.635, green: 0.518, blue: 0.369)
+        Color.brown
     }
 }

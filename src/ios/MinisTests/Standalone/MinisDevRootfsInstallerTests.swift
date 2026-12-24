@@ -129,7 +129,7 @@ check("v2 re-resolves active RootHide Downloads immediately before package uploa
         && rootfs.contains("test \"$P/Downloads\" = \"$D\"")
         && rootfs.contains("test -d \"$D\" && test ! -L \"$D\" && test -w \"$D\""))
 check("deployment UI offers Files import and HTTPS download, separately from AOJIT",
-      view.contains("Choose MinisDevOfflineKit.tar.gz from Files")
+      view.contains("Choose MinisDev from Files")
       && view.contains("URLSessionDownloadDelegate")
       && view.contains("AOJITSettingsSection()"))
 check("both transfer sources preflight disk space and require a deploy confirmation",

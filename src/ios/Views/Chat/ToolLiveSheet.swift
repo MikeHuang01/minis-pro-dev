@@ -958,6 +958,10 @@ struct ToolLiveSheet: View {
     }
 
     @State private var browserSnapshot: UIImage?
+    /// [R19.5] Async-decoded images for the full tool sheet: the block's
+    /// `imageFilePath` and the current image snapshot's mediaRef.
+    @State private var toolImage: UIImage?
+    @State private var snapshotImage: UIImage?
     @State private var snapshotTimer: Timer?
     @State private var showTerminal = false
     /// [T-rerun-append-only] Failed-step retry asks first, then appends a fresh
@@ -1193,6 +1197,38 @@ struct ToolLiveSheet: View {
             // nothing appeared" needs to show which step never happened.
             AppLogger(category: "ToolLiveSheet").info("[agent] nested sheet → \(activeSheet.map { String(describing: $0).prefix(40) } ?? "none")")
         }
+        // [R19.5] Tool/read_image/snapshot images load asynchronously through
+        // ThumbnailCache instead of synchronous UIImage(contentsOfFile:) in body.
+        .compatTask(id: toolImageLoadKey) {
+            await loadToolImagesIfNeeded()
+        }
+    }
+
+    /// Identity of the images this sheet currently shows.
+    private var toolImageLoadKey: String {
+        let path = block.imageFilePath ?? ""
+        let snapshotRef = currentSnapshot?.snapshot.mediaRef ?? ""
+        return "\(block.id.uuidString)|\(path)|\(snapshotRef)"
+    }
+
+    /// [R19.5] Decode the block screenshot / current snapshot image off-main
+    /// through ThumbnailCache (full resolution for the detail view, coalesced
+    /// and under the `.fileDecode` lease).
+    @MainActor
+    private func loadToolImagesIfNeeded() async {
+        toolImage = nil
+        snapshotImage = nil
+        if let path = block.imageFilePath, !path.isEmpty {
+            let image = await loadSharedFullImage(for: URL(fileURLWithPath: path))
+            guard !Task.isCancelled else { return }
+            toolImage = image
+        }
+        if let snap = currentSnapshot, case .image = snap.snapshot.type,
+           let ref = snap.snapshot.mediaRef {
+            let image = await loadSharedFullImage(for: snap.mediaResolver(ref))
+            guard !Task.isCancelled else { return }
+            snapshotImage = image
+        }
     }
 
     private var isCurrentShell: Bool {
@@ -1358,7 +1394,7 @@ struct ToolLiveSheet: View {
                     }
                 } else if case .readImageTool = block.kind {
                     Button {
-                        if let path = block.imageFilePath, let img = UIImage(contentsOfFile: path) {
+                        if let img = toolImage ?? snapshotImage {
                             UIPasteboard.general.image = img
                         }
                         navCopyDone = true
@@ -1552,7 +1588,7 @@ struct ToolLiveSheet: View {
             case .readImageTool:
                 // [T-readimage-fail-visible] Same card as the completed view,
                 // so "reading…" and a failure reason sit in a framed card.
-                if let img = block.imageFilePath.flatMap({ UIImage(contentsOfFile: $0) }) {
+                if let img = toolImage ?? snapshotImage {
                     browserResultContent(image: img, text: block.content)
                 } else {
                     readImageResultContent(block.content)
@@ -1584,13 +1620,13 @@ struct ToolLiveSheet: View {
             // Fallback to block content
             switch block.kind {
             case .browserTool:
-                if let img = block.imageFilePath.flatMap({ UIImage(contentsOfFile: $0) }) {
+                if let img = toolImage ?? snapshotImage {
                     browserResultContent(image: img, text: block.content)
                 } else {
                     browserTextResultContent(block.content)
                 }
             case .readImageTool:
-                if let img = block.imageFilePath.flatMap({ UIImage(contentsOfFile: $0) }) {
+                if let img = toolImage ?? snapshotImage {
                     browserResultContent(image: img, text: block.content)
                 } else {
                     readImageResultContent(block.content)
@@ -1655,8 +1691,8 @@ struct ToolLiveSheet: View {
         switch item.snapshot.type {
         case .image:
             if let ref = item.snapshot.mediaRef {
-                let url = item.mediaResolver(ref)
-                if let img = UIImage(contentsOfFile: url.path) {
+                _ = ref
+                if let img = snapshotImage ?? toolImage {
                     browserResultContent(image: img, text: block.content)
                 } else {
                     textContent
@@ -2929,7 +2965,7 @@ struct ToolLiveSheet: View {
         let script: String? = browserScriptFromArgs()
 
         return VStack(spacing: 0) {
-            if let img = browserSnapshot ?? block.imageFilePath.flatMap({ UIImage(contentsOfFile: $0) }) {
+            if let img = browserSnapshot ?? toolImage {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         // Action + URL capsules
@@ -3019,11 +3055,8 @@ struct ToolLiveSheet: View {
                 }
             }
         }
-        .onChange(of: block.imageFilePath) { path in
-            if let path, let img = UIImage(contentsOfFile: path) {
-                browserSnapshot = img
-            }
-        }
+        // [R19.5] `block.imageFilePath` is loaded asynchronously into
+        // `toolImage` by `loadToolImagesIfNeeded`; no synchronous decode here.
     }
 
     // MARK: - Bottom bar: tool status + navigation
@@ -3237,6 +3270,7 @@ private struct ToolPreviewThumbnail: View {
     var browserPool: BrowserTabPool?
     var onTap: () -> Void
     @State private var browserSnapshot: UIImage?
+    @State private var snapshotThumbnail: UIImage?
     @State private var snapshotTimer: Timer?
     @StateObject private var resourceMonitor = SystemResourceMonitor()
 
@@ -3366,6 +3400,12 @@ private struct ToolPreviewThumbnail: View {
         .onChange(of: isLive) { live in
             if live && isShell { resourceMonitor.start() } else { resourceMonitor.stop() }
         }
+        // [R19.5] Snapshot thumbnails are decoded asynchronously through
+        // ThumbnailCache (never synchronously in `body`); a mediaRef change
+        // re-runs the task.
+        .compatTask(id: snapshotThumbnailLoadID) {
+            await loadSnapshotThumbnailIfNeeded()
+        }
     }
 
     /// Text preview from snapshot data (persisted last N lines).
@@ -3396,20 +3436,31 @@ private struct ToolPreviewThumbnail: View {
     private func loadSnapshotImage(_ item: ToolSnapshotItem) -> UIImage? {
         guard case .image = item.snapshot.type,
               let ref = item.snapshot.mediaRef else { return nil }
-        let url = item.mediaResolver(ref)
-        // Use cached thumbnail if available (200px max for 100pt @2x)
-        let cacheKey = "thumb:\(url.path)"
-        if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-            return cached
+        _ = ref
+        return snapshotThumbnail
+    }
+
+    /// Identity of what `snapshotThumbnail` should show; empty when the current
+    /// snapshot is not an image.
+    private var snapshotThumbnailLoadID: String {
+        guard let snapshot, case .image = snapshot.snapshot.type,
+              let ref = snapshot.snapshot.mediaRef else { return "" }
+        return "\(block.id.uuidString)|\(ref)"
+    }
+
+    /// [R19.5] Load the snapshot image at 200px (100pt x 2x) through the shared
+    /// cache. The old synchronous decode inside `body` is gone.
+    @MainActor
+    private func loadSnapshotThumbnailIfNeeded() async {
+        guard let snapshot, case .image = snapshot.snapshot.type,
+              let ref = snapshot.snapshot.mediaRef else {
+            snapshotThumbnail = nil
+            return
         }
-        // Downsample synchronously on first access (small target = fast),
-        // then cache for subsequent scrolls.
-        guard let data = try? Data(contentsOf: url),
-              let thumb = downsampleImageData(data, maxPixelSize: 200) else {
-            return nil
-        }
-        NativeMediaImageCache.shared.set(thumb, for: cacheKey)
-        return thumb
+        let url = snapshot.mediaResolver(ref)
+        let image = await loadSharedThumbnail(for: url, maxSize: 200)
+        guard !Task.isCancelled else { return }
+        snapshotThumbnail = image
     }
 
     private var textPreview: some View {
@@ -3514,28 +3565,21 @@ private struct ToolPreviewThumbnail: View {
         }
         .onDisappear { stopBrowserTimer() }
         .onChange(of: block.imageFilePath) { _ in
-            loadThumbnailIfNeeded()
+            loadThumbnailIfNeeded(force: true)
         }
     }
 
-    /// Load a small thumbnail for the tool capsule preview asynchronously.
-    /// Downsample to 2x display size (200x130) to avoid GPU overdraw.
-    private func loadThumbnailIfNeeded() {
-        guard browserSnapshot == nil, let path = block.imageFilePath else { return }
-        // Check cache first
-        let cacheKey = "thumb:\(path)"
-        if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-            browserSnapshot = cached
-            return
-        }
-        Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
-            // 200px = 100pt × 2x retina
-            guard let thumb = downsampleImageData(data, maxPixelSize: 200) else { return }
-            NativeMediaImageCache.shared.set(thumb, for: cacheKey)
-            await MainActor.run {
-                self.browserSnapshot = thumb
-            }
+    /// [R19.5] Load a small thumbnail for the tool capsule preview through
+    /// ThumbnailCache (2x display size: 200px longest edge). Never blocks the
+    /// main thread; a live WKWebView snapshot still wins when one arrives.
+    private func loadThumbnailIfNeeded(force: Bool = false) {
+        guard let path = block.imageFilePath else { return }
+        if !force, browserSnapshot != nil { return }
+        let url = URL(fileURLWithPath: path)
+        Task { @MainActor in
+            let thumb = await loadSharedThumbnail(for: url, maxSize: 200)
+            guard !Task.isCancelled, let thumb, self.block.imageFilePath == path else { return }
+            browserSnapshot = thumb
         }
     }
 
@@ -3941,6 +3985,7 @@ struct ClaudeToolDetailSheet: View {
     @Environment(\.presentationMode) private var presentationMode
     @Environment(\.chatSessionId) private var sessionId
     @State private var showRetryConfirmation = false
+    @State private var outputImage: UIImage?
 
     /// Only a real failed tool_use in an idle turn can be retried here.
     private var canRetryFailedTool: Bool {
@@ -4104,7 +4149,7 @@ struct ClaudeToolDetailSheet: View {
                         // [T-claude-edit-row] The change itself, numbered like an editor.
                         section(AppLocalized("Output")) { NumberedDiffCard(lines: diff) }
                     } else if case .readImageTool = block.kind,
-                       let img = block.imageFilePath.flatMap({ UIImage(contentsOfFile: $0) }) {
+                       let img = outputImage {
                         section(AppLocalized("Output")) {
                             Image(uiImage: img)
                                 .resizable()
@@ -4122,6 +4167,11 @@ struct ClaudeToolDetailSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(UIColor.systemBackground))
+        // [R19.5] read_image output through ThumbnailCache (full resolution,
+        // `.fileDecode` lease) instead of synchronous UIImage(contentsOfFile:).
+        .compatTask(id: detailOutputImageLoadID) {
+            await loadOutputImageIfNeeded()
+        }
         .compatAlert(
             AppLocalized("Retry this step?"),
             isPresented: $showRetryConfirmation,
@@ -4134,6 +4184,23 @@ struct ClaudeToolDetailSheet: View {
                 retryFailedTool()
             }
         }
+    }
+
+    private var detailOutputImageLoadID: String {
+        "\(block.id.uuidString)|\(block.imageFilePath ?? "")"
+    }
+
+    @MainActor
+    private func loadOutputImageIfNeeded() async {
+        guard case .readImageTool = block.kind, let path = block.imageFilePath,
+              !path.isEmpty else {
+            outputImage = nil
+            return
+        }
+        outputImage = nil
+        let image = await loadSharedFullImage(for: URL(fileURLWithPath: path))
+        guard !Task.isCancelled else { return }
+        outputImage = image
     }
 
     private var header: some View {

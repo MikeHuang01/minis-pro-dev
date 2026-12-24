@@ -180,66 +180,6 @@ extension AIChatViewModel {
         return prepared
     }
 
-    /// R19.4 P2: Phase B's commit gate for the COMPLETE model history.
-    ///
-    /// Identical contract to `preparedDisplayHistoryIfStillCurrent` — every raw
-    /// row becomes an `AgentMessage`, nothing is windowed, and the same
-    /// generation / session / body-free fingerprint / idle-flag gate decides
-    /// whether the snapshot may be committed — except the off-main pass builds
-    /// ONLY the model side. The display drafts for the first screen were
-    /// already prepared from the bounded tail page, so the full-session draft
-    /// array and the full `ChatMessage` array are never materialised here.
-    func preparedModelHistoryIfStillCurrent(
-        rawMessages: [RawMessage],
-        mediaBaseURL: URL,
-        generation: UInt64,
-        sessionId: String,
-        loadedFingerprint: SessionMessageFingerprint?,
-        reason: String
-    ) async -> PreparedModelHistory? {
-        let prepStart = CFAbsoluteTimeGetCurrent()
-        let prepared = await DisplayHistoryPreparer.prepareModelHistoryOffMain(
-            rawMessages: rawMessages, mediaBaseURL: mediaBaseURL
-        )
-        let prepElapsed = (CFAbsoluteTimeGetCurrent() - prepStart) * 1000
-
-        // A completed write during the off-main window changes the body-free
-        // fingerprint; a started send/compaction/truncation flips the flags.
-        let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(
-            sessionId: sessionId, deviceId: remoteDeviceId
-        )
-        let fingerprintUnchanged = fingerprintAfter == loadedFingerprint
-        let generationNow = DisplayHistoryLoadTracker.shared.current(for: self)
-        let stillCurrent = DisplayHistoryCommitPolicy.accepts(
-            generation: generation,
-            currentGeneration: generationNow,
-            sessionId: sessionId,
-            currentSessionId: self.sessionId,
-            fingerprintUnchanged: fingerprintUnchanged,
-            isProcessing: isProcessing,
-            isCompacting: isCompacting,
-            isTruncatingForRetry: isTruncatingForRetry
-        )
-        guard stillCurrent else {
-            displayHistoryLogger.info("[SessionLoad][P2] ABANDON stale model preparation reason=\(reason) sid=\(sessionId.prefix(8)) gen=\(generation)/\(generationNow) sameSession=\(self.sessionId == sessionId) fpUnchanged=\(fingerprintUnchanged) processing=\(self.isProcessing) compacting=\(self.isCompacting) truncating=\(self.isTruncatingForRetry)")
-            if self.sessionId == sessionId {
-                if isProcessing || isCompacting || isTruncatingForRetry {
-                    // A running turn owns the transcript now; reload once idle.
-                    pendingSyncReloadOnIdle = true
-                } else {
-                    // A completed write landed while preparing: re-read once
-                    // through the normal gated reload path.
-                    Task { @MainActor [weak self] in
-                        await self?.reloadMessagesFromDB(reason: "modelPrepStale")
-                    }
-                }
-            }
-            return nil
-        }
-        displayHistoryLogger.info("[SessionLoad][P2] prepared model-only sid=\(sessionId.prefix(8)) rows=\(rawMessages.count) agent=\(prepared.agentMessages.count) offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
-        return prepared
-    }
-
     // MARK: - R19.2 P2: DB-backed display pages
 
     /// Read ONE older display page straight from SQLite (a real keyset `LIMIT`,

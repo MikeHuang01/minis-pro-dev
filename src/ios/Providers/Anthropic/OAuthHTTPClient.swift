@@ -621,6 +621,105 @@ func makeInnerProtocolSession(delegate: URLSessionDelegate, tag: String = "defau
     return NetworkSessionFactory.makeSession(tag: tag, config: config, delegate: delegate, delegateQueue: nil)
 }
 
+/// [R19.5 PROV-RESPONSE] Shared URLProtocol bridge for streaming + non-streaming
+/// definition response hooks. Streaming SSE keeps the existing incremental
+/// response head and turns only complete lines through `onStreamEvent`.
+/// Non-streaming responses with an active `onResponse` are held until complete
+/// so status/headers/body can be rewritten before the client sees them.
+/// With no active definition hook it returns the original response/data/finish
+/// marks with no buffering.
+private final class ProviderDefinitionResponseBridge {
+    private let providerId: String?
+    private let preparedRequest: URLRequest?
+    private var configured = false
+    private var holdingResponse = false
+    private var bufferedResponse: HTTPURLResponse?
+    private var bufferedBody = Data()
+    private var streamSession: ProviderDefinitionRuntime.StreamSession?
+    private var cancelled = false
+    private let maxBufferedResponseBytes = 64 * 1024 * 1024
+
+    init(providerId: String?, preparedRequest: URLRequest?) {
+        self.providerId = providerId
+        self.preparedRequest = preparedRequest
+    }
+    var isCancelled: Bool { cancelled }
+
+    /// Returns the response to forward now, or nil when it is held for a
+    /// non-streaming `onResponse` rewrite at `finish()`.
+    func receive(response: URLResponse) throws -> URLResponse? {
+        guard !cancelled else { return nil }
+        guard let providerId, !configured else { return response }
+        configured = true
+        guard let http = response as? HTTPURLResponse else { return response }
+        let mime = http.mimeType?.lowercased() ?? ""
+        let acceptsSSE = preparedRequest?.value(forHTTPHeaderField: "Accept")?.lowercased().contains("text/event-stream") ?? false
+        if mime.contains("text/event-stream") || acceptsSSE {
+            streamSession = try ProviderDefinitionRuntime.shared.makeStreamSession(
+                providerId: providerId, request: preparedRequest,
+                statusCode: http.statusCode,
+                headers: ProviderDefinitionRuntime.httpHeaders(from: http))
+            return response
+        }
+        if ProviderDefinitionRuntime.shared.hasResponseHook(providerId: providerId) {
+            holdingResponse = true
+            bufferedResponse = http
+            bufferedBody.removeAll()
+            return nil
+        }
+        return response
+    }
+
+    /// Returns bytes to forward now; empty means held/consumed.
+    func receive(data: Data) throws -> Data {
+        guard !cancelled else { return Data() }
+        if holdingResponse {
+            guard bufferedBody.count + data.count <= maxBufferedResponseBytes else {
+                throw NSError(domain: "ProviderDefinition", code: 8,
+                              userInfo: [NSLocalizedDescriptionKey: "Response is too large for onResponse (limit 64 MB)"])
+            }
+            bufferedBody.append(data)
+            return Data()
+        }
+        if let streamSession {
+            return try streamSession.transformData(data)
+        }
+        return data
+    }
+
+    /// Returns a rewritten response/body for a held non-stream response, or
+    /// trailing SSE bytes; nil means nothing to deliver.
+    func finish() throws -> (response: URLResponse?, body: Data)? {
+        guard !cancelled else { return nil }
+        if holdingResponse, let http = bufferedResponse {
+            let payload = try ProviderDefinitionRuntime.shared.transformResponse(
+                providerId: providerId, request: preparedRequest, url: http.url,
+                statusCode: http.statusCode,
+                headers: ProviderDefinitionRuntime.httpHeaders(from: http),
+                body: bufferedBody)
+            let rebuilt = HTTPURLResponse(
+                url: http.url ?? preparedRequest?.url ?? URL(string: "about:blank")!,
+                statusCode: payload.statusCode, httpVersion: nil,
+                headerFields: payload.headers) ?? http
+            return (rebuilt, payload.body)
+        }
+        if let streamSession {
+            let tail = try streamSession.finish()
+            if tail.isEmpty { return nil }
+            return (nil, tail)
+        }
+        return nil
+    }
+
+    func cancel() {
+        cancelled = true
+        streamSession?.cancel()
+        streamSession = nil
+        holdingResponse = false
+        bufferedBody.removeAll(keepingCapacity: false)
+    }
+}
+
 /// Intercepts outgoing requests that contain `x-api-key`, removes it,
 /// and injects `Authorization: Bearer <token>` + the OAuth beta header.
 /// Streams response data incrementally so both `data(for:)` and
@@ -633,6 +732,7 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
     private var innerTask: URLSessionDataTask?
     /// [T-quota-claude-subscription] Instance this request belongs to (from its TokenBox).
     private var quotaInstanceId: String?
+    private var definitionBridge: ProviderDefinitionResponseBridge?
     #if DEBUG
     /// [T-ios-llmcapture-entry-crosstalk] This request instance's capture
     /// entry, so response/usage updates target it and not `_entries.last`.
@@ -768,6 +868,9 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             client?.urlProtocol(self, didFailWithError: error)
             return
         }
+        definitionBridge?.cancel()
+        definitionBridge = ProviderDefinitionResponseBridge(
+            providerId: quotaInstanceId, preparedRequest: mutable as URLRequest)
         #if DEBUG
         AgentRequestTrace.shared.step("urlprotocol.afterPatchers", detail: "httpBody=\(mutable.httpBody?.count ?? -1)")
         #endif
@@ -876,6 +979,7 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
     }
 
     override func stopLoading() {
+        definitionBridge?.cancel()
         stateLock.lock()
         isStopped = true
         let task = innerTask
@@ -903,8 +1007,16 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             // 5h / 7d windows ride on every reply's headers.
             QuotaObservationSink.recordAnthropicResponse(instanceId: quotaInstanceId, response: http)
         }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        completionHandler(.allow)
+        do {
+            let forward = try definitionBridge?.receive(response: response) ?? response
+            if let forward {
+                client?.urlProtocol(self, didReceive: forward, cacheStoragePolicy: .notAllowed)
+            }
+            completionHandler(.allow)
+        } catch {
+            completionHandler(.cancel)
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -936,8 +1048,17 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             }
             #endif
         }
+        let bridged: Data
+        do {
+            bridged = try definitionBridge?.receive(data: data) ?? data
+        } catch {
+            definitionBridge?.cancel()
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
+        guard !bridged.isEmpty else { return }
         // Filter out "data: [DONE]" from Anthropic-compatible proxies (OpenAI SSE convention)
-        if let str = String(data: data, encoding: .utf8) {
+        if let str = String(data: bridged, encoding: .utf8) {
             if str.trimmingCharacters(in: .whitespacesAndNewlines) == "data: [DONE]" { return }
             if str.contains("data: [DONE]") {
                 let filtered = str.replacingOccurrences(of: "data: [DONE]", with: "")
@@ -947,15 +1068,29 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
                 return
             }
         }
-        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocol(self, didLoad: bridged)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
+            definitionBridge?.cancel()
             logger.error("[URLProtocol] Completed with error: \(error.localizedDescription)")
             client?.urlProtocol(self, didFailWithError: error)
         } else {
-            client?.urlProtocolDidFinishLoading(self)
+            do {
+                if let outcome = try definitionBridge?.finish() {
+                    if let response = outcome.response {
+                        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    }
+                    if !outcome.body.isEmpty {
+                        client?.urlProtocol(self, didLoad: outcome.body)
+                    }
+                }
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                definitionBridge?.cancel()
+                client?.urlProtocol(self, didFailWithError: error)
+            }
         }
         // Don't call finishTasksAndInvalidate() here — the session holds a strong
         // reference to its delegate (self), and invalidation releases it asynchronously.
@@ -1850,6 +1985,7 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
         delegate: self,
         tag: request.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader) ?? "default")
     private var innerTask: URLSessionDataTask?
+    private var definitionBridge: ProviderDefinitionResponseBridge?
     #if DEBUG
     /// [T-ios-llmcapture-entry-crosstalk] This request instance's capture
     /// entry, so response/usage updates target it and not `_entries.last`.
@@ -1883,6 +2019,8 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
             client?.urlProtocol(self, didFailWithError: error)
             return
         }
+        definitionBridge = ProviderDefinitionResponseBridge(
+            providerId: providerDefinitionId, preparedRequest: mutable as URLRequest)
 
         // Remove stale Content-Length — URLSession will recalculate from httpBody
         mutable.setValue(nil, forHTTPHeaderField: "Content-Length")
@@ -1914,6 +2052,7 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
     }
 
     override func stopLoading() {
+        definitionBridge?.cancel()
         innerTask?.cancel()
         innerTask = nil
         innerSession.invalidateAndCancel()
@@ -1929,8 +2068,16 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
             LastAPIRequestBody.shared.setHTTPResponse(statusCode: http.statusCode, headers: respHeaders, on: captureToken)
         }
         #endif
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        completionHandler(.allow)
+        do {
+            let forward = try definitionBridge?.receive(response: response) ?? response
+            if let forward {
+                client?.urlProtocol(self, didReceive: forward, cacheStoragePolicy: .notAllowed)
+            }
+            completionHandler(.allow)
+        } catch {
+            completionHandler(.cancel)
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1944,30 +2091,53 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
             LastAPIRequestBody.shared.appendResponseBody(chunk, on: captureToken)
         }
         #endif
+        let bridged: Data
+        do {
+            bridged = try definitionBridge?.receive(data: data) ?? data
+        } catch {
+            definitionBridge?.cancel()
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
+        guard !bridged.isEmpty else { return }
         // Filter out "data: [DONE]" lines that some Anthropic-compatible proxies append
         // (OpenAI SSE convention). The SwiftAnthropic SDK doesn't expect this and will
         // throw a DecodingError trying to parse "[DONE]" as JSON.
-        if let str = String(data: data, encoding: .utf8),
+        if let str = String(data: bridged, encoding: .utf8),
            str.trimmingCharacters(in: .whitespacesAndNewlines) == "data: [DONE]" {
             // Swallow — don't forward to the SDK
             return
         }
         // Also handle chunks that contain [DONE] mixed with other data
-        if let str = String(data: data, encoding: .utf8), str.contains("data: [DONE]") {
+        if let str = String(data: bridged, encoding: .utf8), str.contains("data: [DONE]") {
             let filtered = str.replacingOccurrences(of: "data: [DONE]", with: "")
             if let filteredData = filtered.data(using: .utf8), !filteredData.isEmpty {
                 client?.urlProtocol(self, didLoad: filteredData)
             }
             return
         }
-        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocol(self, didLoad: bridged)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
+            definitionBridge?.cancel()
             client?.urlProtocol(self, didFailWithError: error)
         } else {
-            client?.urlProtocolDidFinishLoading(self)
+            do {
+                if let outcome = try definitionBridge?.finish() {
+                    if let response = outcome.response {
+                        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    }
+                    if !outcome.body.isEmpty {
+                        client?.urlProtocol(self, didLoad: outcome.body)
+                    }
+                }
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                definitionBridge?.cancel()
+                client?.urlProtocol(self, didFailWithError: error)
+            }
         }
         // Don't invalidate here — deinit handles it. See OAuthURLProtocol for details.
     }
@@ -2043,6 +2213,7 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
         delegate: self,
         tag: request.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader) ?? "default")
     private var innerTask: URLSessionDataTask?
+    private var definitionBridge: ProviderDefinitionResponseBridge?
     #if DEBUG
     /// [T-ios-llmcapture-entry-crosstalk] This request instance's capture
     /// entry, so response/usage updates target it and not `_entries.last`.
@@ -2057,6 +2228,8 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
 
     override func startLoading() {
         let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+        let providerDefinitionId = mutable.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader)
+            .flatMap { $0.hasPrefix("prov:") ? String($0.dropFirst(5)) : nil }
         mutable.setValue(nil, forHTTPHeaderField: NetworkSessionFactory.tagHeader)  // [T-net-ios-phase3] never sent
         URLProtocol.setProperty(true, forKey: "DualAuthHandled", in: mutable)
 
@@ -2070,6 +2243,21 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
         // Apply same patching as EagerStreamingURLProtocol
         RequestBodyPatcher.materializeBodyStream(mutable)
         RequestBodyPatcher.applyKeyAuthBodyPatches(to: mutable)
+        // [R19.5] The dual-auth path previously had NO definition prepare hook.
+        // Capture the prov tag above and chain request hooks here too.
+        do {
+            let prepared = try ProviderDefinitionRuntime.shared.prepare(
+                mutable as URLRequest, providerId: providerDefinitionId)
+            mutable.url = prepared.url
+            if let method = prepared.httpMethod { mutable.httpMethod = method }
+            mutable.allHTTPHeaderFields = prepared.allHTTPHeaderFields
+            mutable.httpBody = prepared.httpBody
+            definitionBridge = ProviderDefinitionResponseBridge(
+                providerId: providerDefinitionId, preparedRequest: prepared)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
         mutable.setValue(nil, forHTTPHeaderField: "Content-Length")
 
         #if DEBUG
@@ -2098,6 +2286,7 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
     }
 
     override func stopLoading() {
+        definitionBridge?.cancel()
         innerTask?.cancel()
         innerTask = nil
         innerSession.invalidateAndCancel()
@@ -2113,8 +2302,16 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             LastAPIRequestBody.shared.setHTTPResponse(statusCode: http.statusCode, headers: respHeaders, on: captureToken)
         }
         #endif
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        completionHandler(.allow)
+        do {
+            let forward = try definitionBridge?.receive(response: response) ?? response
+            if let forward {
+                client?.urlProtocol(self, didReceive: forward, cacheStoragePolicy: .notAllowed)
+            }
+            completionHandler(.allow)
+        } catch {
+            completionHandler(.cancel)
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -2128,26 +2325,49 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             LastAPIRequestBody.shared.appendResponseBody(chunk, on: captureToken)
         }
         #endif
+        let bridged: Data
+        do {
+            bridged = try definitionBridge?.receive(data: data) ?? data
+        } catch {
+            definitionBridge?.cancel()
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
+        guard !bridged.isEmpty else { return }
         // Filter out "data: [DONE]" (OpenAI SSE convention some proxies append)
-        if let str = String(data: data, encoding: .utf8),
+        if let str = String(data: bridged, encoding: .utf8),
            str.trimmingCharacters(in: .whitespacesAndNewlines) == "data: [DONE]" {
             return
         }
-        if let str = String(data: data, encoding: .utf8), str.contains("data: [DONE]") {
+        if let str = String(data: bridged, encoding: .utf8), str.contains("data: [DONE]") {
             let filtered = str.replacingOccurrences(of: "data: [DONE]", with: "")
             if let filteredData = filtered.data(using: .utf8), !filteredData.isEmpty {
                 client?.urlProtocol(self, didLoad: filteredData)
             }
             return
         }
-        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocol(self, didLoad: bridged)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
+            definitionBridge?.cancel()
             client?.urlProtocol(self, didFailWithError: error)
         } else {
-            client?.urlProtocolDidFinishLoading(self)
+            do {
+                if let outcome = try definitionBridge?.finish() {
+                    if let response = outcome.response {
+                        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    }
+                    if !outcome.body.isEmpty {
+                        client?.urlProtocol(self, didLoad: outcome.body)
+                    }
+                }
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                definitionBridge?.cancel()
+                client?.urlProtocol(self, didFailWithError: error)
+            }
         }
     }
 }

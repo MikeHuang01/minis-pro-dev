@@ -30,38 +30,20 @@ extension ContentView {
         // session-switch / tap lag is a separate issue (ChatSession Array `==`
         // in SwiftUI's transaction flush; an A/B test confirmed the font
         // injection is not its cause), so per-column injection is safe here.
-        // [ios14] `NavigationSplitView` is iOS 16. On 14 the same two columns
-        // are built with the double-column `NavigationView`, which is the
-        // pre-16 way of getting a persistent sidebar + detail on iPad.
-        if #available(iOS 16.0, *) {
-            NavigationSplitView(columnVisibility: columnVisibilityBinding) {
-                sessionList(useNavigationLinks: false)
-                    .appFontScale()
-            } detail: {
-                detailView
-                    .appFontScale()
-            }
-        } else {
-            NavigationView {
-                sessionList(useNavigationLinks: true)
-                    .appFontScale()
-                detailView
-                    .appFontScale()
-                    // [T-legacy-split-tile] Sidebar beside the chat, not over it.
-                    .background(Compat14SplitViewConfigurator(startCollapsed: selectedSessionId != nil)
-                        .frame(width: 0, height: 0))
-            }
-            .navigationViewStyle(DoubleColumnNavigationViewStyle())
+        NavigationSplitView(columnVisibility: columnVisibilityBinding) {
+            sessionList(useNavigationLinks: false)
+                .appFontScale()
+        } detail: {
+            detailView
+                .appFontScale()
         }
     }
 
-    /// `NavigationSplitView` wants a `Binding<NavigationSplitViewVisibility>`
-    /// (iOS 16); the stored state is the 14-safe mirror enum.
-    @available(iOS 16.0, *)
+    /// `NavigationSplitView` visibility binding for the stored state.
     private var columnVisibilityBinding: Binding<NavigationSplitViewVisibility> {
         Binding(
-            get: { columnVisibility.native },
-            set: { columnVisibility = Compat14SplitColumnVisibility($0) }
+            get: { columnVisibility },
+            set: { columnVisibility = $0 }
         )
     }
 
@@ -77,10 +59,8 @@ extension ContentView {
 
     /// The push destination for a stack path element.
     ///
-    /// [ios14] Extracted out of the `NavigationStack` body so the iOS 14
-    /// `NavigationView` fallback in `Compat14PathStack` can build the very same
-    /// view from `NavigationLink(destination:)` — `navigationDestination(for:)`
-    /// does not exist before iOS 16.
+    /// Extracted out of the `NavigationStack` body so the path stack's
+    /// destination builder stays a separate, readable function.
     @ViewBuilder
     func chatStackDestination(for id: String) -> some View {
             // `.id(id)` mirrors detailView (iPad): navigationDestination

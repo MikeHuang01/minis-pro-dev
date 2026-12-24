@@ -16,16 +16,15 @@
 //  terminal write idempotent: repeated finishes update one row instead of
 //  adding tokens twice.
 //
-//  Capture is zero-intrusion: the store observes the existing
-//  `.agentJobDidFinish` notification (posted by AgentJobRegistry.finish for
-//  done/cancelled/failed/timeout), `.sessionDidUpdate` (a running child's
-//  persisted messages), `.sessionAgentLoopDidEnd`, and the activity tracker's
-//  published sets so a run gets a placeholder row as soon as it starts, even
-//  if it never produces a `.sessionDidUpdate` snapshot. It reads the live child
-//  view model while it is still in `ViewModelCache`. No writes to
-//  AgentJobRegistry, HelperRunner or Persistence are required. Call
-//  `UsageLedgerStore.shared.installObservers()` once at launch (and before the
-//  first child can finish).
+//  Capture: AgentJobRegistry calls the explicit start/finish hooks in this
+//  store at `markRunning`, `recordFire` and `finish`, so every run gets a
+//  placeholder row (and a start row is flushed immediately, surviving a kill)
+//  even when no message or view model is ever observed. The existing
+//  `.agentJobDidFinish`, `.sessionDidUpdate` and `.sessionAgentLoopDidEnd`
+//  observers plus the activity-tracker subscriptions remain as snapshot
+//  refreshes/backstops for long-running runs. It reads the live child view
+//  model while it is still in `ViewModelCache`. Call
+//  `UsageLedgerStore.shared.installObservers()` once at launch.
 //
 
 import Combine
@@ -35,7 +34,7 @@ import os.log
 private let usageLedgerLogger = AppLogger(category: "UsageLedger")
 
 /// Four additive token buckets, with the same meaning as `sessionTokenStats`.
-struct UsageLedgerTotals: Equatable, Sendable {
+struct UsageLedgerTotals: Codable, Equatable, Sendable {
     var input: Int = 0
     var output: Int = 0
     var cacheRead: Int = 0
@@ -50,6 +49,62 @@ struct UsageLedgerTotals: Equatable, Sendable {
         output += max(0, other.output)
         cacheRead += max(0, other.cacheRead)
         cacheWrite += max(0, other.cacheWrite)
+    }
+}
+
+/// One model's cumulative share of a run's usage. Snapshot deltas are added
+/// to the model observed at that snapshot, so a run that switches models keeps
+/// separate buckets that sum to the run aggregate without double-counting.
+struct UsageLedgerModelBucket: Codable, Equatable, Sendable {
+    /// nil = the run had no known model id (or came from an ambiguous legacy
+    /// row whose single aggregate cannot be attributed honestly).
+    var model: String?
+    var inputTokens: Int = 0
+    var outputTokens: Int = 0
+    var cacheReadTokens: Int = 0
+    var cacheWriteTokens: Int = 0
+
+    init(model: String?, inputTokens: Int = 0, outputTokens: Int = 0,
+         cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0) {
+        self.model = model
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+    }
+
+    init(model: String?, totals: UsageLedgerTotals) {
+        self.init(model: model,
+                  inputTokens: totals.input, outputTokens: totals.output,
+                  cacheReadTokens: totals.cacheRead, cacheWriteTokens: totals.cacheWrite)
+    }
+
+    var totals: UsageLedgerTotals {
+        UsageLedgerTotals(input: max(0, inputTokens), output: max(0, outputTokens),
+                          cacheRead: max(0, cacheReadTokens), cacheWrite: max(0, cacheWriteTokens))
+    }
+
+    mutating func add(_ delta: UsageLedgerTotals) {
+        clamp()
+        inputTokens += max(0, delta.input)
+        outputTokens += max(0, delta.output)
+        cacheReadTokens += max(0, delta.cacheRead)
+        cacheWriteTokens += max(0, delta.cacheWrite)
+    }
+
+    mutating func mergeMax(_ other: UsageLedgerModelBucket) {
+        clamp()
+        inputTokens = max(inputTokens, max(0, other.inputTokens))
+        outputTokens = max(outputTokens, max(0, other.outputTokens))
+        cacheReadTokens = max(cacheReadTokens, max(0, other.cacheReadTokens))
+        cacheWriteTokens = max(cacheWriteTokens, max(0, other.cacheWriteTokens))
+    }
+
+    private mutating func clamp() {
+        inputTokens = max(0, inputTokens)
+        outputTokens = max(0, outputTokens)
+        cacheReadTokens = max(0, cacheReadTokens)
+        cacheWriteTokens = max(0, cacheWriteTokens)
     }
 }
 
@@ -81,6 +136,11 @@ struct UsageLedgerEntry: Codable, Equatable, Sendable {
     /// written while the live VM was present) decode as true. A placeholder's
     /// zero buckets mean "not sampled yet", never "measured zero tokens".
     var hasUsageSample: Bool = true
+    /// Per-model cumulative buckets. Their sum always equals the top-level
+    /// aggregate fields above; a legacy row without this key is migrated on
+    /// decode. Runtime snapshots may omit it and let the policy attribute the
+    /// delta to the model observed on that snapshot.
+    var modelBuckets: [UsageLedgerModelBucket] = []
 
     init(parentSessionId: String? = nil,
          runSessionId: String,
@@ -94,7 +154,8 @@ struct UsageLedgerEntry: Codable, Equatable, Sendable {
          finishedAt: Date? = nil,
          status: String,
          modelIds: [String] = [],
-         hasUsageSample: Bool = true) {
+         hasUsageSample: Bool = true,
+         modelBuckets: [UsageLedgerModelBucket] = []) {
         self.parentSessionId = parentSessionId
         self.runSessionId = runSessionId
         self.jobId = jobId
@@ -108,16 +169,18 @@ struct UsageLedgerEntry: Codable, Equatable, Sendable {
         self.status = status
         self.modelIds = modelIds
         self.hasUsageSample = hasUsageSample
+        self.modelBuckets = modelBuckets
     }
 
     private enum CodingKeys: String, CodingKey {
         case parentSessionId, runSessionId, jobId, model
         case inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens
-        case updatedAt, finishedAt, status, modelIds, hasUsageSample
+        case updatedAt, finishedAt, status, modelIds, hasUsageSample, modelBuckets
     }
 
-    /// Explicit decoder so ledgers written before R19.4 (no `modelIds` /
-    /// `hasUsageSample` keys) still load and keep counting.
+    /// Explicit decoder so ledgers written before R19.4 (`modelIds` /
+    /// `hasUsageSample`) and before R19.5 (`modelBuckets`) still load, migrate
+    /// honestly and keep counting.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
@@ -133,13 +196,49 @@ struct UsageLedgerEntry: Codable, Equatable, Sendable {
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "running"
         modelIds = try c.decodeIfPresent([String].self, forKey: .modelIds) ?? []
         hasUsageSample = try c.decodeIfPresent(Bool.self, forKey: .hasUsageSample) ?? true
+        let decodedBuckets = try c.decodeIfPresent([UsageLedgerModelBucket].self, forKey: .modelBuckets) ?? []
+        var buckets = UsageLedgerPolicy.sanitizedBuckets(decodedBuckets)
+        if !hasUsageSample { buckets = [] }
+        if buckets.isEmpty, hasUsageSample {
+            let aggregate = UsageLedgerTotals(input: max(0, inputTokens), output: max(0, outputTokens),
+                                               cacheRead: max(0, cacheReadTokens),
+                                               cacheWrite: max(0, cacheWriteTokens))
+            if !aggregate.isEmpty {
+                // Pre-R19.5 rows only had one aggregate. One observed model (or
+                // a single primary) can be attributed safely; several ids
+                // mean the split is unknowable, so keep it unattributed (nil)
+                // instead of charging the whole run to the latest model.
+                let known = UsageLedgerPolicy.normalizedModelIds(modelIds + (model.map { [$0] } ?? []))
+                let ambiguous = known.count > 1
+                let key: String? = ambiguous ? nil : (UsageLedgerPolicy.normalizedModelId(model) ?? known.first)
+                buckets = [UsageLedgerModelBucket(model: key, totals: aggregate)]
+            }
+        }
+        modelBuckets = buckets
+        let bucketAggregate = UsageLedgerPolicy.sumBuckets(buckets)
+        if !buckets.isEmpty || !hasUsageSample {
+            inputTokens = bucketAggregate.input
+            outputTokens = bucketAggregate.output
+            cacheReadTokens = bucketAggregate.cacheRead
+            cacheWriteTokens = bucketAggregate.cacheWrite
+        } else {
+            inputTokens = max(0, inputTokens)
+            outputTokens = max(0, outputTokens)
+            cacheReadTokens = max(0, cacheReadTokens)
+            cacheWriteTokens = max(0, cacheWriteTokens)
+        }
+        let migratedIds = modelIds + buckets.compactMap(\.model)
+            + (model.map { [$0] } ?? [])
+        modelIds = UsageLedgerPolicy.normalizedModelIds(migratedIds)
     }
 
     /// Every model id observed for the run, de-duplicated in first-seen order.
-    /// Legacy rows that only have `model` derive their single id from it.
+    /// Legacy rows without `modelIds` derive ids from `model`/buckets.
     var allModelIds: [String] {
-        let history = modelIds.isEmpty ? (model.map { [$0] } ?? []) : modelIds
-        return UsageLedgerPolicy.normalizedModelIds(history + (model.map { [$0] } ?? []))
+        var ids = modelIds
+        if let model { ids.append(model) }
+        ids.append(contentsOf: modelBuckets.compactMap(\.model))
+        return UsageLedgerPolicy.normalizedModelIds(ids)
     }
 
     var isTerminal: Bool {
@@ -150,8 +249,17 @@ struct UsageLedgerEntry: Codable, Equatable, Sendable {
     }
 
     var totals: UsageLedgerTotals {
-        UsageLedgerTotals(input: max(0, inputTokens), output: max(0, outputTokens),
-                          cacheRead: max(0, cacheReadTokens), cacheWrite: max(0, cacheWriteTokens))
+        if !modelBuckets.isEmpty { return UsageLedgerPolicy.sumBuckets(modelBuckets) }
+        return UsageLedgerTotals(input: max(0, inputTokens), output: max(0, outputTokens),
+                                 cacheRead: max(0, cacheReadTokens), cacheWrite: max(0, cacheWriteTokens))
+    }
+
+    /// Sum of one model's buckets; nil asks for the unattributed bucket.
+    func totals(forModel model: String?) -> UsageLedgerTotals {
+        let key = UsageLedgerPolicy.normalizedModelId(model)
+        return UsageLedgerPolicy.sumBuckets(modelBuckets.filter {
+            UsageLedgerPolicy.normalizedModelId($0.model) == key
+        })
     }
 }
 
@@ -160,19 +268,60 @@ struct UsageLedgerEntry: Codable, Equatable, Sendable {
 /// one marker-delimited block so the standalone harness can compile and
 /// execute the shipping code without UIKit or the rest of the app.
 enum UsageLedgerPolicy {
-    /// A row is roughly 200 bytes of JSON; 2000 rows stay well under 1 MB.
+    /// A row with per-model buckets is roughly 300 bytes of JSON; 2000 rows
+    /// stay well under 1 MB.
     static let defaultCapacity = 2000
+
+    static func normalizedModelId(_ model: String?) -> String? {
+        guard let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
 
     /// Trim empty ids and keep first-seen order without duplicates.
     static func normalizedModelIds(_ ids: [String]) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
         for raw in ids {
-            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            guard let id = normalizedModelId(raw), seen.insert(id).inserted else { continue }
             out.append(id)
         }
         return out
+    }
+
+    /// Clamp buckets, merge duplicate model entries by per-bucket max and fold
+    /// empty model ids into the unattributed (nil) bucket.
+    static func sanitizedBuckets(_ buckets: [UsageLedgerModelBucket]) -> [UsageLedgerModelBucket] {
+        var out: [UsageLedgerModelBucket] = []
+        for raw in buckets {
+            let key = normalizedModelId(raw.model)
+            let clamped = UsageLedgerModelBucket(model: key, totals: raw.totals)
+            if let index = out.firstIndex(where: { normalizedModelId($0.model) == key }) {
+                out[index].mergeMax(clamped)
+            } else {
+                out.append(clamped)
+            }
+        }
+        return out
+    }
+
+    static func sumBuckets(_ buckets: [UsageLedgerModelBucket]) -> UsageLedgerTotals {
+        var sum = UsageLedgerTotals.zero
+        for bucket in buckets { sum.add(bucket.totals) }
+        return sum
+    }
+
+    private static func maxTotals(_ lhs: UsageLedgerTotals, _ rhs: UsageLedgerTotals) -> UsageLedgerTotals {
+        UsageLedgerTotals(input: max(lhs.input, rhs.input), output: max(lhs.output, rhs.output),
+                          cacheRead: max(lhs.cacheRead, rhs.cacheRead),
+                          cacheWrite: max(lhs.cacheWrite, rhs.cacheWrite))
+    }
+
+    private static func deltaTotals(_ target: UsageLedgerTotals, _ old: UsageLedgerTotals) -> UsageLedgerTotals {
+        UsageLedgerTotals(input: max(0, target.input - old.input),
+                          output: max(0, target.output - old.output),
+                          cacheRead: max(0, target.cacheRead - old.cacheRead),
+                          cacheWrite: max(0, target.cacheWrite - old.cacheWrite))
     }
 
     /// Merge `incoming` into `entries` by `runSessionId`.
@@ -180,12 +329,16 @@ enum UsageLedgerPolicy {
     ///  - Repeated terminal writes for one run replace the same row: summing
     ///    the ledger can never double-count.
     ///  - A late non-terminal snapshot never downgrades a terminal row.
-    ///  - Per-bucket values only move up, so an out-of-order or partially
-    ///    reloaded view model cannot erase tokens already observed for the run.
-    ///  - Model ids are unioned across the run's snapshots; a cross-model run
-    ///    keeps every id it was observed on.
+    ///  - The run aggregate per bucket only moves up. The delta since the last
+    ///    observed aggregate is added to the model reported by this snapshot,
+    ///    so model A's 100 tokens + a later B snapshot total 150 yields
+    ///    A=100, B=50 and an aggregate of 150 (never 250).
+    ///  - An incoming snapshot that already carries explicit `modelBuckets`
+    ///    (a decoded/exported row) merges per model by max instead.
+    ///  - Model ids are unioned across snapshots, buckets and the primary id.
     ///  - A placeholder written before any live sample (`hasUsageSample ==
-    ///    false`) never clears a later real sample's flag or counters.
+    ///    false`) contributes no token delta and never clears a later real
+    ///    sample's flag or counters.
     static func upsert(_ incoming: UsageLedgerEntry, into entries: inout [UsageLedgerEntry],
                        capacity: Int = defaultCapacity) {
         var incoming = incoming
@@ -193,14 +346,64 @@ enum UsageLedgerPolicy {
         incoming.outputTokens = max(0, incoming.outputTokens)
         incoming.cacheReadTokens = max(0, incoming.cacheReadTokens)
         incoming.cacheWriteTokens = max(0, incoming.cacheWriteTokens)
+        incoming.modelBuckets = sanitizedBuckets(incoming.modelBuckets)
+        if !incoming.hasUsageSample { incoming.modelBuckets = [] }
 
         if let index = entries.firstIndex(where: { $0.runSessionId == incoming.runSessionId }) {
             let old = entries[index]
             var merged = incoming
-            merged.inputTokens = max(old.inputTokens, incoming.inputTokens)
-            merged.outputTokens = max(old.outputTokens, incoming.outputTokens)
-            merged.cacheReadTokens = max(old.cacheReadTokens, incoming.cacheReadTokens)
-            merged.cacheWriteTokens = max(old.cacheWriteTokens, incoming.cacheWriteTokens)
+
+            // Old buckets are authoritative. A legacy row constructed without
+            // buckets migrates its aggregate honestly: one known model (or an
+            // explicit primary) can take it; multiple ids leave it unattributed.
+            var buckets = sanitizedBuckets(old.modelBuckets)
+            if buckets.isEmpty {
+                let legacyAggregate = old.totals
+                if !legacyAggregate.isEmpty {
+                    let known = old.allModelIds
+                    let ambiguous = known.count > 1
+                    let key: String? = ambiguous ? nil : (normalizedModelId(old.model) ?? known.first)
+                    buckets = [UsageLedgerModelBucket(model: key, totals: legacyAggregate)]
+                }
+            }
+            let oldAggregate = sumBuckets(buckets)
+            let incomingAggregate = incoming.hasUsageSample ? incoming.totals : .zero
+            var resultAggregate: UsageLedgerTotals
+
+            if incoming.hasUsageSample, !incoming.modelBuckets.isEmpty {
+                // Explicit per-model snapshot: union by model with max per
+                // bucket. Nothing is re-attributed or added twice.
+                for bucket in incoming.modelBuckets {
+                    if let bucketIndex = buckets.firstIndex(where: {
+                        normalizedModelId($0.model) == normalizedModelId(bucket.model)
+                    }) {
+                        buckets[bucketIndex].mergeMax(bucket)
+                    } else {
+                        buckets.append(bucket)
+                    }
+                }
+                resultAggregate = sumBuckets(buckets)
+            } else {
+                let targetAggregate = maxTotals(oldAggregate, incomingAggregate)
+                let delta = deltaTotals(targetAggregate, oldAggregate)
+                if !delta.isEmpty {
+                    let observedModel = normalizedModelId(incoming.model) ?? normalizedModelId(old.model)
+                    if let bucketIndex = buckets.firstIndex(where: {
+                        normalizedModelId($0.model) == observedModel
+                    }) {
+                        buckets[bucketIndex].add(delta)
+                    } else {
+                        buckets.append(UsageLedgerModelBucket(model: observedModel, totals: delta))
+                    }
+                }
+                resultAggregate = sumBuckets(buckets)
+            }
+            merged.modelBuckets = buckets
+            merged.inputTokens = resultAggregate.input
+            merged.outputTokens = resultAggregate.output
+            merged.cacheReadTokens = resultAggregate.cacheRead
+            merged.cacheWriteTokens = resultAggregate.cacheWrite
+
             if old.isTerminal {
                 // The first terminal write owns both the outcome and its end
                 // time; later snapshots/rewrites only refresh counters.
@@ -212,7 +415,10 @@ enum UsageLedgerPolicy {
             if merged.jobId.isEmpty { merged.jobId = old.jobId }
             if merged.parentSessionId == nil { merged.parentSessionId = old.parentSessionId }
             if merged.model == nil { merged.model = old.model }
-            merged.modelIds = normalizedModelIds(old.allModelIds + incoming.allModelIds)
+            merged.model = normalizedModelId(merged.model)
+            merged.modelIds = normalizedModelIds(
+                old.allModelIds + incoming.allModelIds + buckets.compactMap(\.model)
+            )
             if let primary = merged.model, !merged.modelIds.contains(primary) {
                 merged.modelIds.append(primary)
             }
@@ -226,19 +432,42 @@ enum UsageLedgerPolicy {
             if old.isTerminal { merged.status = old.status }
             entries[index] = merged
         } else {
+            if incoming.modelBuckets.isEmpty, incoming.hasUsageSample {
+                let aggregate = incoming.totals
+                if !aggregate.isEmpty {
+                    let key = normalizedModelId(incoming.model)
+                    incoming.modelBuckets = [UsageLedgerModelBucket(model: key, totals: aggregate)]
+                }
+            }
+            if incoming.modelBuckets.isEmpty {
+                // Never persist fabricated numbers on an unsampled placeholder.
+                incoming.inputTokens = 0
+                incoming.outputTokens = 0
+                incoming.cacheReadTokens = 0
+                incoming.cacheWriteTokens = 0
+            } else {
+                let aggregate = sumBuckets(incoming.modelBuckets)
+                incoming.inputTokens = aggregate.input
+                incoming.outputTokens = aggregate.output
+                incoming.cacheReadTokens = aggregate.cacheRead
+                incoming.cacheWriteTokens = aggregate.cacheWrite
+                if incoming.model == nil, incoming.modelBuckets.count == 1 {
+                    incoming.model = incoming.modelBuckets[0].model
+                }
+            }
+            incoming.model = normalizedModelId(incoming.model)
             incoming.modelIds = normalizedModelIds(incoming.allModelIds)
             entries.append(incoming)
         }
         trim(&entries, capacity: capacity)
     }
 
-    /// Drop a deleted session and every run nested under it. Rows whose
-    /// `parentSessionId` or `runSessionId` is the session itself go first; any
-    /// row parented to one of those dropped run ids (grandchildren and deeper)
-    /// follows to a fixed point, so a parent deletion never leaves orphan
-    /// descendant usage summable under a dead id.
-    static func removeSession(_ sessionId: String, from entries: inout [UsageLedgerEntry]) {
-        guard !sessionId.isEmpty else { return }
+    /// Every run id that belongs to `sessionId`'s deletion tree: the session
+    /// itself plus descendant runs to a fixed point (by `parentSessionId`).
+    /// Used both for pruning and for the in-memory tombstone that stops a
+    /// concurrently-cancelling job from re-creating a deleted row.
+    static func removedSessionIds(_ sessionId: String, in entries: [UsageLedgerEntry]) -> Set<String> {
+        guard !sessionId.isEmpty else { return [] }
         var deleted: Set<String> = [sessionId]
         var grew = true
         while grew {
@@ -250,6 +479,16 @@ enum UsageLedgerPolicy {
                 }
             }
         }
+        return deleted
+    }
+
+    /// Drop a deleted session and every run nested under it. Any row whose
+    /// `runSessionId` is in the deletion tree (or whose parent is the deleted
+    /// session) is removed, so a parent deletion never leaves orphan
+    /// descendant usage summable under a dead id.
+    static func removeSession(_ sessionId: String, from entries: inout [UsageLedgerEntry]) {
+        let deleted = removedSessionIds(sessionId, in: entries)
+        guard !deleted.isEmpty else { return }
         entries.removeAll { deleted.contains($0.runSessionId) || ($0.parentSessionId.map { deleted.contains($0) } ?? false) }
     }
 
@@ -306,6 +545,11 @@ final class UsageLedgerStore {
     private var cancellables: [AnyCancellable] = []
     private var observersInstalled = false
     private var pendingSave: Task<Void, Never>?
+    /// Session/run ids deleted in this process. A deletion and the async
+    /// cancellation of its live jobs can be scheduled in either order; the
+    /// tombstone ensures a late terminal hook never resurrects a pruned row.
+    private var removedSessionIds: Set<String> = []
+    private var removedRunIds: Set<String> = []
 
     init(fileURL: URL?) {
         self.fileURL = fileURL
@@ -379,14 +623,36 @@ final class UsageLedgerStore {
     func snapshot() -> [UsageLedgerEntry] { records }
 
     /// Insert or refresh one row. Public so a future explicit producer can
-    /// write without duplicating the merge rules.
-    func upsert(_ entry: UsageLedgerEntry) {
+    /// write without duplicating the merge rules. `flushNow` is used by the
+    /// run-start hook so a kill immediately after starting still leaves the
+    /// placeholder on disk.
+    func upsert(_ entry: UsageLedgerEntry, flushNow: Bool = false) {
         UsageLedgerPolicy.upsert(entry, into: &records, capacity: Self.capacity)
-        if entry.isTerminal {
+        if entry.isTerminal || flushNow {
             flush()
         } else {
             scheduleFlush()
         }
+    }
+
+    /// Explicit run-start hook called by AgentJobRegistry at `markRunning` and
+    /// on a successful scheduled `recordFire`. Creates/refreshes the row from
+    /// the registry job even if no VM/message/observer signal arrives, and
+    /// persists immediately so an interrupted/killed run still has its row.
+    func recordRunStart(_ job: AgentJob, flushNow: Bool = true) {
+        guard let runId = job.runSessionId, !runId.isEmpty else { return }
+        let child = ViewModelCache.shared.get(for: runId)
+        record(job: job, child: child, status: job.state.rawValue, finishedAt: nil, flushNow: flushNow)
+    }
+
+    /// Explicit terminal hook called by AgentJobRegistry.finish after the
+    /// registry state and model identity are final. The notification observer
+    /// still fires, but skips a run already closed here.
+    func recordRunFinish(_ job: AgentJob) {
+        guard let runId = job.runSessionId, !runId.isEmpty else { return }
+        let child = ViewModelCache.shared.get(for: runId)
+        record(job: job, child: child, status: job.state.rawValue,
+               finishedAt: job.finishedAt ?? Date(), flushNow: true)
     }
 
     /// Drop every ledger row owned by a deleted session: rows for child runs
@@ -396,6 +662,9 @@ final class UsageLedgerStore {
     /// session-deletion funnel, which is outside this store's file scope.
     func removeSession(sessionId: String) {
         let before = records.count
+        let removed = UsageLedgerPolicy.removedSessionIds(sessionId, in: records)
+        removedSessionIds.insert(sessionId)
+        removedRunIds.formUnion(removed)
         UsageLedgerPolicy.removeSession(sessionId, from: &records)
         guard records.count != before else { return }
         flush()
@@ -450,13 +719,17 @@ final class UsageLedgerStore {
     /// complete cumulative counters for the run.
     private func captureFinished(jobId: String) {
         guard let job = AgentJobRegistry.shared.job(id: jobId), let runId = job.runSessionId else { return }
+        if records.first(where: { $0.runSessionId == runId })?.isTerminal == true { return }
         let child = ViewModelCache.shared.get(for: runId)
         record(job: job, child: child, status: job.state.rawValue,
                finishedAt: job.finishedAt ?? Date())
     }
 
-    private func record(job: AgentJob, child: AIChatViewModel?, status: String, finishedAt: Date?) {
+    private func record(job: AgentJob, child: AIChatViewModel?, status: String,
+                        finishedAt: Date?, flushNow: Bool = false) {
         guard let runId = job.runSessionId, !runId.isEmpty else { return }
+        if removedRunIds.contains(runId) { return }
+        if let parent = job.target.parentSessionId, removedSessionIds.contains(parent) { return }
         let identity = job.modelIdentity
         let model = identity?.effectiveModel ?? identity?.resolvedModelId
         let now = Date()
@@ -465,10 +738,10 @@ final class UsageLedgerStore {
         // own counters plus any persisted grandchild rows. Storing the aggregate
         // keeps nested sub-agents visible in the top-level parent without the
         // parent also summing the grandchild rows (their parent is the child).
-        // Without a resident VM the run's usage is unknown: write a placeholder
-        // (or close the last snapshot) with zero/current buckets and
-        // `hasUsageSample == false` only when no earlier real sample exists, so
-        // a missing view model is never reported as a measured zero.
+        // Without a resident VM the run's usage is unknown: pass zero buckets
+        // and `hasUsageSample == false` (the policy keeps any earlier sampled
+        // buckets and only clears the flag on a real sample), so a missing
+        // view model is never reported as a measured zero.
         var input = 0, output = 0, cacheRead = 0, cacheWrite = 0
         var hasSample = false
         if let child {
@@ -492,7 +765,7 @@ final class UsageLedgerStore {
                                      status: status,
                                      modelIds: model.map { [$0] } ?? [],
                                      hasUsageSample: hasSample)
-        upsert(entry)
+        upsert(entry, flushNow: flushNow)
 
         if entry.isTerminal {
             let row = records.first(where: { $0.runSessionId == runId }) ?? entry

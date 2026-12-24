@@ -140,7 +140,9 @@ actor OnDemandBash {
         req.httpMethod = "HEAD"
         req.timeoutInterval = 5
         do {
-            let (_, resp) = try await NetworkSessionFactory.plain().compat14Data(for: req)
+            let (_, resp) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await NetworkSessionFactory.plain().compat14Data(for: req)
+            }
             if let http = resp as? HTTPURLResponse { return (200..<500).contains(http.statusCode) }
             return true
         } catch {

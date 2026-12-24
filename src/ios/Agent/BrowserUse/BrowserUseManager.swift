@@ -92,7 +92,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
     /// Keeps in-flight downloads alive (the delegate is weak on WKDownload).
-    /// The value is `AnyObject` because `WKDownload` itself is iOS 14.5+; on
+    /// The value is `AnyObject` for the WKDownload tracking maps; on
     /// 14.0–14.4 the entries are `URLSessionDownloadTask`s.
     private var inflightDownloads: [ObjectIdentifier: AnyObject] = [:]
 
@@ -2402,14 +2402,9 @@ extension BrowserUseManager: WKNavigationDelegate {
 
         // <a download> anchors (including blob: URLs) mark the action as a
         // download — route it through WKDownload instead of navigating.
-        // `shouldPerformDownload` and `WKNavigationActionPolicy.download` are
-        // iOS 14.5; on 14.0–14.4 the action navigates and the response delegate
-        // below re-fetches it with URLSession when WebKit cannot render it.
-        if #available(iOS 14.5, *) {
-            if navigationAction.shouldPerformDownload {
-                decisionHandler(.download, preferences)
-                return
-            }
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download, preferences)
+            return
         }
 
         // Block all non-web URL schemes (e.g. itms-apps://, tel://, mailto://).
@@ -2465,32 +2460,13 @@ extension BrowserUseManager: WKNavigationDelegate {
             return disposition.contains("attachment")
         }()
 
-        if #available(iOS 14.5, *) {
-            if isAttachment || !navigationResponse.canShowMIMEType {
-                decisionHandler(.download)
-                return
-            }
-            decisionHandler(.allow)
-        } else {
-            // 14.0–14.4: `WKNavigationResponsePolicy.download` does not exist, so
-            // the navigation is cancelled and the same URL is re-fetched with
-            // URLSession into the session workspace (`startLegacyDownload`),
-            // keeping the download UX identical.
-            if isAttachment || !navigationResponse.canShowMIMEType {
-                decisionHandler(.cancel)
-                if let url = navigationResponse.response.url {
-                    let suggested = navigationResponse.response.suggestedFilename
-                    Task { @MainActor in
-                        self.startLegacyDownload(url: url, suggestedFilename: suggested)
-                    }
-                }
-                return
-            }
-            decisionHandler(.allow)
+        if isAttachment || !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
         }
+        decisionHandler(.allow)
     }
 
-    @available(iOS 14.5, *)
     nonisolated func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
         // Delegate callbacks arrive on the main thread per the WebKit contract.
         // Set download.delegate synchronously — decideDestinationUsing fires
@@ -2498,14 +2474,12 @@ extension BrowserUseManager: WKNavigationDelegate {
         MainActor.assumeIsolated { self.attachDownload(download) }
     }
 
-    @available(iOS 14.5, *)
     nonisolated func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         MainActor.assumeIsolated { self.attachDownload(download) }
     }
 
     /// Adopt a WKDownload: become its delegate, keep it alive, and unblock any
     /// pending navigate() continuation (the "navigation" turned into a download).
-    @available(iOS 14.5, *)
     private func attachDownload(_ download: WKDownload) {
         download.delegate = self
         inflightDownloads[ObjectIdentifier(download)] = download
@@ -2551,7 +2525,6 @@ extension BrowserUseManager: WKNavigationDelegate {
 
 // MARK: - WKDownloadDelegate
 
-@available(iOS 14.5, *)
 extension BrowserUseManager: WKDownloadDelegate {
     nonisolated func download(
         _ download: WKDownload,
@@ -2651,7 +2624,6 @@ extension BrowserUseManager: WKDownloadDelegate {
     /// the same download finds nothing to double-report, then removes the
     /// partial file. WKDownload does not call delegate methods after
     /// cancel(_:), so this is the only cleanup path. [T-browser-download-ux]
-    @available(iOS 14.5, *)
     private func cancelDownload(_ download: WKDownload) {
         let key = ObjectIdentifier(download)
         inflightDownloads.removeValue(forKey: key)
@@ -2662,97 +2634,6 @@ extension BrowserUseManager: WKDownloadDelegate {
             try? FileManager.default.removeItem(at: dest)
             logger.info("🛑 Download cancelled by user: \(dest.lastPathComponent) — partial file removed")
         }
-    }
-}
-
-// MARK: - URLSession download fallback (iOS 14.0–14.4)
-
-extension BrowserUseManager {
-    /// iOS 14.0–14.4 has no `WKNavigationResponsePolicy.download` and no
-    /// `WKDownload`, so a response WebKit cannot render is cancelled in
-    /// `decidePolicyFor navigationResponse` and re-fetched here. Destination,
-    /// uniqueness, progress plumbing and chat notices are byte-for-byte the
-    /// same rules as the WKDownload delegate path above.
-    fileprivate func startLegacyDownload(url: URL, suggestedFilename: String?) {
-        guard let sid = sessionIdProvider?(), !sid.isEmpty else {
-            logger.warning("Download rejected — no session id to resolve a destination")
-            isLoading = false
-            return
-        }
-        let dir = AIChatViewModel.minisWorkspacePersistentDir(for: sid)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        var name = (suggestedFilename?.isEmpty == false ? suggestedFilename! : url.lastPathComponent)
-        if name.isEmpty { name = "download" }
-        let base = (name as NSString).deletingPathExtension
-        let ext = (name as NSString).pathExtension
-        var dest = dir.appendingPathComponent(name)
-        var counter = 1
-        while FileManager.default.fileExists(atPath: dest.path) {
-            name = ext.isEmpty ? "\(base)-\(counter)" : "\(base)-\(counter).\(ext)"
-            dest = dir.appendingPathComponent(name)
-            counter += 1
-        }
-        let finalDest = dest
-        let finalName = name
-
-        // `WKNavigationResponsePolicy.download` would have kept the navigation
-        // "loading"; the response was cancelled instead.
-        isLoading = false
-
-        let progress = Progress(totalUnitCount: 1)
-        let box = Compat14TaskBox<URLSessionDownloadTask>()
-        let entryId = BrowserDownloadCenter.shared.began(
-            sessionId: sid, filename: finalName, progress: progress,
-            onCancel: { box.value?.cancel() }
-        )
-        let task = URLSession.shared.downloadTask(with: url) { tmpURL, _, error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let reportFailure: (String) -> Void = { reason in
-                    BrowserDownloadCenter.shared.failed(id: entryId, reason: reason)
-                    logger.error("Download failed: \(finalName) — \(reason)")
-                    if #available(iOS 14.5, *) {
-                        self.notifySessionChat(
-                            sid: sid,
-                            text: "Download failed: \(finalName.middleTruncated()) — \(reason)",
-                            icon: "xmark.circle"
-                        )
-                    }
-                }
-                if let error = error {
-                    if let destURL = tmpURL { try? FileManager.default.removeItem(at: destURL) }
-                    reportFailure(error.localizedDescription)
-                    return
-                }
-                guard let tmpURL = tmpURL else {
-                    reportFailure("no data received")
-                    return
-                }
-                do {
-                    try? FileManager.default.removeItem(at: finalDest)
-                    try FileManager.default.moveItem(at: tmpURL, to: finalDest)
-                } catch {
-                    try? FileManager.default.removeItem(at: tmpURL)
-                    reportFailure(error.localizedDescription)
-                    return
-                }
-                progress.completedUnitCount = 1
-                let size = (try? FileManager.default.attributesOfItem(atPath: finalDest.path)[.size] as? Int64) ?? 0
-                let sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-                BrowserDownloadCenter.shared.finished(id: entryId, sizeText: sizeText)
-                logger.info("✅ Download finished: \(finalName) (\(sizeText))")
-                if #available(iOS 14.5, *) {
-                    self.notifySessionChat(
-                        sid: sid,
-                        text: "Downloaded \(finalName.middleTruncated()) (\(sizeText))",
-                        icon: "checkmark.circle"
-                    )
-                }
-            }
-        }
-        box.value = task
-        task.resume()
     }
 }
 

@@ -250,7 +250,11 @@ enum BackupDestinations {
                     continue
                 }
                 do {
-                    let dest = try BackupDelivery.copyToMountedFolder(packageURL, into: root)
+                    // [R19.5 E3] Copying a backup into a mounted (potentially
+                    // network-backed) folder is background bulk file I/O.
+                    let dest = try await HeavyResourceScheduler.shared.withLease(.fileDecode, background: true) {
+                        try BackupDelivery.copyToMountedFolder(packageURL, into: root)
+                    }
                     logger.info("[Backup] delivered to '\(target.name)': \(dest.lastPathComponent)")
                     results.append(.init(id: target.id, folderName: target.name,
                                          destination: dest, error: nil))
@@ -313,22 +317,27 @@ enum BackupDestinations {
                     // on "Copying to destinations…" for the whole upload — the
                     // longest phase of a backup and the one most likely to
                     // stall.
-                    try RcloneTransfer.upload(packageURL: packageURL,
-                                              remote: r, backupId: backupId,
-                                              // [T-backup-stop-during-upload]
-                                              // Was left at its `{ false }`
-                                              // default, so the chunk loop's
-                                              // `if isCancelled()` check could
-                                              // never fire and an upload ran to
-                                              // completion no matter what Stop
-                                              // did.
-                                              isCancelled: { cancelFlag.isCancelled },
-                                              progress: { p in
-                        Task { @MainActor in
-                            BackupTransferStatus.shared.update(name: r.name,
-                                                               bytesSent: p.bytesSent)
-                        }
-                    })
+                    // [R19.5 E3] A remote upload is background network work;
+                    // it holds a background-class network lease (reserving a
+                    // slot for foreground chat) for the transfer itself.
+                    try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                        try RcloneTransfer.upload(packageURL: packageURL,
+                                                  remote: r, backupId: backupId,
+                                                  // [T-backup-stop-during-upload]
+                                                  // Was left at its `{ false }`
+                                                  // default, so the chunk loop's
+                                                  // `if isCancelled()` check could
+                                                  // never fire and an upload ran to
+                                                  // completion no matter what Stop
+                                                  // did.
+                                                  isCancelled: { cancelFlag.isCancelled },
+                                                  progress: { p in
+                            Task { @MainActor in
+                                BackupTransferStatus.shared.update(name: r.name,
+                                                                   bytesSent: p.bytesSent)
+                            }
+                        })
+                    }
                     logger.info("[Backup] uploaded to remote '\(r.name)'")
                     await MainActor.run {
                         BackupTransferStatus.shared.finish(name: r.name, error: nil)

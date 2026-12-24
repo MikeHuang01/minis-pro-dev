@@ -1108,10 +1108,7 @@ struct AOJITSettingsSection: View {
 
     private func restoreMessage(_ image: AOJITImage) -> String {
         let role: String = image.coreRole ?? ""
-        // Resolved through Compat14LocalizationValue directly: the plain
-        // literal picked the LocalizedStringKey overload here and the result
-        // could not be assigned to String.
-        let detail: String = Compat14LocalizationValue("This is a core system package: if it breaks, no program in the Shell Container can start. Minis first downloads the installed build for a rollback and does a dry run, stops without changing anything if other packages would be affected, and rolls back if the install fails. Back up files you cannot lose before continuing. The next apk upgrade may replace the restored build again.").resolved(in: AppBundle.current)
+        let detail: String = AppLocalized("This is a core system package: if it breaks, no program in the Shell Container can start. Minis first downloads the installed build for a rollback and does a dry run, stops without changing anything if other packages would be affected, and rolls back if the install fails. Back up files you cannot lose before continuing. The next apk upgrade may replace the restored build again.")
         return role + "\n\n" + detail
     }
 

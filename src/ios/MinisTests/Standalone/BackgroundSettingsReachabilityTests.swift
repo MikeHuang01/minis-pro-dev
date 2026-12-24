@@ -101,10 +101,11 @@ let backup = source("Views/Settings/BackupSettingsView.swift")
 let backupDestinations = between(backup,
                                  "private var destinationSection: some View {",
                                  "private func destinationBinding(for folder:")
-check("Backup destination rows are Buttons that capture the tapped value",
+check("Backup destination rows are Buttons that capture the tapped value; they and the add entry use the shared row press style",
       backupDestinations.contains("destinationDetail = .remote(r)")
       && backupDestinations.contains("destinationDetail = .folder(folder)")
-      && backupDestinations.contains(".buttonStyle(.plain)"))
+      && backupDestinations.components(separatedBy: ".buttonStyle(SettingsRowButtonStyle())").count - 1 == 3
+      && backupDestinations.components(separatedBy: ".padding(.trailing, 16)").count - 1 == 2)
 check("Backup detail views are constructed only inside the sheet closure",
       backup.contains(".sheet(item: $destinationDetail) { detail in")
       && backup.contains("BackupDestinationDetailView(target: .remote(r))")

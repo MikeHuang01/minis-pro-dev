@@ -23,16 +23,11 @@ ARCHS := arm64
 INSTALL_TARGET_PROCESSES := Minis
 
 # ---------------------------------------------------------------------------
-# VAD remains OFF in this build (Xcode configs now target iOS 16.0).
-#
-# RealTimeCutVADLibrary's prebuilt RealTimeCutVADCXXLibrary.xcframework declares
-# MinimumOSVersion 15.6, so an app that links/embeds it is refused by dyld on
-# iOS 14/15 (and 15.0-15.5). The package is not an SPM dependency here, so the
-# import has to be compiled out: -DIOS14_NO_VAD selects the stub in
-# src/ios/Shared/Compat14/Compat14VAD.swift, where `VADWrapper.init?()` returns
-# nil and VoiceActivityDetector.start() reports "Failed to initialize VAD" as a
-# normal error. Voice playback/TTS are unaffected. See docs/IOS14_COMPAT.md §VAD
-# for what it takes to bring VAD back (rebuild the xcframework at 14.0).
+# VAD fallback: all shipping configs (iOS 16.0 floor) still define
+# IOS14_NO_VAD. The package is not an SPM dependency here, so the real library
+# import is compiled out and -DIOS14_NO_VAD selects the active energy-detector
+# backend in src/ios/Shared/Compat14/Compat14VAD.swift. Voice playback/TTS are
+# unaffected. See docs/IOS14_COMPAT.md §VAD for bringing the real library back.
 # ---------------------------------------------------------------------------
 
 include $(THEOS)/makefiles/common.mk

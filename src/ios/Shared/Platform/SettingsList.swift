@@ -167,29 +167,17 @@ struct SettingsFormField: View {
         }
         .labelsHidden()
         #else
-        // [ios14] TextField(_:text:axis:) is iOS 16+. Older systems get the
-        // single-line initializer (placeholder, binding), matching the row's
-        // normal use in Settings › Network.
-        if #available(iOS 16.0, *) {
-            switch title {
-            case .key(let key):
-                if let axis {
-                    TextField(key, text: $text, axis: axis)
-                } else {
-                    TextField(key, text: $text)
-                }
-            case .verbatim(let string):
-                if let axis {
-                    TextField(string, text: $text, axis: axis)
-                } else {
-                    TextField(string, text: $text)
-                }
-            }
-        } else {
-            switch title {
-            case .key(let key):
+        switch title {
+        case .key(let key):
+            if let axis {
+                TextField(key, text: $text, axis: axis)
+            } else {
                 TextField(key, text: $text)
-            case .verbatim(let string):
+            }
+        case .verbatim(let string):
+            if let axis {
+                TextField(string, text: $text, axis: axis)
+            } else {
                 TextField(string, text: $text)
             }
         }

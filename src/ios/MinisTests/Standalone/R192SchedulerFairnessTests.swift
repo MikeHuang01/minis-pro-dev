@@ -35,6 +35,7 @@ let schedulerSource = source("Agent/Jobs/HeavyResourceScheduler.swift")
 let webSearchSource = source("Agent/WebSearch/WebSearchService.swift")
 let backupExporterSource = source("Agent/Backup/BackupExporter.swift")
 let backupImporterSource = source("Agent/Backup/BackupImporter.swift")
+let backupDestinationsSource = source("Agent/Backup/BackupDestinations.swift")
 let openAISource = source("Providers/OpenAI/OpenAIProvider.swift")
 let anthropicAgentSource = source("Providers/Anthropic/AnthropicAgentProvider.swift")
 let geminiSource = source("Providers/Gemini/GeminiProvider.swift")
@@ -46,6 +47,27 @@ let antigravityModelsSource = source("Providers/Antigravity/AntigravityModelsAPI
 let copilotModelsSource = source("Providers/Copilot/CopilotModelsAPI.swift")
 let modelsDevSource = source("Providers/ModelsDevAPI.swift")
 let quotaAdaptersSource = source("Providers/Quota/QuotaAdapters.swift")
+let quotaStoreSource = source("Providers/Quota/QuotaStore.swift")
+let mcpOAuthControllerSource = source("Agent/Session/MCPOAuthController.swift")
+let mcpOAuthDiscoverySource = source("Agent/Session/MCPOAuthDiscovery.swift")
+let skillStoreSource = source("Agent/Session/SkillStore.swift")
+let soulStoreSource = source("Agent/Session/SoulStore.swift")
+let onDemandBashSource = source("Agent/Shell/OnDemandBash.swift")
+let priceCatalogSource = source("Agent/Chat/PriceCatalogStore.swift")
+let codexOAuthSource = source("Providers/OpenAI/OAuth/CodexOAuthManager.swift")
+let claudeOAuthSource = source("Providers/Anthropic/OAuth/ClaudeOAuthManager.swift")
+let geminiOAuthSource = source("Providers/Gemini/OAuth/GeminiOAuthManager.swift")
+let kimiOAuthSource = source("Providers/Kimi/OAuth/KimiOAuthManager.swift")
+let copilotOAuthSource = source("Providers/Copilot/OAuth/CopilotOAuthManager.swift")
+let antigravityOAuthSource = source("Providers/Antigravity/OAuth/AntigravityOAuthManager.swift")
+let xaiOAuthSource = source("Providers/xAI/OAuth/XAIOAuthManager.swift")
+let openRouterOAuthSource = source("Providers/OpenRouter/OAuth/OpenRouterOAuthManager.swift")
+let voiceProviderSource = source("Providers/Voice/VoiceProvider.swift")
+let voiceVendorsSource = source("Providers/Voice/VoiceProvider+Vendors.swift")
+let backupRestoreViewSource = source("Views/Settings/BackupRestoreView.swift")
+let marketplaceViewSource = source("Views/ContentView/Sheets/MarketplaceView.swift")
+let mirrorSpeedTestSource = source("Views/Rootfs/MirrorSpeedTestView.swift")
+let networkFactorySource = source("Agent/Network/NetworkSessionFactory.swift")
 
 check("HeavyResourceScheduler.swift readable", !schedulerSource.isEmpty)
 check("WebSearchService.swift readable", !webSearchSource.isEmpty)
@@ -74,6 +96,51 @@ check("provider model-list discovery HTTP exchanges hold the network lease", mod
 check("models.dev refresh and quota transport HTTP exchanges hold the network lease",
       modelsDevSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
       && quotaAdaptersSource.contains("HeavyResourceScheduler.shared.withLease(.network)"))
+
+print("\n[1b] R19.5 E3 — remaining network / backup / decode exchanges use leases")
+check("OpenAI passthrough, image generation/edit and image download hold network leases",
+      openAISource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 7
+      && openAISource.contains("let session = sharedSession(tag: networkTag)")
+      && openAISource.contains("try await session.compat14Data(from: url)"))
+check("OAuth token/discovery exchanges for every provider hold network leases",
+      codexOAuthSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && geminiOAuthSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 6
+      && kimiOAuthSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 2
+      && copilotOAuthSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 3
+      && antigravityOAuthSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 5
+      && xaiOAuthSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 2
+      && openRouterOAuthSource.contains("HeavyResourceScheduler.shared.withLease(.network)"))
+check("Claude OAuth refresh avoids a nested lease inside the leased Anthropic exchange and leases the quota path",
+      claudeOAuthSource.contains("Deliberately NOT wrapped in a second `.network` lease")
+      && !claudeOAuthSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && quotaStoreSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && quotaStoreSource.contains("ClaudeOAuthManager.shared.validAccessToken(instanceId: instanceId)"))
+check("MCP OAuth, skill GitHub fetches, Soul, price catalog and shell HEAD are leased",
+      mcpOAuthControllerSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && mcpOAuthDiscoverySource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 3
+      && skillStoreSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network)").count - 1 >= 3
+      && soulStoreSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && priceCatalogSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && onDemandBashSource.contains("HeavyResourceScheduler.shared.withLease(.network)"))
+check("voice request / stream-open exchanges hold the network lease",
+      voiceProviderSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && voiceVendorsSource.contains("HeavyResourceScheduler.shared.withLease(.network)"))
+check("marketplace discovery and mirror probes use leased routed sessions",
+      marketplaceViewSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && marketplaceViewSource.contains("NetworkSessionFactory.plain().compat14Data(for: request)")
+      && !marketplaceViewSource.contains("URLSession.shared.compat14Data")
+      && mirrorSpeedTestSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && !mirrorSpeedTestSource.contains("URLSession.shared.compat14Data"))
+check("backup upload/download/mounted-folder copy hold background network / fileDecode leases",
+      backupExporterSource.contains("withLease(.fileDecode, background: true)")
+      && backupImporterSource.contains("withLease(.fileDecode, background: true)")
+      && backupDestinationsSource.contains("withLease(.fileDecode, background: true)")
+      && backupDestinationsSource.contains("withLease(.network, background: true)")
+      && backupDestinationsSource.contains("RcloneTransfer.upload(")
+      && backupRestoreViewSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
+      && backupRestoreViewSource.contains("RcloneTransfer.download("))
+check("NetworkSessionFactory documents the outer-lease obligation",
+      networkFactorySource.contains("[R19.5 E3]") && networkFactorySource.contains("must be issued inside"))
 
 print("\n[2] Shipping scheduler compiles and passes executable checks")
 let temporary = FileManager.default.temporaryDirectory

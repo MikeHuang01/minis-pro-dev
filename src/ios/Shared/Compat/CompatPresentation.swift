@@ -2,13 +2,10 @@
 //  CompatPresentation.swift
 //  Minis
 //
-//  iOS 15 compatibility layer — sheet detents and the drag indicator.
+//  Source-compatible sheet detents and drag indicator for iOS 16+.
 //
-//  `presentationDetents` / `presentationDragIndicator` are iOS 16. iOS 15
-//  sheets have exactly one height (`.large`, effectively), so the 15 branch is
-//  a documented degradation: the sheet opens full height and the grabber is
-//  whatever UIKit gives us. Everything else about the presentation
-//  (interactiveDismissDisabled, content, callbacks) is unaffected.
+//  `presentationDetents` / `presentationDragIndicator` are iOS 16; call sites
+//  keep the compat names and reach the native modifiers directly.
 //
 
 import SwiftUI
@@ -22,7 +19,6 @@ enum CompatPresentationDetent: Hashable {
     case fraction(CGFloat)
     case height(CGFloat)
 
-    @available(iOS 16.0, *)
     var native: PresentationDetent {
         switch self {
         case .medium: return .medium
@@ -34,50 +30,32 @@ enum CompatPresentationDetent: Hashable {
 }
 
 extension View {
-    /// `presentationDetents(_:)` (iOS 16) — no-op on iOS 15.
-    @ViewBuilder
+    /// `presentationDetents(_:)` (iOS 16).
     func compatDetents(_ detents: [CompatPresentationDetent]) -> some View {
-        if #available(iOS 16.0, *) {
-            self.presentationDetents(Set(detents.map { $0.native }))
-        } else {
-            self
-        }
+        self.presentationDetents(Set(detents.map { $0.native }))
     }
 
     /// `presentationDetents(_:selection:)` (iOS 16).
-    ///
-    /// 15 has no detent concept, so the binding is simply never driven by the
-    /// system; the sheet stays at its natural height.
-    @ViewBuilder
     func compatDetents(
         _ detents: [CompatPresentationDetent],
         selection: Binding<CompatPresentationDetent>
     ) -> some View {
-        if #available(iOS 16.0, *) {
-            self.presentationDetents(
-                Set(detents.map { $0.native }),
-                selection: Binding<PresentationDetent>(
-                    get: { selection.wrappedValue.native },
-                    set: { newValue in
-                        if let match = detents.first(where: { $0.native == newValue }) {
-                            selection.wrappedValue = match
-                        }
+        self.presentationDetents(
+            Set(detents.map { $0.native }),
+            selection: Binding<PresentationDetent>(
+                get: { selection.wrappedValue.native },
+                set: { newValue in
+                    if let match = detents.first(where: { $0.native == newValue }) {
+                        selection.wrappedValue = match
                     }
-                )
+                }
             )
-        } else {
-            self
-        }
+        )
     }
 
-    /// `presentationDragIndicator(_:)` (iOS 16) — no-op on iOS 15.
-    @ViewBuilder
+    /// `presentationDragIndicator(_:)` (iOS 16).
     func compatDragIndicator(_ visibility: Compat14Visibility) -> some View {
-        if #available(iOS 16.0, *) {
-            self.presentationDragIndicator(visibility.nativeVisibility)
-        } else {
-            self
-        }
+        self.presentationDragIndicator(visibility.nativeVisibility)
     }
 }
 

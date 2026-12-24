@@ -384,6 +384,14 @@ final class ClaudeOAuthManager: NSObject, ObservableObject {
         // files that are exported and readable through the debug server.
         logger.info("\(context) Body keys: \(body.keys.sorted().joined(separator: ", "))")
 
+        // [R19.5 E3] Deliberately NOT wrapped in a second `.network` lease:
+        // the chat path calls this token refresh from inside OAuthHTTPClient's
+        // tokenProvider while the enclosing Anthropic exchange already holds
+        // the shared lease, and a nested acquire can self-deadlock when every
+        // network slot is held by requests waiting on their own refresh. The
+        // outer exchange lease covers this exchange transitively; the quota
+        // path (outside any exchange lease) takes a lease at credentialSource
+        // in QuotaStore before calling validAccessToken.
         let (data, response) = try await NetworkSessionFactory.plain().compat14Data(for: request)
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? -1

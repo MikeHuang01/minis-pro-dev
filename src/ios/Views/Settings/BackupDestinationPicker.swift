@@ -176,6 +176,8 @@ struct BackupDestinationPicker: View {
                     }
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
 
             Button {
                 showFolderPicker = true
@@ -192,6 +194,8 @@ struct BackupDestinationPicker: View {
                     }
                 }
             }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
         } header: {
             Text(AppLocalized("Add New"))
         }

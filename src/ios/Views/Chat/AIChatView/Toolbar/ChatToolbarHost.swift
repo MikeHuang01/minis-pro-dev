@@ -628,7 +628,6 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     /// icon-sized footprint and the system wraps it in the same round glass
     /// as a plain toolbar icon (a representable otherwise accepts the full
     /// proposed width -> stretched capsule, the 2026-07-17 regression).
-    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
         uiView.intrinsicContentSize
     }
@@ -741,7 +740,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                         coordinator.parent.setScreenSaverNow(!key.screenSaverNowEnabled)
                     },
                 ])
-            if #available(iOS 15.0, *), keepAwakeOn { keepAwakeMenu.subtitle = AppLocalized("On") }
+            if keepAwakeOn { keepAwakeMenu.subtitle = AppLocalized("On") }
             sessionGroup.append(keepAwakeMenu)
         }
         groups.append(UIMenu(options: .displayInline, children: sessionGroup))
@@ -781,21 +780,11 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                 }
             }
             // [T-fast-mode-menu-name] Same entry name as the SwiftUI menu.
-            // [ios14] `UIMenu.Options.singleSelection` and `UIMenu.subtitle`
-            // are iOS 15; below them the submenu keeps the default options and
-            // carries no subtitle.
-            let speedMenu: UIMenu
-            if #available(iOS 15.0, *) {
-                speedMenu = UIMenu(title: AppLocalized("Fast Mode"),
+            let speedMenu = UIMenu(title: AppLocalized("Fast Mode"),
                                    image: UIImage(systemName: CompatSymbol.resolve(SpeedTier.entrySymbol)),
                                    options: .singleSelection,
                                    children: tiers)
-                speedMenu.subtitle = key.speedTier.title
-            } else {
-                speedMenu = UIMenu(title: AppLocalized("Fast Mode"),
-                                   image: UIImage(systemName: CompatSymbol.resolve(SpeedTier.entrySymbol)),
-                                   children: tiers)
-            }
+            speedMenu.subtitle = key.speedTier.title
             modelControlGroup.append(speedMenu)
         }
         if !modelControlGroup.isEmpty {
@@ -955,7 +944,6 @@ struct ChatNavMenuBarItemInstaller: UIViewRepresentable {
         return view
     }
 
-    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: AnchorView, context: Context) -> CGSize? {
         .zero
     }

@@ -441,7 +441,14 @@ struct MinisApp: App {
                     Task.detached(priority: .utility) {
                         try? await Task.sleep(nanoseconds: 300_000_000)
                         guard !Task.isCancelled else { return }
-                        ModelsDevAPI.prewarmReleaseIndex()
+                        // [R19.5 E1] Optional warm-up: the prefetch class
+                        // yields to foreground chat/tool work and pauses on
+                        // thermal serious/critical; it is never correctness-
+                        // critical (synchronous accessors still build the
+                        // index on demand).
+                        _ = try? await LaunchTaskBudget.shared.run(.prefetch) {
+                            ModelsDevAPI.prewarmReleaseIndex()
+                        }
                     }
                     // [T-tools-granular-switches] Carry the one-round master
                     // Tools switch forward into the per-tool Agents switch.
@@ -668,20 +675,26 @@ struct MinisApp: App {
                         ($0.id, $0.providerType, $0.credentialType.rawValue, $0.isEnabled)
                     }
                 Task.detached(priority: .utility) {
-                    let logger = AppLogger(category: "Provider")
-                    for inst in credInstances {
-                        let hasKey = ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) != nil
-                        let hasOAuthTok: Bool
-                        switch inst.type {
-                        case .anthropic: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: ClaudeTokenStorage.self) != nil
-                        case .gemini: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: GeminiTokenStorage.self) != nil
-                        case .openAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: CodexTokenStorage.self) != nil
-                        case .xAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: XAITokenStorage.self) != nil
-                        case .kimiCode: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: KimiTokenStorage.self) != nil
-                        default: hasOAuthTok = false
+                    // [R19.5 E1] Pure diagnostic Keychain sweep for every
+                    // provider: optional prefetch work, not part of the chat
+                    // or restore path, so it yields under foreground/thermal
+                    // pressure instead of adding launch Burst.
+                    _ = try? await LaunchTaskBudget.shared.run(.prefetch) {
+                        let logger = AppLogger(category: "Provider")
+                        for inst in credInstances {
+                            let hasKey = ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) != nil
+                            let hasOAuthTok: Bool
+                            switch inst.type {
+                            case .anthropic: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: ClaudeTokenStorage.self) != nil
+                            case .gemini: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: GeminiTokenStorage.self) != nil
+                            case .openAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: CodexTokenStorage.self) != nil
+                            case .xAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: XAITokenStorage.self) != nil
+                            case .kimiCode: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: KimiTokenStorage.self) != nil
+                            default: hasOAuthTok = false
+                            }
+                            let hasManual = ProviderKeychainHelper.loadOAuthString(instanceId: inst.id, account: "manual-oauth-token") != nil
+                            logger.info("appPhase=active instanceId=\(inst.id.prefix(8)) type=\(inst.type.rawValue) cred=\(inst.cred) enabled=\(inst.enabled) hasApiKey=\(hasKey) hasOAuthToken=\(hasOAuthTok) hasManualOAuth=\(hasManual)")
                         }
-                        let hasManual = ProviderKeychainHelper.loadOAuthString(instanceId: inst.id, account: "manual-oauth-token") != nil
-                        logger.info("appPhase=active instanceId=\(inst.id.prefix(8)) type=\(inst.type.rawValue) cred=\(inst.cred) enabled=\(inst.enabled) hasApiKey=\(hasKey) hasOAuthToken=\(hasOAuthTok) hasManualOAuth=\(hasManual)")
                     }
                 }
             }
@@ -791,20 +804,13 @@ struct MinisApp: App {
         pathRelativeToDocumentStorage: "Minis"
     )
 
-    /// `NSFileProviderManager.remove(_:mode:completionHandler:)` is iOS 16. On 14
-    /// only the plain removal exists, so there is no "preserved location" — the
-    /// caller's snapshot/restore logic already covers that.
+    /// Remove a FileProvider domain while preserving its cached location. The
+    /// caller's snapshot/restore logic covers re-registration.
     private static func removeFileProviderDomain(
         _ domain: NSFileProviderDomain,
         completionHandler: @escaping (URL?, Error?) -> Void
     ) {
-        if #available(iOS 16.0, *) {
-            NSFileProviderManager.remove(domain, mode: .removeAll, completionHandler: completionHandler)
-        } else {
-            NSFileProviderManager.remove(domain) { error in
-                completionHandler(nil, error)
-            }
-        }
+        NSFileProviderManager.remove(domain, mode: .removeAll, completionHandler: completionHandler)
     }
 
     /// Bumped when we need to force-rebuild the FileProvider domain on next launch
@@ -883,11 +889,7 @@ struct MinisApp: App {
         // that has demonstrably failed to boot the appex several launches in a
         // row, scoped to this executable generation. See FileProviderBootHealth
         // for the full rationale and the self-healing properties.
-        // [T-ios14-files-sidebar] Below iOS 16 there is no appex to count
-        // boots for (see the guard before the domain registration).
-        let fileProviderSupported: Bool
-        if #available(iOS 16.0, *) { fileProviderSupported = true } else { fileProviderSupported = false }
-        if fileProviderSupported, FileProviderBootHealth.shouldWithholdRegistration() {
+        if FileProviderBootHealth.shouldWithholdRegistration() {
             lifecycleLog.warning("[FileProvider] withholding domain registration — appex failed to boot \(FileProviderBootHealth.tripThreshold)x in a row on this build (\(FileProviderBootHealth.describe())); removing any existing domain so fileproviderd stops relaunching it")
             NSFileProviderManager.getDomainsWithCompletionHandler { domains, _ in
                 guard !domains.isEmpty else { return }
@@ -905,7 +907,7 @@ struct MinisApp: App {
         }
         // Count this attempt. The appex clears it the moment it boots, so this
         // only accumulates while launches are actually failing.
-        let pending = fileProviderSupported ? FileProviderBootHealth.noteRegistrationAttempt() : 0
+        let pending = FileProviderBootHealth.noteRegistrationAttempt()
         if pending > 1 {
             lifecycleLog.warning("[FileProvider] appex has not reported a successful boot since \(pending) registration(s) on this build")
         }
@@ -938,28 +940,6 @@ struct MinisApp: App {
             lifecycleLog.info("[FileProvider] cleaned up stale workingSet directory")
         }
 
-        // [T-ios14-files-sidebar] The extension is an
-        // NSFileProviderReplicatedExtension, an iOS 16 API, and its target's
-        // deployment floor is 16.0. On iOS 14/15 a registered domain still put
-        // "Minis Files" in the Files sidebar, but nothing could serve it: opening
-        // it, then picking any other location, left Files unresponsive (iPad iOS
-        // 14.7 report). Register nothing there and take back a domain an earlier
-        // build registered. The files stay reachable in the app itself.
-        guard fileProviderSupported else {
-            NSFileProviderManager.getDomainsWithCompletionHandler { domains, _ in
-                for d in domains where d.identifier.rawValue.contains("com.openminis") {
-                    // Plain remove(_:) unregisters only; the App Group data stays.
-                    NSFileProviderManager.remove(d) { err in
-                        if let err {
-                            lifecycleLog.warning("[FileProvider] iOS<16 deregister of \(d.identifier.rawValue) failed: \(err.localizedDescription)")
-                        } else {
-                            lifecycleLog.info("[FileProvider] iOS<16: removed \(d.identifier.rawValue), the replicated extension needs iOS 16")
-                        }
-                    }
-                }
-            }
-            return
-        }
 
         let defaults = UserDefaults.standard
         let lastReset = defaults.integer(forKey: fileProviderResetKey)

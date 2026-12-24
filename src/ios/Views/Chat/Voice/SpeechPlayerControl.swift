@@ -798,12 +798,7 @@ enum SpeechCapsuleGeometry {
 // the shape, which on iOS 14 drew as a square or dark box around the orb and
 // flickered while the control moved. A solid translucent fill there instead.
 private extension View {
-    @ViewBuilder
     func speechSurface<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 15.0, *) {
-            self.background(CompatMaterial.ultraThin.clipShape(shape))
-        } else {
-            self.background(shape.fill(Color(UIColor.secondarySystemBackground).opacity(0.96)))
-        }
+        self.background(CompatMaterial.ultraThin.clipShape(shape))
     }
 }

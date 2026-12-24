@@ -129,12 +129,37 @@ check("unavailable/uncertain scan outcomes are never persisted or served from ca
         && manager.contains("return (state: fresh.state, plan: fresh.plan)"))
 check("canonical RootFS validation is still computed live, not fabricated from a cache miss",
       view.contains("let canonicalState = installed ? MinisDevEnvironmentInstaller.state() : .absent")
-        && manager.contains("static func cachedRootHideSnapshot()")
-        && manager.contains("guard let cached = cachedScan else { return nil }"))
+        && manager.contains("static func cachedMinisDevSnapshot() -> CachedMinisDevSnapshot?")
+        && manager.contains("guard let envelope = loadStoredRootHideEnvelope(),")
+        && manager.contains("let restored = restoreStoredRootHideScan(envelope.value) else { return nil }"))
+let snapshotReader = between(manager, "static func cachedMinisDevSnapshot()", "/// Report the legacy hidden Documents copy")
+check("R19.5 sync snapshot reader reads memory or the small persisted JSON, never scans, never fabricates installed on a miss",
+      snapshotReader.contains("if let cached = cachedScan {")
+        && snapshotReader.contains("rootHideState: cached.state")
+        && snapshotReader.contains("canonicalState: cached.canonicalState")
+        && snapshotReader.contains("guard let envelope = loadStoredRootHideEnvelope(),")
+        && snapshotReader.contains("let canonical = restored.canonicalState")
+        && snapshotReader.contains("?? (RootfsManager.shared.isInstalled ? state() : .absent)")
+        && snapshotReader.contains("return CachedMinisDevSnapshot(canonicalState: canonical,")
+        && !snapshotReader.contains(".installed(")
+        && !snapshotReader.contains("cachedRootHideStateAndPlan()")
+        && !snapshotReader.contains("rootHideStateAndRemovalPlan()")
+        && !snapshotReader.contains("sha256("))
 
 // MARK: - 3. Single-flight, generation and invalidation contract
 
 let producer = between(manager, "private static func cachedRootHideStateAndPlanOnProducerQueue()", "/// Drop the cached scan.")
+check("R19.5 persisted snapshot also carries the canonical RootFS deployment; R19.4 envelopes stay readable",
+      manager.contains("static let schema = 1")
+        && manager.contains("let canonicalKind: String?")
+        && manager.contains("let canonicalDigest: String?")
+        && manager.contains("let canonicalState: State")
+        && manager.contains("private static func restoredCanonicalState(_ stored: StoredRootHideScan) -> State?")
+        && manager.contains("guard stored.canonicalKind == nil || canonicalState != nil else { return nil }")
+        && producer.contains("let canonical = RootfsManager.shared.isInstalled ? state() : .absent")
+        && producer.contains("storedRootHideScan(state: fresh.state, plan: fresh.plan, canonical: canonical)")
+        && producer.contains("canonicalState: canonical")
+        && producer.contains("canonicalState: restored.canonicalState\n                                                            ?? (RootfsManager.shared.isInstalled ? state() : .absent)"))
 check("concurrent triggers serialize behind one scan cache producer",
       manager.contains("private static let scanCacheQueue = DispatchQueue(label: \"com.openminis.minisdev.scan-cache\"")
         && manager.contains("return scanCacheQueue.sync {")
@@ -176,9 +201,10 @@ let refresh = between(view, "func refresh(force: Bool = false) {", "/// Local im
 let refreshMain = between(refresh, "func refresh(force: Bool = false) {", "DispatchQueue.global(qos: .utility).async {")
 let refreshBackground = between(refresh, "DispatchQueue.global(qos: .utility).async {", "DispatchQueue.main.async {")
 let refreshMainCode = codeOnly(refreshMain)
-check("warm first paint on main only reads memory and cheap installed flag",
-      refreshMainCode.contains("let cached = MinisDevEnvironmentInstaller.cachedRootHideSnapshot()")
+check("warm/cold first paint on main only reads the cached snapshot and cheap installed flag",
+      refreshMainCode.contains("let cached = MinisDevEnvironmentInstaller.cachedMinisDevSnapshot()")
         && refreshMainCode.contains("let installedNow = RootfsManager.shared.isInstalled")
+        && refreshMainCode.contains("applyCachedMinisDevSnapshot(cached, installed: installedNow)")
         && !refreshMainCode.contains("cachedRootHideStateAndPlan")
         && !refreshMainCode.contains("rootHideStateAndRemovalPlan")
         && !refreshMainCode.contains("getRootfsSize")
@@ -193,6 +219,18 @@ check("cache miss paints checking/unknown instead of deployed",
       view.contains("if isCheckingMinisDevState {\n            return AppLocalized(\"Checking RootHide Documents for an existing build environment…\")\n        }")
         && view.contains("var minisDevIsManaged: Bool {\n        switch minisDevState {\n        case .installed, .invalidManaged: return true\n        default: return false\n        }\n    }")
         && view.contains("if isCheckingMinisDevState { return AppLocalized(\"Checking RootHide Documents for an existing build environment…\") }"))
+check("R19.5 init adopts the cached snapshot and only a true miss sets Checking",
+      view.contains("init() {\n        let installedNow = RootfsManager.shared.isInstalled\n        isInstalled = installedNow\n        if let cached = MinisDevEnvironmentInstaller.cachedMinisDevSnapshot() {\n            applyCachedMinisDevSnapshot(cached, installed: installedNow)\n        } else {\n            isCheckingMinisDevState = true\n        }\n    }")
+        && view.contains("private func applyCachedMinisDevSnapshot(_ snapshot: MinisDevEnvironmentInstaller.CachedMinisDevSnapshot,")
+        && view.contains("let canonical: MinisDevEnvironmentInstaller.State = installed ? snapshot.canonicalState : .absent")
+        && view.contains("hasBothMinisDevCopies = RootfsManagementViewModel.hasBothMinisDevCopies(canonical: canonical,")
+        && view.contains("isCheckingMinisDevState = false"))
+check("R19.5 background revalidation still replaces the cached paint when the verified answer differs",
+      refreshBackground.contains("MinisDevEnvironmentInstaller.cachedRootHideStateAndPlan()")
+        && refreshBackground.contains("let canonicalState = installed ? MinisDevEnvironmentInstaller.state() : .absent")
+        && refresh.contains("self.minisDevState = canonicalState")
+        && refresh.contains("self.minisDevRootHideState = hidden.state")
+        && refresh.contains("self.isCheckingMinisDevState = false"))
 
 // MARK: - 5. RootFS directory total is not re-walked per entry
 

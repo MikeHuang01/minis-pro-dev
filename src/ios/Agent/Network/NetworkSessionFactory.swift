@@ -77,6 +77,15 @@ final class NetworkRuntime: @unchecked Sendable {
 ///
 /// iOS 17+ only (URLSessionConfiguration.proxyConfigurations). On iOS 16
 /// sessions stay direct.
+///
+/// [R19.5 E3] This factory only routes a session; it does NOT acquire a
+/// `HeavyResourceScheduler` lease. Every HTTP exchange (`compat14Data`,
+/// `compat14Bytes`, `data(from:)`, …) must be issued inside
+/// `HeavyResourceScheduler.shared.withLease(.network) { ... }` at its
+/// outermost call site. Wrap the exchange itself, never an enclosing function
+/// that may already hold a lease (nested foreground leases can exhaust the
+/// quota), and keep the lease off user-input waits, retry backoff sleeps and
+/// long streaming-body consumption — matching the provider streaming paths.
 enum NetworkSessionFactory {
 
     /// Policy tag of a provider instance.

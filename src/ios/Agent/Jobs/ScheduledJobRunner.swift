@@ -432,6 +432,9 @@ enum ScheduledJobRunner {
             // scheduled child used to land in the user's conversation pool.
             let (child, _) = ViewModelCache.shared.getOrCreate(for: session.id, kind: .child)
             await child.loadSession()
+            // R19.5 P2: the scheduled child must accept its first prompt
+            // synchronously (guard outcome == .sent below).
+            _ = await child.ensureModelHistoryLoaded(reason: "scheduledChildStart")
             child.sessionSource = sourceTag
             child.helperConfig = HelperConfig(parentSessionId: parentSid, parentToolUseId: "",
                                               jobId: job.id, maxTurns: AIChatViewModel.helperMaxTurns,

@@ -15,9 +15,8 @@
 //     of the row — the image and the bubble looked like they sat side by side
 //     instead of the image sitting above the bubble it belongs to.
 //
-//  Both need per-subview measurement, which only the iOS 16 `Layout` protocol
-//  provides, so that is what runs from 16 on. 14/15 keep the scrolling row:
-//  chips stay reachable, they just scroll instead of wrapping.
+//  Both need per-subview measurement, which the iOS 16 `Layout` protocol
+//  provides; every shipping target is iOS 16+.
 //
 
 import SwiftUI
@@ -34,7 +33,7 @@ enum CompatFlowAlignment {
     case trailing
 }
 
-/// Wrapping flow container with an iOS 15 fallback.
+/// Wrapping flow container backed by the iOS 16 `Layout` protocol.
 struct CompatFlowLayout<Content: View>: View {
     var hSpacing: CGFloat = 8
     var vSpacing: CGFloat = 8
@@ -53,27 +52,14 @@ struct CompatFlowLayout<Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
-            CompatFlowLayoutCore(hSpacing: hSpacing,
-                                 vSpacing: vSpacing,
-                                 alignment: alignment) {
-                content()
-            }
-        } else {
-            // Pre-16 fallback: one scrolling row. `Layout` needs per-subview
-            // measurement, so alignment cannot be honoured here — the row is
-            // always leading-aligned, which is why the real container above
-            // exists.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .center, spacing: hSpacing) {
-                    content()
-                }
-            }
+        CompatFlowLayoutCore(hSpacing: hSpacing,
+                             vSpacing: vSpacing,
+                             alignment: alignment) {
+            content()
         }
     }
 }
 
-@available(iOS 16.0, *)
 private struct CompatFlowLayoutCore: Layout {
     var hSpacing: CGFloat
     var vSpacing: CGFloat

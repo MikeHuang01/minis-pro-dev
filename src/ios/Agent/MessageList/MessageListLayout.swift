@@ -150,14 +150,6 @@ final class MessageListLayout: UICollectionViewLayout {
     /// Cached heights keyed by item index. Persists across invalidation cycles.
     private var heightCache: [Int: CGFloat] = [:]
 
-    /// Indices where GeometryReader has reported a precise height.
-    /// When set, UIKit self-sizing (`preferredLayoutAttributesFitting`)
-    /// is completely ignored for that index — GeometryReader is the
-    /// single source of truth.  This breaks the oscillation loop where
-    /// GeometryReader and UIKit disagree (e.g. empty footer: GR=4pt,
-    /// UIKit=157pt due to invisible .sheet/.contextMenu modifiers).
-    private var geometryReaderConfirmed: Set<Int> = []
-
     /// [T-ios-scroll-decel-height-drift] Real measured heights keyed by a
     /// stable content key (messageId+blockId), NOT by item index. The
     /// index-keyed `heightCache` is the live source of truth, but it is keyed
@@ -384,9 +376,7 @@ final class MessageListLayout: UICollectionViewLayout {
             //
             // Applying on thaw is the safe moment by construction: this runs
             // after scrolling ends, which is precisely the point the deferral
-            // was waiting for. The GeometryReader concern the old guard cites is
-            // moot — `setCachedHeight` (its only writer) has no callers, so
-            // `geometryReaderConfirmed` is always empty.
+            // was waiting for.
             if heightCache[idx] == nil || abs((heightCache[idx] ?? 0) - h) > 0.5 {
                 heightCache[idx] = h
                 let delta = h - old
@@ -455,23 +445,6 @@ final class MessageListLayout: UICollectionViewLayout {
                 // First measurement (no cached height) — allow it through
                 // so the cell isn't truncated when scrolled into view.
             }
-        }
-
-        // If GeometryReader has confirmed this cell's height, completely
-        // ignore UIKit self-sizing.  GR is the source of truth — UIKit's
-        // systemLayoutSizeFitting often disagrees (e.g. invisible .sheet/
-        // .contextMenu modifiers inflate the measured height), causing an
-        // infinite oscillation loop.
-        if geometryReaderConfirmed.contains(index) {
-            // [T-video-squish-evidence] This is the exit that can silently
-            // discard a media placeholder→loaded growth: GR confirmed the
-            // 200pt height BEFORE the thumbnail landed, and now the real
-            // 437pt measurement is ignored as "GR already knows". Log it
-            // only for large deltas so streaming stays quiet.
-            if abs(preferred - original) > 30 {
-                AppLogger(category: "CellSizing").info("[CellSizing][GR-IGNORED] idx=\(index) pref=\(String(format: "%.0f", preferred)) orig=\(String(format: "%.0f", original)) — geometryReaderConfirmed, self-sizing discarded")
-            }
-            return false
         }
 
         let delta = abs(preferred - original)
@@ -812,7 +785,6 @@ final class MessageListLayout: UICollectionViewLayout {
             self.heightCache.removeAll()
             self.precalcHeights.removeAll()
             self.estimatedHeights.removeAll()
-            self.geometryReaderConfirmed.removeAll()
             self.lastSettledWidth = cv.bounds.width
             // [T-rotate-scroll-jank] Re-seed before re-laying out. The clear
             // above used to be the end of it: with cell prefetch disabled,
@@ -852,26 +824,22 @@ final class MessageListLayout: UICollectionViewLayout {
         var newCache: [Int: CGFloat] = [:]
         var newEstimated: [Int: CGFloat] = [:]
         var newPrecalc: [Int: CGFloat] = [:]
-        var newConfirmed: Set<Int> = []
         for (newIndex, item) in newIds.enumerated() {
             if let oldIndex = oldIndexByItem[item] {
                 if let h = heightCache[oldIndex] { newCache[newIndex] = h }
                 if let h = precalcHeights[oldIndex] { newPrecalc[newIndex] = h }
                 if let h = estimatedHeights[oldIndex] { newEstimated[newIndex] = h }
-                if geometryReaderConfirmed.contains(oldIndex) { newConfirmed.insert(newIndex) }
             }
         }
         heightCache = newCache
         precalcHeights = newPrecalc
         estimatedHeights = newEstimated
-        geometryReaderConfirmed = newConfirmed
     }
 
     /// Invalidate the cached height for a specific item index, forcing re-measurement.
     /// Use this for the actively streaming message whose height is changing.
     func invalidateHeight(at index: Int) {
         heightCache.removeValue(forKey: index)
-        geometryReaderConfirmed.remove(index)
         // [T-ios-scroll-decel-height-drift] Belt-and-suspenders: also drop the
         // content-keyed memo for this index. The content-versioned key already
         // makes a height change miss the old entry, but an explicit invalidate
@@ -889,15 +857,6 @@ final class MessageListLayout: UICollectionViewLayout {
     /// instead of `invalidateHeight` dropping the cell to its estimate first.
     func setMeasuredHeight(_ height: CGFloat, at index: Int) {
         heightCache[index] = height
-    }
-
-    /// Directly set the cached height for a specific item index.
-    /// Used when the SwiftUI GeometryReader reports a height that differs
-    /// from what `preferredLayoutAttributesFitting` returned, bypassing
-    /// the unreliable self-sizing cycle.
-    func setCachedHeight(_ height: CGFloat, at index: Int) {
-        heightCache[index] = height
-        geometryReaderConfirmed.insert(index)
     }
 
     /// Read the cached height for a specific item index, if any.
@@ -1047,7 +1006,6 @@ final class MessageListLayout: UICollectionViewLayout {
         heightCache.removeAll()
         precalcHeights.removeAll()
         estimatedHeights.removeAll()
-        geometryReaderConfirmed.removeAll()
         measuredHeightByContentKey.removeAll()
         contentKeyByIndex.removeAll()
         footerHugByIndex.removeAll()

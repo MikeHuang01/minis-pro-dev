@@ -36,7 +36,8 @@ struct MCPIntegrationsView: View {
                     } label: {
                         row(for: server)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
                     // [T-mcp-tools-refresh] Per-server tools entry: opens the
                     // sheet, which force-reconnects + re-pulls tools/list.
                     .contextMenu {
@@ -155,7 +156,6 @@ struct MCPIntegrationsView: View {
                 .font(.caption)
                 .foregroundColor(Color(UIColor.tertiaryLabel))
         }
-        .contentShape(Rectangle())
     }
 }
 

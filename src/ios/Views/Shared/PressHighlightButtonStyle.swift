@@ -30,20 +30,25 @@ enum PressFeedback {
     }
 }
 
-/// Tracks which `List` row is physically held. A `ButtonStyle` cannot set
-/// `listRowBackground` directly, so its `isPressed` change feeds this small
-/// observable object; the owning settings row reads `pressedID` to paint the
-/// native full-width row background (which the List clips to the card's corner
-/// radius). Reference type so the ButtonStyle can report without owning state.
-final class SettingsRowPressTracker: ObservableObject {
-    @Published private(set) var pressedID: String?
+/// Full-row press feedback for tappable rows built as `Button` (sheet launchers
+/// such as Tools → Marketplace/Packages/Device Files and Permissions →
+/// Background). Use with `.listRowInsets(EdgeInsets())` so the label spans the
+/// whole inset-grouped card row; the style supplies the standard horizontal
+/// and vertical padding itself. Native `NavigationLink` rows keep the system
+/// highlight and must not use this style.
+struct SettingsRowButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
 
-    func setPressed(_ id: String, _ pressed: Bool) {
-        if pressed {
-            if pressedID != id { pressedID = id }
-        } else if pressedID == id {
-            pressedID = nil
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+            .background(configuration.isPressed ? PressFeedback.rowFill(colorScheme) : Color.clear)
+            .opacity(isEnabled ? 1 : 0.45)
     }
 }
 

@@ -220,6 +220,7 @@ struct SessionRowPressStyle: ButtonStyle {
         configuration.label
             .contentShape(Rectangle())
             .overlay(Color.primary.opacity(configuration.isPressed ? (colorScheme == .dark ? 0.15 : 0.20) : 0).allowsHitTesting(false))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation((configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12),
+                       value: configuration.isPressed)
     }
 }

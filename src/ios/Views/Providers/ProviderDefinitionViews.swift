@@ -10,7 +10,6 @@ struct ProviderDefinitionViews: View {
     @State private var showImporter = false
     @State private var urlText = ""
     @State private var status: String?
-    @State private var refreshId = UUID()
     @AppStorage("modelProviderDefinitions.enabled") private var enabled = true
 
     var body: some View {
@@ -84,10 +83,16 @@ struct ProviderDefinitionViews: View {
             }
         }
         .onAppear { reload() }
-        .id(refreshId)
     }
 
-    private func reload() { definitions = ProviderDefinitionRuntime.shared.definitions; entries = ProviderDefinitionRuntime.shared.entries; refreshId = UUID() }
+    /// Refreshes the in-memory snapshots without changing this view's identity.
+    /// R19.3 hotfix: an earlier version also rewrote an `.id(refreshId)` here,
+    /// so `onAppear -> reload -> new identity -> onAppear` looped forever on the
+    /// main thread (user crash-20261224-180505.log: SIGKILL after a 27 s hang).
+    private func reload() {
+        definitions = ProviderDefinitionRuntime.shared.definitions
+        entries = ProviderDefinitionRuntime.shared.entries
+    }
     private func importClipboard() {
         guard let text = UIPasteboard.general.string, !text.isEmpty else { status = "剪贴板没有文本"; return }
         do { _ = try ProviderDefinitionRuntime.shared.install(source: text, sourceLabel: "clipboard"); status = "已从剪贴板安装"; reload() }

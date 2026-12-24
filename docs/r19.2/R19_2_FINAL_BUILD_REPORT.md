@@ -52,6 +52,15 @@
 
 以上 zip 与解压目录保存在 `deliverables/R19.2/`；`ZipFile.testzip()=None`。
 
+源码分发包（本地提交 `9bd976b`，tag `r19.2-rc1`）：
+
+- `MinisPro-R19.2-1.10.0-14-source.zip`：129,455,551 B，5,578 条目，
+  SHA-256 `25df0f266094daedc84c221d239cce612ecb4439713df8fce8d71809fdcd7fce`。
+- `MinisPro-R19.2-1.10.0-14-source-iOS-light.zip`：108,324,799 B，4,385 条目，
+  SHA-256 `428dbc93e541f3dc743bdfda71f4153d14cc15511d36a70a251bb612bf9c4363`。
+- 两者 ZIP CRC `None`；轻量包排除 `ci-source/feature.patch` 与 `src/android`，
+  保留设计源/iOS 源码/模型/tokenizer/本地化/扩展。
+
 ### 独立静态/纯逻辑验证
 
 - source gate 汇总 `SUMMARY.txt`：**Standalone gate aggregate result: PASS**
@@ -64,16 +73,23 @@
   `FileGuardCoreTests`（57 checks）、`R15UIFixesTests`、`R15HistorySummaryTests`、
   `R18BackgroundStatusPolicyTests`、`SkillSettingsNavigationInvariantTests`、
   `ComposerThinkingControlTests`。
-- **XCTest（模拟器）**：`[XCTEST_RESULT]`
-- 说明：首次 macos-15 run `51538416870` 因该 runner 的模拟器运行库缺
-  `libswiftWebKit.dylib`，测试宿主未加载（不是断言失败）；改 macos-26 后
-  run `51544827609` 实际执行 80 项，78 项通过，2 项为 R19.2 新加入但从未运行
-  的 XCTest 旧断言/实现不一致：`belongsToJob("job-abc-next-123", jobId:"abc-next")`
-  实际是该 job 的合法 slot（应为 true；短 job `abc` 不得认领由另一条断言覆盖），
-  以及 `testReleaseIsIdempotent` 在 limit=2、只持有 1 个 lease 时错误期待第三个
-  acquire 排队（应被立即接纳，重复 release 不应释放其他 holder）。已修正测试为
-  正确语义并加入 release b 后 c 仍占一格的断言；最终提交 `c4049a63` 待 macos-26
-  重跑确认。未删减任何测试、未放宽生产逻辑。
+- **XCTest（模拟器）**：macos-26 **run `51558532825`（head `c4049a63`）SUCCESS**：
+  **Executed 80 tests, with 0 failures (0 unexpected); `** TEST SUCCEEDED **`**
+  （1.496 s）。7 套件：BackupJSONLStreamReader 18、BackupMessageRoundTrip 13、
+  BackupRestorePermission 5、CommandTaskRegistry 9、HeavyResourceScheduler 10、
+  R17MessageWriteReliability 15、R19DisplayHistoryPaging 10，共 **80 项全通过**。
+  artifact `17758608013`，678,799 B，SHA-256 `3986e19ec275092c8ffab68cf5a1e3c74c9566473f4828c3e8a13be9017eed9a`；
+  保存为 `deliverables/R19.2/final-xctest-51558532825.zip`（内部 `xcodebuild-unit-tests.log`）。
+- 过程说明：macos-15 首跑 `51538416870` 因该 runner 模拟器运行库缺
+  `libswiftWebKit.dylib`，测试宿主未加载（不是断言失败）；改 macos-26 后首跑
+  `51544827609` 实际执行 80 项、78 项通过，2 项是 R19.2 新加入、此前从未运行过的
+  XCTest 旧断言/实现不一致（`belongsToJob("job-abc-next-123", jobId:"abc-next")`
+  实际是该 job 的合法 slot；`testReleaseIsIdempotent` 在 limit=2、只持有 1 个 lease
+  时错误期待第三个 acquire 排队）。已在 `c4049a63` 修正为正确语义并加入 release b
+  后 c 仍占一格的断言；未删测试、未放宽生产逻辑，最终重跑全绿。
+- 另：首次 macos-15 run `51538416870` 因该 runner 的模拟器运行库缺
+  `libswiftWebKit.dylib`，测试宿主未加载（不是断言失败），故 XCTest 以
+  macos-26 为准。
 
 ## 3. 本版改动摘要
 

@@ -31,6 +31,230 @@ struct EnvVarEntry: Identifiable, Codable {
     }
 }
 
+// BEGIN EnvVarImport
+/// R19.3: pure parser behind Settings › Environment Variables › Import.
+///
+/// Accepts the same two shapes Minis Bot accepts: dotenv text (one KEY=VALUE
+/// per line, optional `export`, comments and quoted values) or a JSON object
+/// (`{"KEY":"value"}`, wrapped `{"variables":[…]}`) / array of `{key,value,note}`.
+/// Invalid rows are returned with an issue instead of aborting the whole file,
+/// so the preview can list exactly what will be skipped. Nothing here reads
+/// the Keychain or logs a value.
+enum EnvVarImportIssue: String, Equatable {
+    case invalidName
+    case invalidValue
+}
+
+struct EnvVarImportCandidate: Equatable {
+    var key: String
+    var value: String
+    var note: String?
+    var existing: Bool
+    var issue: EnvVarImportIssue?
+    var isValid: Bool { issue == nil }
+}
+
+enum EnvVarImportParseError: Error, Equatable {
+    case emptyText
+    case noVariables
+    case tooMany
+}
+
+enum EnvVarImportParser {
+    /// Bot's documented per-file ceiling.
+    static let maxVariables = 500
+    static let maxTextBytes = 1_000_000
+
+    static func normalizeKey(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    static func isValidKey(_ key: String) -> Bool {
+        guard let first = key.unicodeScalars.first, first.isASCII,
+              (first.value >= 65 && first.value <= 90) || (first.value >= 97 && first.value <= 122)
+        else { return false }
+        return key.unicodeScalars.allSatisfy { s in
+            s.isASCII && ((s.value >= 65 && s.value <= 90)
+                || (s.value >= 97 && s.value <= 122)
+                || (s.value >= 48 && s.value <= 57) || s.value == 95)
+        }
+    }
+
+    private static func validValue(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        // EnvVarStore.sanitizeValue keeps printable ASCII + tab for normal
+        // variables; reject anything it would silently strip.
+        return value.unicodeScalars.allSatisfy { s in s.value == 9 || (s.value >= 0x20 && s.value <= 0x7E) }
+    }
+
+    static func parse(_ raw: String, existingKeys: Set<String> = []) throws -> [EnvVarImportCandidate] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw EnvVarImportParseError.emptyText }
+        let normalizedExisting = Set(existingKeys.map { normalizeKey($0) })
+        if trimmed.first == "{" || trimmed.first == "[" {
+            return try parseJSON(trimmed, existingKeys: normalizedExisting)
+        }
+        return try parseDotEnv(raw, existingKeys: normalizedExisting)
+    }
+
+    private static func parseJSON(_ text: String, existingKeys: Set<String>) throws -> [EnvVarImportCandidate] {
+        guard let data = text.data(using: .utf8),
+              let any = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else { throw EnvVarImportParseError.noVariables }
+        var rawRows: [(key: String, value: String?, note: String?)] = []
+        if let array = any as? [Any] {
+            rawRows = jsonRows(from: array)
+        } else if let object = any as? [String: Any] {
+            if let nested = object["variables"] as? [Any] {
+                rawRows = jsonRows(from: nested)
+            } else if let nested = object["entries"] as? [Any] {
+                rawRows = jsonRows(from: nested)
+            } else if let env = object["env"] as? [String: Any] {
+                for (key, value) in env { rawRows.append((key, jsonValue(value).value, jsonValue(value).note)) }
+            } else {
+                for (key, value) in object {
+                    let parsed = jsonValue(value)
+                    rawRows.append((key, parsed.value, parsed.note))
+                }
+            }
+        } else {
+            throw EnvVarImportParseError.noVariables
+        }
+        guard !rawRows.isEmpty else { throw EnvVarImportParseError.noVariables }
+        guard rawRows.count <= maxVariables else { throw EnvVarImportParseError.tooMany }
+        return finish(rawRows.map { (key: $0.key, value: $0.value, note: $0.note, syntaxOK: true) },
+                      existingKeys: existingKeys)
+    }
+
+    /// Accepts either scalar values (`"value"`, `12`, `true`) or objects
+    /// (`{"value":"…","note":"…"}`).
+    private static func jsonValue(_ value: Any) -> (value: String?, note: String?) {
+        if let string = value as? String { return (string, nil) }
+        if let bool = value as? Bool { return (bool ? "true" : "false", nil) }
+        if let number = value as? NSNumber { return (number.stringValue, nil) }
+        if let object = value as? [String: Any] {
+            let note = object["note"] as? String
+            if let string = object["value"] as? String { return (string, note) }
+            if let bool = object["value"] as? Bool { return (bool ? "true" : "false", note) }
+            if let number = object["value"] as? NSNumber { return (number.stringValue, note) }
+            return (nil, note)
+        }
+        return (nil, nil)
+    }
+
+    private static func jsonRows(from array: [Any]) -> [(key: String, value: String?, note: String?)] {
+        array.map { item in
+            guard let object = item as? [String: Any] else { return ("", nil, nil) }
+            let key = (object["key"] as? String) ?? (object["name"] as? String) ?? ""
+            let objectNote = object["note"] as? String
+            guard let rawValue = object["value"] else { return (key, nil, objectNote) }
+            let parsed = jsonValue(rawValue)
+            return (key, parsed.value, objectNote ?? parsed.note)
+        }
+    }
+
+    private static func parseDotEnv(_ raw: String, existingKeys: Set<String>) throws -> [EnvVarImportCandidate] {
+        let unified = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var parsed: [(key: String, value: String?, note: String?, syntaxOK: Bool)] = []
+        for line in unified.components(separatedBy: "\n") {
+            var content = line.trimmingCharacters(in: .whitespaces)
+            if content.isEmpty || content.hasPrefix("#") { continue }
+            if content.hasPrefix("export"), content.dropFirst(6).first?.isWhitespace == true {
+                content = String(content.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let equals = content.firstIndex(of: "=") else {
+                parsed.append((key: String(content.prefix(48)), value: nil, note: nil, syntaxOK: false))
+                continue
+            }
+            let key = String(content[..<equals]).trimmingCharacters(in: .whitespaces)
+            let rawValue = String(content[content.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+            parsed.append((key: key, value: decodeEnvValue(rawValue), note: nil, syntaxOK: true))
+        }
+        guard !parsed.isEmpty else { throw EnvVarImportParseError.noVariables }
+        guard parsed.count <= maxVariables else { throw EnvVarImportParseError.tooMany }
+        return finish(parsed, existingKeys: existingKeys)
+    }
+
+    /// Dotenv value decoding: unquoted values are trimmed and end at a `#`
+    /// preceded by whitespace; single quotes keep bytes literally; double quotes
+    /// decode the common backslash escapes and allow a trailing comment after
+    /// the closing quote. A missing closing quote is reported as invalid value.
+    static func decodeEnvValue(_ input: String) -> String? {
+        let s = input.trimmingCharacters(in: .whitespaces)
+        guard let first = s.first else { return "" }
+        if first == "'" || first == "\"" {
+            let chars = Array(s)
+            var out = ""
+            var i = 1
+            var closed = false
+            while i < chars.count {
+                let ch = chars[i]
+                if ch == "\\", first == "\"", i + 1 < chars.count {
+                    let next = chars[i + 1]
+                    switch next {
+                    case "n": out.append("\n")
+                    case "r": out.append("\r")
+                    case "t": out.append("\t")
+                    case "\\": out.append("\\")
+                    case "\"": out.append("\"")
+                    case "'": out.append("'")
+                    default: out.append("\\"); out.append(next)
+                    }
+                    i += 2
+                    continue
+                }
+                if ch == first { closed = true; i += 1; break }
+                out.append(ch)
+                i += 1
+            }
+            guard closed else { return nil }
+            let rest = String(chars[i...]).trimmingCharacters(in: .whitespaces)
+            if !rest.isEmpty && !rest.hasPrefix("#") { return nil }
+            return out
+        }
+        var value = s
+        if let hash = value.firstIndex(of: "#") {
+            let before = value[value.startIndex..<hash]
+            if before.last?.isWhitespace == true {
+                value = String(before).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return value
+    }
+
+    private static func finish(_ parsed: [(key: String, value: String?, note: String?, syntaxOK: Bool)],
+                               existingKeys: Set<String>) -> [EnvVarImportCandidate] {
+        var result: [EnvVarImportCandidate] = []
+        var validIndexByKey: [String: Int] = [:]
+        for row in parsed {
+            let key = normalizeKey(row.key)
+            if !row.syntaxOK || !isValidKey(key) {
+                result.append(EnvVarImportCandidate(key: row.key.isEmpty ? "(?)" : row.key,
+                                                    value: row.value ?? "", note: row.note,
+                                                    existing: false, issue: .invalidName))
+                continue
+            }
+            guard let value = row.value, validValue(value) else {
+                result.append(EnvVarImportCandidate(key: key, value: "", note: row.note,
+                                                    existing: existingKeys.contains(key), issue: .invalidValue))
+                continue
+            }
+            let candidate = EnvVarImportCandidate(key: key, value: value, note: row.note,
+                                                  existing: existingKeys.contains(key), issue: nil)
+            // Duplicate names in one input: the last valid assignment wins.
+            if let index = validIndexByKey[key] {
+                result[index] = candidate
+            } else {
+                validIndexByKey[key] = result.count
+                result.append(candidate)
+            }
+        }
+        return result
+    }
+}
+// END EnvVarImport
+
 // BEGIN EnvVarStateBook
 /// [T-envvar-disable] Which variables are switched off, by entry id.
 ///

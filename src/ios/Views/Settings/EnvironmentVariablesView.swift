@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct EnvironmentVariablesView: View {
     @StateObject private var store = EnvVarStore.shared
@@ -20,6 +21,11 @@ struct EnvironmentVariablesView: View {
     /// any) and whether to call out its "Enabled" switch (it is off).
     @State private var deepLinkValue: String?
     @State private var highlightEnabledFor: String?
+    // R19.3: Minis Bot-compatible import/paste/preview flow.
+    @State private var pendingImport: PendingEnvImport?
+    @State private var showImportFilePicker = false
+    @State private var lastImportSummary: EnvVarImportSummary?
+    @State private var importAlert: EnvVarImportAlert?
 
     private var filteredEntries: [EnvVarEntry] {
         if searchText.isEmpty {
@@ -82,12 +88,50 @@ struct EnvironmentVariablesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .compatTopBarTrailing) {
-                Button {
-                    showingAddSheet = true
-                } label: {
-                    Image(systemName: CompatSymbol.resolve("plus"))
+                HStack(spacing: 18) {
+                    Button {
+                        showingAddSheet = true
+                    } label: {
+                        Image(systemName: CompatSymbol.resolve("plus"))
+                    }
+                    .accessibilityLabel(AppLocalized("Add Variable"))
+                    Menu {
+                        Button {
+                            importFromClipboard()
+                        } label: {
+                            Label(AppLocalized("Paste"), systemImage: "doc.on.clipboard")
+                        }
+                        Button {
+                            showImportFilePicker = true
+                        } label: {
+                            Label(AppLocalized("Choose File…"), systemImage: "doc")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .accessibilityLabel(AppLocalized("Import Variables"))
                 }
             }
+        }
+        .fileImporter(isPresented: $showImportFilePicker, allowedContentTypes: [.item], allowsMultipleSelection: false,
+                      onCompletion: handleImportFileSelection)
+        .sheet(item: $pendingImport, onDismiss: {
+            guard let summary = lastImportSummary else { return }
+            lastImportSummary = nil
+            importAlert = EnvVarImportAlert(
+                title: AppLocalized("Import Variables"),
+                message: String(format: AppLocalized("Imported: %@ added, %@ overwritten, %@ skipped"),
+                                "\(summary.added)", "\(summary.overwritten)", "\(summary.skipped)"))
+        }) { pending in
+            EnvVarImportSheet(text: pending.text, existingKeys: Set(store.entries.map(\.key))) { rows in
+                let summary = applyEnvImport(rows)
+                lastImportSummary = summary
+                return summary
+            }
+        }
+        .alert(item: $importAlert) { item in
+            Alert(title: Text(item.title), message: Text(item.message),
+                  dismissButton: .default(Text(AppLocalized("OK"))))
         }
         .sheet(isPresented: $showingAddSheet) {
             EnvVarFormSheet(mode: .add, initialKey: prefillKey, initialValue: prefillValue, initialNote: prefillNote) { key, value, note, _ in
@@ -244,6 +288,85 @@ struct EnvironmentVariablesView: View {
         for entry in entriesToDelete {
             store.delete(id: entry.id)
         }
+    }
+
+    // MARK: - R19.3 Import (Minis Bot parity)
+
+    /// Top-bar Import menu → Paste: the clipboard text is previewed first; the
+    /// user explicitly confirms the parsed rows in EnvVarImportSheet.
+    private func importFromClipboard() {
+        let text = UIPasteboard.general.string ?? ""
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            importAlert = EnvVarImportAlert(title: AppLocalized("Cannot Import"),
+                                            message: AppLocalized("There is no text to import."))
+            return
+        }
+        pendingImport = PendingEnvImport(text: text, fromFile: false)
+    }
+
+    /// Top-bar Import menu → Choose File…: reads at most the parser's ceiling
+    /// (+1 byte to detect an oversized file), honours the security-scoped URL
+    /// and then opens the same preview sheet as Paste.
+    private func handleImportFileSelection(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            if (error as NSError).code != NSUserCancelledError {
+                importAlert = EnvVarImportAlert(title: AppLocalized("Cannot Import"),
+                                                message: error.localizedDescription)
+            }
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: EnvVarImportParser.maxTextBytes + 1) ?? Data()
+                guard data.count <= EnvVarImportParser.maxTextBytes else {
+                    importAlert = EnvVarImportAlert(title: AppLocalized("Cannot Import"),
+                                                    message: AppLocalized("The file is too large."))
+                    return
+                }
+                guard let text = String(data: data, encoding: .utf8) else {
+                    importAlert = EnvVarImportAlert(title: AppLocalized("Cannot Import"),
+                                                    message: AppLocalized("No variables found. Use one KEY=VALUE per line, or a JSON object."))
+                    return
+                }
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    importAlert = EnvVarImportAlert(title: AppLocalized("Cannot Import"),
+                                                    message: AppLocalized("There is no text to import."))
+                    return
+                }
+                // Let the document picker finish dismissing before presenting
+                // the preview sheet from the same view.
+                let imported = PendingEnvImport(text: text, fromFile: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    pendingImport = imported
+                }
+            } catch {
+                importAlert = EnvVarImportAlert(title: AppLocalized("Cannot Import"),
+                                                message: error.localizedDescription)
+            }
+        }
+    }
+
+    /// Existing names are overwritten in place (same entry id), so their note
+    /// and enabled/disabled state survive; new names use the normal Store.add
+    /// path (Keychain → list → dirty markers). Invalid rows are never written.
+    private func applyEnvImport(_ rows: [EnvVarImportCandidate]) -> EnvVarImportSummary {
+        var added = 0, overwritten = 0, skipped = 0
+        for row in rows {
+            guard row.isValid else { skipped += 1; continue }
+            if let existing = store.entries.first(where: { $0.key == row.key }) {
+                store.update(id: existing.id, key: existing.key, value: row.value, note: nil)
+                overwritten += 1
+            } else {
+                let before = store.entries.count
+                store.add(key: row.key, value: row.value, note: row.note ?? "")
+                if store.entries.count > before { added += 1 } else { skipped += 1 }
+            }
+        }
+        return EnvVarImportSummary(added: added, overwritten: overwritten, skipped: skipped)
     }
 }
 
@@ -436,5 +559,152 @@ private struct EnvVarBadge: View {
             .compatBackground(color.opacity(0.15), in: Capsule())
             .lineLimit(1)
             .fixedSize()
+    }
+}
+
+// MARK: - R19.3 Import (Minis Bot parity)
+
+private struct PendingEnvImport: Identifiable {
+    let id = UUID()
+    let text: String
+    let fromFile: Bool
+}
+
+private struct EnvVarImportAlert: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+}
+
+private struct EnvVarImportSummary: Equatable {
+    let added: Int
+    let overwritten: Int
+    let skipped: Int
+}
+
+/// Preview and confirm an imported `.env` / JSON document. Values are shown
+/// masked (the list already has an explicit eye toggle); nothing is persisted
+/// until the user taps Import. Valid rows are de-duplicated by the parser;
+/// invalid rows stay visible under "Some variables were not imported:".
+private struct EnvVarImportSheet: View {
+    let text: String
+    let existingKeys: Set<String>
+    let onImport: ([EnvVarImportCandidate]) -> EnvVarImportSummary
+
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var rows: [EnvVarImportCandidate] = []
+    @State private var parseMessage: String?
+    @State private var didParse = false
+
+    private var validRows: [EnvVarImportCandidate] { rows.filter(\.isValid) }
+    private var invalidRows: [EnvVarImportCandidate] { rows.filter { !$0.isValid } }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if let parseMessage {
+                    Section {
+                        Text(parseMessage)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if !validRows.isEmpty {
+                    Section {
+                        ForEach(Array(validRows.enumerated()), id: \.offset) { _, row in
+                            importRow(row)
+                        }
+                    } footer: {
+                        Text(AppLocalized("Overwriting keeps each variable's note and its on/off switch."))
+                    }
+                }
+                if !invalidRows.isEmpty {
+                    Section(header: Text(AppLocalized("Some variables were not imported:"))) {
+                        ForEach(Array(invalidRows.enumerated()), id: \.offset) { _, row in
+                            importRow(row)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(AppLocalized("Import Variables"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .compatTopBarLeading) {
+                    Button(AppLocalized("Cancel")) { presentationMode.wrappedValue.dismiss() }
+                }
+                ToolbarItem(placement: .compatTopBarTrailing) {
+                    Button {
+                        _ = onImport(rows)
+                        presentationMode.wrappedValue.dismiss()
+                    } label: {
+                        Text(validRows.isEmpty
+                             ? AppLocalized("Import")
+                             : String(format: AppLocalized("Import %lld Variable(s)"), Int64(validRows.count)))
+                    }
+                    .disabled(validRows.isEmpty)
+                }
+            }
+            .onAppear {
+                guard !didParse else { return }
+                didParse = true
+                parse()
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func importRow(_ row: EnvVarImportCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(row.key)
+                    .font(.system(.body, design: .monospaced))
+                    .bold()
+                    .lineLimit(1)
+                if row.isValid {
+                    EnvVarBadge(text: row.existing ? AppLocalized("Overwrite") : AppLocalized("New"),
+                                color: row.existing ? .orange : .green)
+                } else {
+                    EnvVarBadge(text: row.issue == .invalidName ? AppLocalized("Invalid name") : AppLocalized("Invalid value"),
+                                color: .red)
+                }
+                Spacer(minLength: 0)
+            }
+            if row.isValid {
+                Text(String(repeating: "•", count: min(max(row.value.count, 4), 16)))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                if let note = row.note, !note.isEmpty {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(.vertical, 1)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func parse() {
+        do {
+            rows = try EnvVarImportParser.parse(text, existingKeys: existingKeys)
+            parseMessage = rows.isEmpty ? AppLocalized("No variables found. Use one KEY=VALUE per line, or a JSON object.") : nil
+        } catch let error as EnvVarImportParseError {
+            rows = []
+            switch error {
+            case .emptyText:
+                parseMessage = AppLocalized("There is no text to import.")
+            case .tooMany:
+                parseMessage = AppLocalized("The file has more than 500 variables.")
+            case .noVariables:
+                parseMessage = AppLocalized("No variables found. Use one KEY=VALUE per line, or a JSON object.")
+            }
+        } catch {
+            rows = []
+            parseMessage = error.localizedDescription
+        }
     }
 }

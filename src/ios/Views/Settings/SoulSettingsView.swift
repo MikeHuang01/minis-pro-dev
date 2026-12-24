@@ -160,6 +160,7 @@ struct SoulSettingsView: View {
                 }
             }
 
+            shareContactSection
             youSection
 
             Section {
@@ -268,45 +269,69 @@ struct SoulSettingsView: View {
         }, alignment: .bottom)
     }
 
-    /// Kept as its own computed view so SwiftUI's type checker does not have
-    /// to infer the whole Form plus the avatar menu and text fields in one go.
-    private var youSection: some View {
-        Section(header: Text(AppLocalized("You"))) {
+    /// R19.3 Bot parity: the share-sheet toggle is its own single-row card,
+    /// followed by the explanatory footer outside the card (Bot's Soul page).
+    private var shareContactSection: some View {
+        Section {
             Toggle(AppLocalized("Show as a contact in the share sheet"), isOn: $shareSheetContact)
-            Text(AppLocalized("Your name and avatar appear at the top of the system share sheet. Sharing from there only fills the conversation; it is not sent until you tap Send. The system may briefly keep showing it after disabling."))
-                .font(.footnote).foregroundColor(.secondary)
-            Button { showUserIconOptions = true } label: {
-                HStack {
-                    if let image = SoulIconImage.decode(userIcon) {
-                        Image(uiImage: image).resizable().scaledToFill()
-                            .frame(width: 42, height: 42).clipShape(Circle())
-                    } else {
-                        Text(userIcon.isEmpty ? "👤" : userIcon).font(.system(size: 34))
+        } footer: {
+            Text(AppLocalized("Your assistant appears at the top of the system share sheet with this name and picture. What you share there is only filled into a chat and is not sent until you tap Send. After you turn this off, iOS may keep showing it for a while."))
+        }
+    }
+
+    /// R19.3 Bot parity: "You" is a three-row labelled card — Picture / Not Set,
+    /// Display Name / Optional, Call Me / Optional — with the explanation in the
+    /// section footer. Kept as a computed view to help SwiftUI's type checker.
+    private var youSection: some View {
+        Section {
+            Button {
+                showUserIconOptions = true
+            } label: {
+                CompatLabeledContent(AppLocalized("Picture")) {
+                    HStack(spacing: 6) {
+                        if let image = SoulIconImage.decode(userIcon) {
+                            Image(uiImage: image).resizable().scaledToFill()
+                                .frame(width: 24, height: 24).clipShape(Circle())
+                        } else if !userIcon.isEmpty {
+                            Text(userIcon).font(.system(size: 20))
+                        } else {
+                            Text(AppLocalized("Not Set")).foregroundColor(.secondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Color(.tertiaryLabel))
                     }
-                    Text(userIcon.isEmpty ? AppLocalized("Avatar (not set)") : AppLocalized("Avatar"))
-                    Spacer()
-                    Image(systemName: "chevron.right").foregroundColor(.secondary)
                 }
             }
-            .confirmationDialog(AppLocalized("Choose avatar"), isPresented: $showUserIconOptions) {
+            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+            .accessibilityLabel(AppLocalized("Picture"))
+            .accessibilityValue(userIcon.isEmpty ? AppLocalized("Not Set") : AppLocalized("Set"))
+            .confirmationDialog(AppLocalized("Your Picture"), isPresented: $showUserIconOptions) {
                 Button(AppLocalized("Choose Emoji…")) { showUserEmojiPrompt = true }
-                Button(AppLocalized("Choose Photo…")) { showUserPhotoPicker = true }
+                Button(AppLocalized("Choose Image…")) { showUserPhotoPicker = true }
                 if !userIcon.isEmpty {
-                    Button(AppLocalized("Remove Avatar"), role: .destructive) {
+                    Button(AppLocalized("Remove Picture"), role: .destructive) {
                         userIcon = ""
                         SoulStore.updateUserProfile { $0.userIcon = "" }
                     }
                 }
                 Button(AppLocalized("Cancel"), role: .cancel) {}
             } message: {
-                Text(AppLocalized("Any image is supported. You can choose a square crop; the avatar is shown as a circle."))
+                Text(AppLocalized("Any image works. You choose the square to use, and it's shown as a circle."))
             }
-            TextField(AppLocalized("Display name (optional)"), text: $userName)
-                .multilineTextAlignment(.trailing)
-            TextField(AppLocalized("How should we address you? (optional)"), text: $userCall)
-                .multilineTextAlignment(.trailing)
-            Text(AppLocalized("The way we address you is sent with each conversation to the selected model provider. Your avatar is stored only on this device, in iCloud/backup data, and is never sent to the model."))
-                .font(.footnote).foregroundColor(.secondary)
+            CompatLabeledContent(AppLocalized("Display Name")) {
+                TextField(AppLocalized("Optional"), text: $userName)
+                    .multilineTextAlignment(.trailing)
+            }
+            CompatLabeledContent(AppLocalized("Call Me")) {
+                TextField(AppLocalized("Optional"), text: $userCall)
+                    .multilineTextAlignment(.trailing)
+            }
+        } header: {
+            Text(AppLocalized("You"))
+        } footer: {
+            Text(AppLocalized("Call Me is sent to your chosen model provider with every chat so the assistant can address you. Your picture stays on this device, in iCloud and in backups, and is never sent to a model."))
         }
     }
 

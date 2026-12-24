@@ -265,7 +265,7 @@ for name in R18CachePolicyTests R18N2N3PolicyTests R18BackgroundStatusPolicyTest
 done
 
 # R19.2 executable policy/source-contract harnesses.
-for name in R19MessagePartsUpdateRetryTests R19DisplayPagingWiringTests R192SkillFilePagingTests R192QuickLookShareCrashTests R192UsageLedgerTests R192LaunchBudgetTests R192SchedulerFairnessTests UsageMetricsVectorTests PriceCatalogTests ContextUsageHintTests; do
+for name in R19MessagePartsUpdateRetryTests R19DisplayPagingWiringTests R192SkillFilePagingTests R192QuickLookShareCrashTests R193ProviderDefinitionHangTests R193EnvImportTests R193PressFeedbackTests R192UsageLedgerTests R192LaunchBudgetTests R192SchedulerFairnessTests UsageMetricsVectorTests PriceCatalogTests ContextUsageHintTests; do
   if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
     run_swift "$name"
   fi

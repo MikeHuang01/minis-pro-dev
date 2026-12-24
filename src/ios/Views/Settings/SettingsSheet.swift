@@ -58,6 +58,7 @@ struct SettingsSheet: View {
     @Binding var showTerminal: Bool
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
     @Environment(\.presentationMode) private var presentationMode
+    @Environment(\.colorScheme) private var settingsColorScheme
     /// [T-ios26-settings-hang] Deliberately NOT `@ObservedObject`: subscribing
     /// to the whole coordinator made every one of its a dozen `@Published`
     /// writes (including the ones this sheet performs in `onAppear`) re-evaluate
@@ -76,6 +77,12 @@ struct SettingsSheet: View {
     nonisolated(unsafe) private static var presentStart: CFAbsoluteTime = 0
     @State private var pendingRouteName: String?
     @State private var pendingRouteStartedAt: CFAbsoluteTime = 0
+    /// R19.3: a tap's dark row highlight stays visible briefly after touch-up
+    /// before the (deliberately non-animated) push swaps the page. Without this
+    /// hold, a normal quick tap released and pushed in the same runloop turn,
+    /// so the ButtonStyle's isPressed state lasted less than one frame and the
+    /// feedback was effectively invisible on device.
+    @State private var heldSettingsRowID: String?
     /// [T-settings-represent-guard] While true, a second "open Settings" request
     /// is dropped instead of cycling the sheet.
     ///
@@ -367,7 +374,12 @@ struct SettingsSheet: View {
         @ViewBuilder label: () -> Label
     ) -> some View {
         Button {
-            pushSettings(destination)
+            guard heldSettingsRowID == nil else { return }
+            heldSettingsRowID = id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                if heldSettingsRowID == id { heldSettingsRowID = nil }
+                pushSettings(destination)
+            }
         } label: {
             HStack(spacing: 8) {
                 label()
@@ -381,6 +393,10 @@ struct SettingsSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(SettingsNavigationRowButtonStyle())
+        .overlay(
+            Color.primary.opacity(heldSettingsRowID == id ? (settingsColorScheme == .dark ? 0.15 : 0.20) : 0)
+                .allowsHitTesting(false)
+        )
         .foregroundColor(.primary)
         .accessibilityAddTraits(.isLink)
         .accessibilityIdentifier(id)
@@ -905,7 +921,8 @@ private struct SettingsNavigationRowButtonStyle: ButtonStyle {
                     ? Color.primary.opacity(colorScheme == .dark ? 0.15 : 0.20)
                     : Color.clear
             )
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation((configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12),
+                       value: configuration.isPressed)
     }
 }
 

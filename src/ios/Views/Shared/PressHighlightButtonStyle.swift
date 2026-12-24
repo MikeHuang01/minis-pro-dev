@@ -26,6 +26,10 @@ struct PressHighlightButtonStyle<S: Shape>: ButtonStyle {
                     .allowsHitTesting(false)
             }
             .clipShape(shape)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            // Press down is immediate (no fade-in: Bot's shadow appears in one
+            // frame); only release fades out (~0.12 s). Animating both
+            // directions delayed the full tint until after a quick tap ended.
+            .animation((configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12),
+                       value: configuration.isPressed)
     }
 }

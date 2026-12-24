@@ -149,7 +149,13 @@ check("typing consumes the line on the empty → non-empty edge", bar.contains("
 check("keystrokes/paste consume it (textViewDidChange)", bar.contains("parent.text = textView.text\n            // [T-ios-context-usage-hint]") && bar.contains("consumeTransientHintIfNeeded(in: textView)\n            textView.invalidateIntrinsicContentSize()"))
 check("programmatic writes consume it too (updateUIView)", bar.contains("context.coordinator.consumeTransientHintIfNeeded(in: tv)"))
 check("consumption resets to the default entry so clearing the text does not revive the figure", bar.contains("hasUnconsumedTransientHint = false\n            transientHint = nil\n            placeholderPoolIndex = 0"))
-check("only a new generation shows a line again", bar.components(separatedBy: "self.showTransientHint(hint, in: textView)").count == 2 && bar.components(separatedBy: "hasUnconsumedTransientHint = true").count == 2)
+// R19: the debounced work item is the single call site; the immediate
+// in-place refresh reuses that same work item, so one call and one claim is
+// the intended shape (the generation guard above still gates repeats).
+check("R19 immediate refresh shares the single debounced show path",
+      bar.components(separatedBy: "self.showTransientHint(hint, in: textView)").count == 1
+      && bar.components(separatedBy: "hasUnconsumedTransientHint = true").count == 1
+      && bar.contains("if updateVisibleHint {\n                contextHintDebounce = nil\n                work.perform()"))
 check("debounce is a Coordinator work item, not @State", bar.contains("private var contextHintDebounce: DispatchWorkItem?"))
 check("no DispatchWorkItem lives in composer @State", !view.contains("@State private var") || !view.contains("@State private var sessionRefreshCooldownWork"))
 check("Reduce Motion skips the crossfade", bar.contains("if UIAccessibility.isReduceMotionEnabled {\n                apply()"))
@@ -161,14 +167,15 @@ check("critical highlight is toned-down system red, no full-strength colour left
 check("number segments use medium weight, not semibold", bar.contains("let emphasis = UIFont.systemFont(ofSize: font.pointSize, weight: .medium)") && !bar.contains("let emphasis = UIFont.systemFont(ofSize: font.pointSize, weight: .semibold)"))
 
 check("glow is placed after ComposerSurface", view.range(of: ".modifier(ComposerSurface())\n            // [T-ios-context-usage-hint]") != nil)
-check("glow is an overlay, not a background", view.contains("            .overlay {\n                ComposerContextGlow(tier:"))
+check("glow is an overlay, not a background", view.contains(".compatOverlay {\n                ComposerContextGlow(tier:"))
 check("glow never hit-tests", view.contains(".allowsHitTesting(false)\n        .animation(.easeInOut(duration: 0.35), value: tier)"))
 check("glow is clipped INSIDE the composer shape", view.contains("                    .clipShape(shape)\n                .blendMode("))
 check("dark adds light, light tints (no .screen)", view.contains(".blendMode(colorScheme == .dark ? .plusLighter : .normal)") && !view.contains(".screen)"))
 check("no destinationOut mask remains", !view.contains("blendMode(.destinationOut)"))
 check("glow is one soft diffusion stroke, no outline ring", view.contains(".stroke(color, lineWidth: 13)\n                    .blur(radius: 7)") && !view.contains("outlineWeight") && !view.contains(".inset(by: 0.875)"))
 check("glow does not use drawingGroup", !view.contains("ComposerContextGlow") || !view[view.range(of: "struct ComposerContextGlow")!.lowerBound...].contains("drawingGroup"))
-check("breathing respects Reduce Motion", view.contains("if tier == .critical && !reduceMotion {"))
+check("breathing respects Reduce Motion and the low-power tier policy",
+      view.contains("if tier == .critical && !reduceMotion && decorativeAnimationAllowed {"))
 
 check("hint requires user-started, uncancelled turn and empty composer",
       vm.contains("if !userDidCancel, !turnWasSilentProgrammatic, inputText.isEmpty,"))
@@ -211,7 +218,8 @@ check("the carousel stops when the line is consumed, retired, replaced, or the v
       && bar.contains("guard textView.window != nil, hasUnconsumedTransientHint, transientHintApplied,\n                  !UIAccessibility.isVoiceOverRunning,"))
 check("VoiceOver hears the whole line (both pages) from the accessibility label",
       bar.contains("label.accessibilityLabel = hint.text"))
-check("no Android file touched by this feature", !FileManager.default.fileExists(atPath: root + "../android/CONTEXT_USAGE_MARKER"))
+check("no Android file touched by this feature",
+      !FileManager.default.fileExists(atPath: iosRoot.appendingPathComponent("../android/CONTEXT_USAGE_MARKER").path))
 
 print(failures == 0 ? "\n✅ All context-usage hint tests passed" : "\n❌ \(failures) failure(s)")
 exit(failures == 0 ? 0 : 1)

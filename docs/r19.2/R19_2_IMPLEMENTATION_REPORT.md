@@ -28,6 +28,34 @@
   呼吸门控、workspace root 安全取值）；测试不再引用已移除的旧变量。
 - 本轮只修正测试与文档，不改变 R19 的实时百分比行为。
 
+### 1.3 用户 16:24 新闪退（R19 1.9.0 build 13，iPhone15,3 / iOS 16.0.2）
+
+- 用户提供的 `Minis-2026-12-24-162450.ips`、`crash-20261224-162451.log` 与诊断 ZIP
+  显示 16:20:36、16:24:43、16:24:51 多次崩溃均为 **系统 ShareSheet 的 AirDrop
+  活动图标**：faulting queue `com.apple.SharingUI.SFUIImageProvider.fetchQueue`，
+  `UIAirDropActivity _activityImage` → `SharingUI` → `MobileIcons` →
+  `CIContext`/CoreImage 创建 GLContext 时 `EXC_BAD_ACCESS at 0`；主线程停在
+  `_UIActivityContentCollectionView layoutSubviews`。崩溃日志同时记录设备注入了
+  第三方 tweak dylibs（0HBIDHook/0hello120hz/ActionBarReborn/FiveGAStatusBar/
+  FloatingViewKeyboard/NoAds），系统分享面板本身也可能受影响。
+- App 日志在 16:24:38 的 `[FGTouch]` 记录 `firstResponder=QLRemotePreviewCollection,
+  presented=PresentationHostingController<AnyView>`：当时正在显示 **SwiftUI
+  `.quickLookPreview`** 的 Quick Look 文档预览。R19 已有的 `MinisSharePolicy`
+  会让 App 自己创建的 `UIActivityViewController` 在 iOS <16.4 排除 AirDrop，
+  但 Quick Look 系统工具栏自带的 Share 按钮绕过该策略，仍把 AirDrop 放进系统
+  ShareSheet，从而触发图标渲染崩溃（随后连续重启/再分享形成 crash loop）。
+- R19.2 修复（`Views/Chat/MinisShareSheet.swift`、`AIChatView.swift`）：
+  - 新增 `MinisDocumentPreviewPresenter`：iOS **16.4+** 保留原生
+    `.quickLookPreview`；iOS **<16.4** 改为 `fullScreenCover` 自托管
+    `SafeDocumentPreviewController`。
+  - 自托管容器把 `QLPreviewController` 作为 child（不装系统工具栏），顶部用
+    自有 `UINavigationBar` 提供 Done 与 Share；Share 始终通过
+    `MinisSharePolicy.controller(items:)`，在受影响系统排除 AirDrop。
+  - 新增 standalone `R192QuickLookShareCrashTests` 锁住上述源码契约。
+- **待真机确认**：机主需在 iOS 16.0.2 上重开聊天里的 office 文档预览、点我们新的
+  Share 按钮，确认不再闪退；此修复只作用于 Minis 内的 Quick Look 预览，无法改变
+  系统其它 App 的分享面板或设备注入的 tweak。
+
 ## 2. 并入的 Minis Bot 功能（7 项）
 
 ### 2.1 全局 Token 用量与价格（只改设置全局页）

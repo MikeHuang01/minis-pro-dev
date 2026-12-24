@@ -46,7 +46,12 @@ final class HeavyResourceSchedulerTests: XCTestCase {
         XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc", jobId: "abc"))
         XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc-123", jobId: "abc"))
         XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc-manual-123", jobId: "abc"))
-        XCTAssertFalse(JobInsuranceNotification.belongsToJob("job-abc-next-123", jobId: "abc-next"))
+        // `job-abc-next-123` is a valid slot identifier for the job literally
+        // named `abc-next` (the slot is the trailing 123). The boundary guard
+        // is that the shorter job `abc` must not claim it; job names are
+        // arbitrary strings, so syntax alone cannot distinguish a job named
+        // `abc-next` from `abc` plus a non-slot suffix.
+        XCTAssertTrue(JobInsuranceNotification.belongsToJob("job-abc-next-123", jobId: "abc-next"))
         XCTAssertFalse(JobInsuranceNotification.belongsToJob("job-abc-next-123", jobId: "abc"))
     }
 
@@ -120,11 +125,18 @@ final class HeavyResourceSchedulerTests: XCTestCase {
         let third = Task { await scheduler.acquire(.fileDecode) }
         try? await Task.sleep(nanoseconds: 30_000_000)
         snapshot = await scheduler.snapshot()
-        XCTAssertEqual(snapshot.waiting[.fileDecode], 1)
-        await scheduler.release(b)
+        // Limit is 2 and only `b` is still held (a was released once and the
+        // duplicate release must be a no-op), so `third` is admitted at once.
+        XCTAssertEqual(snapshot.active[.fileDecode], 2)
+        XCTAssertNil(snapshot.waiting[.fileDecode])
         let c = await third.value
         XCTAssertNotNil(c)
+        await scheduler.release(b)
+        snapshot = await scheduler.snapshot()
+        XCTAssertEqual(snapshot.active[.fileDecode], 1, "releasing b must leave c's slot alone")
         await scheduler.release(c)
+        snapshot = await scheduler.snapshot()
+        XCTAssertNil(snapshot.active[.fileDecode])
         await scheduler.release(nil)
     }
 

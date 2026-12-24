@@ -10,6 +10,7 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import QuickLook
 
 /// UIKit share sheet wrapper for sharing a single URL (file or link).
 struct MinisShareSheet: UIViewControllerRepresentable {
@@ -118,6 +119,103 @@ enum MinisSharePolicy {
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
         configure(controller)
         return controller
+    }
+}
+
+/// iOS 16.0.x Quick Look's own Share button builds a system share sheet that
+/// still includes AirDrop, bypassing `MinisSharePolicy`. Rendering AirDrop's
+/// activity icon then crashes in MobileIcons/CoreImage (user ips
+/// 2026-12-24 16:24:50, build 1.9.0/13). On affected systems host Quick Look as
+/// a child of our own container with a safe toolbar; newer systems keep the
+/// native full-screen Quick Look chrome.
+struct MinisDocumentPreviewPresenter: ViewModifier {
+    @Binding var file: URL?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content.quickLookPreview($file)
+        } else {
+            content.fullScreenCover(item: $file) { url in
+                SafeDocumentPreviewView(url: url).ignoresSafeArea()
+            }
+        }
+    }
+}
+
+struct SafeDocumentPreviewView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SafeDocumentPreviewController {
+        SafeDocumentPreviewController(url: url)
+    }
+
+    func updateUIViewController(_ controller: SafeDocumentPreviewController, context: Context) {}
+}
+
+/// QLPreviewController hosted as a child (so it installs no system toolbar).
+/// Done and Share are ours; Share always goes through MinisSharePolicy.
+final class SafeDocumentPreviewController: UIViewController, QLPreviewControllerDataSource {
+    private let fileURL: URL
+    private let preview = QLPreviewController()
+    private let navigationBar = UINavigationBar(frame: .zero)
+
+    init(url: URL) {
+        self.fileURL = url
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .fullScreen
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+
+        navigationBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(navigationBar)
+        let item = UINavigationItem(title: fileURL.lastPathComponent)
+        item.leftBarButtonItem = UIBarButtonItem(title: AppLocalized("Done"), style: .done,
+                                                  target: self, action: #selector(doneTapped))
+        item.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"),
+                                                   style: .plain, target: self,
+                                                   action: #selector(shareTapped))
+        navigationBar.items = [item]
+
+        preview.dataSource = self
+        addChild(preview)
+        preview.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(preview.view)
+        preview.didMove(toParent: self)
+        NSLayoutConstraint.activate([
+            navigationBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            navigationBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            navigationBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            preview.view.topAnchor.constraint(equalTo: navigationBar.bottomAnchor),
+            preview.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            preview.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            preview.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+    }
+
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+        fileURL as NSURL
+    }
+
+    @objc private func doneTapped() {
+        dismiss(animated: true)
+    }
+
+    @objc private func shareTapped() {
+        let sheet = MinisSharePolicy.controller(items: [fileURL])
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = navigationBar
+            popover.sourceRect = navigationBar.bounds
+            popover.permittedArrowDirections = .up
+        }
+        present(sheet, animated: true)
     }
 }
 

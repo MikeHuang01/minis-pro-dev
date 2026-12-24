@@ -1070,7 +1070,7 @@ struct AIChatView: View {
         // no Share/Done at all. .quickLookPreview presents the controller
         // itself full-screen, which brings the standard toolbar (Done, share
         // sheet, markup where supported) exactly as in Files.app.
-        .quickLookPreview($previewDocumentFile)
+        .modifier(MinisDocumentPreviewPresenter(file: $previewDocumentFile))
         .sheet(item: $previewPDFFile) { fileURL in
             MinisPDFPreviewSheet(url: fileURL)
         }

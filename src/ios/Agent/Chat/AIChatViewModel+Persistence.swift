@@ -387,6 +387,7 @@ extension AIChatViewModel {
         offloadScanCache.removeAll()
         sessionCompactionCount = 0
         guard let sessionId else { return }
+        let loadStart = CFAbsoluteTimeGetCurrent()
 
         let sinceAppear = (CFAbsoluteTimeGetCurrent() - Self.onAppearTimestamp) * 1000
         logger.info("[SessionLoad] loadSession START T+\(String(format: "%.0f", sinceAppear))ms session=\(sessionId) msgs=\(self.messages.count)")
@@ -1419,7 +1420,7 @@ extension AIChatViewModel {
     /// win. Unmatched ids still fall back to "tool" below.
     private static func collectToolSnapshots(
         from sourceMessages: [RawMessage],
-        resolver: (MediaRef) -> URL
+        resolver: @escaping (MediaRef) -> URL
     ) -> [ToolSnapshotItem] {
         var loadedSnapshots: [ToolSnapshotItem] = []
         var toolNameById: [String: String] = [:]

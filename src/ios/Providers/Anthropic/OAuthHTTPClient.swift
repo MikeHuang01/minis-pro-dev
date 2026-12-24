@@ -1008,7 +1008,12 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             QuotaObservationSink.recordAnthropicResponse(instanceId: quotaInstanceId, response: http)
         }
         do {
-            let forward = try definitionBridge?.receive(response: response) ?? response
+            let forward: URLResponse?
+            if let definitionBridge {
+                forward = try definitionBridge.receive(response: response)
+            } else {
+                forward = response
+            }
             if let forward {
                 client?.urlProtocol(self, didReceive: forward, cacheStoragePolicy: .notAllowed)
             }
@@ -2069,7 +2074,12 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
         }
         #endif
         do {
-            let forward = try definitionBridge?.receive(response: response) ?? response
+            let forward: URLResponse?
+            if let definitionBridge {
+                forward = try definitionBridge.receive(response: response)
+            } else {
+                forward = response
+            }
             if let forward {
                 client?.urlProtocol(self, didReceive: forward, cacheStoragePolicy: .notAllowed)
             }
@@ -2303,7 +2313,12 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
         }
         #endif
         do {
-            let forward = try definitionBridge?.receive(response: response) ?? response
+            let forward: URLResponse?
+            if let definitionBridge {
+                forward = try definitionBridge.receive(response: response)
+            } else {
+                forward = response
+            }
             if let forward {
                 client?.urlProtocol(self, didReceive: forward, cacheStoragePolicy: .notAllowed)
             }

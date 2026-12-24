@@ -1207,7 +1207,7 @@ struct ToolLiveSheet: View {
     /// Identity of the images this sheet currently shows.
     private var toolImageLoadKey: String {
         let path = block.imageFilePath ?? ""
-        let snapshotRef = currentSnapshot?.snapshot.mediaRef ?? ""
+        let snapshotRef = currentSnapshot?.snapshot.mediaRef?.relativePath ?? ""
         return "\(block.id.uuidString)|\(path)|\(snapshotRef)"
     }
 
@@ -1690,8 +1690,7 @@ struct ToolLiveSheet: View {
     private func snapshotContent(_ item: ToolSnapshotItem) -> some View {
         switch item.snapshot.type {
         case .image:
-            if let ref = item.snapshot.mediaRef {
-                _ = ref
+            if item.snapshot.mediaRef != nil {
                 if let img = snapshotImage ?? toolImage {
                     browserResultContent(image: img, text: block.content)
                 } else {

@@ -197,17 +197,23 @@ final class MirrorSpeedTestViewModel: ObservableObject {
                 await runAllTestsAndWait()
 
                 // Enable custom mirror and apply for every category that got a successful result
-                for cat in MirrorCategory.allCases {
-                    guard let fastest = results[cat]?.first(where: { $0.isSuccess }),
-                          !fastest.mirror.isOfficial else { continue }
-                    // Only apply if the fastest is NOT the official — otherwise no benefit
-                    selectedMirrorId[cat] = fastest.mirror.id
-                    useCustomMirror[cat] = true
-                    persistSelection(for: cat)
-                    applyMirror(for: cat)
-                }
+                await self.applyAutoDetectedMirrors()
             }
             logger.info("Auto mirror detection applied")
+        }
+    }
+
+    @MainActor
+    private func applyAutoDetectedMirrors() {
+        // Enable custom mirror and apply for every category that got a successful result
+        for cat in MirrorCategory.allCases {
+            guard let fastest = results[cat]?.first(where: { $0.isSuccess }),
+                  !fastest.mirror.isOfficial else { continue }
+            // Only apply if the fastest is NOT the official — otherwise no benefit
+            selectedMirrorId[cat] = fastest.mirror.id
+            useCustomMirror[cat] = true
+            persistSelection(for: cat)
+            applyMirror(for: cat)
         }
     }
 

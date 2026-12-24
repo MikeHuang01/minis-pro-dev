@@ -1255,7 +1255,7 @@ extension AIChatViewModel {
     /// win. Unmatched ids still fall back to "tool" below.
     private static func collectToolSnapshots(
         from sourceMessages: [RawMessage],
-        resolver: (MediaRef) -> URL
+        resolver: @escaping (MediaRef) -> URL
     ) -> [ToolSnapshotItem] {
         var loadedSnapshots: [ToolSnapshotItem] = []
         var toolNameById: [String: String] = [:]

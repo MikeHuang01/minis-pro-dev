@@ -131,21 +131,27 @@ enum UsageLedgerPolicy {
 
         if let index = entries.firstIndex(where: { $0.runSessionId == incoming.runSessionId }) {
             let old = entries[index]
-            if old.isTerminal, !incoming.isTerminal { return }
             var merged = incoming
             merged.inputTokens = max(old.inputTokens, incoming.inputTokens)
             merged.outputTokens = max(old.outputTokens, incoming.outputTokens)
             merged.cacheReadTokens = max(old.cacheReadTokens, incoming.cacheReadTokens)
             merged.cacheWriteTokens = max(old.cacheWriteTokens, incoming.cacheWriteTokens)
-            if merged.finishedAt == nil { merged.finishedAt = old.finishedAt }
+            if old.isTerminal {
+                // The first terminal write owns both the outcome and its end
+                // time; later snapshots/rewrites only refresh counters.
+                merged.finishedAt = old.finishedAt ?? merged.finishedAt
+            } else if merged.finishedAt == nil {
+                merged.finishedAt = old.finishedAt
+            }
             if merged.updatedAt < old.updatedAt { merged.updatedAt = old.updatedAt }
             if merged.jobId.isEmpty { merged.jobId = old.jobId }
             if merged.parentSessionId == nil { merged.parentSessionId = old.parentSessionId }
             if merged.model == nil { merged.model = old.model }
-            // Keep the terminal status when both sides are terminal: the first
-            // ending is the one the registry reported; a later rewrite only
-            // refreshes numbers, never the outcome.
-            if old.isTerminal, incoming.isTerminal { merged.status = old.status }
+            // A terminal row never downgrades to a late running snapshot, and
+            // a later terminal rewrite keeps the first reported outcome while
+            // still allowing its token buckets to rise. A late snapshot may
+            // therefore refresh numbers/updatedAt, never status/finishedAt.
+            if old.isTerminal { merged.status = old.status }
             entries[index] = merged
         } else {
             entries.append(incoming)

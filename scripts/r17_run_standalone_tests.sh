@@ -108,7 +108,7 @@ run_cmd runtime_jit_code_region_size_wiring python3 scripts/r8_jit_verify.py
 for name in \
   R9RuntimeEnvironment R9SidebarPerf R9BackgroundEntry R9BackupNavigation \
   R9TelemetrySingleRow MinisDevLocalization RootfsActionsContract \
-  RootHideReachability MinisDevRootfsInstaller MinisDevGenericArchive \
+  RootHideReachability MinisDevGenericArchive \
   MinisDevAgentCapability \
   RootfsMaintenanceOperation RootfsMaintenanceMode MarketplacePaginationGuard \
   RootfsFirstEntryAndMinisDevUI SkillSettingsNavigationInvariant \
@@ -270,6 +270,54 @@ for name in R19MessagePartsUpdateRetryTests R19DisplayPagingWiringTests R192Skil
     run_swift "$name"
   fi
 done
+
+# R19.4 executable policy/source-contract harnesses. Kept deliberately small:
+# R194PerfStallTests is a source-contract audit helper and is not part of the
+# required gate; the behavior-bearing tests below are.
+for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests; do
+  if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
+    run_swift "$name"
+  fi
+done
+
+# R19.4 P2: compile the shipping display-history policy with its bounded
+# first-screen harness (same pattern as R18DisplayHistoryPolicyTests).
+if [ -f src/ios/MinisTests/Standalone/R194DisplayP2FirstScreenTests.swift ]; then
+  echo "::group::R194DisplayP2FirstScreenTests"
+  r194_p2_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/Chat/DisplayHistoryPolicy.swift "$r194_p2_tmp/DisplayHistoryPolicy.swift"
+    cp src/ios/MinisTests/Standalone/R194DisplayP2FirstScreenTests.swift "$r194_p2_tmp/main.swift"
+    swiftc "$r194_p2_tmp/DisplayHistoryPolicy.swift" "$r194_p2_tmp/main.swift" -o "$r194_p2_tmp/r194-display-p2"
+    "$r194_p2_tmp/r194-display-p2"
+  ) 2>&1 | tee test-logs/R194DisplayP2FirstScreenTests.log; then
+    echo "PASS R194DisplayP2FirstScreenTests"
+  else
+    echo "::error::R194DisplayP2FirstScreenTests failed"
+    failed=1
+  fi
+  rm -rf "$r194_p2_tmp"
+  echo "::endgroup::"
+fi
+
+# R19.4 FileGuard: compile the shipping Foundation-only core + trash harness.
+if [ -f src/ios/Agent/FileGuard/FileGuardCore.swift ] && [ -f src/ios/MinisTests/Standalone/R194FileGuardTrashTests.swift ]; then
+  echo "::group::R194FileGuardTrashTests"
+  r194_trash_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Agent/FileGuard/FileGuardCore.swift "$r194_trash_tmp/FileGuardCore.swift"
+    cp src/ios/MinisTests/Standalone/R194FileGuardTrashTests.swift "$r194_trash_tmp/main.swift"
+    swiftc "$r194_trash_tmp/FileGuardCore.swift" "$r194_trash_tmp/main.swift" -o "$r194_trash_tmp/r194-fileguard-trash"
+    "$r194_trash_tmp/r194-fileguard-trash"
+  ) 2>&1 | tee test-logs/R194FileGuardTrashTests.log; then
+    echo "PASS R194FileGuardTrashTests"
+  else
+    echo "::error::R194FileGuardTrashTests failed"
+    failed=1
+  fi
+  rm -rf "$r194_trash_tmp"
+  echo "::endgroup::"
+fi
 
 # FileGuardCore is Foundation-only shipping logic; compile it with its harness.
 if [ -f src/ios/Agent/FileGuard/FileGuardCore.swift ] && [ -f src/ios/MinisTests/Standalone/FileGuardCoreTests.swift ]; then

@@ -57,10 +57,11 @@ enum DisplayHistoryRowKind: Equatable, Sendable {
 /// (`agentHistory` / `effectiveAgentHistory()`) is never planned or sliced by
 /// this type; it always stays complete.
 ///
-/// STATUS (R18.1 P2): groundwork only. `loadSession` still commits the full
-/// display array to `messages`; no list UI consumes this plan yet, so paging
-/// is NOT active. It exists so the turn-aligned window maths can be reviewed
-/// and executed independently before any UI wiring.
+/// STATUS: R19.2 bounded the list's RENDER window over a full `vm.messages`.
+/// R19.4 P2 additionally makes `vm.messages` itself the bounded window loaded
+/// by `loadSession` (from one DB tail page), while the model history stays
+/// complete. This legacy in-memory plan is kept for the full-array cases
+/// (remote sessions, no pager rows, tests).
 struct DisplayHistoryPagePlan: Equatable, Sendable {
     static let defaultPageSize = 60
 
@@ -272,16 +273,17 @@ enum DisplayHistoryPagePolicy {
         }
     }
 
-    /// Start INDEX of a bounded first-screen window over the COMPLETE display
-    /// array (`vm.messages`, always full). The window begins at the earliest
-    /// user turn whose row count still fits `maxRows` from the tail — i.e. the
-    /// trailing `maxRows` rows, walked UP to a visible turn boundary so the
-    /// first screen never opens on an assistant reply sliced off its user turn.
+    /// Start INDEX of a bounded first-screen window over the display array the
+    /// list was given. Before R19.4 that array was the complete `vm.messages`
+    /// (always full); with the R19.4 P2 bounded load it is already the loaded
+    /// window, and this returns 0 when the window fits `maxRows`. The window
+    /// begins at the earliest user turn whose row count still fits `maxRows`
+    /// from the tail — i.e. the trailing `maxRows` rows, walked UP to a visible
+    /// turn boundary so the first screen never opens on an assistant reply
+    /// sliced off its user turn.
     ///
     /// Returns 0 when the whole array fits (short sessions render everything,
-    /// identical to the pre-paging behaviour), so only genuinely long sessions
-    /// take a bounded window — and even then `vm.messages` is never truncated:
-    /// this only decides which SLICE the list renders.
+    /// identical to the pre-paging behaviour).
     static func boundedFirstScreenStart(
         rows: [DisplayWindowRow],
         maxRows: Int
@@ -311,5 +313,43 @@ enum DisplayHistoryPagePolicy {
         // The older page is ascending; its newest row must sit strictly above
         // the current window's first row, otherwise it overlaps and must be cut.
         return last.cursor.sortOrder < firstKeptSortOrder
+    }
+
+    // MARK: - R19.4 P2: bounded window projection over a complete display array
+
+    /// One display row of a COMPLETE array as the R19.4 window slice sees it:
+    /// the inclusive raw `sortOrder` range the row was folded from
+    /// (`sourceSortOrder ... lastSourceSortOrder`), or a compact divider.
+    struct DisplayRowSpan: Equatable, Sendable {
+        let firstSortOrder: Int
+        let lastSortOrder: Int
+        let isDivider: Bool
+
+        init(firstSortOrder: Int, lastSortOrder: Int? = nil, isDivider: Bool = false) {
+            self.firstSortOrder = firstSortOrder
+            self.lastSortOrder = lastSortOrder ?? firstSortOrder
+            self.isDivider = isDivider
+        }
+    }
+
+    /// Start INDEX of the bounded window (first raw row `firstSortOrder`)
+    /// inside a COMPLETE display array. A non-divider row belongs to the window
+    /// when its inclusive raw range REACHES `firstSortOrder` — so an assistant
+    /// message folded from rows on both sides of a page boundary keeps its
+    /// blocks instead of being dropped. Returns nil when no row reaches the
+    /// boundary (the caller then keeps the array as is).
+    static func windowStartIndex(in rows: [DisplayRowSpan], firstSortOrder: Int) -> Int? {
+        rows.firstIndex { row in
+            guard !row.isDivider else { return false }
+            return row.lastSortOrder >= firstSortOrder
+        }
+    }
+
+    /// True when a compact divider sits immediately above the first kept row:
+    /// that divider belongs at the top of the bounded window. A divider further
+    /// above (with dropped rows between) stays outside the window.
+    static func windowIncludesLeadingDivider(in rows: [DisplayRowSpan], firstKept: Int) -> Bool {
+        guard firstKept > 0, firstKept < rows.count else { return false }
+        return rows[firstKept - 1].isDivider
     }
 }

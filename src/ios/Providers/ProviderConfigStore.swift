@@ -1770,6 +1770,21 @@ final class ProviderConfigStore: ObservableObject {
             config.modelEntries.filter { $0.providerInstanceId == instanceId && !$0.isHidden })
     }
 
+    /// [R19.4 perf] Number of entries a picker would show for one instance.
+    /// Same visibility rule as `visibleEntries(for:)` (`!isHidden`), without
+    /// ranking. The Providers-list row badge only needs the count; routing it
+    /// through `visibleEntries(for:)` ranked every entry and forced the whole
+    /// models.dev release index to build on the main thread while the list was
+    /// appearing (504 ms stall in the R19.3 device log).
+    func visibleEntryCount(for instanceId: String) -> Int {
+        var count = 0
+        for entry in config.modelEntries
+        where entry.providerInstanceId == instanceId && !entry.isHidden {
+            count += 1
+        }
+        return count
+    }
+
     /// [T-model-release-ranking] Release-rank sort that ranks each entry ONCE
     /// (decorate-sort-undecorate), which is what every list-shaped caller should
     /// use instead of `sorted(by: releaseRankOrder)`.

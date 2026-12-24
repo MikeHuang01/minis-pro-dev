@@ -23,6 +23,16 @@ struct PreparedDisplayHistory: @unchecked Sendable {
     let displayDrafts: [ChatMessageDraft?]
 }
 
+/// R19.4 P2: immutable result of the MODEL-ONLY preparation of the complete
+/// raw array (`prepareModelHistory`). Same rows, same conversion and same
+/// `dbMessageId` stamping as `PreparedDisplayHistory.agentMessages`; the
+/// full-session display drafts are simply not built alongside it, because the
+/// first screen was already rendered from a bounded tail page.
+struct PreparedModelHistory: @unchecked Sendable {
+    /// Full model history, index-aligned with the input `rawMessages`.
+    let agentMessages: [AgentMessage]
+}
+
 enum DisplayHistoryPreparer {
     /// Pure, synchronous preparation. Safe to call from any thread/actor; all
     /// inputs are value types and the media resolver is derived from a URL.
@@ -59,6 +69,67 @@ enum DisplayHistoryPreparer {
     static func prepareOffMain(rawMessages: [RawMessage], showThinking: Bool, mediaBaseURL: URL) async -> PreparedDisplayHistory {
         await Task.detached(priority: .userInitiated) {
             prepare(rawMessages: rawMessages, showThinking: showThinking, mediaBaseURL: mediaBaseURL)
+        }.value
+    }
+
+    // MARK: - R19.4 P2: split preparation for the two-phase session load
+
+    /// Model half of preparing the COMPLETE raw array: every row becomes one
+    /// `AgentMessage` (bridge rows, tool-result carriers and reasoning
+    /// included) with its `dbMessageId` stamped, exactly like `prepare`.
+    ///
+    /// Nothing is windowed or dropped here; the only difference from `prepare`
+    /// is that the display drafts of the whole session are not built on this
+    /// pass — the first screen already has the drafts for its bounded page.
+    static func prepareModelHistory(rawMessages: [RawMessage], mediaBaseURL: URL) -> PreparedModelHistory {
+        let resolver: (MediaRef) -> URL = { ref in
+            mediaBaseURL.appendingPathComponent(ref.relativePath)
+        }
+        var history: [AgentMessage] = []
+        history.reserveCapacity(rawMessages.count)
+        for raw in rawMessages {
+            var agentMsg = raw.toAgentMessage(mediaResolver: resolver)
+            agentMsg.dbMessageId = raw.id
+            history.append(agentMsg)
+        }
+        return PreparedModelHistory(agentMessages: history)
+    }
+
+    /// Runs `prepareModelHistory` on a detached, utility-priority task. The
+    /// first screen is already on screen at this point, so Phase B must not
+    /// compete with user input at `.userInitiated`. The caller validates the
+    /// result with `DisplayHistoryCommitPolicy` before committing it.
+    static func prepareModelHistoryOffMain(rawMessages: [RawMessage], mediaBaseURL: URL) async -> PreparedModelHistory {
+        await Task.detached(priority: .utility) {
+            prepareModelHistory(rawMessages: rawMessages, mediaBaseURL: mediaBaseURL)
+        }.value
+    }
+
+    /// Display half of preparing ONE bounded raw page: a pure
+    /// `ChatMessageDraft` per non-bridge row, index-aligned with the input.
+    /// Used by the bounded first-screen read, so its cost scales with the page
+    /// (and never with the session).
+    static func prepareDisplayDrafts(rawMessages: [RawMessage], showThinking: Bool, mediaBaseURL: URL) -> [ChatMessageDraft?] {
+        let resolver: (MediaRef) -> URL = { ref in
+            mediaBaseURL.appendingPathComponent(ref.relativePath)
+        }
+        var drafts: [ChatMessageDraft?] = []
+        drafts.reserveCapacity(rawMessages.count)
+        for raw in rawMessages {
+            if raw.isInternalBridge {
+                drafts.append(nil)
+            } else {
+                drafts.append(raw.toDisplayDraft(mediaResolver: resolver, showThinking: showThinking))
+            }
+        }
+        return drafts
+    }
+
+    /// Runs `prepareDisplayDrafts` on a detached, user-initiated task for the
+    /// bounded first-screen page (this is on the path to the first paint).
+    static func prepareDisplayDraftsOffMain(rawMessages: [RawMessage], showThinking: Bool, mediaBaseURL: URL) async -> [ChatMessageDraft?] {
+        await Task.detached(priority: .userInitiated) {
+            prepareDisplayDrafts(rawMessages: rawMessages, showThinking: showThinking, mediaBaseURL: mediaBaseURL)
         }.value
     }
 }

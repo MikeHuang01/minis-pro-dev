@@ -2,6 +2,24 @@ import Foundation
 
 private let logger = AppLogger(category: "AIChatVM")
 
+/// R19.4 P2: the bounded first-screen page read by Phase A, kept in memory so
+/// Phase B can finish the display window (history anchors, compact-marker
+/// slice) without a second database read or a full-session display build.
+private struct BoundedDisplayWindowState {
+    /// Raw rows of ONE turn-aligned tail page, ascending (a real SQL LIMIT).
+    let rawMessages: [RawMessage]
+    /// Display drafts index-aligned with `rawMessages` (nil = internal bridge).
+    let displayDrafts: [ChatMessageDraft?]
+    /// True when `rawMessages` reaches the session's first row.
+    let pageStartsAtSessionStart: Bool
+    /// `sortOrder` of the page's first raw row — where the window begins.
+    let firstSortOrder: Int
+    /// The bounded `ChatMessage` window Phase A committed, when the commit
+    /// gate accepted it. Phase B reuses these objects so the post-load
+    /// snapshot keeps the same item identities (no needless diff / scroll).
+    var committedUI: [ChatMessage]? = nil
+}
+
 // MARK: - Session Persistence
 
 extension AIChatViewModel {
@@ -289,7 +307,67 @@ extension AIChatViewModel {
 
         let loadStart = CFAbsoluteTimeGetCurrent()
 
-        // Phase 1: Load raw messages from DB
+        // [T-ios-token-usage-reload-per-iteration] Zero the session token
+        // accumulators BEFORE the empty-session early return below, so switching
+        // this vm from a non-empty session to an empty one doesn't leave the old
+        // session's totals stranded in the sheet. Rebuilt from rawMessages further
+        // down for non-empty sessions. loadSession can run repeatedly for one vm
+        // (reopen, sync catch-up), and these are never zeroed elsewhere — without
+        // this a reopened session would double-count on each reload.
+        sessionInputTokens = 0
+        sessionOutputTokens = 0
+        sessionCacheReadTokens = 0
+        sessionCacheWriteTokens = 0
+        sessionCompactionCount = 0
+        // [T-ios-composer-telemetry-ttft] 重新加载/恢复会话时旧的首 Token
+        // 读数已不属于当前显示的历史，和计数器一起清掉，直到本会话再次
+        // 真实测到首输出（它不是持久化数据，不会从数据库恢复）。
+        resetFirstTokenLatency()
+
+        // R19.4 P2 (Phase A): bounded first screen.
+        //
+        // The first paint is built from ONE turn-aligned tail page read with a
+        // real SQL LIMIT (`loadDisplayTailPage`) plus a display-only off-main
+        // conversion of just those rows. Neither the full `parts_json` decode
+        // (`loadMessages`) nor the full `agentHistory` / full display array is
+        // required before the list can render. Phase B below still loads the
+        // COMPLETE model history and every full-session quantity before
+        // `loadSession()` returns, so callers that await this method keep their
+        // old post-condition (agentHistory / toolSnapshots / token stats are
+        // complete); only `messages` stays bounded to the loaded window.
+        let resolver = await ChatStore.shared.mediaFileURLResolver()
+        let displayGeneration = DisplayHistoryLoadTracker.shared.begin(for: self)
+        let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
+        let mediaBaseURL = ChatStore.shared.minisBaseURL
+        var boundedWindow: BoundedDisplayWindowState?
+        if remoteDeviceId == nil {
+            let previewStart = CFAbsoluteTimeGetCurrent()
+            let previewFingerprint = await ChatStore.shared.sessionMessageFingerprint(
+                sessionId: sessionId, deviceId: remoteDeviceId
+            )
+            if previewFingerprint != nil {
+                boundedWindow = await prepareBoundedDisplayPreviewIfStillCurrent(
+                    sessionId: sessionId,
+                    generation: displayGeneration,
+                    loadedFingerprint: previewFingerprint,
+                    showThinking: showThinking,
+                    mediaBaseURL: mediaBaseURL,
+                    resolver: resolver
+                )
+            }
+            let previewElapsed = (CFAbsoluteTimeGetCurrent() - previewStart) * 1000
+            logger.info("[SessionLoad][P2] Phase A sid=\(sessionId.prefix(8)) rawRows=\(boundedWindow?.rawMessages.count ?? 0) previewCommitted=\(boundedWindow?.committedUI != nil) gen=\(displayGeneration) elapsed=\(String(format: "%.1f", previewElapsed))ms")
+            // A newer load took over while the bounded page was being prepared:
+            // that load owns the VM state now, so this older call must not run
+            // Phase B.
+            if DisplayHistoryLoadTracker.shared.current(for: self) != displayGeneration { return }
+            // Give the main run loop a chance to apply / paint the bounded
+            // preview before Phase B starts its full-history work.
+            await Task.yield()
+        }
+
+        // Phase 1: Load raw messages from DB (COMPLETE — the model transcript,
+        // usage sums and tool snapshots need every row).
         let dbStart = CFAbsoluteTimeGetCurrent()
         // R18 P1: snapshot the body-free baseline BEFORE decoding rows. If a
         // concurrent writer lands between these two reads, this baseline stays
@@ -316,22 +394,6 @@ extension AIChatViewModel {
         // a fresh view model), the first reload after a load could not tell a
         // reorder from "no baseline yet" (hasReorderedMessages requires != 0).
         lastKnownDbOrderHash = Self.computeOrderHash(of: rawMessages)
-        // [T-ios-token-usage-reload-per-iteration] Zero the session token
-        // accumulators BEFORE the empty-session early return below, so switching
-        // this vm from a non-empty session to an empty one doesn't leave the old
-        // session's totals stranded in the sheet. Rebuilt from rawMessages further
-        // down for non-empty sessions. loadSession can run repeatedly for one vm
-        // (reopen, sync catch-up), and these are never zeroed elsewhere — without
-        // this a reopened session would double-count on each reload.
-        sessionInputTokens = 0
-        sessionOutputTokens = 0
-        sessionCacheReadTokens = 0
-        sessionCacheWriteTokens = 0
-        sessionCompactionCount = 0
-        // [T-ios-composer-telemetry-ttft] 重新加载/恢复会话时旧的首 Token
-        // 读数已不属于当前显示的历史，和计数器一起清掉，直到本会话再次
-        // 真实测到首输出（它不是持久化数据，不会从数据库恢复）。
-        resetFirstTokenLatency()
         guard !rawMessages.isEmpty else {
             logger.info("[SessionLoad] \(sessionId) — empty session, DB query took \(String(format: "%.1f", dbElapsed))ms")
             // Still mount minis even for empty sessions so /var/minis works in terminal
@@ -340,27 +402,51 @@ extension AIChatViewModel {
             return
         }
 
-        let resolver = await ChatStore.shared.mediaFileURLResolver()
         logger.info("[SessionLoad] \(sessionId) — Phase 1 DB load: \(String(format: "%.1f", dbElapsed))ms (\(rawMessages.count) messages)")
 
-        // R18 P2: capture this load's identity, then run the expensive
-        // RawMessage → model/display conversion OFF the main actor. The model
-        // history is still built from every row; only the conversion thread
-        // changes. `preparedDisplayHistoryIfStillCurrent` re-checks generation,
-        // session id, body-free fingerprint and running flags after the await,
-        // and returns nil when the snapshot must not be committed.
-        let displayGeneration = DisplayHistoryLoadTracker.shared.begin(for: self)
-        let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
-        let mediaBaseURL = ChatStore.shared.minisBaseURL
-        guard let preparedDisplay = await preparedDisplayHistoryIfStillCurrent(
-            rawMessages: rawMessages,
-            showThinking: showThinking,
-            mediaBaseURL: mediaBaseURL,
-            generation: displayGeneration,
-            sessionId: sessionId,
-            loadedFingerprint: loadedFingerprint,
-            reason: "loadSession"
-        ) else { return }
+        // R19.4 P2 (Phase B preparation): the COMPLETE model transcript.
+        //
+        // A compact marker needs the full display array for its divider math, so
+        // that case (and remote sessions / a failed preview page read) keeps the
+        // proven full `preparedDisplayHistoryIfStillCurrent` path. Everything
+        // else converts ONLY the model side: the full-session display drafts and
+        // full `ChatMessage` array are never built on the hot path.
+        let compactMarkerForLoad = remoteDeviceId == nil
+            ? await ChatStore.shared.latestCompactMarker(sessionId: sessionId)
+            : nil
+        let usesBoundedModelOnlyHistory = boundedWindow != nil && compactMarkerForLoad == nil
+        let loadedAgentMessages: [AgentMessage]
+        let preparedFullDisplay: PreparedDisplayHistory?
+        if usesBoundedModelOnlyHistory {
+            guard let preparedModel = await preparedModelHistoryIfStillCurrent(
+                rawMessages: rawMessages,
+                mediaBaseURL: mediaBaseURL,
+                generation: displayGeneration,
+                sessionId: sessionId,
+                loadedFingerprint: loadedFingerprint,
+                reason: "loadSession"
+            ) else { return }
+            loadedAgentMessages = preparedModel.agentMessages
+            preparedFullDisplay = nil
+        } else {
+            // R18 P2: capture this load's identity, then run the expensive
+            // RawMessage → model/display conversion OFF the main actor. The model
+            // history is still built from every row; only the conversion thread
+            // changes. `preparedDisplayHistoryIfStillCurrent` re-checks generation,
+            // session id, body-free fingerprint and running flags after the await,
+            // and returns nil when the snapshot must not be committed.
+            guard let preparedDisplay = await preparedDisplayHistoryIfStillCurrent(
+                rawMessages: rawMessages,
+                showThinking: showThinking,
+                mediaBaseURL: mediaBaseURL,
+                generation: displayGeneration,
+                sessionId: sessionId,
+                loadedFingerprint: loadedFingerprint,
+                reason: "loadSession"
+            ) else { return }
+            loadedAgentMessages = preparedDisplay.agentMessages
+            preparedFullDisplay = preparedDisplay
+        }
 
         // Phase 2: build agent history FIRST, then the display array.
         //
@@ -370,6 +456,11 @@ extension AIChatViewModel {
         // merge pass lives in the shared, pure `Self.buildDisplayMessages`
         // (extracted verbatim from the old inline loop) so the full path here and
         // the bounded pager share ONE implementation.
+        //
+        // R19.4 P2: with a bounded window in hand the display side is built for
+        // those rows only (reusing the exact `ChatMessage`s Phase A committed
+        // when there are any); otherwise the full display array is built exactly
+        // as before (remote sessions, a failed page read, compact markers).
         let buildStart = CFAbsoluteTimeGetCurrent()
         let phase2aStart = CFAbsoluteTimeGetCurrent()
 
@@ -383,7 +474,7 @@ extension AIChatViewModel {
             // belong in history (the …user(tool_result) → assistant(bridge) →
             // user(queued)… sequence must survive reload) and are skipped ONLY on
             // the display side below.
-            let agentMsg = preparedDisplay.agentMessages[rawIndex]
+            let agentMsg = loadedAgentMessages[rawIndex]
             loadedHistory.append(agentMsg)
         }
 
@@ -391,14 +482,39 @@ extension AIChatViewModel {
         // agentHistory entry exactly as the old inline loop did (`agentMsg
         // .anchorId`, index-aligned with rawMessages).
         let rawHistoryAnchors = loadedHistory.map { $0.anchorId }
-        var loadedUIMessages: [ChatMessage] = Self.buildDisplayMessages(
-            rawMessages: rawMessages,
-            displayDrafts: preparedDisplay.displayDrafts,
-            resolver: resolver,
-            anchorIdForRawIndex: { idx in
-                idx >= 0 && idx < rawHistoryAnchors.count ? rawHistoryAnchors[idx] : nil
+        var loadedUIMessages: [ChatMessage]
+        if let preparedDisplay = preparedFullDisplay {
+            loadedUIMessages = Self.buildDisplayMessages(
+                rawMessages: rawMessages,
+                displayDrafts: preparedDisplay.displayDrafts,
+                resolver: resolver,
+                anchorIdForRawIndex: { idx in
+                    idx >= 0 && idx < rawHistoryAnchors.count ? rawHistoryAnchors[idx] : nil
+                }
+            )
+        } else if let window = boundedWindow {
+            if let committedUI = window.committedUI {
+                // Phase A's bounded rows are already on screen: keep the same
+                // ChatMessage objects (stable item ids) and only link the user
+                // bubbles to the model entries Phase B just built.
+                Self.stampBoundedWindowAnchors(
+                    in: committedUI,
+                    window: window,
+                    fullRawMessages: rawMessages,
+                    loadedHistory: loadedHistory
+                )
+                loadedUIMessages = committedUI
+            } else {
+                loadedUIMessages = Self.buildBoundedDisplayWindow(
+                    window: window,
+                    fullRawMessages: rawMessages,
+                    loadedHistory: loadedHistory,
+                    resolver: resolver
+                )
             }
-        )
+        } else {
+            loadedUIMessages = []
+        }
 
         // [T-user-ask-notsent-merge] Not-sent user_ask runs, now that every
         // tool result has set its block's status.
@@ -435,17 +551,7 @@ extension AIChatViewModel {
         // are orphaned tool_uses whose tool_result user message was never
         // persisted (app killed / run cancelled mid-flight). Mark them .cancelled
         // so the UI no longer shows a spinner forever.
-        for uiMsg in loadedUIMessages {
-            for block in uiMsg.blocks {
-                guard let status = block.toolStatus else { continue }
-                switch status {
-                case .running, .streaming:
-                    block.toolStatus = .cancelled
-                default:
-                    break
-                }
-            }
-        }
+        Self.finalizeOrphanedToolBlocks(in: loadedUIMessages)
 
         let phase2aElapsed = (CFAbsoluteTimeGetCurrent() - phase2aStart) * 1000
 
@@ -459,7 +565,10 @@ extension AIChatViewModel {
         //
         // Fallback chain for legacy markers (no firstKeptMessageId):
         //   firstKeptMessageId → boundaryMessageId → firstKeptSortOrder
-        let compactMarker = remoteDeviceId == nil ? await ChatStore.shared.latestCompactMarker(sessionId: sessionId) : nil
+        // R19.4 P2: the marker was read BEFORE Phase B's preparation so the
+        // bounded (no-marker) and full-display (marker) paths could be chosen
+        // before preparing; publish it only now that the gated snapshot is ours.
+        let compactMarker = compactMarkerForLoad
         self.cachedLatestMarker = compactMarker
         self.sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)
         if let marker = compactMarker {
@@ -673,6 +782,20 @@ extension AIChatViewModel {
             logger.info("[Compact] ━━━ Phase 2.5 DONE: \(compactedUICount) compacted + divider + \(keptUICount) active ━━━")
         }
 
+        // R19.4 P2: a compacted session took the full-display path above so the
+        // proven divider/graying math could run unchanged. Keep what the list
+        // renders bounded: slice the marked array back to the window that starts
+        // at the first-screen page's first raw row. A compact divider sitting
+        // immediately above that row stays at the top of the slice; anything
+        // above it is dropped (the list loads older rows from DB pages).
+        if let window = boundedWindow, compactMarker != nil {
+            loadedUIMessages = Self.boundedDisplayWindowSlice(
+                of: loadedUIMessages,
+                firstSortOrder: window.firstSortOrder,
+                pageStartsAtSessionStart: window.pageStartsAtSessionStart
+            )
+        }
+
         // Defer assigning messages until after Phase 3 (tool snapshots) so the
         // UI never sees messages without their corresponding snapshot data.
         agentHistory = loadedHistory
@@ -756,9 +879,10 @@ extension AIChatViewModel {
         logger.info("[SessionLoad] \(sessionId) — Phase 2 build messages: \(String(format: "%.1f", buildElapsed))ms (\(loadedUIMessages.count) UI messages, \(loadedHistory.count) history entries, estimated ~\(restoredEstimate) context tokens)")
         logger.info("[SessionLoad] \(sessionId) — Phase 2 breakdown: [2a iterate: \(String(format: "%.1f", phase2aElapsed)) | 2.5 compact: \(String(format: "%.1f", phase25Elapsed)) | 2sig thoughts: \(String(format: "%.1f", phase2sigElapsed)) | 2b attrStr: \(String(format: "%.1f", phase2bElapsed))]ms")
 
-        // Phase 3: Extract tool snapshots
+        // Phase 3: Extract tool snapshots (complete — every persisted row).
         let snapshotStart = CFAbsoluteTimeGetCurrent()
-        var loadedSnapshots: [ToolSnapshotItem] = []
+        // R19.4 P2: shared with Phase A, which builds the same snapshots for
+        // the bounded first-screen page from that page's raw rows only.
         // [T-ios-longsession-coldload #278] Index toolUseId → name ONCE instead
         // of calling findToolName() per tool result, which rescanned every
         // message and every part each time — O(n²) on exactly the tool-heavy
@@ -768,40 +892,7 @@ extension AIChatViewModel {
         // match in message order, so the index keeps the first write for a
         // duplicate id (`if index[id] == nil`) rather than letting a later one
         // win. Unmatched ids still fall back to "tool" below.
-        var toolNameById: [String: String] = [:]
-        for raw in rawMessages {
-            for part in raw.parts {
-                if case .toolUse(let tu) = part, toolNameById[tu.toolUseId] == nil {
-                    toolNameById[tu.toolUseId] = tu.name
-                }
-            }
-        }
-        for raw in rawMessages {
-            for part in raw.parts {
-                if case .toolResult(let tr) = part, let snap = tr.snapshot {
-                    let toolName = toolNameById[tr.toolUseId] ?? "tool"
-                    // For file_write: ensure snapshot contains file content, not just tool result
-                    let finalSnap: ToolSnapshot
-                    if toolName == "file_write",
-                       let text = snap.text, text.hasPrefix("Wrote to ") || text.hasPrefix("Appended to ") {
-                        // Old-format snapshot — recover file content from ToolUse input or disk
-                        let fileContent = Self.recoverFileWriteContent(for: tr.toolUseId, in: rawMessages)
-                        if let fileContent, !fileContent.isEmpty {
-                            let lines = fileContent.components(separatedBy: "\n")
-                            let preview = lines.prefix(200).joined(separator: "\n")
-                            finalSnap = ToolSnapshot(type: .text, text: preview, mediaRef: nil, duration: snap.duration)
-                        } else {
-                            finalSnap = snap
-                        }
-                    } else {
-                        finalSnap = snap
-                    }
-                    loadedSnapshots.append(ToolSnapshotItem(
-                        id: tr.toolUseId, toolName: toolName, snapshot: finalSnap, mediaResolver: resolver
-                    ))
-                }
-            }
-        }
+        let loadedSnapshots = Self.collectToolSnapshots(from: rawMessages, resolver: resolver)
         // Assign snapshots and messages together so the UI renders with
         // complete data — prevents tables/images from rendering without snapshots.
         toolSnapshots = loadedSnapshots
@@ -945,6 +1036,263 @@ extension AIChatViewModel {
         let totalElapsed = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
         let totalSinceAppear = (CFAbsoluteTimeGetCurrent() - Self.onAppearTimestamp) * 1000
         logger.info("[SessionLoad] \(sessionId) — TOTAL: \(String(format: "%.1f", totalElapsed))ms T+\(String(format: "%.0f", totalSinceAppear))ms [DB: \(String(format: "%.1f", dbElapsed)) | Build: \(String(format: "%.1f", buildElapsed)) | Snapshots: \(String(format: "%.1f", snapshotElapsed)) | Mount: \(String(format: "%.1f", mountElapsed))]")
+    }
+
+    // MARK: - R19.4 P2: bounded first-screen display (Phase A)
+
+    /// Phase A of the two-phase session load: read ONE turn-aligned tail page
+    /// straight from SQLite (a real keyset `LIMIT` inside `loadDisplayTailPage`
+    /// — never the whole session), convert ONLY those rows to display drafts
+    /// off the main actor, and — when the commit gate still accepts the
+    /// snapshot — commit a bounded `messages` window so the list can paint its
+    /// first screen while Phase B builds the complete model history.
+    ///
+    /// Nothing here touches `agentHistory`: the model transcript is Phase B's
+    /// job and is still built from every row before `loadSession()` returns.
+    ///
+    /// The commit gate is the same `DisplayHistoryCommitPolicy` the full load
+    /// uses (generation, session id, body-free fingerprint, idle flags). If a
+    /// writer, a newer load or a running turn makes the snapshot stale, nothing
+    /// is committed and Phase B's own gate decides what may land. The read page
+    /// is returned either way so Phase B can build the bounded window from it
+    /// without a second database read.
+    private func prepareBoundedDisplayPreviewIfStillCurrent(
+        sessionId: String,
+        generation: UInt64,
+        loadedFingerprint: SessionMessageFingerprint?,
+        showThinking: Bool,
+        mediaBaseURL: URL,
+        resolver: @escaping (MediaRef) -> URL
+    ) async -> BoundedDisplayWindowState? {
+        let prepStart = CFAbsoluteTimeGetCurrent()
+        let page = await ChatStore.shared.loadDisplayTailPage(
+            sessionId: sessionId,
+            pageRowBudget: DisplayHistoryPagePolicy.defaultPageRowBudget
+        )
+        guard let firstRaw = page.messages.first else { return nil }
+        let lastSortOrder = page.messages.last?.sortOrder ?? firstRaw.sortOrder
+        let drafts = await DisplayHistoryPreparer.prepareDisplayDraftsOffMain(
+            rawMessages: page.messages, showThinking: showThinking, mediaBaseURL: mediaBaseURL
+        )
+        let prepElapsed = (CFAbsoluteTimeGetCurrent() - prepStart) * 1000
+        var state = BoundedDisplayWindowState(
+            rawMessages: page.messages,
+            displayDrafts: drafts,
+            pageStartsAtSessionStart: !page.hasEarlier,
+            firstSortOrder: firstRaw.sortOrder
+        )
+        // Re-read the body-free fingerprint after the off-main window: a write
+        // that completed meanwhile must not be hidden behind the older page.
+        let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(
+            sessionId: sessionId, deviceId: remoteDeviceId
+        )
+        let fingerprintUnchanged = fingerprintAfter == loadedFingerprint
+        let generationNow = DisplayHistoryLoadTracker.shared.current(for: self)
+        let stillCurrent = DisplayHistoryCommitPolicy.accepts(
+            generation: generation,
+            currentGeneration: generationNow,
+            sessionId: sessionId,
+            currentSessionId: self.sessionId,
+            fingerprintUnchanged: fingerprintUnchanged,
+            isProcessing: isProcessing,
+            isCompacting: isCompacting,
+            isTruncatingForRetry: isTruncatingForRetry
+        )
+        guard stillCurrent else {
+            logger.info("[SessionLoad][P2] preview ABANDON stale reason=loadSession sid=\(sessionId.prefix(8)) gen=\(generation)/\(generationNow) sameSession=\(self.sessionId == sessionId) fpUnchanged=\(fingerprintUnchanged) processing=\(self.isProcessing) compacting=\(self.isCompacting) truncating=\(self.isTruncatingForRetry)")
+            return state
+        }
+        let ui = Self.buildDisplayMessages(
+            rawMessages: state.rawMessages,
+            displayDrafts: state.displayDrafts,
+            resolver: resolver,
+            anchorIdForRawIndex: nil
+        )
+        guard !ui.isEmpty else { return state }
+        Self.finalizeOrphanedToolBlocks(in: ui)
+        let snapshots = Self.collectToolSnapshots(from: state.rawMessages, resolver: resolver)
+        // Snapshot + messages are committed together so a preview cell never
+        // renders without its tool-snapshot data (same invariant as Phase 3).
+        toolSnapshots = snapshots
+        loadedDisplayRowIds = Set(ui.map { $0.id })
+        // Mark the preview BEFORE publishing `messages`: the coordinator asks
+        // `hasCommittedDisplayPreview` during the sink that `@Published` fires.
+        DisplayFirstScreenPreviewTracker.shared.markCommitted(
+            for: self, sessionId: sessionId, generation: generation
+        )
+        messages = ui
+        state.committedUI = ui
+        logger.info("[SessionLoad][P2] preview COMMIT sid=\(sessionId.prefix(8)) rawRows=\(state.rawMessages.count) ui=\(ui.count) snapshots=\(snapshots.count) firstSO=\(state.firstSortOrder) lastSO=\(lastSortOrder) offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
+        return state
+    }
+
+    /// R19.4 P2: build the bounded window's display messages from its OWN raw
+    /// page (never the full session), linking each user bubble to the matching
+    /// full-history entry now that Phase B has built `loadedHistory`.
+    private static func buildBoundedDisplayWindow(
+        window: BoundedDisplayWindowState,
+        fullRawMessages: [RawMessage],
+        loadedHistory: [AgentMessage],
+        resolver: (MediaRef) -> URL
+    ) -> [ChatMessage] {
+        var rawIndexById: [String: Int] = [:]
+        rawIndexById.reserveCapacity(fullRawMessages.count)
+        for (index, raw) in fullRawMessages.enumerated() where rawIndexById[raw.id] == nil {
+            rawIndexById[raw.id] = index
+        }
+        let page = window.rawMessages
+        return Self.buildDisplayMessages(
+            rawMessages: page,
+            displayDrafts: window.displayDrafts,
+            resolver: resolver,
+            anchorIdForRawIndex: { pageIndex in
+                guard pageIndex >= 0, pageIndex < page.count,
+                      let fullIndex = rawIndexById[page[pageIndex].id],
+                      fullIndex < loadedHistory.count else { return nil }
+                return loadedHistory[fullIndex].anchorId
+            }
+        )
+    }
+
+    /// R19.4 P2: re-link the first-screen bubbles Phase A committed (anchors
+    /// were deliberately left nil there — the model entries did not exist yet)
+    /// to the full `agentHistory` entries Phase B just built. Bubbles are
+    /// matched in order to the page's visible user rows by raw row id, so even
+    /// a (defensive) duplicate sortOrder maps to the same entry the full build
+    /// would have chosen for that row.
+    private static func stampBoundedWindowAnchors(
+        in uiMessages: [ChatMessage],
+        window: BoundedDisplayWindowState,
+        fullRawMessages: [RawMessage],
+        loadedHistory: [AgentMessage]
+    ) {
+        guard !uiMessages.isEmpty else { return }
+        var rawIndexById: [String: Int] = [:]
+        rawIndexById.reserveCapacity(fullRawMessages.count)
+        for (index, raw) in fullRawMessages.enumerated() where rawIndexById[raw.id] == nil {
+            rawIndexById[raw.id] = index
+        }
+        let page = window.rawMessages
+        var uiCursor = 0
+        for (pageIndex, raw) in page.enumerated() {
+            // Mirror the visibility rule `buildDisplayMessages` applies before it
+            // starts a real user bubble: bridges, tool-result carriers and rows
+            // whose draft renders nothing (empty text, no attachments/blocks)
+            // never produce one.
+            guard raw.role == .user,
+                  !raw.isInternalBridge,
+                  !raw.isToolResultOnly,
+                  !raw.isInternalResultCarrier else { continue }
+            guard pageIndex < window.displayDrafts.count,
+                  let draft = window.displayDrafts[pageIndex] else { continue }
+            let rendersSomething = !draft.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !draft.attachments.isEmpty
+                || !draft.blocks.isEmpty
+            guard rendersSomething else { continue }
+            guard let fullIndex = rawIndexById[raw.id], fullIndex < loadedHistory.count else { continue }
+            let anchor = loadedHistory[fullIndex].anchorId
+            while uiCursor < uiMessages.count {
+                let msg = uiMessages[uiCursor]
+                uiCursor += 1
+                if msg.role == .user, msg.sourceSortOrder == raw.sortOrder, msg.historyAnchorId == nil {
+                    msg.historyAnchorId = anchor
+                    break
+                }
+            }
+        }
+    }
+
+    /// R19.4 P2: slice a COMPLETE display array (built only for a compacted
+    /// session, because the divider math needs the full array) back to the
+    /// bounded window that starts at the first-screen page's first raw row.
+    ///
+    /// A UI row belongs to the window when its inclusive raw range
+    /// `[sourceSortOrder, lastSourceSortOrder]` reaches `firstSortOrder` — this
+    /// keeps an assistant message that was folded from rows on both sides of a
+    /// turn-aligned page boundary instead of dropping its tail blocks. A compact
+    /// divider sitting immediately above the first kept row stays at the top of
+    /// the slice.
+    private static func boundedDisplayWindowSlice(
+        of fullDisplay: [ChatMessage],
+        firstSortOrder: Int,
+        pageStartsAtSessionStart: Bool
+    ) -> [ChatMessage] {
+        guard !pageStartsAtSessionStart else { return fullDisplay }
+        let spans: [DisplayHistoryPagePolicy.DisplayRowSpan] = fullDisplay.map { msg -> DisplayHistoryPagePolicy.DisplayRowSpan in
+            if msg.role == .compactDivider {
+                return DisplayHistoryPagePolicy.DisplayRowSpan(firstSortOrder: Int.min, isDivider: true)
+            }
+            guard let first = msg.sourceSortOrder else {
+                // Rows with no raw sortOrder (UI-only rows) never anchor a window.
+                return DisplayHistoryPagePolicy.DisplayRowSpan(firstSortOrder: Int.min, lastSortOrder: Int.min)
+            }
+            return DisplayHistoryPagePolicy.DisplayRowSpan(
+                firstSortOrder: first, lastSortOrder: msg.lastSourceSortOrder ?? first
+            )
+        }
+        guard let firstKept = DisplayHistoryPagePolicy.windowStartIndex(
+            in: spans, firstSortOrder: firstSortOrder
+        ) else { return fullDisplay }
+        var start = firstKept
+        if DisplayHistoryPagePolicy.windowIncludesLeadingDivider(in: spans, firstKept: firstKept) {
+            start -= 1
+        }
+        return Array(fullDisplay[start...])
+    }
+
+    /// R19.4 P2: the one tool-snapshot projection, shared by Phase A (bounded
+    /// page rows) and Phase 3 (complete raw array) so a paged and a full load
+    /// produce identical `ToolSnapshotItem`s for the same row.
+    ///
+    /// [T-ios-longsession-coldload #278] Index toolUseId → name ONCE instead
+    /// of calling findToolName() per tool result, which rescanned every
+    /// message and every part each time — O(n²) on exactly the tool-heavy
+    /// sessions this issue is about (547 messages ≈ 447 rescans).
+    ///
+    /// Semantics are identical to the old linear scan: it returned the FIRST
+    /// match in message order, so the index keeps the first write for a
+    /// duplicate id (`if index[id] == nil`) rather than letting a later one
+    /// win. Unmatched ids still fall back to "tool" below.
+    private static func collectToolSnapshots(
+        from sourceMessages: [RawMessage],
+        resolver: (MediaRef) -> URL
+    ) -> [ToolSnapshotItem] {
+        var loadedSnapshots: [ToolSnapshotItem] = []
+        var toolNameById: [String: String] = [:]
+        for raw in sourceMessages {
+            for part in raw.parts {
+                if case .toolUse(let tu) = part, toolNameById[tu.toolUseId] == nil {
+                    toolNameById[tu.toolUseId] = tu.name
+                }
+            }
+        }
+        for raw in sourceMessages {
+            for part in raw.parts {
+                if case .toolResult(let tr) = part, let snap = tr.snapshot {
+                    let toolName = toolNameById[tr.toolUseId] ?? "tool"
+                    // For file_write: ensure snapshot contains file content, not just tool result
+                    let finalSnap: ToolSnapshot
+                    if toolName == "file_write",
+                       let text = snap.text, text.hasPrefix("Wrote to ") || text.hasPrefix("Appended to ") {
+                        // Old-format snapshot — recover file content from ToolUse input or disk
+                        let fileContent = Self.recoverFileWriteContent(for: tr.toolUseId, in: sourceMessages)
+                        if let fileContent, !fileContent.isEmpty {
+                            let lines = fileContent.components(separatedBy: "\n")
+                            let preview = lines.prefix(200).joined(separator: "\n")
+                            finalSnap = ToolSnapshot(type: .text, text: preview, mediaRef: nil, duration: snap.duration)
+                        } else {
+                            finalSnap = snap
+                        }
+                    } else {
+                        finalSnap = snap
+                    }
+                    loadedSnapshots.append(ToolSnapshotItem(
+                        id: tr.toolUseId, toolName: toolName, snapshot: finalSnap, mediaResolver: resolver
+                    ))
+                }
+            }
+        }
+        return loadedSnapshots
     }
 
     /// R19.2 P2: the DISPLAY merge pass, extracted verbatim from `loadSession`'s

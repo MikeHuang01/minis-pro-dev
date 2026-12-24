@@ -21,10 +21,24 @@
 //  asks before a shell command deletes a file, deletes a directory, or replaces
 //  one file by renaming another over it — the same from any program (Python,
 //  git, a script), because enforcement is in the iSH file-system layer, not in
-//  a command parser. In-place rewrites (`> file`, truncate, `cp` over an
-//  existing file, `dd of=`) and file_write / file_edit are NOT covered. A
-//  refusal fails the syscall with EPERM and a `[minis] …` trailer tells the
-//  model this was the user's decision, not a permission problem.
+//  a command parser.
+//
+//  [R19.4] In-place changes of an EXISTING file in a protected folder are
+//  covered as well, on the same hook: open(2) with O_WRONLY/O_RDWR/O_TRUNC/
+//  O_APPEND and truncate(2) arrive as `.overwrite` / `.truncate`. `> file`,
+//  `truncate -s`, `cp over`, `dd of=`, `python open('w')` all go through one of
+//  those two syscalls. Not covered: writes through an fd that was already
+//  open for writing before the folder was protected, the host-side file tool
+//  implementations that never enter fakefs, and the device/builtin shell text
+//  pre-check only matches literal delete verbs. A refusal fails the syscall
+//  with EPERM and a `[minis] …` trailer tells the model this was the user's
+//  decision, not a permission problem.
+//
+//  [R19.4] Recovery trash: FileGuardTrashStore (below) keeps a copy of what a
+//  confirmed delete/replace/overwrite is about to change, under the app's
+//  Application Support directory, with a manifest. The runtime saves the copy
+//  AFTER the user allowed the operation and BEFORE the original syscall runs;
+//  if the copy cannot be saved the change is refused. See FileDeletionGuard.
 //
 //  Everything below is a Swift port of the rules the Android client ships
 //  (FileGuardRules.kt, itself a port of the iOS FileGuardRules.swift), kept in
@@ -164,6 +178,30 @@ enum FileGuardPaths {
         return String(cString: buf)
     }
 
+    /// [R19.4] Canonical path where the leaf (and any missing trailing
+    /// directories) may not exist yet: the deepest existing ancestor is
+    /// resolved with realpath and the remaining components are appended
+    /// verbatim. Returns nil for a relative path or one containing "..".
+    /// Used by the recovery trash to validate/restore a nested file whose
+    /// parent folders were removed in the same `rm -rf`.
+    static func canonicalAllowingMissing(_ path: String) -> String? {
+        let clean = tidy(path)
+        guard clean.hasPrefix("/") else { return nil }
+        var parts = clean.split(separator: "/").map(String.init)
+        if parts.contains("..") { return nil }
+        var missing: [String] = []
+        while !parts.isEmpty {
+            let candidate = "/" + parts.joined(separator: "/")
+            if let real = realDirectory(candidate) {
+                let base = real == "/" ? "" : real
+                if missing.isEmpty { return real }
+                return base + "/" + missing.reversed().joined(separator: "/")
+            }
+            missing.append(parts.removeLast())
+        }
+        return "/"
+    }
+
     /// The session id a workspace path belongs to. Two shapes are accepted,
     /// because a delete reaches us as a guest path while the real host layout
     /// is `<minisBase>/<sid>/workspace` (see MinisFsRouter.hostPath):
@@ -266,8 +304,15 @@ enum FileGuardOperation: Int {
     case rmdir = 2
     /// A rename onto an existing destination.
     case replace = 3
+    /// [R19.4] open(2) for writing (O_WRONLY/O_RDWR/O_TRUNC/O_APPEND) on an
+    /// existing regular file — `> file`, `cp over`, `dd of=`, `open('w')`.
+    case overwrite = 4
+    /// [R19.4] truncate(2)/truncate64(2) on an existing regular file.
+    case truncate = 5
 
     var isDelete: Bool { self == .unlink || self == .rmdir }
+    /// An in-place content change rather than a removal of the directory entry.
+    var isWrite: Bool { self == .overwrite || self == .truncate }
 }
 
 /// Paths the question is never asked about.
@@ -310,6 +355,11 @@ enum FileGuardExclusions {
         let inside = Array(parts[(git + 1)...])
         // git replacing one of its own files with the new version of it.
         if operation == .replace { return true }
+        // [R19.4] git rewrites its own index/objects/refs/locks constantly
+        // (commit, checkout, fetch). Writing inside .git is git bookkeeping,
+        // not the user's content; never ask about it. The work tree itself
+        // (anything outside .git) is still guarded.
+        if operation.isWrite { return true }
         if last.hasSuffix(".lock") || last.hasPrefix("tmp_") { return true }
         // git's probe files, made and removed at once directly under .git.
         if inside.count == 1, last.count == 7, last.hasPrefix("t"),
@@ -328,6 +378,9 @@ enum FileGuardRefusal: Equatable {
     case interrupted     // the command ended while the question was up
     case timedOut        // nobody answered
     case failed          // the question could not be asked at all
+    /// [R19.4] The user allowed the change but its recovery copy could not be
+    /// saved to the trash, so the original was left untouched (fail closed).
+    case trashFailed
 
     /// The `[minis] …`, line for one folder. English on purpose: it is tool
     /// output for the model, like the other `[minis]` trailers.
@@ -351,6 +404,9 @@ enum FileGuardRefusal: Equatable {
         case .failed:
             return "[minis] DELETION NOT CONFIRMED BY THE USER. Minis could not show the confirmation dialog, so the deletion "
                 + "was cancelled \(place)."
+        case .trashFailed:
+            return "[minis] CHANGE CANCELLED: NO RECOVERY COPY. Minis could not save a copy of the original to its recovery "
+                + "trash, so it kept the original untouched \(place)."
         }
     }
 }
@@ -396,6 +452,9 @@ enum FileGuardSettings {
     static let skillsKey = "files.protect.skills"
     static let mcpServersKey = "files.protect.mcpServers"
     static let workspaceKey = "files.protect.workspace"
+    /// [R19.4] Keep a recovery copy of confirmed deletes/replacements/
+    /// overwrites in the app's Recovery Trash. Default ON.
+    static let trashEnabledKey = "files.trash.enabled"
     /// Per external mount: `files.protect.mount.<mountID>` = Bool. Absence
     /// means "default", which is protected when the mount is writable.
     static func mountKey(_ id: String) -> String { "files.protect.mount.\(id)" }
@@ -559,5 +618,360 @@ enum FileGuardShellPrecheck {
             }
         }
         return result
+    }
+}
+
+// MARK: - [R19.4] Recovery Trash (host-side, pure Foundation)
+
+/// What a trash entry holds. A directory entry is manifest-only (rmdir and
+/// rename-onto-directory only ever remove an EMPTY directory; its files were
+/// saved one by one as their own entries before it became empty).
+enum FileGuardTrashKind: String {
+    case file
+    case symlink
+    case directory
+}
+
+/// One recoverable item. Stored in `<base>/manifest.json`; a file's bytes live
+/// in `<base>/items/<id>/payload`. `id` is a UUID minted by the store and is
+/// the ONLY manifest field ever used to build a path inside the trash.
+struct FileGuardTrashItem: Codable, Equatable {
+    let id: String
+    /// Guest path as the command named it (for display).
+    let guestPath: String
+    /// Host path the item is restored to. For an in-place write through a
+    /// symbolic link this is the resolved TARGET whose bytes were saved.
+    let hostPath: String
+    /// Unix epoch seconds.
+    let deletedAt: Double
+    let kind: String
+    let isDirectory: Bool
+    /// Link target, for `kind == "symlink"`.
+    let symlinkTarget: String?
+    /// True when the overwritten path was a symlink and the target's bytes
+    /// were saved (the link itself is not recreated by a restore).
+    let followedSymlink: Bool
+    /// FileGuardOperation raw value that produced the entry.
+    let operation: Int
+}
+
+enum FileGuardTrashError: Error, Equatable {
+    case invalidPath
+    case notFound
+    case unsupportedType
+    case destinationOutsideProtectedFolder
+    case destinationExists
+    case missingPayload
+    case ioFailure
+}
+
+/// [R19.4] The Recovery Trash: a simple, crash-tolerant directory under the
+/// app sandbox:
+///
+///     <base>/manifest.json          JSON array of FileGuardTrashItem
+///     <base>/items/<uuid>/payload   copy of one regular file (bytes only)
+///
+/// It is written by FileDeletionGuard AFTER the user allowed an operation and
+/// BEFORE the guest syscall removes/overwrites the original, so the copy is
+/// the state just before the change (for `> file` that is the old contents).
+/// Symlinks are saved as links (target string in the manifest), never
+/// followed, except for in-place writes where the bytes that change are the
+/// target's. Only regular files, symlinks and empty directories are kept;
+/// sockets/FIFOs/devices are not recoverable and are left to the syscall.
+///
+/// Restore refuses: ids that are not UUID-shaped, destinations with "..",
+/// destinations outside the caller's `allowedRoots`, and destinations that
+/// already exist. All methods are serialised by one NSLock (the hook can run
+/// on several guest threads at once).
+final class FileGuardTrashStore: @unchecked Sendable {
+    static let shared = FileGuardTrashStore(baseURL: defaultBaseURL())
+
+    let baseURL: URL
+    private let fm: FileManager
+    private let lock = NSLock()
+
+    private var itemsURL: URL { baseURL.appendingPathComponent("items", isDirectory: true) }
+    private var manifestURL: URL { baseURL.appendingPathComponent("manifest.json") }
+
+    init(baseURL: URL, fileManager: FileManager = .default) {
+        self.baseURL = baseURL
+        self.fm = fileManager
+    }
+
+    /// `<Application Support>/MinisFileGuard/Trash` — inside the app sandbox.
+    static func defaultBaseURL() -> URL {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return support
+            .appendingPathComponent("MinisFileGuard", isDirectory: true)
+            .appendingPathComponent("Trash", isDirectory: true)
+    }
+
+    // MARK: Path hygiene (pure)
+
+    /// Absolute, no NUL, no ".." component. Used for original paths before
+    /// anything is created on disk.
+    static func isSafeAbsolute(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return false }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        return !parts.contains("..")
+    }
+
+    static func isSafeItemID(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 64 else { return false }
+        return id.unicodeScalars.allSatisfy { s in
+            (s.value >= 65 && s.value <= 90) || (s.value >= 97 && s.value <= 122) ||
+            (s.value >= 48 && s.value <= 57) || s.value == 45
+        }
+    }
+
+    private static func resolveRealPath(_ path: String) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard realpath(path, &buf) != nil else { return nil }
+        return String(cString: buf)
+    }
+
+    // MARK: Manifest (lock held)
+
+    private func loadManifest() throws -> [FileGuardTrashItem] {
+        guard fm.fileExists(atPath: manifestURL.path) else { return [] }
+        let data: Data
+        do { data = try Data(contentsOf: manifestURL) } catch { throw FileGuardTrashError.ioFailure }
+        if data.isEmpty { return [] }
+        do { return try JSONDecoder().decode([FileGuardTrashItem].self, from: data) }
+        catch { throw FileGuardTrashError.ioFailure }
+    }
+
+    private func saveManifest(_ items: [FileGuardTrashItem]) throws {
+        try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(items)
+        try data.write(to: manifestURL, options: .atomic)
+    }
+
+    // MARK: Save (called before the allowed syscall)
+
+    /// Save the pre-change state of `hostPath`. Returns the new entry, or nil
+    /// when there is nothing recoverable to keep (plain fakefs path with no
+    /// host path, special file, or a directory the syscall will refuse to
+    /// remove anyway). Throws when a copy/manifest write FAILED: the caller
+    /// must then refuse the operation (fail closed).
+    @discardableResult
+    func stash(guestPath: String, hostPath: String, operation: FileGuardOperation,
+               now: Date = Date()) throws -> FileGuardTrashItem? {
+        lock.lock()
+        defer { lock.unlock() }
+        if hostPath.isEmpty { return nil }
+        guard Self.isSafeAbsolute(hostPath), Self.isSafeAbsolute(guestPath) else {
+            throw FileGuardTrashError.invalidPath
+        }
+        var st = stat()
+        guard lstat(hostPath, &st) == 0 else { throw FileGuardTrashError.notFound }
+        let mode = st.st_mode & S_IFMT
+        var kind: FileGuardTrashKind
+        var savedHostPath = hostPath
+        var linkTarget: String? = nil
+        var followed = false
+
+        if operation.isWrite {
+            // Writes follow symlinks: the bytes that change are the target's.
+            var target = hostPath
+            if mode == S_IFLNK {
+                guard let resolved = Self.resolveRealPath(hostPath) else {
+                    throw FileGuardTrashError.ioFailure
+                }
+                target = resolved
+                followed = true
+            }
+            var tst = stat()
+            guard stat(target, &tst) == 0 else { throw FileGuardTrashError.ioFailure }
+            guard (tst.st_mode & S_IFMT) == S_IFREG else { throw FileGuardTrashError.unsupportedType }
+            kind = .file
+            savedHostPath = target
+        } else {
+            switch mode {
+            case S_IFLNK:
+                var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+                let n = readlink(hostPath, &buf, buf.count - 1)
+                guard n >= 0 else { throw FileGuardTrashError.ioFailure }
+                kind = .symlink
+                linkTarget = String(cString: buf)
+            case S_IFREG:
+                kind = .file
+            case S_IFDIR:
+                // unlink(2) on a directory fails EISDIR: save nothing.
+                if operation == .unlink { return nil }
+                // rmdir / rename-onto-directory only succeed on an EMPTY
+                // directory; a non-empty one will fail, so do not record a
+                // ghost entry for it.
+                let contents = (try? fm.contentsOfDirectory(atPath: hostPath)) ?? []
+                if contents.isEmpty == false { return nil }
+                kind = .directory
+            default:
+                // Sockets, FIFOs, device nodes: nothing meaningful to copy.
+                return nil
+            }
+            // rmdir(2) on anything but a directory fails ENOTDIR.
+            if operation == .rmdir && kind != .directory { return nil }
+        }
+
+        let id = UUID().uuidString
+        let itemDir = itemsURL.appendingPathComponent(id, isDirectory: true)
+        let payloadURL = itemDir.appendingPathComponent("payload")
+        let item = FileGuardTrashItem(
+            id: id,
+            guestPath: FileGuardPaths.tidy(guestPath),
+            hostPath: savedHostPath,
+            deletedAt: now.timeIntervalSince1970,
+            kind: kind.rawValue,
+            isDirectory: kind == .directory,
+            symlinkTarget: linkTarget,
+            followedSymlink: followed,
+            operation: operation.rawValue)
+        var madeItemDir = false
+        do {
+            try fm.createDirectory(at: itemDir, withIntermediateDirectories: true)
+            madeItemDir = true
+            if kind == .file {
+                try fm.copyItem(at: URL(fileURLWithPath: savedHostPath), to: payloadURL)
+            }
+            var items = try loadManifest()
+            items.append(item)
+            try saveManifest(items)
+            return item
+        } catch {
+            if madeItemDir { try? fm.removeItem(at: itemDir) }
+            throw ((error as? FileGuardTrashError) ?? FileGuardTrashError.ioFailure)
+        }
+    }
+
+    // MARK: Inspect
+
+    /// Newest first. A corrupt manifest reads as empty for display only.
+    func list() -> [FileGuardTrashItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        return ((try? loadManifest()) ?? []).sorted { $0.deletedAt > $1.deletedAt }
+    }
+
+    /// Item count and the bytes held in file payloads.
+    func statistics() -> (count: Int, bytes: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let items = (try? loadManifest()) ?? []
+        var bytes: Int64 = 0
+        for item in items where item.kind == FileGuardTrashKind.file.rawValue {
+            let payload = itemsURL
+                .appendingPathComponent(item.id, isDirectory: true)
+                .appendingPathComponent("payload")
+            if let attrs = try? fm.attributesOfItem(atPath: payload.path),
+               let size = attrs[.size] as? NSNumber {
+                bytes += size.int64Value
+            }
+        }
+        return (items.count, bytes)
+    }
+
+    // MARK: Restore
+
+    /// Put one saved item back where it came from. `allowedRoots` are the
+    /// host paths of the currently protected folders (the caller's table);
+    /// the destination must lie strictly inside one of them, every ".." is
+    /// rejected, and an existing destination is never overwritten. Parent
+    /// folders removed with the item are re-created inside that root.
+    @discardableResult
+    func restore(id: String, allowedRoots: [String]) throws -> FileGuardTrashItem {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Self.isSafeItemID(id) else { throw FileGuardTrashError.invalidPath }
+        var items: [FileGuardTrashItem]
+        do { items = try loadManifest() } catch { throw FileGuardTrashError.ioFailure }
+        guard let idx = items.firstIndex(where: { $0.id == id }) else {
+            throw FileGuardTrashError.notFound
+        }
+        let item = items[idx]
+        guard Self.isSafeItemID(item.id), Self.isSafeAbsolute(item.hostPath) else {
+            throw FileGuardTrashError.invalidPath
+        }
+        var canonicalRoots: [String] = []
+        for root in allowedRoots {
+            guard Self.isSafeAbsolute(root),
+                  let canonical = FileGuardPaths.canonicalAllowingMissing(root) else { continue }
+            canonicalRoots.append(canonical)
+        }
+        guard let dest = FileGuardPaths.canonicalAllowingMissing(item.hostPath) else {
+            throw FileGuardTrashError.invalidPath
+        }
+        let allowed = canonicalRoots.contains { root in
+            dest != root && FileGuardPaths.isInside(dest, root)
+        }
+        guard allowed else { throw FileGuardTrashError.destinationOutsideProtectedFolder }
+        // Refuse to overwrite anything already there, including a dangling
+        // symlink (for which fileExists alone would answer false).
+        var existing = stat()
+        if lstat(item.hostPath, &existing) == 0 {
+            throw FileGuardTrashError.destinationExists
+        }
+
+        let itemDir = itemsURL.appendingPathComponent(item.id, isDirectory: true)
+        let payloadURL = itemDir.appendingPathComponent("payload")
+        let destURL = URL(fileURLWithPath: item.hostPath)
+        let kind = FileGuardTrashKind(rawValue: item.kind) ?? .file
+        var created: URL?
+        do {
+            try fm.createDirectory(at: destURL.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true)
+            switch kind {
+            case .file:
+                guard fm.fileExists(atPath: payloadURL.path) else {
+                    throw FileGuardTrashError.missingPayload
+                }
+                try fm.copyItem(at: payloadURL, to: destURL)
+                created = destURL
+            case .symlink:
+                guard let target = item.symlinkTarget, target.isEmpty == false else {
+                    throw FileGuardTrashError.missingPayload
+                }
+                try fm.createSymbolicLink(atPath: item.hostPath, withDestinationPath: target)
+                created = destURL
+            case .directory:
+                try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+                created = destURL
+            }
+            items.remove(at: idx)
+            do {
+                try saveManifest(items)
+            } catch {
+                if let created { try? fm.removeItem(at: created) }
+                throw FileGuardTrashError.ioFailure
+            }
+            try? fm.removeItem(at: itemDir)
+            return item
+        } catch let error as FileGuardTrashError {
+            throw error
+        } catch {
+            throw FileGuardTrashError.ioFailure
+        }
+    }
+
+    // MARK: Empty
+
+    /// Permanently remove everything in the trash (and only the trash).
+    @discardableResult
+    func empty() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let items = (try? loadManifest()) ?? []
+        if fm.fileExists(atPath: itemsURL.path) {
+            let children = (try? fm.contentsOfDirectory(at: itemsURL,
+                                                        includingPropertiesForKeys: nil)) ?? []
+            for child in children {
+                do { try fm.removeItem(at: child) } catch { throw FileGuardTrashError.ioFailure }
+            }
+        }
+        do { try saveManifest([]) } catch { throw FileGuardTrashError.ioFailure }
+        return items.count
     }
 }

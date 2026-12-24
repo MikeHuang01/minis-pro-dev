@@ -242,6 +242,13 @@ struct ProviderInstancesView: View {
             }
         }, alignment: .top)
         .animation(.spring(response: 0.3), value: forceSyncToast)
+        // [R19.4 provider-hang diag] One lifecycle line only: distinguishes
+        // "Providers list never appeared" from "appeared, then navigating into
+        // the definition page stalled". No per-body logging, no state writes.
+        .onAppear {
+            ProviderDefinitionDiagnostics.log("providersList.appear",
+                "instances=\(store.instances.count)")
+        }
     }
 
     @available(iOS 17.0, *)
@@ -431,7 +438,9 @@ private struct InstanceRow: View {
     }
 
     private var modelCount: Int {
-        store.visibleEntries(for: instance.id).count
+        // [R19.4 perf] Badge count only — sorting here built the release index
+        // on the main thread for a number `filter(...).count` already knows.
+        store.visibleEntryCount(for: instance.id)
     }
 
     var body: some View {

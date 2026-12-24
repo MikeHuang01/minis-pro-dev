@@ -83,6 +83,9 @@ struct SettingsSheet: View {
     /// so the ButtonStyle's isPressed state lasted less than one frame and the
     /// feedback was effectively invisible on device.
     @State private var heldSettingsRowID: String?
+    /// R19.4: reports the physically pressed row so the owning List row can
+    /// paint a full-width Minis Bot style background via `.listRowBackground`.
+    @StateObject private var settingsRowPress = SettingsRowPressTracker()
     /// [T-settings-represent-guard] While true, a second "open Settings" request
     /// is dropped instead of cycling the sheet.
     ///
@@ -392,10 +395,11 @@ struct SettingsSheet: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(SettingsNavigationRowButtonStyle())
-        .overlay(
-            Color.primary.opacity(heldSettingsRowID == id ? (settingsColorScheme == .dark ? 0.15 : 0.20) : 0)
-                .allowsHitTesting(false)
+        .buttonStyle(SettingsNavigationRowButtonStyle(id: id, tracker: settingsRowPress))
+        .listRowBackground(
+            settingsRowPress.pressedID == id || heldSettingsRowID == id
+                ? PressFeedback.rowFill(settingsColorScheme)
+                : Color.clear
         )
         .foregroundColor(.primary)
         .accessibilityAddTraits(.isLink)
@@ -908,21 +912,21 @@ struct SettingsSheet: View {
     }
 }
 
-/// Settings-only press feedback. The color depends solely on the transient
-/// button state and doesn't alter row geometry or persist as List selection.
+/// Settings-only press reporter. R19.4: the fill is applied by the owning row
+/// with `.listRowBackground`, so it covers the whole card row (icon, label,
+/// chevron and both side margins) like Minis Bot. The old ButtonStyle
+/// background could only paint an inset rectangle behind the label. This
+/// style only reports `isPressed`; it never mutates layout or selection.
 private struct SettingsNavigationRowButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
+    let id: String
+    let tracker: SettingsRowPressTracker
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(
-                configuration.isPressed
-                    ? Color.primary.opacity(colorScheme == .dark ? 0.15 : 0.20)
-                    : Color.clear
-            )
-            .animation((configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12),
-                       value: configuration.isPressed)
+            .contentShape(Rectangle())
+            .onChange(of: configuration.isPressed) { isPressed in
+                tracker.setPressed(id, isPressed)
+            }
     }
 }
 

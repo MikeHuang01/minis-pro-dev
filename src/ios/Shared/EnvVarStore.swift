@@ -80,10 +80,20 @@ enum EnvVarImportParser {
         }
     }
 
-    private static func validValue(_ value: String) -> Bool {
+    private static let shortcutKeyPrefix = "MINIS_SHORTCUT_OPT_"
+    private static let base64Prefix = "base64:"
+
+    private static func validValue(_ value: String, forKey key: String) -> Bool {
         guard !value.isEmpty else { return false }
         // EnvVarStore.sanitizeValue keeps printable ASCII + tab for normal
-        // variables; reject anything it would silently strip.
+        // variables; reject anything it would silently strip. Shortcut-stored
+        // variables (MINIS_SHORTCUT_OPT_*) keep line breaks and Unicode, so a
+        // Bot v1 export of one of those must stay importable too.
+        if key.hasPrefix(shortcutKeyPrefix) {
+            return value.unicodeScalars.allSatisfy { s in
+                s == "\n" || s == "\t" || s.properties.generalCategory != .control
+            }
+        }
         return value.unicodeScalars.allSatisfy { s in s.value == 9 || (s.value >= 0x20 && s.value <= 0x7E) }
     }
 
@@ -180,9 +190,12 @@ enum EnvVarImportParser {
     /// preceded by whitespace; single quotes keep bytes literally; double quotes
     /// decode the common backslash escapes and allow a trailing comment after
     /// the closing quote. A missing closing quote is reported as invalid value.
+    /// Bot v1's `base64:` prefix is decoded last (after quoting), and a bad
+    /// payload is invalid rather than a literal fallback.
     static func decodeEnvValue(_ input: String) -> String? {
         let s = input.trimmingCharacters(in: .whitespaces)
         guard let first = s.first else { return "" }
+        let raw: String
         if first == "'" || first == "\"" {
             let chars = Array(s)
             var out = ""
@@ -211,16 +224,47 @@ enum EnvVarImportParser {
             guard closed else { return nil }
             let rest = String(chars[i...]).trimmingCharacters(in: .whitespaces)
             if !rest.isEmpty && !rest.hasPrefix("#") { return nil }
-            return out
-        }
-        var value = s
-        if let hash = value.firstIndex(of: "#") {
-            let before = value[value.startIndex..<hash]
-            if before.last?.isWhitespace == true {
-                value = String(before).trimmingCharacters(in: .whitespaces)
+            raw = out
+        } else {
+            var value = s
+            if let hash = value.firstIndex(of: "#") {
+                let before = value[value.startIndex..<hash]
+                if before.last?.isWhitespace == true {
+                    value = String(before).trimmingCharacters(in: .whitespaces)
+                }
             }
+            raw = value
         }
-        return value
+        guard raw.hasPrefix(base64Prefix) else { return raw }
+        return decodeBase64Payload(String(raw.dropFirst(base64Prefix.count)))
+    }
+
+    /// RFC 4648 base64 with optional padding (spec §2). Rejects unknown bytes,
+    /// misplaced padding and invalid UTF-8 instead of silently ignoring them.
+    private static func decodeBase64Payload(_ payload: String) -> String? {
+        guard !payload.isEmpty else { return "" }
+        let bytes = Array(payload.utf8)
+        var padding = 0
+        var sawPadding = false
+        for b in bytes {
+            if b == 61 { // '='
+                sawPadding = true
+                padding += 1
+                continue
+            }
+            if sawPadding { return nil }
+            let isAlphaNum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            if !(isAlphaNum || b == 43 || b == 47) { return nil } // '+' '/'
+        }
+        guard padding <= 2 else { return nil }
+        if padding > 0 && bytes.count % 4 != 0 { return nil }
+        let unpaddedCount = bytes.count - padding
+        if unpaddedCount % 4 == 1 { return nil }
+        let missing = (4 - (unpaddedCount % 4)) % 4
+        let padded = payload + String(repeating: "=", count: missing)
+        guard let data = Data(base64Encoded: padded),
+              let decoded = String(data: data, encoding: .utf8) else { return nil }
+        return decoded
     }
 
     private static func finish(_ parsed: [(key: String, value: String?, note: String?, syntaxOK: Bool)],
@@ -235,7 +279,7 @@ enum EnvVarImportParser {
                                                     existing: false, issue: .invalidName))
                 continue
             }
-            guard let value = row.value, validValue(value) else {
+            guard let value = row.value, validValue(value, forKey: key) else {
                 result.append(EnvVarImportCandidate(key: key, value: "", note: row.note,
                                                     existing: existingKeys.contains(key), issue: .invalidValue))
                 continue
@@ -254,6 +298,117 @@ enum EnvVarImportParser {
     }
 }
 // END EnvVarImport
+
+// BEGIN EnvVarExport
+/// R19.4: Minis Bot-compatible environment-variable export (shared format v1).
+///
+/// Mirrors Minis Bot's `EnvVarExport` and `src/shared/envvars/import-spec.md`
+/// §8: `# minis-env-export v1 values=<base64|plain|none>`, notes as `# <note>`
+/// directly above each KEY line, one trailing newline, list order preserved.
+/// Disabled variables are exported like any other: enabled/disabled is a
+/// per-device preference and is not written into the file. Nothing here reads
+/// the Keychain or logs a value.
+enum EnvVarExportMode: String, CaseIterable, Hashable {
+    case base64
+    case plain
+    case template
+
+    static let defaultMode: EnvVarExportMode = .base64
+
+    var headerValue: String {
+        switch self {
+        case .template: return "none"
+        case .base64: return "base64"
+        case .plain: return "plain"
+        }
+    }
+
+    /// Both base64 and plain carry usable secrets; template carries none.
+    var carriesSecrets: Bool { self != .template }
+}
+
+struct EnvVarExportEntry: Equatable {
+    var key: String
+    var value: String
+    var note: String
+
+    init(key: String, value: String, note: String = "") {
+        self.key = key
+        self.value = value
+        self.note = note
+    }
+}
+
+enum EnvVarExport {
+    static let headerPrefix = "# minis-env-export v1 values="
+    static let defaultFileName = "minis.env"
+    static let base64Prefix = "base64:"
+    static let clipboardClearSeconds: TimeInterval = 120
+
+    static func header(_ mode: EnvVarExportMode) -> String {
+        headerPrefix + mode.headerValue
+    }
+
+    /// Section 8 "bare-safe": non-empty, one line, no edge whitespace, only
+    /// A-Z a-z 0-9 _ . / : @ + = , - and never starting with `base64:`.
+    static func isBareSafe(_ value: String) -> Bool {
+        guard !value.isEmpty, !value.hasPrefix(base64Prefix) else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            guard scalar.isASCII else { return false }
+            switch scalar.value {
+            case 65...90, 97...122, 48...57: return true
+            case 95, 46, 47, 58, 64, 43, 61, 44, 45: return true // _ . / : @ + = , -
+            default: return false
+            }
+        }
+    }
+
+    /// An empty value is always written bare (`KEY=`), in every mode, never
+    /// `KEY=base64:`. Template mode never writes values.
+    private static func encodedValue(_ value: String, mode: EnvVarExportMode) -> String {
+        if mode == .template || value.isEmpty { return "" }
+        if mode == .base64 { return base64Prefix + base64(value) }
+        return isBareSafe(value) ? value : base64Prefix + base64(value)
+    }
+
+    private static func base64(_ value: String) -> String {
+        Data(value.utf8).base64EncodedString()
+    }
+
+    /// A note never spans lines: a line break would end the comment early.
+    /// Whitespace around line breaks collapses to one space, like Bot's
+    /// `\s*[\r\n]+\s*` replacement.
+    static func oneLine(_ note: String) -> String {
+        let unified = note.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return unified.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// Whole file text: header first, then for each entry (in list order) an
+    /// optional `# note` line and its `KEY=...` line, joined with `\n` and
+    /// terminated by exactly one trailing newline. All entries are exported,
+    /// disabled ones included.
+    static func serialize(_ entries: [EnvVarExportEntry], mode: EnvVarExportMode = .defaultMode) -> String {
+        var lines: [String] = [header(mode)]
+        lines.reserveCapacity(entries.count * 2 + 1)
+        for entry in entries {
+            let note = oneLine(entry.note)
+            if !note.isEmpty { lines.append("# " + note) }
+            lines.append(entry.key + "=" + encodedValue(entry.value, mode: mode))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Count named in the "usable secrets" confirmation: non-empty values,
+    /// whether the variable is enabled or disabled.
+    static func usableSecretCount(_ entries: [EnvVarExportEntry]) -> Int {
+        entries.reduce(0) { $0 + ($1.value.isEmpty ? 0 : 1) }
+    }
+}
+// END EnvVarExport
 
 // BEGIN EnvVarStateBook
 /// [T-envvar-disable] Which variables are switched off, by entry id.

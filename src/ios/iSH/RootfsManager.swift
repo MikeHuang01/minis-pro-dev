@@ -224,6 +224,19 @@ class RootfsManager {
     static let shared = RootfsManager()
     private let logger = AppLogger(category: "RootfsManager")
     private let lifecycleLock = NSRecursiveLock()
+    /// [T-rootfs-size-cache] Directory totals are only a status detail. Every
+    /// page entry used to re-walk the entire RootFS (tens of thousands of
+    /// entries once MinisDev is deployed). Reuse a verified recent total for a
+    /// short window; explicit RootFS/MinisDev mutations invalidate it at once.
+    private let rootfsSizeCacheLock = NSLock()
+    private var rootfsSizeCache: (bytes: Int64, at: Date)?
+    private var rootfsSizeCacheGeneration: UInt64 = 0
+    private let rootfsSizeCacheTTL: TimeInterval = 300
+    private let rootfsSizeCacheQueue = DispatchQueue(label: "com.openminis.rootfs-size-cache",
+                                                     qos: .utility)
+    private static let rootfsSizeCacheBytesKey = "rootfs.sizeCache.v1.bytes"
+    private static let rootfsSizeCacheAtKey = "rootfs.sizeCache.v1.at"
+    private static let rootfsSizeCachePathKey = "rootfs.sizeCache.v1.path"
 
     /// [T-mcp-cli-help-and-readonly-ios] Guest path of the bundled minis-mcp-cli
     /// Python lib. Its files are mounted read-only (see applyDefaultMountOverlay).
@@ -381,6 +394,7 @@ class RootfsManager {
     /// place (leaking disk) rather than blocking the user, and is logged so it
     /// can be reclaimed later.
     private func discardOldRootfs() throws {
+        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
         let fm = FileManager.default
         do {
             try fm.removeItem(at: rootfsPath)
@@ -476,6 +490,7 @@ class RootfsManager {
                 userInfo: [NSLocalizedDescriptionKey: "alpine-rootfs.zip not found in bundle"]
             )
         }
+        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
 
         logger.info("[Rootfs] installing from \(zipURL.path)")
 
@@ -514,6 +529,7 @@ class RootfsManager {
     func reset(keepUserData: Bool = false) throws -> URL? {
         lifecycleLock.lock(); defer { lifecycleLock.unlock() }
         defer { MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot() }
+        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
         guard !ISHKernel.shared.isBooted, !didResetWhileBooted else {
             throw NSError(domain: "RootfsManager", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Quit and reopen Minis before resetting RootFS; the Linux filesystem is already mounted."])
@@ -589,6 +605,7 @@ class RootfsManager {
     /// - Parameter backupURL: URL of backup created by reset(keepUserData: true)
     func restoreUserData(from backupURL: URL) throws {
         lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
         guard !ISHKernel.shared.isBooted, !didResetWhileBooted else {
             throw NSError(domain: "RootfsManager", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "Quit and reopen Minis before restoring RootFS data; the Linux filesystem is already mounted."])
@@ -1213,9 +1230,21 @@ class RootfsManager {
         }
     }
 
-    /// Get the size of the rootfs installation
-    /// - Returns: Size in bytes
-    func getRootfsSize() throws -> Int64 {
+    /// Drop the process-local RootFS size total so the next read re-walks the
+    /// tree. Called on deploy/remove/reset/restore/install and by every
+    /// explicit MinisDev invalidation.
+    func invalidateRootfsSizeCache() {
+        rootfsSizeCacheLock.lock()
+        rootfsSizeCacheGeneration &+= 1
+        rootfsSizeCache = nil
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.rootfsSizeCacheBytesKey)
+        defaults.removeObject(forKey: Self.rootfsSizeCacheAtKey)
+        defaults.removeObject(forKey: Self.rootfsSizeCachePathKey)
+        rootfsSizeCacheLock.unlock()
+    }
+
+    private func computeRootfsSize() throws -> Int64 {
         guard FileManager.default.fileExists(atPath: rootfsPath.path) else { return 0 }
 
         var totalSize: Int64 = 0
@@ -1229,6 +1258,62 @@ class RootfsManager {
         }
 
         return totalSize
+    }
+
+    /// Get the size of the rootfs installation, reusing a recent total across
+    /// page entries and launches. The producer is serialized off the main
+    /// thread; an invalidation that lands while it walks prevents that stale
+    /// result from entering the memory or persisted cache.
+    /// - Returns: Size in bytes
+    func getRootfsSize() throws -> Int64 {
+        return try rootfsSizeCacheQueue.sync {
+            let path = rootfsPath.standardizedFileURL.path
+            while true {
+                let now = Date()
+                rootfsSizeCacheLock.lock()
+                let generation = rootfsSizeCacheGeneration
+                if let cached = rootfsSizeCache,
+                   now.timeIntervalSince(cached.at) >= 0,
+                   now.timeIntervalSince(cached.at) < rootfsSizeCacheTTL {
+                    let bytes = cached.bytes
+                    rootfsSizeCacheLock.unlock()
+                    return bytes
+                }
+                rootfsSizeCacheLock.unlock()
+
+                let defaults = UserDefaults.standard
+                if let storedPath = defaults.string(forKey: Self.rootfsSizeCachePathKey),
+                   storedPath == path,
+                   let storedAt = defaults.object(forKey: Self.rootfsSizeCacheAtKey) as? NSNumber,
+                   let storedBytes = defaults.object(forKey: Self.rootfsSizeCacheBytesKey) as? NSNumber {
+                    let at = Date(timeIntervalSince1970: storedAt.doubleValue)
+                    let age = now.timeIntervalSince(at)
+                    if age >= 0, age < rootfsSizeCacheTTL {
+                        rootfsSizeCacheLock.lock()
+                        if rootfsSizeCacheGeneration == generation {
+                            rootfsSizeCache = (storedBytes.int64Value, at)
+                            rootfsSizeCacheLock.unlock()
+                            return storedBytes.int64Value
+                        }
+                        rootfsSizeCacheLock.unlock()
+                        continue
+                    }
+                }
+
+                let bytes = try computeRootfsSize()
+                let completedAt = Date()
+                rootfsSizeCacheLock.lock()
+                if generation == rootfsSizeCacheGeneration {
+                    rootfsSizeCache = (bytes, completedAt)
+                    defaults.set(NSNumber(value: bytes), forKey: Self.rootfsSizeCacheBytesKey)
+                    defaults.set(NSNumber(value: completedAt.timeIntervalSince1970),
+                                 forKey: Self.rootfsSizeCacheAtKey)
+                    defaults.set(path, forKey: Self.rootfsSizeCachePathKey)
+                }
+                rootfsSizeCacheLock.unlock()
+                return bytes
+            }
+        }
     }
 
     private func unzipFile(at sourceURL: URL, to destinationURL: URL) throws {
@@ -1277,6 +1362,101 @@ class RootfsManager {
 }
 
 // MARK: - MinisDev build environment (T-minisdev-rootfs-install)
+
+// BEGIN MinisDevScanCachePolicy
+/// Pure validation policy for the persisted MinisDev scan cache.
+///
+/// Foundation only and free of filesystem/UI dependencies so the standalone
+/// harness compiles this exact block. A cached verification is reusable only
+/// when its schema, app version/build and complete cheap fingerprint all match.
+/// Anything else — including a missing or undecodable document — asks for a
+/// real rescan. It never turns a cache miss into an "installed" answer.
+enum MinisDevScanCachePolicy {
+    static let schema = 1
+
+    struct Envelope<Value: Codable & Equatable>: Codable, Equatable {
+        let schema: Int
+        let appVersion: String
+        let fingerprint: String
+        let value: Value
+    }
+
+    enum Verdict: Equatable {
+        case reusable
+        case rescan
+    }
+
+    /// Generation/token bookkeeping for one producer. Invalidation advances
+    /// the generation and detaches any in-flight ticket, so its late result
+    /// can never be published over the newer state.
+    struct Flight: Equatable {
+        struct Ticket: Equatable {
+            let generation: UInt64
+            let id: UUID
+        }
+
+        private(set) var generation: UInt64 = 0
+        private(set) var active: Ticket?
+
+        mutating func invalidate() {
+            generation &+= 1
+            active = nil
+        }
+
+        mutating func begin(id: UUID = UUID()) -> Ticket? {
+            guard active == nil else { return nil }
+            let ticket = Ticket(generation: generation, id: id)
+            active = ticket
+            return ticket
+        }
+
+        mutating func finish(_ ticket: Ticket) -> Bool {
+            guard active == ticket else { return false }
+            active = nil
+            return ticket.generation == generation
+        }
+    }
+
+    static func appVersion(short: String?, build: String?) -> String {
+        let short = (short ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (build ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(short)|\(build)"
+    }
+
+    static func verdict<Value>(cached: Envelope<Value>?,
+                               currentFingerprint: String,
+                               expectedAppVersion: String,
+                               expectedSchema: Int = schema) -> Verdict {
+        guard let cached,
+              !currentFingerprint.isEmpty,
+              cached.schema == expectedSchema,
+              cached.appVersion == expectedAppVersion,
+              !cached.fingerprint.isEmpty,
+              cached.fingerprint == currentFingerprint else { return .rescan }
+        return .reusable
+    }
+
+    static func encode<Value: Codable>(_ value: Value,
+                                       fingerprint: String,
+                                       appVersion: String,
+                                       schema: Int = schema) -> Data? {
+        let envelope = Envelope(schema: schema, appVersion: appVersion,
+                                fingerprint: fingerprint, value: value)
+        return try? JSONEncoder().encode(envelope)
+    }
+
+    static func decode<Value: Codable>(_ data: Data?,
+                                       expectedAppVersion: String,
+                                       expectedSchema: Int = schema) -> Envelope<Value>? {
+        guard let data,
+              let envelope = try? JSONDecoder().decode(Envelope<Value>.self, from: data),
+              envelope.schema == expectedSchema,
+              envelope.appVersion == expectedAppVersion,
+              !envelope.fingerprint.isEmpty else { return nil }
+        return envelope
+    }
+}
+// END MinisDevScanCachePolicy
 
 /// The offline kit's MinisDevOfflineKit.tar.gz digest, copied from its signed
 /// sidecar and independently verified against the user-provided archive.
@@ -2357,51 +2537,395 @@ enum MinisDevEnvironmentInstaller {
         rootHideDocumentsResolution().failureReason
     }
 
-    // MARK: - Bounded caching of the discovery scan
+    // MARK: - Bounded persistent caching of the discovery scan
     //
     // [T-roothide-documents-scan-cache] Device logs showed the identical
     // `RootHide Documents unresolved: …` line repeating on every UI refresh
-    // inside one minute (23:01–23:19). The scan stats both RootHide parents,
-    // their `/private` aliases, every `.jbroot-` sibling and the environment,
-    // and it used to run on every `onAppear` and every
-    // `willEnterForeground`. The answer cannot change by itself, so it is
-    // cached and only recomputed when something that CAN change it happens:
-    // an explicit refresh, a completed deploy/remove, or a RootFS operation.
+    // inside one minute (23:01–23:19). The scan walks both RootHide parents,
+    // every `.jbroot-` sibling, checks payload layout and — for a marked or
+    // legacy hidden copy — SHA-256 hashes the 115 MB toolchain. Caching that
+    // only in process memory still repeated it on every cold launch, and two
+    // page appearances could enter the producer together and both scan.
+    //
+    // The verified state + removal plan now live in a small, versioned on-disk
+    // envelope together with a cheap fingerprint of everything that can change
+    // the answer (app version/build, RootFS identity/files, markers/payload
+    // metadata, RootHide parents and active Documents). A matching fingerprint
+    // reuses the verification; any mismatch, corrupt/oversized document, old
+    // schema or app upgrade falls back to a real scan. Explicit deploy/remove/
+    // reset/restore also advance the generation and delete the document so an
+    // in-flight stale scan can neither publish nor overwrite the new answer.
     //
     // The destructive path deliberately does NOT read this cache — it
     // re-derives from scratch (`rootHideDocumentsResolution()`).
-    private static let scanCacheLock = NSLock()
-    private static var cachedScan: (state: RootHideDocumentsState,
-                                    plan: RootHideRemovalPlan?)?
+    private struct StoredRootHideScan: Codable, Equatable {
+        let kind: String
+        let targetPath: String?
+        let digest: String?
+        let detail: String?
+        let documentsPath: String?
+        let planKind: String?
+        let planDirectoryPath: String?
+        let planDocumentsPath: String?
+        let planDetail: String?
+    }
 
-    /// Cached `state` + removal plan, scanned at most once per invalidation.
+    private struct CachedRootHideScan {
+        let generation: UInt64
+        let envelope: MinisDevScanCachePolicy.Envelope<StoredRootHideScan>
+        let documentsPath: String?
+        let state: RootHideDocumentsState
+        let plan: RootHideRemovalPlan?
+    }
+
+    private static let scanCacheLock = NSLock()
+    private static var scanCacheFlight = MinisDevScanCachePolicy.Flight()
+    private static var cachedScan: CachedRootHideScan?
+    /// Serial producer: concurrent page/foreground triggers wait for the one
+    /// real scan and then reuse its cached answer instead of scanning again.
+    private static let scanCacheQueue = DispatchQueue(label: "com.openminis.minisdev.scan-cache",
+                                                       qos: .utility)
+    private static let scanCacheByteLimit = 64 * 1024
+
+    private static var cacheAppVersion: String {
+        let info = Bundle.main.infoDictionary
+        return MinisDevScanCachePolicy.appVersion(short: info?["CFBundleShortVersionString"] as? String,
+                                                  build: info?["CFBundleVersion"] as? String)
+    }
+
+    private static var scanCacheURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MinisDevCache", isDirectory: true)
+            .appendingPathComponent("RootHideScan-v\(MinisDevScanCachePolicy.schema).json",
+                                    isDirectory: false)
+    }
+
+    private static func storedRootHideScan(state: RootHideDocumentsState,
+                                           plan: RootHideRemovalPlan?) -> StoredRootHideScan? {
+        func targetDocuments(_ target: URL) -> String? {
+            let documents = target.deletingLastPathComponent().standardizedFileURL
+            guard rootHideDocumentsPath(fromResolvedPath: documents.path) == documents.path,
+                  target.standardizedFileURL == documents.appendingPathComponent("MinisDev", isDirectory: true).standardizedFileURL else {
+                return nil
+            }
+            return documents.path
+        }
+        switch state {
+        case .absent(let target):
+            guard plan == nil, let documentsPath = targetDocuments(target) else { return nil }
+            return StoredRootHideScan(kind: "absent", targetPath: target.path, digest: nil, detail: nil,
+                                      documentsPath: documentsPath, planKind: nil, planDirectoryPath: nil,
+                                      planDocumentsPath: nil, planDetail: nil)
+        case .installed(let target, let digest):
+            guard let plan, plan.kind == .managed,
+                  let documentsPath = targetDocuments(target),
+                  plan.documentsPath == documentsPath,
+                  plan.directory.standardizedFileURL == target.standardizedFileURL else { return nil }
+            return StoredRootHideScan(kind: "installed", targetPath: target.path, digest: digest, detail: nil,
+                                      documentsPath: documentsPath, planKind: plan.kind.rawValue,
+                                      planDirectoryPath: plan.directory.path,
+                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail)
+        case .legacy(let target):
+            guard let plan, plan.kind == .legacy,
+                  let documentsPath = targetDocuments(target),
+                  plan.documentsPath == documentsPath,
+                  plan.directory.standardizedFileURL == target.standardizedFileURL else { return nil }
+            return StoredRootHideScan(kind: "legacy", targetPath: target.path, digest: nil, detail: nil,
+                                      documentsPath: documentsPath, planKind: plan.kind.rawValue,
+                                      planDirectoryPath: plan.directory.path,
+                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail)
+        case .conflict(let target, let reason):
+            guard let target, let plan, plan.kind == .unmanagedConflict,
+                  let documentsPath = targetDocuments(target),
+                  plan.documentsPath == documentsPath,
+                  plan.directory.standardizedFileURL == target.standardizedFileURL else { return nil }
+            return StoredRootHideScan(kind: "conflict", targetPath: target.path, digest: nil, detail: reason,
+                                      documentsPath: documentsPath, planKind: plan.kind.rawValue,
+                                      planDirectoryPath: plan.directory.path,
+                                      planDocumentsPath: plan.documentsPath, planDetail: plan.detail)
+        case .unavailable:
+            // A transient discovery failure is never persisted as a fact.
+            return nil
+        }
+    }
+
+    private static func restoreStoredRootHideScan(_ stored: StoredRootHideScan) -> (state: RootHideDocumentsState,
+                                                                                   plan: RootHideRemovalPlan?,
+                                                                                   documentsPath: String)? {
+        guard let targetPath = stored.targetPath, !targetPath.isEmpty,
+              let documentsPath = stored.documentsPath, !documentsPath.isEmpty else { return nil }
+        let target = URL(fileURLWithPath: targetPath, isDirectory: true).standardizedFileURL
+        let documents = URL(fileURLWithPath: documentsPath, isDirectory: true).standardizedFileURL
+        guard rootHideDocumentsPath(fromResolvedPath: documents.path) == documents.path,
+              target == documents.appendingPathComponent("MinisDev", isDirectory: true).standardizedFileURL else {
+            return nil
+        }
+        func restoredPlan(_ kind: RootHideRemovalPlan.Kind, detail: String?) -> RootHideRemovalPlan? {
+            guard stored.planKind == kind.rawValue,
+                  let planDirectoryPath = stored.planDirectoryPath,
+                  let planDocumentsPath = stored.planDocumentsPath,
+                  URL(fileURLWithPath: planDirectoryPath, isDirectory: true).standardizedFileURL == target,
+                  URL(fileURLWithPath: planDocumentsPath, isDirectory: true).standardizedFileURL == documents else {
+                return nil
+            }
+            let planDetail = detail ?? ""
+            if kind == .unmanagedConflict && planDetail.isEmpty { return nil }
+            return RootHideRemovalPlan(kind: kind, directory: target,
+                                       documentsPath: documents.path, detail: planDetail)
+        }
+        switch stored.kind {
+        case "absent":
+            guard stored.planKind == nil, stored.planDirectoryPath == nil,
+                  stored.planDocumentsPath == nil, stored.digest == nil, stored.detail == nil else { return nil }
+            return (.absent(path: target), nil, documents.path)
+        case "installed":
+            guard let digest = stored.digest, !digest.isEmpty, let plan = restoredPlan(.managed, detail: stored.planDetail) else {
+                return nil
+            }
+            return (.installed(path: target, digest: digest), plan, documents.path)
+        case "legacy":
+            guard let plan = restoredPlan(.legacy, detail: stored.planDetail) else { return nil }
+            return (.legacy(path: target), plan, documents.path)
+        case "conflict":
+            guard let reason = stored.detail, !reason.isEmpty,
+                  let plan = restoredPlan(.unmanagedConflict, detail: stored.planDetail) else { return nil }
+            return (.conflict(path: target, reason: reason), plan, documents.path)
+        default:
+            return nil
+        }
+    }
+
+    private static func cachedDocumentsPath(for state: RootHideDocumentsState) -> String? {
+        switch state {
+        case .absent(let path), .installed(let path, _), .legacy(let path):
+            return path.deletingLastPathComponent().standardizedFileURL.path
+        case .conflict(let path, _):
+            return path?.deletingLastPathComponent().standardizedFileURL.path
+        case .unavailable:
+            return nil
+        }
+    }
+
+    private static func loadStoredRootHideEnvelope() -> MinisDevScanCachePolicy.Envelope<StoredRootHideScan>? {
+        let url = scanCacheURL
+        let fm = FileManager.default
+        guard let attributes = try? fm.attributesOfItem(atPath: url.path),
+              let size = (attributes[.size] as? NSNumber)?.int64Value,
+              size > 0, size <= Int64(scanCacheByteLimit),
+              let data = try? Data(contentsOf: url) else { return nil }
+        let envelope: MinisDevScanCachePolicy.Envelope<StoredRootHideScan>? =
+            MinisDevScanCachePolicy.decode(data, expectedAppVersion: cacheAppVersion)
+        return envelope
+    }
+
+    private static func persistRootHideCacheLocked(_ data: Data) {
+        let url = scanCacheURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            log.error("[MinisDev] could not persist RootHide scan cache: \(error.localizedDescription)")
+        }
+    }
+
+    private static func cacheFileStamp(_ url: URL) -> String {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return "missing" }
+        let type = info.st_mode & mode_t(S_IFMT)
+        return "\(type)|\(info.st_dev)|\(info.st_ino)|\(info.st_size)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)|\(info.st_ctimespec.tv_sec).\(info.st_ctimespec.tv_nsec)"
+    }
+
+    /// Cheap metadata-only fingerprint: no directory enumeration and no file
+    /// content reads. SHA-256 compacts the component list for the cache file.
+    private static func rootHideCacheFingerprint(documentsPath: String?) -> String {
+        var parts: [String] = []
+        parts.reserveCapacity(48)
+        parts.append("schema=\(MinisDevScanCachePolicy.schema)")
+        parts.append("app=\(cacheAppVersion)")
+        let rootfs = RootfsManager.shared.rootfsPath
+        let data = RootfsManager.shared.dataPath
+        parts.append("rootfs.path=\(rootfs.standardizedFileURL.path)")
+        parts.append("rootfs.stamp=\(cacheFileStamp(rootfs))")
+        parts.append("data.stamp=\(cacheFileStamp(data))")
+        parts.append("arch.stamp=\(cacheFileStamp(rootfs.appendingPathComponent(".arch")))")
+        parts.append("canonical.target=\(cacheFileStamp(targetHostURL))")
+        parts.append("canonical.marker=\(cacheFileStamp(markerURL))")
+        parts.append("canonical.generic=\(cacheFileStamp(targetHostURL.appendingPathComponent(genericMarkerName)))")
+        for relative in ["v1", "v2", "v2/toolchain.tar.gz", "v1/build-project.sh",
+                         "v2/build-v2.py", "shared/theos/sdks/iPhoneOS16.4.sdk"] {
+            parts.append("canonical.\(relative)=\(cacheFileStamp(targetHostURL.appendingPathComponent(relative)))")
+        }
+        let environment = ProcessInfo.processInfo.environment
+        parts.append("roothide=\(DeviceEnvironmentInfo.shared.kinds.contains(.roothide) ? "1" : "0")")
+        parts.append("bundle=\(Bundle.main.bundleURL.standardizedFileURL.path)")
+        parts.append("bundle.stamp=\(cacheFileStamp(Bundle.main.bundleURL))")
+        if let executable = Bundle.main.executableURL {
+            parts.append("executable.stamp=\(cacheFileStamp(executable))")
+        }
+        for key in ["JBROOT", "ROOTHIDE_JBROOT", "jbroot"] {
+            parts.append("env.\(key)=\(environment[key] ?? "<unset>")")
+        }
+        let activeDocuments = URL(fileURLWithPath: "/var/mobile/Documents", isDirectory: true)
+        parts.append("active.lstat=\(cacheFileStamp(activeDocuments))")
+        parts.append("active.resolved=\(activeDocuments.resolvingSymlinksInPath().standardizedFileURL.path)")
+        var activeInfo = stat()
+        if stat(activeDocuments.path, &activeInfo) == 0 {
+            parts.append("active.identity=\(activeInfo.st_dev):\(activeInfo.st_ino)")
+        } else {
+            parts.append("active.identity=missing")
+        }
+        for parent in rootHideJbrootParents {
+            for alias in [parent, "/private" + parent] {
+                parts.append("parent.\(alias)=\(cacheFileStamp(URL(fileURLWithPath: alias, isDirectory: true)))")
+            }
+        }
+        if let documentsPath, !documentsPath.isEmpty {
+            let documents = URL(fileURLWithPath: documentsPath, isDirectory: true)
+            let hiddenTarget = documents.appendingPathComponent("MinisDev", isDirectory: true)
+            parts.append("hidden.docs=\(cacheFileStamp(documents))")
+            parts.append("hidden.target=\(cacheFileStamp(hiddenTarget))")
+            for relative in [markerName, genericMarkerName, "v1", "v2", "shared", "shared/theos",
+                             "shared/theos/makefiles", "shared/theos/sdks/iPhoneOS16.4.sdk",
+                             "v1/build-project.sh", "v2/build-v2.py", "v2/toolchain.tar.gz",
+                             "v2/build-tipa.py", "shared/theos/makefiles/common.mk",
+                             "theos", "build-project.sh"] {
+                parts.append("hidden.\(relative)=\(cacheFileStamp(hiddenTarget.appendingPathComponent(relative)))")
+            }
+        }
+        let joined = parts.joined(separator: "\n")
+        return SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Cached `state` + removal plan, verified against the cheap fingerprint.
+    /// A real scan runs only on a genuine miss; concurrent producers queue
+    /// behind the one scanner and then hit the verified result.
     static func cachedRootHideStateAndPlan() -> (state: RootHideDocumentsState,
                                                  plan: RootHideRemovalPlan?) {
-        scanCacheLock.lock()
-        if let cachedScan {
-            scanCacheLock.unlock()
-            return cachedScan
+        return scanCacheQueue.sync {
+            cachedRootHideStateAndPlanOnProducerQueue()
         }
-        scanCacheLock.unlock()
-        // Scan outside the lock: this hits the filesystem and must not serialize
-        // every other caller behind it.
-        let fresh = rootHideStateAndRemovalPlan()
-        scanCacheLock.lock()
-        // A concurrent invalidation may have replaced the slot while we
-        // scanned. Storing ours would resurrect a stale answer, so only fill an
-        // EMPTY slot.
-        if cachedScan == nil { cachedScan = fresh }
-        let answer = cachedScan ?? fresh
-        scanCacheLock.unlock()
-        return answer
+    }
+
+    private static func cachedRootHideStateAndPlanOnProducerQueue() -> (state: RootHideDocumentsState,
+                                                                        plan: RootHideRemovalPlan?) {
+        while true {
+            let appVersion = cacheAppVersion
+
+            // 1. Process-memory hit, revalidated with metadata only.
+            scanCacheLock.lock()
+            let memoryCandidate = cachedScan
+            if let candidate = memoryCandidate,
+               candidate.generation == scanCacheFlight.generation {
+                scanCacheLock.unlock()
+                let fingerprint = rootHideCacheFingerprint(documentsPath: candidate.documentsPath)
+                let verdict = MinisDevScanCachePolicy.verdict(cached: candidate.envelope,
+                                                              currentFingerprint: fingerprint,
+                                                              expectedAppVersion: appVersion)
+                scanCacheLock.lock()
+                let sameCandidate = scanCacheFlight.generation == candidate.generation
+                    && cachedScan?.generation == candidate.generation
+                    && cachedScan?.envelope.fingerprint == candidate.envelope.fingerprint
+                if sameCandidate, verdict == .reusable {
+                    let answer = (state: candidate.state, plan: candidate.plan)
+                    scanCacheLock.unlock()
+                    return answer
+                }
+                if sameCandidate { cachedScan = nil }
+                scanCacheLock.unlock()
+                if !sameCandidate { continue }
+            } else {
+                scanCacheLock.unlock()
+            }
+
+            // 2. One producer at a time. Invalidation detaches its ticket so
+            //    an older scan cannot publish over the explicit refresh.
+            scanCacheLock.lock()
+            guard let ticket = scanCacheFlight.begin() else {
+                scanCacheLock.unlock()
+                continue
+            }
+            scanCacheLock.unlock()
+
+            // 3. Persistent verification from an earlier launch, still valid
+            //    only when app version and the complete fingerprint match.
+            if let envelope = loadStoredRootHideEnvelope(),
+               let restored = restoreStoredRootHideScan(envelope.value) {
+                let fingerprint = rootHideCacheFingerprint(documentsPath: restored.documentsPath)
+                if MinisDevScanCachePolicy.verdict(cached: envelope,
+                                                   currentFingerprint: fingerprint,
+                                                   expectedAppVersion: appVersion) == .reusable {
+                    scanCacheLock.lock()
+                    let accepted = scanCacheFlight.finish(ticket)
+                    if accepted {
+                        cachedScan = CachedRootHideScan(generation: ticket.generation,
+                                                        envelope: envelope,
+                                                        documentsPath: restored.documentsPath,
+                                                        state: restored.state,
+                                                        plan: restored.plan)
+                        let answer = (state: restored.state, plan: restored.plan)
+                        scanCacheLock.unlock()
+                        return answer
+                    }
+                    scanCacheLock.unlock()
+                    continue
+                }
+            }
+
+            // 4. Real scan. The before/after metadata check keeps a scan that
+            //    overlapped a filesystem mutation from being persisted.
+            scanCacheLock.lock()
+            let stillWanted = scanCacheFlight.active == ticket
+            scanCacheLock.unlock()
+            if !stillWanted { continue }
+            let fingerprintBefore = rootHideCacheFingerprint(documentsPath: nil)
+            let fresh = rootHideStateAndRemovalPlan()
+            let documentsPath = cachedDocumentsPath(for: fresh.state)
+            let stored = storedRootHideScan(state: fresh.state, plan: fresh.plan)
+            let fingerprintAfter = rootHideCacheFingerprint(documentsPath: nil)
+            let fingerprint = stored == nil ? "" : rootHideCacheFingerprint(documentsPath: documentsPath)
+            let stable = fingerprintBefore == fingerprintAfter
+
+            scanCacheLock.lock()
+            let accepted = scanCacheFlight.finish(ticket)
+            if accepted, let stored, stable, !fingerprint.isEmpty {
+                let envelope = MinisDevScanCachePolicy.Envelope(schema: MinisDevScanCachePolicy.schema,
+                                                                appVersion: appVersion,
+                                                                fingerprint: fingerprint,
+                                                                value: stored)
+                cachedScan = CachedRootHideScan(generation: ticket.generation,
+                                                envelope: envelope,
+                                                documentsPath: documentsPath,
+                                                state: fresh.state,
+                                                plan: fresh.plan)
+                if let data = MinisDevScanCachePolicy.encode(stored, fingerprint: fingerprint,
+                                                              appVersion: appVersion) {
+                    persistRootHideCacheLocked(data)
+                }
+                let answer = (state: fresh.state, plan: fresh.plan)
+                scanCacheLock.unlock()
+                return answer
+            }
+            scanCacheLock.unlock()
+            if accepted {
+                // Unavailable or changed-during-scan: answer honestly from the
+                // fresh scan but do not persist an unverifiable result.
+                return (state: fresh.state, plan: fresh.plan)
+            }
+            // Invalidated while scanning: discard and produce the new state.
+        }
     }
 
     /// Drop the cached scan. Called by explicit refresh and after any
     /// operation that can change what the scan reports.
     static func invalidateRootHideDocumentsScan() {
+        let url = scanCacheURL
         scanCacheLock.lock()
+        scanCacheFlight.invalidate()
         cachedScan = nil
+        try? FileManager.default.removeItem(at: url)
         scanCacheLock.unlock()
+        RootfsManager.shared.invalidateRootfsSizeCache()
     }
 
     /// Drop the cached scan only when the caller asked for a real refresher.
@@ -2418,12 +2942,14 @@ enum MinisDevEnvironmentInstaller {
 
     /// The cached state + removal plan, or nil when nothing has been scanned
     /// yet in this process. Never triggers a scan; callers that must have an
-    /// answer use `cachedRootHideStateAndPlan()`.
+    /// answer use `cachedRootHideStateAndPlan()`. The producer revalidates the
+    /// returned memory value against the current fingerprint before reusing it.
     static func cachedRootHideSnapshot() -> (state: RootHideDocumentsState,
                                              plan: RootHideRemovalPlan?)? {
         scanCacheLock.lock()
         defer { scanCacheLock.unlock() }
-        return cachedScan
+        guard let cached = cachedScan else { return nil }
+        return (cached.state, cached.plan)
     }
 
     /// Report the legacy hidden Documents copy without ever treating an
@@ -3255,6 +3781,7 @@ enum MinisDevEnvironmentInstaller {
                         handle: DeviceShellProcessHandle,
                         progress: @escaping (String) -> Void) throws {
         defer { invalidateAgentCapabilitySnapshot() }
+        defer { invalidateRootHideDocumentsScan() }
         operationLock.lock(); defer { operationLock.unlock() }
         try RootfsManager.shared.withLifecycleLock {
             try installWhileHoldingLifecycleLock(from: sourceURL,
@@ -3698,6 +4225,7 @@ enum MinisDevEnvironmentInstaller {
 
     static func remove() throws {
         defer { invalidateAgentCapabilitySnapshot() }
+        defer { invalidateRootHideDocumentsScan() }
         operationLock.lock(); defer { operationLock.unlock() }
         try RootfsManager.shared.withLifecycleLock {
             try removeWhileHoldingLifecycleLock()
@@ -3728,6 +4256,7 @@ enum MinisDevEnvironmentInstaller {
         progress: @escaping (String) -> Void
     ) throws -> EnvironmentArchiveFormat {
         defer { invalidateAgentCapabilitySnapshot() }
+        defer { invalidateRootHideDocumentsScan() }
         operationLock.lock(); defer { operationLock.unlock() }
         return try RootfsManager.shared.withLifecycleLock {
             try installGenericEnvironmentWhileLocked(from: sourceURL,

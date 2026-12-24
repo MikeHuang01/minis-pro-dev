@@ -26,6 +26,9 @@ struct EnvironmentVariablesView: View {
     @State private var showImportFilePicker = false
     @State private var lastImportSummary: EnvVarImportSummary?
     @State private var importAlert: EnvVarImportAlert?
+    // R19.4: Minis Bot-compatible export sheet.
+    @State private var showingExportSheet = false
+    @State private var exportEntries: [EnvVarExportEntry] = []
 
     private var filteredEntries: [EnvVarEntry] {
         if searchText.isEmpty {
@@ -110,6 +113,20 @@ struct EnvironmentVariablesView: View {
                         Image(systemName: "square.and.arrow.down")
                     }
                     .accessibilityLabel(AppLocalized("Import Variables"))
+                    Button {
+                        // Every entry is exported, disabled ones included: the
+                        // on/off switch is a per-device preference, not part of
+                        // the Bot v1 file format.
+                        exportEntries = store.entries.map { entry in
+                            EnvVarExportEntry(key: entry.key,
+                                              value: store.value(forKey: entry.key) ?? "",
+                                              note: entry.note)
+                        }
+                        showingExportSheet = true
+                    } label: {
+                        Image(systemName: CompatSymbol.resolve("square.and.arrow.up"))
+                    }
+                    .accessibilityLabel(AppLocalized("Export Variables"))
                 }
             }
         }
@@ -142,6 +159,9 @@ struct EnvironmentVariablesView: View {
                 prefillValue = ""
                 prefillNote = ""
             }
+        }
+        .sheet(isPresented: $showingExportSheet) {
+            EnvVarExportSheet(entries: exportEntries)
         }
         .onAppear {
             if let pending = deepLink.pendingEnvVarCreate {
@@ -705,6 +725,265 @@ private struct EnvVarImportSheet: View {
         } catch {
             rows = []
             parseMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - R19.4 Export (Minis Bot parity)
+
+/// In-memory document handed to the system file exporter. Nothing is staged in
+/// the app container: the user picks the destination, so the agent's shell
+/// cannot read an exported secret file there (Bot import-spec.md §8).
+private struct EnvVarExportDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.plainText] }
+
+    var text: String
+
+    init(text: String) {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.text = text
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+private enum EnvVarExportDestination {
+    case clipboard
+    case file
+}
+
+private struct EnvVarExportRequest {
+    let id = UUID()
+    let mode: EnvVarExportMode
+    let destination: EnvVarExportDestination
+}
+
+private struct EnvVarExportResult: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let dismissSheet: Bool
+}
+
+private enum EnvVarExportAlert: Identifiable {
+    case confirm(EnvVarExportRequest)
+    case result(EnvVarExportResult)
+
+    var id: UUID {
+        switch self {
+        case .confirm(let request): return request.id
+        case .result(let result): return result.id
+        }
+    }
+}
+
+/// Preview the Bot v1 export: pick base64 (default), plain or template, then
+/// copy to the expiring clipboard or save a `minis.env` file through the system
+/// file exporter. Base64 and plain both carry usable secrets and ask for an
+/// explicit confirmation naming the count; template carries no values.
+/// Disabled variables are included in every mode; their on/off switch is not.
+private struct EnvVarExportSheet: View {
+    let entries: [EnvVarExportEntry]
+
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var mode: EnvVarExportMode = .base64
+    @State private var activeAlert: EnvVarExportAlert?
+    @State private var document: EnvVarExportDocument?
+    @State private var showingSavePanel = false
+
+    private var isEmpty: Bool { entries.isEmpty }
+    private var usableSecrets: Int { EnvVarExport.usableSecretCount(entries) }
+
+    private var countMessage: String {
+        if isEmpty { return AppLocalized("No variables to export.") }
+        return String(format: AppLocalized("%lld variables will be exported."), Int64(entries.count))
+    }
+
+    private func modeTitle(_ mode: EnvVarExportMode) -> String {
+        switch mode {
+        case .base64: return AppLocalized("base64 (Default)")
+        // Bot iOS 1.17 uses the existing "Plain Text" localization for this row.
+        case .plain: return AppLocalized("Plain Text")
+        case .template: return AppLocalized("Template")
+        }
+    }
+
+    private var modeFooter: String {
+        switch mode {
+        case .base64:
+            return AppLocalized("Every value base64-encoded, so line breaks and spaces survive a move to another Minis. Encoded, not encrypted.")
+        case .plain:
+            return AppLocalized("Simple values as plain text for docker, dotenv or source; values with spaces, line breaks or symbols stay base64-encoded.")
+        case .template:
+            return AppLocalized("Names and notes only, no values. Nothing secret leaves the device.")
+        }
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    Text(countMessage)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                Section {
+                    ForEach(EnvVarExportMode.allCases, id: \.self) { option in
+                        Button {
+                            mode = option
+                        } label: {
+                            HStack {
+                                Text(modeTitle(option))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                if option == mode {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(option == mode ? [.isSelected] : [])
+                    }
+                } header: {
+                    Text(AppLocalized("Format"))
+                } footer: {
+                    Text(modeFooter)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Section {
+                    Button {
+                        request(.clipboard)
+                    } label: {
+                        Label(AppLocalized("Copy to Clipboard"), systemImage: "doc.on.doc")
+                    }
+                    .disabled(isEmpty)
+                    Button {
+                        request(.file)
+                    } label: {
+                        Label(AppLocalized("Save to File"), systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(isEmpty)
+                } footer: {
+                    Text(AppLocalized("The clipboard copy stays on this device and is cleared after 2 minutes."))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(AppLocalized("Export Variables"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .compatTopBarLeading) {
+                    Button(AppLocalized("Cancel")) { presentationMode.wrappedValue.dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .confirm(let request):
+                return Alert(
+                    title: Text(AppLocalized("Export Usable Secrets?")),
+                    message: Text(confirmationMessage(for: request)),
+                    primaryButton: .destructive(Text(AppLocalized("Export"))) {
+                        perform(request)
+                    },
+                    secondaryButton: .cancel(Text(AppLocalized("Cancel")))
+                )
+            case .result(let result):
+                return Alert(
+                    title: Text(result.title),
+                    message: Text(result.message),
+                    dismissButton: .default(Text(AppLocalized("OK"))) {
+                        if result.dismissSheet { presentationMode.wrappedValue.dismiss() }
+                    }
+                )
+            }
+        }
+        .fileExporter(isPresented: $showingSavePanel, document: document, contentType: .plainText,
+                      defaultFilename: EnvVarExport.defaultFileName) { result in
+            handleFileExport(result)
+        }
+    }
+
+    private func request(_ destination: EnvVarExportDestination) {
+        let request = EnvVarExportRequest(mode: mode, destination: destination)
+        if mode.carriesSecrets {
+            activeAlert = .confirm(request)
+        } else {
+            perform(request)
+        }
+    }
+
+    private func confirmationMessage(for request: EnvVarExportRequest) -> String {
+        switch request.mode {
+        case .base64:
+            return String(format: AppLocalized("The file contains %lld usable secrets. base64 is only an encoding, not encryption: anyone can decode it."),
+                          Int64(usableSecrets))
+        case .plain:
+            // Bot's Android v1.16 wording (the iOS 1.17 binary only ships the
+            // base64-worded warning); plain text is readable without any decode.
+            return String(format: AppLocalized("The export contains %lld usable secrets in plain text: anyone with the file or clipboard can read them directly."),
+                          Int64(usableSecrets))
+        case .template:
+            return ""
+        }
+    }
+
+    /// Builds the whole export in memory; the system file exporter asks the
+    /// user where to put it. Clipboard copies expire after two minutes and are
+    /// cleared only while they are still the clip this sheet placed. Never log
+    /// the text or a value.
+    private func perform(_ request: EnvVarExportRequest) {
+        let text = EnvVarExport.serialize(entries, mode: request.mode)
+        switch request.destination {
+        case .clipboard:
+            copyToClipboard(text)
+            let message = String(format: AppLocalized("Copied %lld variables. The clipboard clears in 2 minutes."),
+                                 Int64(entries.count))
+            activeAlert = .result(EnvVarExportResult(title: AppLocalized("Export Variables"),
+                                                      message: message,
+                                                      dismissSheet: true))
+        case .file:
+            document = EnvVarExportDocument(text: text)
+            showingSavePanel = true
+        }
+    }
+
+    private func copyToClipboard(_ text: String) {
+        let pasteboard = UIPasteboard.general
+        let expiration = Date().addingTimeInterval(EnvVarExport.clipboardClearSeconds)
+        pasteboard.setItems([[UIPasteboard.typeAutomatic: text]],
+                            options: [UIPasteboard.OptionsKey.expirationDate: expiration])
+        DispatchQueue.main.asyncAfter(deadline: .now() + EnvVarExport.clipboardClearSeconds) {
+            // Only clear if the user has not copied something else meanwhile.
+            if UIPasteboard.general.string == text {
+                UIPasteboard.general.string = ""
+            }
+        }
+    }
+
+    private func handleFileExport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success:
+            let message = String(format: AppLocalized("Exported %lld variables."), Int64(entries.count))
+            activeAlert = .result(EnvVarExportResult(title: AppLocalized("Export Variables"),
+                                                      message: message,
+                                                      dismissSheet: true))
+        case .failure(let error):
+            if (error as NSError).code == NSUserCancelledError { return }
+            activeAlert = .result(EnvVarExportResult(title: AppLocalized("Export Failed"),
+                                                      message: error.localizedDescription,
+                                                      dismissSheet: false))
         }
     }
 }

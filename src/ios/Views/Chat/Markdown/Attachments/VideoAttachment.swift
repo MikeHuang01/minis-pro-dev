@@ -164,26 +164,6 @@ final class VideoAttachment: NSTextAttachment {
                 return
             }
 
-            // Check thumbnail cache
-            let cacheKey = fileURL.path
-            if let cached = NativeMediaImageCache.shared.image(for: "thumb:" + cacheKey) {
-                await MainActor.run {
-                    self.thumbnail = cached
-                    self.resolvedURL = fileURL
-                    self.isLoading = false
-                    self.onLoad?()
-                    // Cell-side height re-measure: attachmentBounds now returns
-                    // aspect-fit height instead of the 200pt placeholder, so
-                    // the surrounding cell must invalidate its cached height.
-                    // Without this, the cell stays at the placeholder height
-                    // until some unrelated event (scroll, reconfigure) forces
-                    // a re-measure (the "appears half-rendered, then snaps
-                    // 10s later" bug).
-                    NotificationCenter.default.post(name: .minisAttachmentSizeChanged, object: src)
-                }
-                return
-            }
-
             let asset = AVAsset(url: fileURL)
 
             // [T-ios-video-squish] Probe the video track's display size BEFORE
@@ -197,31 +177,41 @@ final class VideoAttachment: NSTextAttachment {
             // store a landscape naturalSize + 90° transform).
             await Self.probeAndPublishTrackSize(asset: asset, src: src, via: "thumbnail-load")
 
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 400, height: 400)
-
-            var thumb: UIImage?
-            if let cgImage = await Compat14MediaLoading.image(at: .zero, from: generator) {
-                thumb = UIImage(cgImage: cgImage)
-            }
-            // else: no thumbnail
-
-            if let thumb {
-                NativeMediaImageCache.shared.set(thumb, for: "thumb:" + cacheKey)
-                // Durable size record (the in-memory thumb cache dies on cold
-                // start; the recorded size persists in UserDefaults). Also
-                // covers assets whose track probe failed.
-                NativeMediaImageCache.shared.recordSize(thumb.size, forSource: src)
-            }
-
-            await MainActor.run {
-                self.thumbnail = thumb
-                self.resolvedURL = fileURL
-                self.isLoading = false
-                self.onLoad?()
-                if thumb != nil {
-                    NotificationCenter.default.post(name: .minisAttachmentSizeChanged, object: src)
+            // [R19.4 P6/E3] The poster frame goes through ThumbnailCache.shared
+            // (its AVFoundation branch generates the same 400px poster with
+            // `appliesPreferredTrackTransform`). Requests for the same file
+            // version are coalesced, decoded under the shared `.fileDecode`
+            // lease, and bounded by the shared thumbnail memory budget.
+            let fingerprint = mediaFileVersionFingerprint(at: fileURL.path)
+            ThumbnailCache.shared.loadThumbnail(
+                for: fileURL,
+                fingerprint: fingerprint,
+                maxSize: 400
+            ) { [weak self] thumb in
+                guard let self else { return }
+                var adopted: UIImage?
+                if let thumb, mediaFileVersionFingerprint(at: fileURL.path) == fingerprint {
+                    // Durable size record (the in-memory cache dies on cold
+                    // start; the recorded size persists in UserDefaults). Also
+                    // covers assets whose track probe failed. Never record the
+                    // size of a bitmap decoded from a superseded file version.
+                    NativeMediaImageCache.shared.recordSize(thumb.size, forSource: src)
+                    adopted = thumb
+                }
+                DispatchQueue.main.async {
+                    self.thumbnail = adopted
+                    self.resolvedURL = fileURL
+                    self.isLoading = false
+                    self.onLoad?()
+                    if adopted != nil {
+                        // Cell-side height re-measure: attachmentBounds now
+                        // returns aspect-fit height instead of the 200pt
+                        // placeholder, so the surrounding cell must invalidate
+                        // its cached height. Without this, the cell stays at
+                        // the placeholder height until some unrelated event
+                        // (scroll, reconfigure) forces a re-measure.
+                        NotificationCenter.default.post(name: .minisAttachmentSizeChanged, object: src)
+                    }
                 }
             }
         }

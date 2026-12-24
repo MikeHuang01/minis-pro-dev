@@ -989,6 +989,12 @@ class RootfsManagementViewModel: ObservableObject {
     }
 
     var minisDevStateText: String {
+        // [T-r19.4-minisdev-scan-cache] While a cold cache miss is being
+        // verified off-main, the honest row is "checking", never the default
+        // `.absent` placeholder and never an optimistic "deployed".
+        if isCheckingMinisDevState {
+            return AppLocalized("Checking RootHide Documents for an existing build environment…")
+        }
         if hasBothMinisDevCopies {
             return AppLocalized("MinisDev exists in both RootFS and RootHide Documents; manual review required")
         }

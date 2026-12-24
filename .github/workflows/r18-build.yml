@@ -104,7 +104,7 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 15;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 16;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes
@@ -537,11 +537,11 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.10.1 --expected-build 15 --expected-min-ios 16.0 \
+            --expected-version 1.10.2 --expected-build 16 --expected-min-ios 16.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
           {
-            echo '### Minis Pro R19.3 1.10.1 (15) candidate'
+            echo '### Minis Pro R19.4 1.10.2 (16) candidate'
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -580,7 +580,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.10.1', 'build': '15', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.10.2', 'build': '16', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),

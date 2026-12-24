@@ -108,16 +108,14 @@ check("deep links use the same centralized append/reset path contract",
 check("rows show native-style disclosure chevron hidden from duplicate accessibility speech",
       sharedRow.contains("Image(systemName: \"chevron.right\")")
       && sharedRow.contains(".accessibilityHidden(true)"))
-check("pressed feedback is derived only from Button isPressed without layout mutation",
+check("pressed feedback is reported only from Button isPressed without layout mutation",
        buttonStyle.contains("configuration.isPressed")
-       // The overlay is a flat opacity tint whose value may be tuned per color
-       // scheme (R19.2 tuned it for dark mode). Pin the structure — `isPressed ?
-       // <color opacity> : Color.clear` — not the tuning constant, and prove the
-       // highlight has no layout-mutating transform.
-       && buttonStyle.contains("configuration.isPressed\n                    ? Color.primary.opacity(")
-       && buttonStyle.contains(": Color.clear")
-       && buttonStyle.contains("Color.primary.opacity(")
+       && buttonStyle.contains("tracker.setPressed(id, isPressed)")
        && !buttonStyle.contains("scaleEffect") && !buttonStyle.contains("offset("))
+check("the pressed row paints the full-width Bot fill via listRowBackground",
+       sharedRow.contains(".listRowBackground(")
+       && sharedRow.contains("PressFeedback.rowFill(settingsColorScheme)")
+       && sharedRow.contains("settingsRowPress.pressedID == id || heldSettingsRowID == id"))
 let settingsBody = section(settings, from: "var body: some View {", to: "/// Settings push destination.") ?? ""
 check("Settings root keeps low-frequency body-build and first-appearance timing markers",
       settingsBody.contains("[SettingsSheet] body build took")

@@ -1,19 +1,58 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Minimal, rate-limited diagnostics for the provider-definition entry path.
+/// Only lifecycle milestones are emitted (never per-body), so one R19.4 log
+/// tells us whether the Providers list appeared, whether the destination page
+/// was constructed/appeared, and with how many definitions/logs/providers.
+enum ProviderDefinitionDiagnostics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var lastEmit: [String: CFAbsoluteTime] = [:]
+    private static let minimumInterval: CFAbsoluteTime = 1.0
+
+    static func log(_ event: String, _ message: @autoclosure () -> String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let last = lastEmit[event] ?? -Double.greatestFiniteMagnitude
+        let emit = now - last >= minimumInterval
+        if emit { lastEmit[event] = now }
+        lock.unlock()
+        guard emit else { return }
+        NSLog("[ProviderDefinitionDiag] %@ %@", event, message())
+    }
+}
+
 /// Manager for trusted JavaScript request interceptors. Installed scripts are
 /// executed in-process and can see credentials, so this screen repeats the warning.
+///
+/// R19.4 hang fix: this page no longer observes `ProviderConfigStore` or expands
+/// every provider instance under every definition. The old shape put one
+/// enable Toggle plus one association Toggle + Binding per provider instance
+/// (83 instances ⇒ 84 Toggles) plus a delete Button inside one Form row per
+/// definition, and rebuilt all of them on every store publish. Cards now show
+/// only metadata + enable + an association-management push; association toggles
+/// are built lazily on a separate searchable, paged subpage.
 struct ProviderDefinitionViews: View {
-    @ObservedObject private var providers = ProviderConfigStore.shared
     @State private var definitions: [ProviderDefinitionRuntime.Definition] = []
     @State private var entries: [ProviderDefinitionRuntime.Entry] = []
     @State private var showImporter = false
     @State private var urlText = ""
     @State private var status: String?
+    /// Bound both variable-length lists so a large installed set or log history
+    /// never turns one body pass into an unbounded number of cells.
+    @State private var visibleDefinitionLimit = 10
+    @State private var visibleEntryLimit = 20
     @AppStorage("modelProviderDefinitions.enabled") private var enabled = true
 
+    private let definitionPageSize = 10
+    private let entryPageSize = 20
+
+    init() {
+        ProviderDefinitionDiagnostics.log("definition.init", "route constructed")
+    }
+
     var body: some View {
-        Form {
+        List {
             Section {
                 Toggle("使用 AI 服务商定义文件", isOn: $enabled)
                 Text("关闭时定义文件不会运行，服务商请求不受影响。开启后，关联定义文件的请求会在发送前经过 JavaScript 处理。")
@@ -33,44 +72,74 @@ struct ProviderDefinitionViews: View {
                 Button { installTemplate() } label: { Label("从模板开始", systemImage: "sparkles") }
             }
             if let status { Section { Text(status).font(.footnote) } }
-            Section("已安装") {
-                if definitions.isEmpty { Text("尚未安装").foregroundStyle(.secondary) }
-                ForEach(definitions) { definition in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            VStack(alignment: .leading) {
+            if definitions.isEmpty {
+                Section("已安装") {
+                    Text("尚未安装").foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(visibleDefinitions) { definition in
+                    Section {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(definition.name).font(.body.weight(.medium))
                                 Text("v\(definition.version) · \(definition.source) · SHA-256 \(definition.sha256.prefix(12))…")
                                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                Text(definition.providerIds.isEmpty ? "未关联服务商" : "已关联 \(definition.providerIds.count) 个服务商")
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Toggle("启用", isOn: Binding(get: { definition.enabled }, set: { ProviderDefinitionRuntime.shared.setDefinitionEnabled(definition.id, enabled: $0); reload() }))
+                            Spacer(minLength: 8)
+                            Toggle("启用", isOn: enableBinding(for: definition))
                                 .labelsHidden()
+                                .accessibilityLabel(Text("启用 \(definition.name)"))
                         }
-                        ForEach(providers.instances) { instance in
-                            Toggle("关联：\(instance.label)", isOn: Binding(
-                                get: { definition.providerIds.contains(instance.id) },
-                                set: { ProviderDefinitionRuntime.shared.setAssociated(definition.id, providerId: instance.id, associated: $0); reload() }))
-                                .font(.caption)
+                        .padding(.vertical, 2)
+                        NavigationLink {
+                            ProviderDefinitionAssociationsView(definitionId: definition.id) { _ = reload() }
+                        } label: {
+                            Label("关联服务商", systemImage: "link")
                         }
-                        Button("删除定义文件", role: .destructive) { ProviderDefinitionRuntime.shared.remove(definition.id); reload() }
-                            .font(.caption)
-                    }.padding(.vertical, 4)
+                        Button(role: .destructive) {
+                            ProviderDefinitionRuntime.shared.remove(definition.id)
+                            reload()
+                        } label: {
+                            Label("删除定义文件", systemImage: "trash")
+                        }
+                    }
+                }
+                if definitions.count > visibleDefinitions.count {
+                    Section {
+                        Button {
+                            visibleDefinitionLimit = min(definitions.count, visibleDefinitionLimit + definitionPageSize)
+                        } label: {
+                            Text("显示更多定义（剩余 \(definitions.count - visibleDefinitions.count) 个）")
+                        }
+                    }
                 }
             }
             Section("日志与追踪") {
                 Text("在各自服务商页面分别开启日志或追踪。记录有数量上限，敏感请求头会脱敏。")
                     .font(.caption).foregroundStyle(.secondary)
                 if entries.isEmpty { Text("暂无记录").foregroundStyle(.secondary) }
-                ForEach(entries.prefix(80)) { entry in
+                ForEach(visibleEntries) { entry in
                     VStack(alignment: .leading, spacing: 3) {
                         Text("\(entry.kind) · \(entry.providerId.prefix(10)) · \(entry.at.formatted(date: .omitted, time: .shortened))").font(.caption2).foregroundStyle(.secondary)
                         Text(entry.message).font(.caption).textSelection(.enabled)
                     }
                 }
-                Button("清除全部日志和追踪记录", role: .destructive) { ProviderDefinitionRuntime.shared.clearLogs(); reload() }
+                if entries.count > visibleEntries.count {
+                    Button {
+                        visibleEntryLimit = min(entries.count, visibleEntryLimit + entryPageSize)
+                    } label: {
+                        Text("显示更多日志（剩余 \(entries.count - visibleEntries.count) 条）")
+                    }
+                }
+                Button("清除全部日志和追踪记录", role: .destructive) {
+                    ProviderDefinitionRuntime.shared.clearLogs()
+                    reload()
+                }
             }
         }
+        .compatInsetGroupedList()
         .navigationTitle("AI 服务商定义文件")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.plainText, .javaScript, .json]) { result in
@@ -82,17 +151,46 @@ struct ProviderDefinitionViews: View {
             case .failure(let error): status = error.localizedDescription
             }
         }
-        .onAppear { reload() }
+        .onAppear {
+            let counts = reload()
+            ProviderDefinitionDiagnostics.log("definition.appear",
+                "definitions=\(counts.definitions) entries=\(counts.entries) providers=\(ProviderConfigStore.shared.instances.count)")
+        }
     }
 
-    /// Refreshes the in-memory snapshots without changing this view's identity.
-    /// R19.3 hotfix: an earlier version also rewrote an `.id(refreshId)` here,
-    /// so `onAppear -> reload -> new identity -> onAppear` looped forever on the
-    /// main thread (user crash-20261224-180505.log: SIGKILL after a 27 s hang).
-    private func reload() {
-        definitions = ProviderDefinitionRuntime.shared.definitions
-        entries = ProviderDefinitionRuntime.shared.entries
+    private var visibleDefinitions: [ProviderDefinitionRuntime.Definition] {
+        Array(definitions.prefix(visibleDefinitionLimit))
     }
+
+    private var visibleEntries: [ProviderDefinitionRuntime.Entry] {
+        Array(entries.prefix(visibleEntryLimit))
+    }
+
+    /// One lock-brief memory snapshot per refresh. Never called from `body`, so
+    /// rendering cannot re-enter the runtime or trigger another state update.
+    /// Unchanged snapshots are not written back to `@State` (at D=0/entries=0
+    /// the empty page therefore performs zero invalidation after `onAppear`).
+    ///
+    /// R19.3 hotfix kept: no `.id(refreshId)` / identity rewrite here, so
+    /// `onAppear -> reload -> state assignment` cannot schedule another onAppear.
+    @discardableResult
+    private func reload() -> (definitions: Int, entries: Int) {
+        let snapshot = ProviderDefinitionRuntime.shared.snapshot()
+        if definitions != snapshot.definitions { definitions = snapshot.definitions }
+        if entries != snapshot.entries { entries = snapshot.entries }
+        return (snapshot.definitions.count, snapshot.entries.count)
+    }
+
+    private func enableBinding(for definition: ProviderDefinitionRuntime.Definition) -> Binding<Bool> {
+        Binding(
+            get: { definition.enabled },
+            set: { isOn in
+                ProviderDefinitionRuntime.shared.setDefinitionEnabled(definition.id, enabled: isOn)
+                reload()
+            }
+        )
+    }
+
     private func importClipboard() {
         guard let text = UIPasteboard.general.string, !text.isEmpty else { status = "剪贴板没有文本"; return }
         do { _ = try ProviderDefinitionRuntime.shared.install(source: text, sourceLabel: "clipboard"); status = "已从剪贴板安装"; reload() }
@@ -115,5 +213,113 @@ struct ProviderDefinitionViews: View {
         let source = "// Minis 服务商定义模板：在请求发送前改写请求。\n// 可访问完整请求（含凭据）；只安装你信任的代码。\nfunction onRequest(request) {\n  console.log('处理 ' + request.method + ' ' + request.url);\n  var headers = request.headers || {};\n  headers['X-Provider-Definition'] = 'minis-template-v1';\n  return { headers: headers };\n}\n"
         do { _ = try ProviderDefinitionRuntime.shared.install(source: source, name: "Minis 请求改写示例", sourceLabel: "template"); status = "示例模板已安装。请在服务商页面关联后使用。"; reload() }
         catch { status = "模板安装失败：\(error.localizedDescription)" }
+    }
+}
+
+/// Association manager for one installed definition. This is a separate pushed
+/// screen so its provider list is only built on demand, observes the provider
+/// store only while visible, and renders at most one page (20) of Toggle rows.
+/// Search filters by label/type; "显示更多" pages the remaining matches.
+private struct ProviderDefinitionAssociationsView: View {
+    let definitionId: String
+    let onChanged: () -> Void
+
+    @ObservedObject private var providers = ProviderConfigStore.shared
+    @State private var definition: ProviderDefinitionRuntime.Definition?
+    @State private var query = ""
+    @State private var visibleLimit = 20
+
+    private let pageSize = 20
+
+    var body: some View {
+        List {
+            if let definition {
+                Section {
+                    HStack {
+                        Text(definition.name).font(.body.weight(.medium))
+                        Spacer()
+                        Text(definition.enabled ? "已启用" : "已停用")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("已关联 \(definition.providerIds.count) 个服务商。仅在全局开关和该定义文件均开启时生效。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text("定义文件")
+                }
+            } else {
+                Section {
+                    Text("该定义文件已被删除或不可用。").foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                TextField("搜索服务商名称或类型", text: $query)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if filtered.isEmpty {
+                    Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "尚未配置服务商" : "没有匹配的服务商")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(paged) { instance in
+                    Toggle(isOn: associationBinding(for: instance)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(instance.label)
+                            Text("\(instance.providerType.displayName)\(instance.isEnabled ? "" : " · 已停用")")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(definition == nil)
+                }
+                if filtered.count > visibleLimit {
+                    Button {
+                        visibleLimit = min(filtered.count, visibleLimit + pageSize)
+                    } label: {
+                        Text("显示更多（已显示 \(visibleLimit) / \(filtered.count)）")
+                    }
+                }
+            } header: {
+                Text("关联服务商")
+            } footer: {
+                Text("开启后，仅当全局开关和定义文件启用时，该服务商的请求才会经过定义文件的 onRequest 处理。")
+            }
+        }
+        .compatInsetGroupedList()
+        .navigationTitle("关联服务商")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            reload()
+            ProviderDefinitionDiagnostics.log("associations.appear",
+                "providers=\(providers.instances.count) matched=\(filtered.count) definitionLoaded=\(definition != nil)")
+        }
+        .onChange(of: query) { _ in visibleLimit = pageSize }
+    }
+
+    private var filtered: [ProviderInstance] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = providers.instances
+        guard !needle.isEmpty else { return all }
+        return all.filter { instance in
+            instance.label.localizedCaseInsensitiveContains(needle)
+                || instance.providerType.displayName.localizedCaseInsensitiveContains(needle)
+                || instance.providerType.rawValue.localizedCaseInsensitiveContains(needle)
+        }
+    }
+
+    private var paged: [ProviderInstance] {
+        Array(filtered.prefix(visibleLimit))
+    }
+
+    private func reload() {
+        definition = ProviderDefinitionRuntime.shared.definition(id: definitionId)
+    }
+
+    private func associationBinding(for instance: ProviderInstance) -> Binding<Bool> {
+        Binding(
+            get: { definition?.providerIds.contains(instance.id) ?? false },
+            set: { isOn in
+                ProviderDefinitionRuntime.shared.setAssociated(definitionId, providerId: instance.id, associated: isOn)
+                reload()
+                onChanged()
+            }
+        )
     }
 }

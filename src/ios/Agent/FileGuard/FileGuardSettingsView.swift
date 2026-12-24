@@ -23,7 +23,7 @@ struct FileGuardSettingsView: View {
     var body: some View {
         List {
             Section {
-                Text(AppLocalized("Minis asks you before the assistant deletes a file in a protected folder, or replaces one by renaming another over it. Overwriting a file's contents in place, and what the file tools write, are not covered."))
+                Text(AppLocalized("Minis asks you before a command deletes a file in a protected folder, replaces one by renaming another over it, or overwrites or truncates an existing file (for example “> file”, cp, dd or truncate). Read-only access and creating new files are never asked about."))
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -65,10 +65,43 @@ struct FileGuardSettingsView: View {
             }
 
             Section {
-                Text(AppLocalized("A refusal fails the command with “Operation not permitted” and tells the assistant it was your decision, so it does not retry a different way. Nothing is moved to a trash: a confirmed delete is permanent."))
+                Text(AppLocalized("A refusal fails the command with “Operation not permitted” and tells the assistant it was your decision, so it does not retry a different way. Confirmed changes are first copied to Recovery Trash; if that copy cannot be saved, nothing is changed."))
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section(header: Text(AppLocalized("Recovery Trash"))) {
+                Toggle(isOn: Binding(
+                    get: { model.trashEnabled },
+                    set: { model.setTrashEnabled($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(AppLocalized("Keep a recovery copy"))
+                        Text(AppLocalized("Copy a file to the trash before a confirmed delete, replacement or overwrite in a protected folder."))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .tint(.accentColor)
+
+                Text(AppLocalized("\(model.trashCount) item(s) kept, \(model.trashSizeText)"))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+
+                Button(role: .destructive) {
+                    model.emptyTrash()
+                } label: {
+                    Text(AppLocalized("Empty Recovery Trash"))
+                }
+                .disabled(model.trashCount == 0)
+
+                if let message = model.trashMessage {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
             }
         }
         .compatInsetGroupedList()
@@ -130,6 +163,10 @@ struct FileGuardMountRow: Identifiable {
 final class FileGuardSettingsModel: ObservableObject {
     @Published var categories: [FileGuardCategoryRow] = []
     @Published var mounts: [FileGuardMountRow] = []
+    @Published var trashEnabled: Bool = true
+    @Published var trashCount: Int = 0
+    @Published var trashBytes: Int64 = 0
+    @Published var trashMessage: String?
 
     private var defaults: UserDefaults {
         SharedContainerStore.sharedDefaults ?? .standard
@@ -171,6 +208,36 @@ final class FileGuardSettingsModel: ObservableObject {
         mounts = FileGuardMount.current().map { m in
             FileGuardMountRow(id: m.id, name: m.name, guestPath: m.guestPath,
                               isOn: read(FileGuardSettings.mountKey(m.id), true))
+        }
+        trashEnabled = read(FileGuardSettings.trashEnabledKey, true)
+        trashMessage = nil
+        refreshTrash()
+    }
+
+    var trashSizeText: String {
+        ByteCountFormatter.string(fromByteCount: trashBytes, countStyle: .file)
+    }
+
+    private func refreshTrash() {
+        let stats = FileGuardTrashStore.shared.statistics()
+        trashCount = stats.count
+        trashBytes = stats.bytes
+    }
+
+    func setTrashEnabled(_ on: Bool) {
+        write(FileGuardSettings.trashEnabledKey, on)
+        trashEnabled = on
+        trashMessage = nil
+    }
+
+    func emptyTrash() {
+        do {
+            let removed = try FileGuardTrashStore.shared.empty()
+            refreshTrash()
+            trashMessage = String(format: AppLocalized("Removed %d item(s) permanently."), removed)
+        } catch {
+            refreshTrash()
+            trashMessage = AppLocalized("Could not empty the Recovery Trash.")
         }
     }
 

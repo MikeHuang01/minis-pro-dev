@@ -20,25 +20,33 @@ let shared = read("Views/Shared/PressHighlightButtonStyle.swift")
 let settings = read("Views/Settings/SettingsSheet.swift")
 let rows = read("Views/ContentView/Sidebar/SessionListRows.swift")
 
-check("composer/thinking capsules darken on contact and fade only on release",
+check("composer/thinking capsules use the Bot-tinted palette and fade only on release",
       shared.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)")
-      && shared.contains("colorScheme == .dark ? 0.15 : 0.20")
+      && shared.contains("PressFeedback.overlayTint(colorScheme)")
+      && shared.contains("Color(red: 202.0 / 255.0, green: 201.0 / 255.0, blue: 208.0 / 255.0)")
       && shared.contains(".allowsHitTesting(false)"))
-check("settings rows keep the tuneable opacity tint and immediate press-in",
-      settings.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)")
-      && settings.contains("configuration.isPressed\n                    ? Color.primary.opacity("))
-check("session rows darken with the same asymmetric timing",
-      rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))
+check("settings rows paint the full-width Bot fill instead of an inset dark rectangle",
+      settings.contains(".listRowBackground(")
+      && settings.contains("settingsRowPress.pressedID == id || heldSettingsRowID == id")
+      && settings.contains("PressFeedback.rowFill(settingsColorScheme)")
+      && settings.contains(".buttonStyle(SettingsNavigationRowButtonStyle(id: id, tracker: settingsRowPress))")
+      && !settings.contains("Color.primary.opacity(heldSettingsRowID == id"))
+check("settings press state is reported strictly from Button isPressed",
+      settings.contains("onChange(of: configuration.isPressed)")
+      && settings.contains("tracker.setPressed(id, isPressed)"))
+check("session rows use the same Bot palette and asymmetric timing",
+      rows.contains("PressFeedback.overlayTint(colorScheme)")
+      && rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))
 check("a quick tap holds the settings row dark for 0.12 s before the push",
       settings.contains("@State private var heldSettingsRowID: String?")
       && settings.contains("heldSettingsRowID = id")
       && settings.contains("deadline: .now() + 0.12")
-      && settings.contains("Color.primary.opacity(heldSettingsRowID == id ? (settingsColorScheme == .dark ? 0.15 : 0.20) : 0)"))
+      && settings.contains("settingsRowPress.pressedID == id || heldSettingsRowID == id"))
 check("double taps during the hold cannot push twice",
       settings.contains("guard heldSettingsRowID == nil else { return }"))
-check("the hold overlay never steals the tap",
-      settings.contains("settingsColorScheme == .dark ? 0.15 : 0.20) : 0)")
-      && settings.contains(".allowsHitTesting(false)"))
+check("the full-row background cannot intercept the tap",
+      settings.contains(".listRowBackground(")
+      && shared.contains(".allowsHitTesting(false)"))
 
 if failures > 0 {
     print("R193PressFeedbackTests FAILED (\(failures))")

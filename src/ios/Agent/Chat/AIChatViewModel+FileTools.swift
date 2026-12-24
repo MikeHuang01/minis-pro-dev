@@ -929,6 +929,14 @@ extension AIChatViewModel {
             return FileToolResult(output: "Error writing \(path): \(error.localizedDescription)", success: false)
         }
 
+        // [R19.4 P6/E3] The bytes are on disk: drop cached thumbnails for the
+        // resolved file so the next render decodes the new version (no TTL /
+        // restart wait). `noteFileRewritten` also bumps the app-side write
+        // generation folded into `minisMediaCacheKey`, which invalidates the
+        // fingerprint-keyed UI even when mtime+size did not change.
+        ThumbnailCache.shared.noteFileRewritten(at: hostURL.path)
+        MinisMediaCache.shared.invalidateFingerprint(for: hostURL.path)
+
         // Ensure parent directories and file path exist in meta.db.
         // [T-device-shell] Skipped in `.device` mode: the write landed on the
         // real filesystem, and seeding meta.db with a device path would create a
@@ -1073,6 +1081,10 @@ extension AIChatViewModel {
             }
             return FileToolResult(output: "Error editing \(path)", success: false)
         }
+
+        // [R19.4 P6/E3] Same invalidation as file_write once the edit landed.
+        ThumbnailCache.shared.noteFileRewritten(at: hostURL.path)
+        MinisMediaCache.shared.invalidateFingerprint(for: hostURL.path)
 
         // [T-device-shell] No fakefs bookkeeping for a real device path.
         if !AgentRunEnvironment.isStrictlyDevice {

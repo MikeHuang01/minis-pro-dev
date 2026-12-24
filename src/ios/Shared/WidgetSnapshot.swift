@@ -6,7 +6,7 @@ import Foundation
 /// and only renders the most recent snapshot.  The privacy preference is kept
 /// in the same App Group defaults suite so a stale timeline can still redact
 /// previews while the next snapshot is being written.
-struct WidgetSnapshot: Codable, Sendable {
+struct WidgetSnapshot: Codable, Equatable, Sendable {
     static let currentVersion = 1
 
     let v: Int
@@ -59,7 +59,7 @@ struct WidgetSnapshot: Codable, Sendable {
     }
 }
 
-struct WidgetChat: Codable, Identifiable, Sendable {
+struct WidgetChat: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let title: String
     let preview: String
@@ -129,7 +129,11 @@ struct WidgetChat: Codable, Identifiable, Sendable {
     }
 }
 
-struct WidgetUnfinished: Codable, Identifiable, Sendable {
+struct WidgetUnfinished: Codable, Equatable, Identifiable, Sendable {
+    /// Reason recorded for a session whose saved task was interrupted/paused
+    /// (SessionBadgeStore `.paused`) and can be resumed from the app.
+    static let reasonPaused = "paused"
+
     let id: String
     let title: String
     let reason: String

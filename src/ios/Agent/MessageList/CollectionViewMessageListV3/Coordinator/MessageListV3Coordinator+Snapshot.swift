@@ -123,7 +123,13 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         func applySnapshot(messages rawMessages: [ChatMessage], caller: String = "?") {
-            guard let vm, !vm.isLoadingSession else { return }
+            // R19.4 P2: while a load is in flight the list ignores snapshot
+            // pushes — except for the bounded first-screen window Phase A
+            // committed (`hasCommittedDisplayPreview` is true only for that
+            // exact vm/session/generation and only while isLoadingSession is
+            // set). That is what lets the first screen paint before Phase B
+            // finishes building the complete model history.
+            guard let vm, !vm.isLoadingSession || vm.hasCommittedDisplayPreview else { return }
 
             // [T-bridge-message-ui-leak] Single UI-collection sink for EVERY
             // path that pushes messages to the list (loadSession, live inject,
@@ -1087,6 +1093,15 @@ extension CollectionViewMessageListV3.Coordinator {
             // [T-ios-stream-natural-transitions]
             viewController?.messageListLayout?.isAutoScrollPinning = (scrollMode == .autoScrolling)
             let oldCount = previousSnapshotIds.count
+            // R19.4 P2: with the bounded preview the FIRST snapshot is applied
+            // while isLoadingSession is still true. Arm the same post-session-
+            // load bottom pin / clamp window binding 3 would have armed, so the
+            // preview opens at the tail and stays pinned while rows self-size.
+            if oldCount == 0, vm.hasCommittedDisplayPreview {
+                scrollMode = .autoScrolling
+                clampAfterSessionLoad = true
+                clampDeadline = Date().addingTimeInterval(8.0)
+            }
             // Lock the messages array the snapshot (and messageIndex, rebuilt
             // above) was built from. configureCell / prefetch MUST read this
             // same array: reading vm.messages there instead can race a

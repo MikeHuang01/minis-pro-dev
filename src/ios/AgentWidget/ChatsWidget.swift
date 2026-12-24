@@ -51,6 +51,18 @@ struct ChatsWidgetView: View {
         return snapshot.recent.prefix(count)
     }
 
+    private var unfinishedIds: Set<String> {
+        Set(snapshot.unfinished.map(\.id))
+    }
+
+    private var visibleRunningCount: Int {
+        visibleChats.filter { $0.running }.count
+    }
+
+    private var visibleUnreadCount: Int {
+        visibleChats.filter { $0.unread }.count
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
@@ -59,6 +71,7 @@ struct ChatsWidgetView: View {
                 Text(NSLocalizedString("Chats", bundle: .main, comment: "Chats widget heading"))
                     .font(.headline)
                 Spacer(minLength: 0)
+                statusSummary
             }
 
             if visibleChats.isEmpty {
@@ -76,11 +89,34 @@ struct ChatsWidgetView: View {
                                 .foregroundColor(.accentColor)
                                 .frame(width: 15)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(chat.title.isEmpty
-                                     ? NSLocalizedString("New Chat", bundle: .main, comment: "Untitled chat")
-                                     : chat.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
+                                // Status markers sit on the title line so the
+                                // small widget keeps its existing row height.
+                                HStack(spacing: 4) {
+                                    Text(chat.title.isEmpty
+                                         ? NSLocalizedString("New Chat", bundle: .main, comment: "Untitled chat")
+                                         : chat.title)
+                                        .font(.subheadline.weight(chat.unread ? .bold : .semibold))
+                                        .lineLimit(1)
+                                    if chat.running {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundColor(.accentColor)
+                                            .accessibilityLabel(Text(NSLocalizedString("Running", bundle: .main, comment: "Widget running chat indicator")))
+                                    }
+                                    if unfinishedIds.contains(chat.id) && !chat.running {
+                                        Image(systemName: "pause.circle.fill")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(.orange)
+                                            .accessibilityLabel(Text(unfinishedLabel(for: chat.id)))
+                                    }
+                                    Spacer(minLength: 0)
+                                    if chat.unread {
+                                        Circle()
+                                            .fill(Color.red)
+                                            .frame(width: 6, height: 6)
+                                            .accessibilityLabel(Text(NSLocalizedString("New", bundle: .main, comment: "Widget unread chat dot")))
+                                    }
+                                }
                                 if !chat.preview.isEmpty {
                                     Text(chat.preview)
                                         .font(.caption2)
@@ -98,6 +134,55 @@ struct ChatsWidgetView: View {
         }
         .padding(12)
         .background(Color(UIColor.systemBackground))
+    }
+
+    /// Compact counts for the states a Home Screen glance needs. Each count is
+    /// drawn only when non-zero; rows carry the same status markers.
+    @ViewBuilder
+    private var statusSummary: some View {
+        HStack(spacing: 5) {
+            if visibleRunningCount > 0 {
+                HStack(spacing: 2) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text("\(visibleRunningCount)")
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.accentColor)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(NSLocalizedString("Running", bundle: .main, comment: "Widget running count")))
+                .accessibilityValue(Text("\(visibleRunningCount)"))
+            }
+            if !snapshot.unfinished.isEmpty {
+                HStack(spacing: 2) {
+                    Image(systemName: "pause.circle.fill")
+                    Text("\(snapshot.unfinished.count)")
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.orange)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(NSLocalizedString("Unfinished", bundle: .main, comment: "Widget unfinished count")))
+                .accessibilityValue(Text("\(snapshot.unfinished.count)"))
+            }
+            if visibleUnreadCount > 0 {
+                HStack(spacing: 2) {
+                    Circle().fill(Color.red).frame(width: 6, height: 6)
+                    Text("\(visibleUnreadCount)")
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.red)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(NSLocalizedString("New", bundle: .main, comment: "Widget unread count")))
+                .accessibilityValue(Text("\(visibleUnreadCount)"))
+            }
+        }
+    }
+
+    private func unfinishedLabel(for id: String) -> String {
+        let reason = snapshot.unfinished.first(where: { $0.id == id })?.reason
+        if reason == WidgetUnfinished.reasonPaused {
+            return NSLocalizedString("Interrupted", bundle: .main, comment: "Widget interrupted chat indicator")
+        }
+        return NSLocalizedString("Unfinished", bundle: .main, comment: "Widget unfinished chat indicator")
     }
 
     private func sessionURL(_ id: String) -> URL {

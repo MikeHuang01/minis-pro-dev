@@ -4,8 +4,10 @@ import ImageIO
 import UIKit
 
 /// Thread-safe thumbnail cache with async loading and downsampling.
-/// Used by tool capsule previews and browser screenshots to avoid
-/// synchronous UIImage(contentsOfFile:) on the main thread during scrolling.
+/// [R19.4 P6/E3] The real chat media paths — ImageAttachment, VideoAttachment
+/// and the attachment image/video/preview tiles in MinisMediaViews — load
+/// through it (with a caller-observed version fingerprint), so this is where
+/// their decode coalescing, overwrite invalidation and `.fileDecode` lease live.
 ///
 /// [T-thumbnail-request-coordination] P6 rewrote the request path. What was
 /// wrong with the old one, and what replaced it:
@@ -194,7 +196,18 @@ final class ThumbnailCache {
     /// whose file has been rewritten since it was stored (as far as the last
     /// off-main observation knows) counts as a miss and is dropped.
     func cachedThumbnail(for path: String, maxSize: CGFloat = 400) -> UIImage? {
-        let key = cacheKey(path: path, maxSize: maxSize)
+        cachedThumbnail(for: path, fingerprint: nil, maxSize: maxSize)
+    }
+
+    /// [R19.4 P6/E3] Version-aware cache-only lookup.
+    ///
+    /// `fingerprint` is the caller's observed version of the file (size +
+    /// mtime, optionally the app-side write generation). It is part of the
+    /// cache key, so a same-path rewrite with a new fingerprint is a miss even
+    /// before this cache has re-statted the file itself. `nil` keeps the
+    /// original path + maxSize key (and behaviour) for existing callers.
+    func cachedThumbnail(for path: String, fingerprint: String?, maxSize: CGFloat = 400) -> UIImage? {
+        let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)
         lock.lock()
         guard let entry = entries[key] else { lock.unlock(); return nil }
         if let known = knownVersions[path], known.isKnown, known != entry.version {
@@ -221,15 +234,32 @@ final class ThumbnailCache {
         maxSize: CGFloat = 400,
         completion: @escaping (UIImage?) -> Void
     ) -> ThumbnailRequest {
-        if let cached = cachedThumbnail(for: path, maxSize: maxSize) {
-            let key = cacheKey(path: path, maxSize: maxSize)
+        loadThumbnail(for: path, fingerprint: nil, maxSize: maxSize, completion: completion)
+    }
+
+    /// [R19.4 P6/E3] Version-aware load used by the real chat media paths.
+    ///
+    /// The fingerprint is folded into the coordinator key: a request for a
+    /// rewritten file never joins the in-flight decode of the previous
+    /// version, and never hits its cached entry. Everything else — one decode
+    /// per key, waiter fan-out, cancellation, `.fileDecode` lease, budgets —
+    /// is the same path as the original overload.
+    @discardableResult
+    func loadThumbnail(
+        for path: String,
+        fingerprint: String?,
+        maxSize: CGFloat = 400,
+        completion: @escaping (UIImage?) -> Void
+    ) -> ThumbnailRequest {
+        if let cached = cachedThumbnail(for: path, fingerprint: fingerprint, maxSize: maxSize) {
+            let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)
             completion(cached)
             let request = ThumbnailRequest(key: key, ticket: ThumbnailRequestCoordinator<UIImage>.Ticket(raw: 0), cache: self)
             request.markFinished()
             return request
         }
 
-        let key = cacheKey(path: path, maxSize: maxSize)
+        let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)
         let joined = coordinator.join(key)
         let request = ThumbnailRequest(key: key, ticket: joined.ticket, cache: self)
 
@@ -293,6 +323,11 @@ final class ThumbnailCache {
     private func store(image: UIImage, key: String, path: String, version: FileVersion) {
         let cost = Self.cost(of: image)
         lock.lock()
+        // A freshly decoded version supersedes every older fingerprint-keyed
+        // entry for the same path; drop them now so they cannot linger in the
+        // LRU budget.
+        let superseded = entries.keys.filter { $0 != key && $0.hasSuffix(":\(path)") }
+        for oldKey in superseded { removeLocked(key: oldKey, path: path) }
         if let old = entries[key] {
             totalCost -= old.cost
         } else {
@@ -314,7 +349,15 @@ final class ThumbnailCache {
     /// Async version for use with SwiftUI's .task modifier.
     @MainActor
     func thumbnail(for path: String, maxSize: CGFloat = 400) async -> UIImage? {
-        if let cached = cachedThumbnail(for: path, maxSize: maxSize) {
+        await thumbnail(for: path, fingerprint: nil, maxSize: maxSize)
+    }
+
+    /// [R19.4 P6/E3] Version-aware async load for SwiftUI `.task`. Cancelling
+    /// the task removes this waiter without cancelling a decode that other
+    /// waiters still share.
+    @MainActor
+    func thumbnail(for path: String, fingerprint: String?, maxSize: CGFloat = 400) async -> UIImage? {
+        if let cached = cachedThumbnail(for: path, fingerprint: fingerprint, maxSize: maxSize) {
             return cached
         }
         let box = ResumeBox()
@@ -325,7 +368,7 @@ final class ThumbnailCache {
                     box.resume(nil)
                     return
                 }
-                let request = loadThumbnail(for: path, maxSize: maxSize) { image in
+                let request = loadThumbnail(for: path, fingerprint: fingerprint, maxSize: maxSize) { image in
                     box.resume(image)
                 }
                 box.attach(request)
@@ -396,15 +439,16 @@ final class ThumbnailCache {
     @discardableResult
     func loadThumbnail(
         for url: URL,
+        fingerprint: String? = nil,
         maxSize: CGFloat = 400,
         completion: @escaping (UIImage?) -> Void
     ) -> ThumbnailRequest {
-        loadThumbnail(for: url.path, maxSize: maxSize, completion: completion)
+        loadThumbnail(for: url.path, fingerprint: fingerprint, maxSize: maxSize, completion: completion)
     }
 
     /// Sync cached lookup by URL.
-    func cachedThumbnail(for url: URL, maxSize: CGFloat = 400) -> UIImage? {
-        cachedThumbnail(for: url.path, maxSize: maxSize)
+    func cachedThumbnail(for url: URL, fingerprint: String? = nil, maxSize: CGFloat = 400) -> UIImage? {
+        cachedThumbnail(for: url.path, fingerprint: fingerprint, maxSize: maxSize)
     }
 
     // MARK: - Opening the original
@@ -448,12 +492,29 @@ final class ThumbnailCache {
         let stale = entries.keys.filter { $0.hasSuffix(":\(path)") }
         for key in stale { removeLocked(key: key, path: path) }
         lock.unlock()
+        // A decode that began before this rewrite must not store its (possibly
+        // old) bytes afterwards. Waiters still get the result they asked for;
+        // a fresh request decodes the new version under the new key.
+        _ = coordinator.invalidate()
+    }
+
+    /// [R19.4 P6/E3] App-side write counter for `path`. Folded into the loader's
+    /// `FileVersion` AND usable by UI fingerprint keys (`minisMediaCacheKey`):
+    /// a `file_write` / `file_edit` that leaves mtime+size unchanged still
+    /// changes the key after `noteFileRewritten`, so SwiftUI `.task(id:)` and
+    /// the renderer's fingerprint check refresh immediately.
+    func writeGeneration(for path: String) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return writeGenerations[path] ?? 0
     }
 
     // MARK: - Private
 
-    private func cacheKey(path: String, maxSize: CGFloat) -> String {
-        "thumb:\(Int(maxSize)):\(path)"
+    private func cacheKey(path: String, maxSize: CGFloat, fingerprint: String? = nil) -> String {
+        if let fingerprint {
+            return "thumb:\(Int(maxSize)):\(fingerprint):\(path)"
+        }
+        return "thumb:\(Int(maxSize)):\(path)"
     }
 
     /// Cost of the decoded bitmap as the GPU/CPU actually holds it: row bytes
@@ -499,11 +560,6 @@ final class ThumbnailCache {
         let image = Self.loadAndDownsample(
             url: url, path: path, maxSize: maxSize, maxFallbackBytes: limits.maxFallbackBytes)
         return (image, version)
-    }
-
-    private func writeGeneration(for path: String) -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        return writeGenerations[path] ?? 0
     }
 
     /// Off-main, so a `stat` on an unreachable mount blocks a decode thread and

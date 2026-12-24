@@ -155,10 +155,20 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
  *             (op FAKEFS_GUARD_REPLACE) — one file is about to be replaced by
  *                                         renaming another over it ("mv onto")
  *
- * It is NOT consulted for any in-place write (open O_TRUNC / O_WRONLY,
- * truncate, cp over an existing file through write(), dd of=). Those change a
- * file's contents without unlinking it and are out of scope by design — see
- * concepts/file-protection.md. file_write / file_edit go through those paths.
+ * [R19.4] In-place changes of an EXISTING regular file are guarded too:
+ *   - open(2) with O_WRONLY/O_RDWR/O_TRUNC/O_APPEND on a regular file that
+ *     already exists (not O_CREAT|O_EXCL, which fails EEXIST without touching
+ *     it)          (op FAKEFS_GUARD_WRITE)
+ *   - truncate(2) / truncate64(2) on an existing regular file
+ *                                                     (op FAKEFS_GUARD_TRUNCATE)
+ * Opening read-only, creating a NEW file, or a write-intent open of a
+ * directory/special file never reaches the host hook. Once a writable open has
+ * been allowed, later write()/pwrite()/ftruncate()/mmap() calls on THAT fd are
+ * not re-checked: ftruncate(2) (and writable MAP_SHARED mmap) require the fd to
+ * have been opened for writing first, so they are covered by the open guard.
+ * An fd opened for writing BEFORE a folder became protected (or received over
+ * a unix socket) is not re-validated. Plain fakefs paths (no host path) are
+ * guarded for the veto but cannot be copied to the host-side recovery trash.
  *
  * Contract:
  *   - `guest_path` is the absolute guest path (leading slash, normalised) the
@@ -187,6 +197,9 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
 #define FAKEFS_GUARD_UNLINK  1
 #define FAKEFS_GUARD_RMDIR   2
 #define FAKEFS_GUARD_REPLACE 3
+/* [R19.4] In-place content changes (see above). */
+#define FAKEFS_GUARD_WRITE    4
+#define FAKEFS_GUARD_TRUNCATE 5
 
 typedef bool (*fakefs_file_guard_hook_t)(
     const char *guest_path,

@@ -66,7 +66,7 @@ check("entry matches neighboring height, stays compact, and keeps neutral press 
        && button.contains(".frame(maxWidth: 72)")
        && button.contains("fill(ChatColors.inputIconBg)")
        && button.contains(".buttonStyle(PressHighlightButtonStyle(shape: Capsule()))")
-       && pressStyle.contains("colorScheme == .dark ? 0.15 : 0.20")
+       && pressStyle.contains("PressFeedback.overlayTint(colorScheme)")
        && pressStyle.contains("accessibilityReduceMotion")
        && !pressStyle.contains("Color.accentColor"))
 check("current level stays visible and accessible", button.contains("Text(current.displayName)") && button.contains("accessibilityValue(Text(verbatim: accessibilityValue))"))

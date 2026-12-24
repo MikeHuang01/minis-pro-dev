@@ -168,9 +168,32 @@ final class SafeDocumentPreviewController: UIViewController, QLPreviewController
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    /// [R19.4-preview-boundary] This bar is not backed by a scroll view, so it
+    /// stays in the "scrolled" state: with no explicit appearance the default
+    /// translucent `systemChromeMaterial` backdrop rendered as a flat light
+    /// gray strip (#F7F7F7) with a hairline across the bottom, sandwiched
+    /// between the white status-bar area and Quick Look's white page. Paint
+    /// the bar with the container's dynamic system background instead, with
+    /// no blur and no separator, so the top chrome and the at-rest page read
+    /// as one continuous surface in light and dark mode. Quick Look stays
+    /// pinned below the bar, so scrolled content never runs under the title
+    /// or the Done/Share buttons.
+    private func configureNavigationBarAppearance() {
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = .systemBackground
+        appearance.shadowColor = .clear
+        navigationBar.standardAppearance = appearance
+        navigationBar.compactAppearance = appearance
+        navigationBar.scrollEdgeAppearance = appearance
+        navigationBar.compactScrollEdgeAppearance = appearance
+        navigationBar.isTranslucent = false
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        configureNavigationBarAppearance()
 
         navigationBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(navigationBar)

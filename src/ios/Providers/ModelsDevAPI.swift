@@ -105,6 +105,8 @@ enum ModelsDevAPI {
     /// Looks up by provider name + model ID. Returns the original model if no match found.
     /// Only fills in fields that are currently nil/unset on the model.
     static func enrichModel(_ model: LLMModel) -> LLMModel {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         guard let registry = loadRegistry() else { return model }
         guard let match = resolveDevModel(for: model, in: registry) else { return model }
         return applyDevData(to: model, from: match.model, authoritative: match.authoritative)
@@ -324,6 +326,8 @@ enum ModelsDevAPI {
     /// `stage2Index` / `releaseIndex`: keyed on `cacheTimestamp`, so a
     /// background models.dev refresh rebuilds it without a relaunch.
     private static func aggregateIndex(for registry: [String: ModelsDevProvider]) -> [String: ModelsDevModel]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         if let cached = cachedAggregateIndex, aggregateIndexBuiltFrom == cacheTimestamp {
             return cached
         }
@@ -429,6 +433,8 @@ enum ModelsDevAPI {
     /// timestamp moves, so a background models.dev refresh is picked up without
     /// a relaunch — same invalidation rule as `releaseIndex()`.
     private static func stage2Index(for registry: [String: ModelsDevProvider]) -> [String: DevModelMatch]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         if let cached = cachedStage2Index, stage2IndexBuiltFrom == cacheTimestamp {
             return cached
         }
@@ -497,6 +503,8 @@ enum ModelsDevAPI {
 
     /// Enrich an array of models in bulk.
     static func enrichModels(_ models: [LLMModel]) -> [LLMModel] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         guard let registry = loadRegistry() else { return models }
         return models.map { model in
             // [T-modelsdev-id-normalization] Same resolver as the single-model
@@ -586,6 +594,14 @@ enum ModelsDevAPI {
 
     // MARK: - Registry Cache
 
+    /// [R19.4 perf] Serializes every read/write of the registry and memoized
+    /// lookup tables below. Recursive because `releaseIndex()` / `enrichModel()`
+    /// hold it while calling `loadRegistry()`, which may schedule a refresh.
+    /// The background prewarm runs through the same lock, so a main-thread read
+    /// either waits for the single in-flight build or reuses the finished cache
+    /// — it can never observe a partially built index.
+    private static let cacheLock = NSRecursiveLock()
+
     private static var cachedRegistry: [String: ModelsDevProvider]?
     private static var cacheTimestamp: Date?
     /// True while a background network fetch is in flight (prevents concurrent fetches).
@@ -619,6 +635,8 @@ enum ModelsDevAPI {
     /// Rebuilt whenever the underlying registry timestamp moves, so a background
     /// refresh of models.dev is picked up without a relaunch.
     static func releaseIndex() -> ReleaseIndex? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         guard let registry = loadRegistry() else { return nil }
         if let cached = cachedReleaseIndex, releaseIndexBuiltFrom == cacheTimestamp {
             return cached
@@ -652,7 +670,17 @@ enum ModelsDevAPI {
         return index
     }
 
+    /// [R19.4 perf] Build the release index once, off the main thread, before
+    /// the Providers list or a model picker first ranks entries. Idempotent and
+    /// safe from any thread; `releaseIndex()` remains the synchronous source of
+    /// truth for callers that arrive before the prewarm finishes.
+    static func prewarmReleaseIndex() {
+        _ = releaseIndex()
+    }
+
     private static func loadRegistry() -> [String: ModelsDevProvider]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         // 1. In-memory cache (fresh)
         if let cached = cachedRegistry, let ts = cacheTimestamp,
            Date().timeIntervalSince(ts) < cacheTTL {
@@ -692,15 +720,22 @@ enum ModelsDevAPI {
 
     /// Schedule a background refresh if one isn't already in flight.
     private static func scheduleBackgroundRefresh() {
-        guard !isRefreshing else { return }
-        isRefreshing = true
+        cacheLock.lock()
+        let alreadyRefreshing = isRefreshing
+        if !alreadyRefreshing { isRefreshing = true }
+        cacheLock.unlock()
+        guard !alreadyRefreshing else { return }
         Task.detached(priority: .utility) {
             await refreshFromNetwork()
         }
     }
 
     private static func refreshFromNetwork() async {
-        defer { isRefreshing = false }
+        defer {
+            cacheLock.lock()
+            isRefreshing = false
+            cacheLock.unlock()
+        }
         do {
             guard let url = URL(string: sourceURL) else { return }
             var request = URLRequest(url: url)
@@ -715,8 +750,10 @@ enum ModelsDevAPI {
                 return
             }
             if let parsed = parseRegistry(data) {
+                cacheLock.lock()
                 cachedRegistry = parsed
                 cacheTimestamp = Date()
+                cacheLock.unlock()
                 saveDiskCache(data)
                 logger.info("Background-refreshed models.dev registry: \(parsed.count) providers")
             }

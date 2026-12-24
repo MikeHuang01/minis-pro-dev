@@ -2304,6 +2304,12 @@
             "state" : "translated",
             "value" : "允许一次"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允許一次"
+          }
         }
       }
     },
@@ -53050,6 +53056,12 @@
             "state" : "translated",
             "value" : "聊天"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chats"
+          }
         }
       }
     },
@@ -93411,6 +93423,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "启用此变量"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "啟用此變數"
           }
         }
       }
@@ -134161,6 +134179,12 @@
             "state" : "translated",
             "value" : "MCP 伺服器"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MCP Servers"
+          }
         }
       }
     },
@@ -136897,6 +136921,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "記憶與 Soul"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memory & Soul"
           }
         }
       }
@@ -154021,6 +154051,12 @@
           }
         },
         "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No"
+          }
+        },
+        "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "No"
@@ -262603,6 +262639,12 @@
             "state" : "translated",
             "value" : "关闭变量后仍会保留其值，但不再注入到 shell 环境。不会删除任何内容。"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "關閉變數後仍會保留其值，但不再注入到 shell 環境。不會刪除任何內容。"
+          }
         }
       }
     },
@@ -267341,6 +267383,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更新時間"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updated"
           }
         }
       }
@@ -274860,6 +274908,12 @@
             "state" : "translated",
             "value" : "完成时弹出灵动岛"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成時彈出靈動島"
+          }
         }
       }
     },
@@ -275213,6 +275267,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全部"
+          }
+        },
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "全部"
@@ -283702,6 +283762,12 @@
             "state" : "translated",
             "value" : "Sí"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Yes"
+          }
         }
       }
     },
@@ -288193,6 +288259,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "https://…"
+          }
+        },
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "https://…"
@@ -300596,6 +300668,18 @@
             "state" : "translated",
             "value" : "系统工具"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System tools"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系統工具"
+          }
         }
       }
     },
@@ -300605,6 +300689,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "系统提示词"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System prompt"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系統提示詞"
           }
         }
       }
@@ -300616,6 +300712,18 @@
             "state" : "translated",
             "value" : "MCP 服务器说明"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MCP server instructions"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MCP 伺服器說明"
+          }
         }
       }
     },
@@ -300625,6 +300733,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "记忆与项目规则"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memory & project rules"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "記憶與專案規則"
           }
         }
       }
@@ -300636,6 +300756,18 @@
             "state" : "translated",
             "value" : "剩余空间"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free space"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "剩餘空間"
+          }
         }
       }
     },
@@ -300645,6 +300777,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "根据 Minis 每次请求发送的内容估算；「消息」为最近一次上报总量中的其余部分。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estimated from what Minis sends with every request; Messages is the rest of the last reported total."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "根據 Minis 每次請求傳送的內容估算；「訊息」為最近一次上報總量中的其餘部分。"
           }
         }
       }
@@ -309119,6 +309263,12 @@
             "state": "translated",
             "value": "%lld 个项目正在等待此确认。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 個項目正在等待此確認。"
+          }
         }
       }
     },
@@ -309135,6 +309285,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "另有 %lld 个请求正在排队等待。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另有 %lld 個請求正在排隊等待。"
           }
         }
       }
@@ -309153,6 +309309,12 @@
             "state": "translated",
             "value": "%lld · 预算 %lld 条结果"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld · 預算 %lld 筆結果"
+          }
         }
       }
     },
@@ -309170,6 +309332,12 @@
             "state": "translated",
             "value": "30 天"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30 天"
+          }
         }
       }
     },
@@ -309183,6 +309351,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7 天"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "7 天"
@@ -309221,6 +309395,12 @@
             "state": "translated",
             "value": "一条 shell 命令想在“%@”中%@。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有一條 shell 指令想在「%2$@」中%1$@。"
+          }
         }
       }
     },
@@ -309255,6 +309435,12 @@
             "state": "translated",
             "value": "活跃天数 %lld/%lld"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活躍天數 %lld/%lld"
+          }
         }
       }
     },
@@ -309272,6 +309458,12 @@
             "state": "translated",
             "value": "添加自定义价格"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新增自訂價格"
+          }
         }
       }
     },
@@ -309288,6 +309480,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "对此命令始终允许"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對此指令一律允許"
           }
         }
       }
@@ -309357,6 +309555,12 @@
             "state": "translated",
             "value": "基于 %@ 的输入"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基於 %@ 的輸入"
+          }
         }
       }
     },
@@ -309373,6 +309577,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "统计基于当前保留的聊天记录；已删除的会话不计入。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "統計基於目前保留的聊天記錄；已刪除的對話不計入。"
           }
         }
       }
@@ -309391,6 +309601,12 @@
             "state": "translated",
             "value": "内置已核实价格"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "內建已核實價格"
+          }
         }
       }
     },
@@ -309404,6 +309620,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按模型"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "按模型"
@@ -309425,6 +309647,12 @@
             "state": "translated",
             "value": "按服务商"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按服務商"
+          }
         }
       }
     },
@@ -309442,6 +309670,12 @@
             "state": "translated",
             "value": "缓存分类"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快取分類"
+          }
         }
       }
     },
@@ -309458,6 +309692,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "取消编辑"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消編輯"
           }
         }
       }
@@ -309510,6 +309750,12 @@
             "state": "translated",
             "value": "费用（已上报；估算）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "費用（已上報；估算）"
+          }
         }
       }
     },
@@ -309526,6 +309772,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "货币"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "貨幣"
           }
         }
       }
@@ -309544,6 +309796,12 @@
             "state": "translated",
             "value": "货币代码"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "貨幣代碼"
+          }
         }
       }
     },
@@ -309560,6 +309818,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "货币须为 1–8 位字母代码，例如 USD 或 CNY。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "貨幣須為 1–8 位字母代碼，例如 USD 或 CNY。"
           }
         }
       }
@@ -309578,6 +309842,12 @@
             "state": "translated",
             "value": "自定义价格"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自訂價格"
+          }
         }
       }
     },
@@ -309594,6 +309864,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "自定义价格"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自訂價格"
           }
         }
       }
@@ -309612,6 +309888,12 @@
             "state": "translated",
             "value": "自定义价格会覆盖相同模型 ID 的公开价格和内置价格。轻点一行即可编辑，左滑可删除。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自訂價格會覆蓋相同模型 ID 的公開價格和內建價格。點一下即可編輯，左滑可刪除。"
+          }
         }
       }
     },
@@ -309625,6 +309907,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日均 %@"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "日均 %@"
@@ -309646,6 +309934,12 @@
             "state": "translated",
             "value": "删除此文件？"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除此檔案？"
+          }
         }
       }
     },
@@ -309662,6 +309956,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除此文件夹？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除此資料夾？"
           }
         }
       }
@@ -309697,6 +309997,12 @@
             "state": "translated",
             "value": "不允许"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒絕"
+          }
         }
       }
     },
@@ -309713,6 +310019,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "编辑自定义价格"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編輯自訂價格"
           }
         }
       }
@@ -309731,6 +310043,12 @@
             "state": "translated",
             "value": "请输入模型 ID。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請輸入模型 ID。"
+          }
         }
       }
     },
@@ -309747,6 +310065,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "请输入服务商名称、类型或 *。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請輸入服務商名稱、類型或 *。"
           }
         }
       }
@@ -309765,6 +310089,12 @@
             "state": "translated",
             "value": "请至少填写一项价格（输入、缓存读取、缓存写入或输出）。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請至少填寫一項價格（輸入、快取讀取、快取寫入或輸出）。"
+          }
         }
       }
     },
@@ -309781,6 +310111,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "请以所选货币填写每 100 万 Token 的价格。某项价格未知时请留空；至少需要填写一项。服务商按实例名称、自定义 Base URL 主机名或类型匹配（不区分大小写）；使用 * 可匹配任意服务商。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請以所選貨幣填寫每 100 萬 Token 的價格。某項價格未知時請留空；至少需要填寫一項。服務商會按實例名稱、自訂 Base URL 主機名稱或類型比對（不區分大小寫）；使用 * 可比對任意服務商。"
           }
         }
       }
@@ -309799,6 +310135,12 @@
             "state": "translated",
             "value": "根据已上报的 Token 和上述每 100 万 Token 单价估算。缺失的单价或搜索价格保持未知，不按 0 计算。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根據已上報的 Token 和上述每 100 萬 Token 單價估算。缺失的單價或搜尋價格保持未知，不按 0 計算。"
+          }
         }
       }
     },
@@ -309815,6 +310157,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "精确 ID"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精確 ID"
           }
         }
       }
@@ -309833,6 +310181,12 @@
             "state": "translated",
             "value": "不含标题生成、上下文压缩等后台调用。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不含標題生成、上下文壓縮等背景呼叫。"
+          }
         }
       }
     },
@@ -309849,6 +310203,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "外部文件夹"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部資料夾"
           }
         }
       }
@@ -309867,6 +310227,12 @@
             "state": "translated",
             "value": "外部文件夹"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部資料夾"
+          }
         }
       }
     },
@@ -309883,6 +310249,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "文件删除保护"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔案刪除保護"
           }
         }
       }
@@ -309901,6 +310273,12 @@
             "state": "translated",
             "value": "分组方式"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分組方式"
+          }
         }
       }
     },
@@ -309918,6 +310296,12 @@
             "state": "translated",
             "value": "小组件隐藏对话内容"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "小工具隱藏對話內容"
+          }
         }
       }
     },
@@ -309934,6 +310318,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "主屏幕小组件只显示对话标题，不显示消息预览。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主畫面小工具只顯示對話標題，不顯示訊息預覽。"
           }
         }
       }
@@ -309969,6 +310359,12 @@
             "state": "translated",
             "value": "独立搜索次数"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "獨立搜尋次數"
+          }
         }
       }
     },
@@ -309985,6 +310381,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "输入 %@ · 缓存读取 %@ · 缓存写入 %@ · 输出 %@ · %@ / 100 万 Token"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸入 %@ · 快取讀取 %@ · 快取寫入 %@ · 輸出 %@ · %@ / 100 萬 Token"
           }
         }
       }
@@ -310003,6 +310405,12 @@
             "state": "translated",
             "value": "未记录实例"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未記錄實例"
+          }
         }
       }
     },
@@ -310019,6 +310427,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ 价格无效。请输入非负数或留空。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 價格無效。請輸入非負數或留空。"
           }
         }
       }
@@ -310037,6 +310451,12 @@
             "state": "translated",
             "value": "最后更新"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最後更新"
+          }
         }
       }
     },
@@ -310053,6 +310473,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "实时公开价格（models.dev）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "即時公開價格（models.dev）"
           }
         }
       }
@@ -310105,6 +310531,12 @@
             "state": "translated",
             "value": "模型未知"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型未知"
+          }
         }
       }
     },
@@ -310121,6 +310553,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "还没有对话"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "還沒有對話"
           }
         }
       }
@@ -310139,6 +310577,12 @@
             "state": "translated",
             "value": "尚未添加自定义价格。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未新增自訂價格。"
+          }
         }
       }
     },
@@ -310155,6 +310599,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "此模型暂无已知价格。请在下方添加自定义价格，或刷新公开价格目录。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此模型暫無已知價格。請在下方新增自訂價格，或重新整理公開價格目錄。"
           }
         }
       }
@@ -310173,6 +310623,12 @@
             "state": "translated",
             "value": "尚未下载公开价格。内置已核实价格和自定义价格仍然生效。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未下載公開價格。內建已核實價格和自訂價格仍然生效。"
+          }
         }
       }
     },
@@ -310189,6 +310645,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "此模型没有已公开的价格，费用未知（并非 0）。可添加自定义价格以进行估算。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此模型沒有已公開的價格，費用未知（並非 0）。可新增自訂價格以進行估算。"
           }
         }
       }
@@ -310207,6 +310669,12 @@
             "state": "translated",
             "value": "这段时间没有用量"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "這段時間沒有用量"
+          }
         }
       }
     },
@@ -310223,6 +310691,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "不含缓存读取 %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不含快取讀取 %@"
           }
         }
       }
@@ -310241,6 +310715,12 @@
             "state": "translated",
             "value": "旧版 iOS 记录仅统计每轮的最终回复，因此本次更新之前的用量偏低。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "舊版 iOS 記錄僅統計每輪的最終回覆，因此本次更新之前的用量偏低。"
+          }
         }
       }
     },
@@ -310257,6 +310737,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "其他（%lld）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他 (%lld)"
           }
         }
       }
@@ -310292,6 +310778,12 @@
             "state": "translated",
             "value": "每 100 万 Token 价格"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每 100 萬 Token 價格"
+          }
         }
       }
     },
@@ -310308,6 +310800,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "价格设置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "價格設定"
           }
         }
       }
@@ -310326,6 +310824,12 @@
             "state": "translated",
             "value": "价格来源"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "價格來源"
+          }
         }
       }
     },
@@ -310342,6 +310846,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "价格表"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "價格表"
           }
         }
       }
@@ -310360,6 +310870,12 @@
             "state": "translated",
             "value": "已定价模型"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已定價模型"
+          }
         }
       }
     },
@@ -310376,6 +310892,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "受保护的文件夹"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受保護的資料夾"
           }
         }
       }
@@ -310394,6 +310916,12 @@
             "state": "translated",
             "value": "受保护的文件夹"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受保護的資料夾"
+          }
         }
       }
     },
@@ -310410,6 +310938,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "服务商上报的分桶；下一次请求的估算另行计算"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服務商上報的分桶；下一次請求的估算另行計算"
           }
         }
       }
@@ -310428,6 +310962,12 @@
             "state": "translated",
             "value": "公开价格目录"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開價格目錄"
+          }
         }
       }
     },
@@ -310444,6 +310984,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "公开价格来自 models.dev，以美元每 100 万 Token 计价。来源未公布的单价保持未知并显示为“—”，不会按 0 处理。刷新失败时会保留上次保存的价格。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開價格來自 models.dev，以美元每 100 萬 Token 計價。來源未公布的單價保持未知並顯示為「—」，不會按 0 處理。重新整理失敗時會保留上次儲存的價格。"
           }
         }
       }
@@ -310462,6 +311008,12 @@
             "state": "translated",
             "value": "范围"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間範圍"
+          }
         }
       }
     },
@@ -310479,6 +311031,12 @@
             "state": "translated",
             "value": "单价"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "單價"
+          }
         }
       }
     },
@@ -310492,6 +311050,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原始模型 ID"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "原始模型 ID"
@@ -310513,6 +311077,12 @@
             "state": "translated",
             "value": "刷新失败，正在使用上次保存的价格。%@"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新整理失敗，正在使用上次儲存的價格。%@"
+          }
         }
       }
     },
@@ -310529,6 +311099,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "立即刷新"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即重新整理"
           }
         }
       }
@@ -310564,6 +311140,12 @@
             "state": "translated",
             "value": "已删除的实例"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移除的實例"
+          }
         }
       }
     },
@@ -310580,6 +311162,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "替换此文件？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "替換此檔案？"
           }
         }
       }
@@ -310598,6 +311186,12 @@
             "state": "translated",
             "value": "解析优先级：自定义价格 → models.dev 实时公开价格 → 内置已核实价格。仍未知的显示为“—”。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解析優先順序：自訂價格 → models.dev 即時公開價格 → 內建已核實價格。仍未知的顯示為「—」。"
+          }
         }
       }
     },
@@ -310614,6 +311208,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "保存自定义价格"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "儲存自訂價格"
           }
         }
       }
@@ -310632,6 +311232,12 @@
             "state": "translated",
             "value": "已保存 %@ 的自定义价格"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已儲存 %@ 的自訂價格"
+          }
         }
       }
     },
@@ -310648,6 +311254,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索调用次数（所有适配器）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋呼叫次數（所有適配器）"
           }
         }
       }
@@ -310666,6 +311278,12 @@
             "state": "translated",
             "value": "会话跨多个模型或模型归属不完整；费用未知，不会按当前模型计价。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作階段跨越多個模型或模型歸屬不完整；費用未知，不會按目前模型計價。"
+          }
         }
       }
     },
@@ -310679,6 +311297,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看全部"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "查看全部"
@@ -310699,6 +311323,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "在分享面板中显示为联系人"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在分享面板中顯示為聯絡人"
           }
         }
       }
@@ -310751,6 +311381,12 @@
             "state": "translated",
             "value": "本次会话"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次工作階段"
+          }
         }
       }
     },
@@ -310767,6 +311403,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "总计 %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總計 %@"
           }
         }
       }
@@ -310785,6 +311427,12 @@
             "state": "translated",
             "value": "总计 %@，最高 %@（%@）"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總計 %@，最高 %@（%@）"
+          }
         }
       }
     },
@@ -310801,6 +311449,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "总 Token"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "總 Token"
           }
         }
       }
@@ -310819,6 +311473,12 @@
             "state": "translated",
             "value": "更新自定义价格"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新自訂價格"
+          }
         }
       }
     },
@@ -310835,6 +311495,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新时间：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新於 %@"
           }
         }
       }
@@ -310853,6 +311519,12 @@
             "state": "translated",
             "value": "用量趋势"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用量趨勢"
+          }
         }
       }
     },
@@ -310869,6 +311541,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作區"
           }
         }
       }
@@ -310904,6 +311582,12 @@
             "state": "translated",
             "value": "删除文件"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除檔案"
+          }
         }
       }
     },
@@ -310921,6 +311605,12 @@
             "state": "translated",
             "value": "删除文件夹"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除資料夾"
+          }
         }
       }
     },
@@ -310934,6 +311624,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例如 deepseek 或 *"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "例如 deepseek 或 *"
@@ -310955,6 +311651,12 @@
             "state": "translated",
             "value": "例如 deepseek-v4-flash"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例如 deepseek-v4-flash"
+          }
         }
       }
     },
@@ -310972,6 +311674,12 @@
             "state": "translated",
             "value": "用另一个文件改名覆盖已有文件"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以另一個檔案改名覆蓋現有檔案"
+          }
         }
       }
     },
@@ -310985,6 +311693,12 @@
           }
         },
         "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "v%@ · %@ · SHA-256 %@…"
+          }
+        },
+        "zh-Hant": {
           "stringUnit": {
             "state": "translated",
             "value": "v%@ · %@ · SHA-256 %@…"
@@ -311023,6 +311737,12 @@
             "state": "translated",
             "value": "从剪贴板粘贴"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從剪貼簿貼上"
+          }
         }
       }
     },
@@ -311039,6 +311759,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "从模板开始"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從範本開始"
           }
         }
       }
@@ -311057,6 +311783,12 @@
             "state": "translated",
             "value": "从网址导入"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從網址匯入"
+          }
         }
       }
     },
@@ -311073,6 +311805,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "使用 AI 服务商定义文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 AI 服務商定義檔案"
           }
         }
       }
@@ -311091,6 +311829,12 @@
             "state": "translated",
             "value": "关闭时定义文件不会运行，服务商请求不受影响。开启后，关联定义文件的请求会在发送前经过 JavaScript 处理。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉時定義檔案不會執行，服務商請求不受影響。開啟後，關聯定義檔案的請求會在傳送前經過 JavaScript 處理。"
+          }
         }
       }
     },
@@ -311107,6 +311851,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除定义文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刪除定義檔案"
           }
         }
       }
@@ -311142,6 +311892,12 @@
             "state": "translated",
             "value": "启用"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啟用"
+          }
         }
       }
     },
@@ -311158,6 +311914,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "在各自服务商页面分别开启日志或追踪。记录有数量上限，敏感请求头会脱敏。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請在各自的服務商頁面分別開啟日誌或追蹤。記錄有數量上限，敏感的請求標頭會遮蔽處理。"
           }
         }
       }
@@ -311193,6 +311955,12 @@
             "state": "translated",
             "value": "定义文件会在 App 内运行自己的代码，可看到完整对话和服务商密钥，并可连接任意地址。请只安装你信任的文件。"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定義檔案會在 App 內執行自己的程式碼，可看到完整對話和服務商密鑰，並可連線任意位址。請只安裝你信任的檔案。"
+          }
         }
       }
     },
@@ -311210,6 +311978,12 @@
             "state": "translated",
             "value": "导入文件"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入檔案"
+          }
         }
       }
     },
@@ -311226,6 +312000,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "尚未安装"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未安裝"
           }
         }
       }
@@ -311295,6 +312075,12 @@
             "state": "translated",
             "value": "已安装"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安裝"
+          }
         }
       }
     },
@@ -311311,6 +312097,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "日志与追踪"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日誌與追蹤"
           }
         }
       }
@@ -311329,6 +312121,12 @@
             "state": "translated",
             "value": "暂无记录"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫無記錄"
+          }
         }
       }
     },
@@ -311346,6 +312144,12 @@
             "state": "translated",
             "value": "添加方式"
           }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新增方式"
+          }
         }
       }
     },
@@ -311362,6 +312166,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "清除全部日志和追踪记录"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除全部日誌與追蹤記錄"
           }
         }
       }
@@ -312044,6 +312854,949 @@
           "stringUnit": {
             "state": "translated",
             "value": "沒有可匯入的文字。"
+          }
+        }
+      }
+    },
+    "%lld variables will be exported." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld variables will be exported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将导出 %lld 个变量。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將匯出 %lld 個變數。"
+          }
+        }
+      }
+    },
+    "Copied %lld variables. The clipboard clears in 2 minutes." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied %lld variables. The clipboard clears in 2 minutes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制 %lld 个变量，剪贴板将在 2 分钟后清除。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拷貝 %lld 個變數，剪貼簿將在 2 分鐘後清除。"
+          }
+        }
+      }
+    },
+    "Copy to Clipboard" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy to Clipboard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制到剪贴板"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷貝到剪貼簿"
+          }
+        }
+      }
+    },
+    "Every value base64-encoded, so line breaks and spaces survive a move to another Minis. Encoded, not encrypted." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every value base64-encoded, so line breaks and spaces survive a move to another Minis Bot. Encoded, not encrypted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每个值都以 base64 编码，换行和空格能完整搬到另一台 Minis Bot。这是编码，不是加密。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每個值都以 base64 編碼，換行和空格能完整搬到另一台 Minis Bot。這是編碼，不是加密。"
+          }
+        }
+      }
+    },
+    "Export Usable Secrets?" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Usable Secrets?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出可用的密钥？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯出可用的密鑰？"
+          }
+        }
+      }
+    },
+    "Export Variables" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Variables"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出变量"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯出變數"
+          }
+        }
+      }
+    },
+    "Exported %lld variables." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exported %lld variables."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导出 %lld 个变量。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已匯出 %lld 個變數。"
+          }
+        }
+      }
+    },
+    "Names and notes only, no values. Nothing secret leaves the device." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Names and notes only, no values. Nothing secret leaves the device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只导出名称和备注，不含值，不会带出任何密钥。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只匯出名稱和備註，不含值，不會帶出任何密鑰。"
+          }
+        }
+      }
+    },
+    "No variables to export." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No variables to export."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有可导出的变量。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有可匯出的變數。"
+          }
+        }
+      }
+    },
+    "Save to File" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save to File"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存储到文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "儲存到檔案"
+          }
+        }
+      }
+    },
+    "Simple values as plain text for docker, dotenv or source; values with spaces, line breaks or symbols stay base64-encoded." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Simple values as plain text for docker, dotenv or source; values with spaces, line breaks or symbols stay base64-encoded."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "简单的值写成明文，可供 docker、dotenv 或 source 使用；含空格、换行或符号的值仍以 base64 编码。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "簡單的值寫成明文，可供 docker、dotenv 或 source 使用；含空格、換行或符號的值仍以 base64 編碼。"
+          }
+        }
+      }
+    },
+    "Template" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Template"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模板"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "範本"
+          }
+        }
+      }
+    },
+    "The clipboard copy stays on this device and is cleared after 2 minutes." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The clipboard copy stays on this device and is cleared after 2 minutes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪贴板内容只留在本机，2 分钟后自动清除。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪貼簿內容只留在本機，2 分鐘後自動清除。"
+          }
+        }
+      }
+    },
+    "The export contains %lld usable secrets in plain text: anyone with the file or clipboard can read them directly." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The export contains %lld usable secrets in plain text: anyone with the file or clipboard can read them directly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出内容含 %lld 个可用密钥，且为明文：拿到文件或剪贴板内容的人都能直接读出这些密钥。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯出內容含 %lld 個可用金鑰，且為明文：拿到檔案或剪貼簿內容的人都能直接讀出這些金鑰。"
+          }
+        }
+      }
+    },
+    "The file contains %lld usable secrets. base64 is only an encoding, not encryption: anyone can decode it." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file contains %lld usable secrets. base64 is only an encoding, not encryption: anyone can decode it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件含 %lld 个可用密钥。base64 只是编码，不是加密，任何人都能解码。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔案含 %lld 個可用密鑰。base64 只是編碼，不是加密，任何人都能解碼。"
+          }
+        }
+      }
+    },
+    "base64 (Default)" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "base64 (Default)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "base64（默认）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "base64（預設）"
+          }
+        }
+      }
+    },
+    "%lld item(s) kept, %@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld item(s) kept, %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保留 %lld 项，%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保留 %lld 項，%@"
+          }
+        }
+      }
+    },
+    "A recovery copy of what is replaced or removed is saved to Recovery Trash (Settings) before the change; if it cannot be saved, the change is cancelled." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A recovery copy of what is replaced or removed is saved to Recovery Trash (Settings) before the change; if it cannot be saved, the change is cancelled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "被替换或删除的内容会在更改前保存一份恢复副本到恢复回收站（设置）；如果无法保存，则取消该更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "被替換或刪除的內容會在變更前儲存一份復原副本到復原回收站（設定）；如果無法儲存，則取消該變更。"
+          }
+        }
+      }
+    },
+    "A refusal fails the command with “Operation not permitted” and tells the assistant it was your decision, so it does not retry a different way. Confirmed changes are first copied to Recovery Trash; if that copy cannot be saved, nothing is changed." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A refusal fails the command with “Operation not permitted” and tells the assistant it was your decision, so it does not retry a different way. Confirmed changes are first copied to Recovery Trash; if that copy cannot be saved, nothing is changed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒绝后，命令会以“Operation not permitted”失败，并告知助手这是你的决定，因此不会换一种方式重试。确认的更改会先复制到恢复回收站；如果无法保存该副本，则不会做任何更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒絕後，指令會以「Operation not permitted」失敗，並告知助手這是你的決定，因此不會換一種方式重試。確認的變更會先複製到復原回收站；如果無法儲存該副本，則不會做任何變更。"
+          }
+        }
+      }
+    },
+    "Copy a file to the trash before a confirmed delete, replacement or overwrite in a protected folder." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy a file to the trash before a confirmed delete, replacement or overwrite in a protected folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在受保护的文件夹中确认删除、替换或覆盖之前，先将文件复制到回收站。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在受保護的資料夾中確認刪除、替換或覆寫之前，先將檔案複製到回收站。"
+          }
+        }
+      }
+    },
+    "Could not empty the Recovery Trash." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not empty the Recovery Trash."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法清空恢复回收站。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法清空復原回收站。"
+          }
+        }
+      }
+    },
+    "Empty Recovery Trash" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empty Recovery Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空恢复回收站"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空復原回收站"
+          }
+        }
+      }
+    },
+    "Keep a recovery copy" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep a recovery copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留恢复副本"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留復原副本"
+          }
+        }
+      }
+    },
+    "Minis asks you before a command deletes a file in a protected folder, replaces one by renaming another over it, or overwrites or truncates an existing file (for example “> file”, cp, dd or truncate). Read-only access and creating new files are never asked about." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minis asks you before a command deletes a file in a protected folder, replaces one by renaming another over it, or overwrites or truncates an existing file (for example “> file”, cp, dd or truncate). Read-only access and creating new files are never asked about."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "命令删除受保护文件夹中的文件、通过重命名覆盖来替换文件，或覆盖或截断现有文件（例如 “> file”、cp、dd 或 truncate）时，Minis 会先询问你。只读访问和创建新文件不会询问。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指令刪除受保護資料夾中的檔案、透過重新命名覆蓋來替換檔案，或覆寫或截斷現有檔案（例如「> file」、cp、dd 或 truncate）時，Minis 會先詢問你。唯讀存取和建立新檔案不會詢問。"
+          }
+        }
+      }
+    },
+    "Overwrite this file?" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overwrite this file?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖此文件？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆寫此檔案？"
+          }
+        }
+      }
+    },
+    "Recent conversations" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent conversations"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近的对话"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近的對話"
+          }
+        }
+      }
+    },
+    "Recovery Trash" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovery Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复回收站"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復原回收站"
+          }
+        }
+      }
+    },
+    "Removed %d item(s) permanently." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed %d item(s) permanently."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已永久删除 %d 项。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已永久刪除 %d 項。"
+          }
+        }
+      }
+    },
+    "Truncate this file?" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Truncate this file?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "截断此文件？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "截斷此檔案？"
+          }
+        }
+      }
+    },
+    "overwrite an existing file" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "overwrite an existing file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖现有文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆寫現有檔案"
+          }
+        }
+      }
+    },
+    "truncate an existing file" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "truncate an existing file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "截断现有文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "截斷現有檔案"
+          }
+        }
+      }
+    },
+    "关联服务商" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Associate Providers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联服务商"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關聯服務商"
+          }
+        }
+      }
+    },
+    "启用 %@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用 %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "啟用 %@"
+          }
+        }
+      }
+    },
+    "定义文件" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Definition file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定义文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定義檔案"
+          }
+        }
+      }
+    },
+    "已关联 %lld 个服务商。仅在全局开关和该定义文件均开启时生效。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Associated with %lld provider(s). Takes effect only when both the global switch and this definition file are on."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已关联 %lld 个服务商。仅在全局开关和该定义文件均开启时生效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已關聯 %lld 個服務商。僅在全域開關和該定義檔案均開啟時生效。"
+          }
+        }
+      }
+    },
+    "开启后，仅当全局开关和定义文件启用时，该服务商的请求才会经过定义文件的 onRequest 处理。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When on, requests from this provider go through the definition file's onRequest handler only when both the global switch and the definition file are enabled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，仅当全局开关和定义文件启用时，该服务商的请求才会经过定义文件的 onRequest 处理。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟後，僅在全域開關和定義檔案啟用時，該服務商的請求才會經過定義檔案的 onRequest 處理。"
+          }
+        }
+      }
+    },
+    "搜索服务商名称或类型" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search provider name or type"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索服务商名称或类型"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋服務商名稱或類型"
+          }
+        }
+      }
+    },
+    "显示更多定义（剩余 %lld 个）" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show more definitions (%lld remaining)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示更多定义（剩余 %lld 个）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示更多定義檔案（剩餘 %lld 個）"
+          }
+        }
+      }
+    },
+    "显示更多日志（剩余 %lld 条）" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show more log entries (%lld remaining)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示更多日志（剩余 %lld 条）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示更多日誌（剩餘 %lld 筆）"
+          }
+        }
+      }
+    },
+    "显示更多（已显示 %lld / %lld）" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show more (showing %lld / %lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示更多（已显示 %lld / %lld）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "顯示更多（已顯示 %lld / %lld）"
+          }
+        }
+      }
+    },
+    "该定义文件已被删除或不可用。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This definition file has been deleted or is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该定义文件已被删除或不可用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "該定義檔案已被刪除或無法使用。"
           }
         }
       }

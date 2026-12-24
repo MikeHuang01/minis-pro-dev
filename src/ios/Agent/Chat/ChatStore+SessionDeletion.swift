@@ -307,7 +307,14 @@ extension ChatStore {
         }
         // [T-ios-session-paused-badge] Drop any badge state for a deleted session
         // so a stale "paused" badge can't linger in the persisted store.
-        Task { @MainActor in SessionBadgeStore.shared.clearAll(for: id) }
+        Task { @MainActor in
+            SessionBadgeStore.shared.clearAll(for: id)
+            // [R19.4 N2] The persistent subagent usage ledger outlives
+            // view models and session snapshots; drop this session's rows
+            // (and rows of any child/grandchild run it owns) together with
+            // the deleted conversation.
+            UsageLedgerStore.shared.removeSession(sessionId: id)
+        }
         // [T-ios-delete-session-live-activity] All delete funnels (swipe /
         // long-press / batch / RPC / inbound iCloud delete) converge here, so
         // this is the single place that guarantees a deleted conversation never

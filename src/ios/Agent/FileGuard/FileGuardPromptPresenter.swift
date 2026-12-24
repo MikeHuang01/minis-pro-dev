@@ -4,8 +4,8 @@
 //
 //  [FEAT-minis-fileguard] The on-screen confirmation for File Deletion
 //  Protection: a UIAlertController put up when a command tries to delete a
-//  file, delete a directory, or rename another file over an existing one in a
-//  protected folder.
+//  file, delete a directory, rename another file over an existing one, or
+//  [R19.4] overwrite / truncate an existing file in a protected folder.
 //
 //  One question is shown at a time; FileDeletionGuard answers it and then asks
 //  for the next. Everything here runs on the main thread. The buttons and the
@@ -108,6 +108,10 @@ final class FileGuardPromptPresenter {
             return AppLocalized("Replace this file?")
         case .unlink:
             return AppLocalized("Delete this file?")
+        case .overwrite:
+            return AppLocalized("Overwrite this file?")
+        case .truncate:
+            return AppLocalized("Truncate this file?")
         }
     }
 
@@ -117,6 +121,8 @@ final class FileGuardPromptPresenter {
         case .rmdir: verb = AppLocalized("delete a folder")
         case .replace: verb = AppLocalized("replace a file by renaming another over it")
         case .unlink: verb = AppLocalized("delete a file")
+        case .overwrite: verb = AppLocalized("overwrite an existing file")
+        case .truncate: verb = AppLocalized("truncate an existing file")
         }
         var text = AppLocalized("A shell command wants to \(verb) in “\(prompt.folderName)”.")
         if let first = prompt.samplePaths.first {
@@ -128,7 +134,7 @@ final class FileGuardPromptPresenter {
         if prompt.othersWaiting > 0 {
             text += "\n" + AppLocalized("\(prompt.othersWaiting) more request(s) are queued behind this one.")
         }
-        text += "\n\n" + AppLocalized("Deleting is not covered by Undo. In-place edits and file tool writes are not asked about.")
+        text += "\n\n" + AppLocalized("A recovery copy of what is replaced or removed is saved to Recovery Trash (Settings) before the change; if it cannot be saved, the change is cancelled.")
         return text
     }
 

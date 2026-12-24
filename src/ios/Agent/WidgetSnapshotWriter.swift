@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SQLite3
 import UIKit
@@ -12,9 +13,14 @@ final class WidgetSnapshotCoordinator {
 
     private let logger = AppLogger(category: "Widget")
     private var observers: [NSObjectProtocol] = []
+    private var cancellables: [AnyCancellable] = []
     private var pendingWrite: DispatchWorkItem?
     private var writeGeneration = 0
     private var lastWriteStartedAt: Date?
+    /// Last snapshot actually written in this process. A throttled refresh whose
+    /// content is byte-for-byte equivalent (ignoring `generatedAt`) skips both
+    /// the atomic file write and the WidgetKit timeline reload.
+    private var lastPublishedSnapshot: WidgetSnapshot?
     private var started = false
 
     private init() {}
@@ -62,6 +68,21 @@ final class WidgetSnapshotCoordinator {
             }
             observers.append(observer)
         }
+
+        // Running/sub-agent and unread/paused state live in observable stores,
+        // not only in `.sessionDidUpdate`. These sinks feed the same debounced
+        // scheduler (never a write per emission). `dropFirst` skips the current
+        // values because `scheduleWrite(reason: "app-start")` runs below.
+        cancellables.append(SessionBadgeStore.shared.$badgeStates
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.scheduleWrite(reason: "badge-change") }
+            })
+        cancellables.append(SessionActivityTracker.shared.$busySessions
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.scheduleWrite(reason: "activity-change") }
+            })
 
         scheduleWrite(reason: "app-start", urgent: true)
     }
@@ -117,11 +138,29 @@ final class WidgetSnapshotCoordinator {
         // it only after that await so a just-enabled privacy toggle cannot race
         // this write and accidentally encode a preview.
         let hideContent = WidgetSnapshotStore.hideContent
-        let recent = sessions
-            .filter { !$0.isChild }
+        let visibleSessions = sessions.filter { !$0.isChild }
+        let tracker = SessionActivityTracker.shared
+        let activeIds = tracker.activeSessions
+        let delegatingIds = tracker.delegatingSessions
+        let badgeStore = SessionBadgeStore.shared
+        let unreadIds = badgeStore.unreadSessionIds
+        var pausedIds = Set<String>()
+        for (sessionId, queue) in badgeStore.badgeStates where queue.contains(.paused) {
+            pausedIds.insert(sessionId)
+        }
+        // The parent conversation shows as running while its own loop runs or
+        // while it has sub agents/delegations working. Scheduled tasks merely
+        // waiting for their next fire are NOT labelled running here.
+        let isRunning: (ChatSession) -> Bool = { session in
+            activeIds.contains(session.id) || delegatingIds.contains(session.id)
+        }
+        let titleOf: (ChatSession) -> String = { session in
+            session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        let recent = visibleSessions
             .prefix(20)
             .map { session in
-                let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let title = titleOf(session)
                 let preview = hideContent
                     ? ""
                     : String((session.lastMessage ?? "")
@@ -137,15 +176,31 @@ final class WidgetSnapshotCoordinator {
                     pinned: session.isPinned,
                     folderId: session.folderId,
                     icon: widgetCategoryIcon(session.category),
-                    running: SessionActivityTracker.shared.activeSessions.contains(session.id),
-                    unread: false
+                    running: isRunning(session),
+                    unread: unreadIds.contains(session.id)
                 )
             }
-        let snapshot = WidgetSnapshot(hideContent: hideContent, recent: Array(recent))
+        // `unfinished` mirrors the sidebar's "paused/interrupted, tap Resume"
+        // state. A session whose loop is actively running is not unfinished
+        // (the sidebar suppresses the paused glyph in that case too). Titles
+        // only: never message previews, so privacy mode keeps the same shape.
+        let unfinished: [WidgetUnfinished] = visibleSessions
+            .prefix(20)
+            .compactMap { session in
+                guard pausedIds.contains(session.id), !isRunning(session) else { return nil }
+                return WidgetUnfinished(id: session.id,
+                                        title: titleOf(session),
+                                        reason: WidgetUnfinished.reasonPaused,
+                                        updatedAt: Int64(session.updatedAt.timeIntervalSince1970 * 1000))
+            }
+        let snapshot = WidgetSnapshot(hideContent: hideContent, recent: Array(recent), unfinished: unfinished)
 
         // A newer request (most importantly a privacy toggle) supersedes this
         // query. Never allow an older result to overwrite its snapshot.
         guard generation == writeGeneration else { return }
+        if lastPublishedSnapshot == snapshot, FileManager.default.fileExists(atPath: url.path) {
+            return
+        }
 
         do {
             let data = try JSONEncoder().encode(snapshot)
@@ -155,8 +210,11 @@ final class WidgetSnapshotCoordinator {
             // NSFileProtectionComplete would make the extension unable to read
             // a valid snapshot when the device is locked after first unlock.
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            lastPublishedSnapshot = snapshot
             WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
-            logger.info("[Widget] snapshot written (\(recent.count) chats, unfinished=0) reason=\(reason)")
+            let runningCount = recent.filter { $0.running }.count
+            let unreadCount = recent.filter { $0.unread }.count
+            logger.info("[Widget] snapshot written (\(recent.count) chats, running=\(runningCount), unread=\(unreadCount), unfinished=\(unfinished.count)) reason=\(reason)")
         } catch {
             logger.error("[Widget] snapshot failed (\(error.localizedDescription)) reason=\(reason)")
         }

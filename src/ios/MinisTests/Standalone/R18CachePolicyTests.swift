@@ -55,6 +55,10 @@ func run(_ executable: String, _ arguments: [String]) -> (Int32, String) {
 let policySource = source("Shared/SessionCacheCostPolicy.swift")
 let thumbnailSource = source("Shared/ThumbnailCache.swift")
 let lifecycleSource = source("Agent/Chat/ChatLifecycleSupport.swift")
+let minisMediaSource = source("Views/Chat/MinisMediaViews.swift")
+let imageAttachmentSource = source("Views/Chat/Markdown/Attachments/ImageAttachment.swift")
+let videoAttachmentSource = source("Views/Chat/Markdown/Attachments/VideoAttachment.swift")
+let fileToolsSource = source("Agent/Chat/AIChatViewModel+FileTools.swift")
 
 if policySource.isEmpty {
     print("❌ cannot read Shared/SessionCacheCostPolicy.swift"); exit(1)
@@ -526,6 +530,18 @@ check("the stat runs off the main thread, inside the decode",
       && thumbnailSource.contains("Self.fileVersion(at: path, writeGeneration:"))
 check("a same-path rewrite can be signalled and drops the stale entry",
       thumbnailSource.contains("func noteFileRewritten(at path: String)"))
+check("the chat image/video/tile paths consume the shared cache (it is not an orphan)",
+      imageAttachmentSource.contains("ThumbnailCache.shared.loadThumbnail(")
+      && minisMediaSource.components(separatedBy: "ThumbnailCache.shared.thumbnail(").count - 1 >= 3
+      && videoAttachmentSource.contains("ThumbnailCache.shared.loadThumbnail(")
+      && !videoAttachmentSource.contains("generator.copyCGImage"))
+check("version-aware overloads key both cache and coordinator by fingerprint",
+      thumbnailSource.contains("fingerprint: String?, maxSize: CGFloat = 400")
+      && thumbnailSource.contains("return \"thumb:\\(Int(maxSize)):\\(fingerprint):\\(path)\"")
+      && minisMediaSource.contains("ThumbnailCache.shared.writeGeneration(for: path)"))
+check("file_write and file_edit success call noteFileRewritten and drop the fingerprint TTL",
+      fileToolsSource.components(separatedBy: "ThumbnailCache.shared.noteFileRewritten(at: hostURL.path)").count - 1 == 2
+      && fileToolsSource.components(separatedBy: "MinisMediaCache.shared.invalidateFingerprint(for: hostURL.path)").count - 1 == 2)
 check("concurrency is bounded",
       thumbnailSource.contains("maxConcurrentOperationCount = limits.maxConcurrentLoads")
       && thumbnailSource.contains("var maxConcurrentLoads: Int"))

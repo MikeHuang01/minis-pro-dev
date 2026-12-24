@@ -11,6 +11,13 @@
 //    the bitmap loads (no row jump when it arrives).
 //  - downsampleImageData / displayTargetPixels: decode at display resolution.
 //
+//  [R19.4 P6/E3] ThumbnailCache (Shared/) is the single decode owner for the
+//  main chat image/video/tile paths: request coalescing, versioned entries and
+//  the `.fileDecode` lease all live there. NativeMediaImageCache is kept as
+//  the synchronous fingerprint-keyed mirror (cell-recreation cache hits), the
+//  persisted pixel-size record, the negative cache and the auxiliary media
+//  consumers' cache; it never starts a decode of its own for those main paths.
+//
 //  Module map and conventions: Bridge/SelectableMarkdownView.swift.
 //
 
@@ -169,8 +176,6 @@ func downsampleImageData(_ data: Data, maxPixelSize: CGFloat = 2048) -> UIImage?
 /// `screenScale` is passed in (not read from UIScreen here) so callers off the
 /// main thread stay warning-free; capture it before detaching.
 func displayTargetPixels(for data: Data, screenScale: CGFloat) -> CGFloat {
-    let widthTargetPx = 400.0 * max(screenScale, 1)   // ImageAttachment.maxImageWidth
-    let hardCap: CGFloat = 2048
     let opts = [kCGImageSourceShouldCache: false] as CFDictionary
     guard let src = CGImageSourceCreateWithData(data as CFData, opts),
           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
@@ -178,14 +183,47 @@ func displayTargetPixels(for data: Data, screenScale: CGFloat) -> CGFloat {
           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
           w > 0, h > 0 else {
         // Unreadable header — fall back to the historical generic cap.
-        return hardCap
+        return displayTargetDefaultPixels
     }
+    let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
+    return displayTargetPixels(pixelWidth: w, pixelHeight: h, orientation: orientation, screenScale: screenScale)
+}
+
+/// [R19.4 P6/E3] URL-based counterpart of `displayTargetPixels(for:screenScale:)`.
+///
+/// The real chat image path now hands the file to `ThumbnailCache` instead of
+/// reading its bytes into `Data` first. Reading ONLY the ImageIO header from
+/// the URL keeps the exact same display-resolution cap (and EXIF handling) as
+/// the old Data-based calculation, without a full read or decode on the caller.
+func displayTargetPixels(forFileAt url: URL, screenScale: CGFloat) -> CGFloat {
+    let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, opts),
+          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
+          let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+          let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+          w > 0, h > 0 else {
+        // Unreadable header — fall back to the historical generic cap.
+        return displayTargetDefaultPixels
+    }
+    let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
+    return displayTargetPixels(pixelWidth: w, pixelHeight: h, orientation: orientation, screenScale: screenScale)
+}
+
+/// Shared longest-edge cap calculation for the two loaders above.
+private func displayTargetPixels(
+    pixelWidth w: Double, pixelHeight h: Double, orientation: UInt32?, screenScale: CGFloat
+) -> CGFloat {
+    let widthTargetPx = 400.0 * max(screenScale, 1)   // ImageAttachment.maxImageWidth
+    let hardCap: CGFloat = 2048
     // EXIF orientations 5-8 swap displayed axes; use the displayed width.
     var dispW = w, dispH = h
-    if let o = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value, (5...8).contains(o) {
+    if let o = orientation, (5...8).contains(o) {
         swap(&dispW, &dispH)
     }
     let aspect = dispH / dispW
     let longestForSharpWidth = aspect > 1 ? widthTargetPx * aspect : widthTargetPx
     return min(longestForSharpWidth, hardCap)
 }
+
+/// Longest-edge fallback used when an image header cannot be read.
+private let displayTargetDefaultPixels: CGFloat = 2048

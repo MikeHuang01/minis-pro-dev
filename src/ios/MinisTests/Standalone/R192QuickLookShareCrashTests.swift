@@ -40,6 +40,19 @@ check("the custom Share button routes through MinisSharePolicy",
 check("chat document links no longer use the native Quick Look modifier on iOS 16.0.x",
       chat.contains(".modifier(MinisDocumentPreviewPresenter(file: $previewDocumentFile))")
       && !chat.contains(".quickLookPreview($previewDocumentFile)"))
+check("the hosted bar paints the container background without blur or shadow",
+      share.contains("appearance.configureWithOpaqueBackground()")
+      && share.contains("appearance.backgroundColor = .systemBackground")
+      && share.contains("appearance.shadowColor = .clear")
+      && share.contains("navigationBar.isTranslucent = false"))
+check("the seamless bar appearance covers every bar state",
+      share.contains("navigationBar.standardAppearance = appearance")
+      && share.contains("navigationBar.compactAppearance = appearance")
+      && share.contains("navigationBar.scrollEdgeAppearance = appearance")
+      && share.contains("navigationBar.compactScrollEdgeAppearance = appearance"))
+check("Quick Look still starts below the bar so content never runs under the title or buttons",
+      share.contains("navigationBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)")
+      && share.contains("preview.view.topAnchor.constraint(equalTo: navigationBar.bottomAnchor)"))
 
 if failures > 0 {
     print("R192QuickLookShareCrashTests FAILED (\(failures))")

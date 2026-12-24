@@ -4,7 +4,10 @@ import UIKit
 
 /// Donates the assistant's Soul identity for iOS share-sheet contact ranking.
 /// Uses assistant metadata (not the user's profile); disabling removes the
-/// donation and enabling donates again unless the identity is unchanged.
+/// donations this center created and enabling donates again unless the
+/// identity is unchanged. Each donated interaction's own `identifier` is
+/// recorded so disabling calls `INInteraction.delete(with:completion:)` only
+/// for our identifiers instead of wiping every donation the app ever made.
 final class ShareContactDonationCenter {
     static let shared = ShareContactDonationCenter()
     private init() {}
@@ -20,12 +23,10 @@ final class ShareContactDonationCenter {
     private func performDonationIfEnabled() {
         let defaults = UserDefaults(suiteName: "group.com.openminis.app") ?? .standard
         guard defaults.object(forKey: "soul.shareSheetContact") == nil || defaults.bool(forKey: "soul.shareSheetContact") else {
-            // Revoke our suggestion history. iOS may briefly retain an
-            // already-ranked share-sheet suggestion in its cache.
-            if defaults.object(forKey: Self.signatureKey) != nil {
-                INInteraction.deleteAll(completion: nil)
-                defaults.removeObject(forKey: Self.signatureKey)
-            }
+            // Revoke only the interaction identifiers this center recorded.
+            // iOS may briefly retain an already-ranked share-sheet suggestion
+            // in its cache even after the donation is deleted.
+            Self.revokeOwnDonations(defaults: defaults)
             return
         }
         let metadata = SoulStore.cachedMetadata
@@ -42,11 +43,78 @@ final class ShareContactDonationCenter {
         let intent = INSendMessageIntent(recipients: [person], outgoingMessageType: .outgoingMessageText,
                                          content: nil, speakableGroupName: nil,
                                          conversationIdentifier: "minis-share", serviceName: nil, sender: nil)
-        INInteraction(intent: intent, response: nil).donate()
+        // Identity changed: retire the previously tracked donation(s) first,
+        // then donate under a freshly recorded identifier. The identifier is
+        // persisted BEFORE `donate` so a crash right after hand-off can still
+        // find and remove exactly this interaction.
+        let previousIdentifiers = Self.recordedIdentifiers(defaults)
+        if !previousIdentifiers.isEmpty {
+            Self.delete(identifiers: previousIdentifiers, defaults: defaults)
+        }
+        let interaction = INInteraction(intent: intent, response: nil)
+        interaction.identifier = Self.interactionIdentifierPrefix + UUID().uuidString
+        let newIdentifier = interaction.identifier
+        let tracked = previousIdentifiers + [newIdentifier]
+        defaults.set(tracked, forKey: Self.identifiersKey)
         defaults.set(signature, forKey: Self.signatureKey)
+        interaction.donate { error in
+            guard error != nil else { return }
+            // Donation failed: forget the new id and its signature so the next
+            // active/enable retries; any older tracked ids stay for retry too.
+            Task { @MainActor in
+                let remaining = Self.recordedIdentifiers(defaults).filter { $0 != newIdentifier }
+                if defaults.string(forKey: Self.signatureKey) == signature {
+                    defaults.removeObject(forKey: Self.signatureKey)
+                }
+                if remaining.isEmpty {
+                    defaults.removeObject(forKey: Self.identifiersKey)
+                } else {
+                    defaults.set(remaining, forKey: Self.identifiersKey)
+                }
+            }
+        }
     }
 
     private static let signatureKey = "soul.shareContactDonation.signature.v1"
+    private static let identifiersKey = "soul.shareContactDonation.identifiers.v1"
+    private static let interactionIdentifierPrefix = "minis.soul.share-contact."
+
+    private static func recordedIdentifiers(_ defaults: UserDefaults) -> [String] {
+        (defaults.stringArray(forKey: identifiersKey) ?? []).filter { !$0.isEmpty }
+    }
+
+    /// Delete only the recorded identifiers. The list is cleared on success;
+    /// on error it is kept so the next app-active/disable pass retries.
+    private static func delete(identifiers: [String], defaults: UserDefaults) {
+        guard !identifiers.isEmpty else { return }
+        INInteraction.delete(with: identifiers) { error in
+            guard error == nil else { return }
+            let remaining = recordedIdentifiers(defaults).filter { !identifiers.contains($0) }
+            if remaining.isEmpty {
+                defaults.removeObject(forKey: identifiersKey)
+                defaults.removeObject(forKey: signatureKey)
+            } else {
+                defaults.set(remaining, forKey: identifiersKey)
+            }
+        }
+    }
+
+    /// Disabling path. Tracked donations are removed by id. Only an install
+    /// that donated under the old build has a signature but no recorded id
+    /// (the old code never saved the auto-generated identifier); for that one
+    /// legacy donation there is nothing to address by id, so fall back once to
+    /// `deleteAll`. Every donation made by this build is tracked by id.
+    private static func revokeOwnDonations(defaults: UserDefaults) {
+        let tracked = recordedIdentifiers(defaults)
+        if !tracked.isEmpty {
+            delete(identifiers: tracked, defaults: defaults)
+            return
+        }
+        guard defaults.object(forKey: signatureKey) != nil else { return }
+        defaults.removeObject(forKey: signatureKey)
+        INInteraction.deleteAll(completion: nil)
+    }
+
     @MainActor
     private func heroImage(_ icon: String) -> INImage? {
         if let image = SoulIconImage.decode(icon), let data = image.pngData() {

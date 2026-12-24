@@ -46,6 +46,10 @@ func run(_ executable: String, _ arguments: [String]) -> (Int32, String) {
 let schedulerSource = source("Agent/Jobs/HeavyResourceScheduler.swift")
 let registrySource = source("Agent/Jobs/CommandTaskRegistry.swift")
 let thumbnailSource = source("Shared/ThumbnailCache.swift")
+let minisMediaSource = source("Views/Chat/MinisMediaViews.swift")
+let imageAttachmentSource = source("Views/Chat/Markdown/Attachments/ImageAttachment.swift")
+let videoAttachmentSource = source("Views/Chat/Markdown/Attachments/VideoAttachment.swift")
+let fileToolsSource = source("Agent/Chat/AIChatViewModel+FileTools.swift")
 let concurrentToolsSource = source("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
 let ishCommandSource = source("Agent/Chat/AIChatViewModel+ISHCommand.swift")
 let coordinatorSource = source("Agent/ISH/ISHExecutionCoordinator.swift")
@@ -465,6 +469,20 @@ check("read_image no longer reads/decodes on the main actor before the lease",
       && !concurrentToolsSource.contains("let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap"))
 check("thumbnail decode lease is limited to the synchronous decode (no await inside)",
       !thumbnailSource.contains("withLease(.fileDecode) {\n                    await"))
+check("real chat image/video/tile paths decode through ThumbnailCache (not an orphan component)",
+      imageAttachmentSource.contains("ThumbnailCache.shared.loadThumbnail(")
+      && imageAttachmentSource.contains("displayTargetPixels(forFileAt: fileURL, screenScale: screenScale)")
+      && videoAttachmentSource.contains("ThumbnailCache.shared.loadThumbnail(")
+      && !videoAttachmentSource.contains("AVAssetImageGenerator(asset: asset)")
+      && minisMediaSource.components(separatedBy: "ThumbnailCache.shared.thumbnail(").count - 1 >= 3)
+check("ThumbnailCache keys requests by caller fingerprint and app-side write generation",
+      thumbnailSource.contains("fingerprint: String?, maxSize: CGFloat = 400")
+      && thumbnailSource.contains("let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)")
+      && thumbnailSource.contains("func writeGeneration(for path: String) -> UInt64")
+      && minisMediaSource.contains("ThumbnailCache.shared.writeGeneration(for: path)"))
+check("file_write / file_edit success invalidate thumbnails for the resolved host path",
+      fileToolsSource.components(separatedBy: "ThumbnailCache.shared.noteFileRewritten(at: hostURL.path)").count - 1 == 2
+      && fileToolsSource.components(separatedBy: "MinisMediaCache.shared.invalidateFingerprint(for: hostURL.path)").count - 1 == 2)
 check("LLM streaming/HTTP establishment uses the shared network lease",
       openAISource.contains("HeavyResourceScheduler.shared.withLease(.network)")
       && anthropicAgentSource.contains("HeavyResourceScheduler.shared.withLease(.network)")

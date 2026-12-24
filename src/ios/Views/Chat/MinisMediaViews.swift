@@ -162,14 +162,23 @@ func minisMediaCacheKey(for source: String) -> String {
 
 func minisMediaCacheKey(for url: URL) -> String {
     let base = url.absoluteString
-    // Non-minis schemes: return as-is, we don't own that file's lifecycle.
-    guard url.scheme == "minis" else { return base }
-    guard let fileURL = resolveMinisFileURLCached(url: url) else {
-        // File not resolvable (yet) — use the base key so a later real
-        // fingerprint load replaces it naturally.
+    let path: String
+    if url.scheme == "minis" {
+        guard let fileURL = resolveMinisFileURLCached(url: url) else {
+            // File not resolvable (yet) — use the base key so a later real
+            // fingerprint load replaces it naturally.
+            return base
+        }
+        path = fileURL.path
+    } else if url.isFileURL || url.scheme == nil {
+        // [R19.4 P6/E3] Local files outside minis:// (file:// or a relative
+        // reference) suffer the same in-place rewrite problem; fingerprint
+        // them too. Remote http(s) URLs keep the plain base key.
+        path = url.path
+    } else {
+        // Non-local schemes: return as-is, we don't own that file's lifecycle.
         return base
     }
-    let path = fileURL.path
     // This runs inside `body` (it feeds `.task(id:)`), so it must stay cheap
     // and must never block on a mount's backing volume. Serve a recent
     // fingerprint when we have one; see MinisMediaCache.fingerprint(for:).
@@ -185,9 +194,35 @@ func minisMediaCacheKey(for url: URL) -> String {
     let secs = st.st_mtimespec.tv_sec
     let nsecs = st.st_mtimespec.tv_nsec
     let size = st.st_size
-    let key = "\(base)|\(size)|\(secs).\(nsecs)"
+    // [R19.4 P6/E3] The app-side write generation is part of the key too: a
+    // `file_write` / `file_edit` rewrite whose mtime+size happen to be
+    // unchanged still produces a new key after `noteFileRewritten`, so
+    // `.compatTask(id:)` and the renderer's fingerprint check re-run at once
+    // instead of waiting for a TTL (or for the next app launch).
+    let generation = ThumbnailCache.shared.writeGeneration(for: path)
+    let key = "\(base)|\(size)|\(secs).\(nsecs)|g\(generation)"
     MinisMediaCache.shared.setFingerprint(key, for: path)
     return key
+}
+
+/// [R19.4 P6/E3] Version token for a resolved local media file, used as the
+/// fingerprint component of `ThumbnailCache` keys and to compare a decode's
+/// start/end file versions.
+///
+/// It deliberately omits the source URL: the same file can be addressed as
+/// `minis://…` or `file://…`, but must map to one cache entry. Direct `stat`
+/// is intended for callers already off the main thread (attachment loaders
+/// and detached tile tasks). The app-side write generation makes a
+/// `noteFileRewritten` invalidation visible even when size+mtime did not move.
+func mediaFileVersionFingerprint(at path: String) -> String {
+    var st = stat()
+    let disk: String
+    if stat(path, &st) == 0 {
+        disk = "\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+    } else {
+        disk = "missing"
+    }
+    return "\(disk)|g\(ThumbnailCache.shared.writeGeneration(for: path))"
 }
 
 /// Standard placeholder height for media items to prevent layout jumps
@@ -465,33 +500,37 @@ struct AsyncImageTile: View {
         // the underlying minis:// file invalidates the displayed
         // thumbnail (T-image-cache-mtime-35133). URL string alone would
         // keep the stale image until the cell recycles.
-        .compatTask(id: minisMediaCacheKey(for: meta.minisURL)) { loadThumbnail() }
+        .compatTask(id: minisMediaCacheKey(for: meta.minisURL)) { await loadThumbnail() }
     }
 
-    private func loadThumbnail() {
-        // Fingerprint key captures file size + mtime so a rewrite of the
-        // same minis:// path invalidates the cache automatically.
-        let cacheKey = "attach:\(minisMediaCacheKey(for: meta.minisURL))"
-        if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-            thumbnail = cached
-            return
-        }
-        guard let url = URL(string: meta.minisURL),
-              let fileURL = resolveMinisFileURLCached(url: url) else { return }
+    /// [R19.4 P6/E3] Decode through `ThumbnailCache.shared` (shared request
+    /// coalescing, `.fileDecode` lease, versioned entries). The task id above
+    /// is the fingerprint, so an in-place rewrite cancels this task and starts
+    /// a request for the new file version; `.compatTask` cancellation removes
+    /// this waiter. The stat/resolve stay off the main thread.
+    @MainActor
+    private func loadThumbnail() async {
+        guard let url = URL(string: meta.minisURL) else { return }
+        let prepared = await Task.detached(priority: .utility) { () -> (URL, String)? in
+            guard let fileURL = resolveMinisFileURLCached(url: url) else { return nil }
+            return (fileURL, mediaFileVersionFingerprint(at: fileURL.path))
+        }.value
+        guard !Task.isCancelled else { return }
+        guard let (fileURL, fingerprint) = prepared else { return }
         // The tile is `.frame(width: tileSize, height: tileSize)` in BOTH the
         // loaded and the placeholder branch, so this completion does NOT change
         // the cell's height and deliberately triggers no invalidateHeight /
         // clearCachedHeight.
-        Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: fileURL),
-                  let img = downsampleImageData(data, maxPixelSize: 256) else { return }
-            NativeMediaImageCache.shared.set(img, for: cacheKey)
-            await MainActor.run { thumbnail = img }
-        }
+        let img = await ThumbnailCache.shared.thumbnail(
+            for: fileURL.path, fingerprint: fingerprint, maxSize: 256)
+        guard !Task.isCancelled else { return }
+        // nil (failed decode) clears a previously shown bitmap after a rewrite
+        // rather than leaving the old one behind.
+        thumbnail = img
     }
 }
 
-/// Async video tile — generates thumbnail off the main thread, caches via NativeMediaImageCache.
+/// Async video tile — poster frame loads off the main thread through ThumbnailCache.
 struct AsyncVideoTile: View {
     let meta: AttachmentMeta
     let tileSize: CGFloat
@@ -532,27 +571,25 @@ struct AsyncVideoTile: View {
         // the underlying minis:// file invalidates the displayed
         // thumbnail (T-image-cache-mtime-35133). URL string alone would
         // keep the stale image until the cell recycles.
-        .compatTask(id: minisMediaCacheKey(for: meta.minisURL)) { loadThumbnail() }
+        .compatTask(id: minisMediaCacheKey(for: meta.minisURL)) { await loadThumbnail() }
     }
 
-    private func loadThumbnail() {
-        let cacheKey = "attach:\(minisMediaCacheKey(for: meta.minisURL))"
-        if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-            thumbnail = cached
-            return
-        }
-        guard let url = URL(string: meta.minisURL),
-              let fileURL = resolveMinisFileURLCached(url: url) else { return }
-        Task.detached(priority: .utility) {
-            let asset = AVAsset(url: fileURL)
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 256, height: 256)
-            guard let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) else { return }
-            let img = UIImage(cgImage: cgImage)
-            NativeMediaImageCache.shared.set(img, for: cacheKey)
-            await MainActor.run { thumbnail = img }
-        }
+    /// [R19.4 P6/E3] Poster frame through `ThumbnailCache.shared` (its
+    /// AVFoundation branch generates the same 256px poster; requests are
+    /// coalesced and the `.fileDecode` lease bounds heavy decodes).
+    @MainActor
+    private func loadThumbnail() async {
+        guard let url = URL(string: meta.minisURL) else { return }
+        let prepared = await Task.detached(priority: .utility) { () -> (URL, String)? in
+            guard let fileURL = resolveMinisFileURLCached(url: url) else { return nil }
+            return (fileURL, mediaFileVersionFingerprint(at: fileURL.path))
+        }.value
+        guard !Task.isCancelled else { return }
+        guard let (fileURL, fingerprint) = prepared else { return }
+        let img = await ThumbnailCache.shared.thumbnail(
+            for: fileURL.path, fingerprint: fingerprint, maxSize: 256)
+        guard !Task.isCancelled else { return }
+        thumbnail = img
     }
 }
 
@@ -586,21 +623,23 @@ struct AsyncCacheURLImageTile: View {
                 attachmentPlaceholderTile(icon: "photo", size: tileSize)
             }
         }
-        .compatTask(id: cacheURL) { loadThumbnail() }
+        .compatTask(id: cacheURL) { await loadThumbnail() }
     }
 
-    private func loadThumbnail() {
-        let cacheKey = "attach:\(cacheURL.path)"
-        if let cached = NativeMediaImageCache.shared.image(for: cacheKey) {
-            thumbnail = cached
-            return
-        }
-        Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: cacheURL),
-                  let img = downsampleImageData(data, maxPixelSize: 256) else { return }
-            NativeMediaImageCache.shared.set(img, for: cacheKey)
-            await MainActor.run { thumbnail = img }
-        }
+    /// [R19.4 P6/E3] Queued-attachment previews are local cache files too;
+    /// decode through the shared ThumbnailCache so repeated cells join one
+    /// request and leave the `.fileDecode` quota to the scheduler.
+    @MainActor
+    private func loadThumbnail() async {
+        let url = cacheURL
+        let fingerprint = await Task.detached(priority: .utility) {
+            mediaFileVersionFingerprint(at: url.path)
+        }.value
+        guard !Task.isCancelled else { return }
+        let img = await ThumbnailCache.shared.thumbnail(
+            for: url.path, fingerprint: fingerprint, maxSize: 256)
+        guard !Task.isCancelled else { return }
+        thumbnail = img
     }
 }
 
@@ -1203,4 +1242,3 @@ struct MinisHTMLPreviewView: View {
 // of the hosting controller, so no Done and no Share were installed. Its
 // [T-ios-file-preview-stale-cache] reloadData() workaround is obsolete with
 // the native presentation, which builds a fresh preview per open.
-

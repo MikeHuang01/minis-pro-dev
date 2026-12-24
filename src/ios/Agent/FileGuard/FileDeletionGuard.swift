@@ -15,9 +15,22 @@
 //  scanning cannot see through variables, aliases, `find -exec`, heredocs or
 //  `$(…)`. Minis Bot therefore enforces at the file-system layer: the iSH
 //  fork calls a host hook (fakefs_set_file_guard_hook, deps/ish/fs/fake.c)
-//  immediately before unlink / rmdir / rename-onto-existing, on the guest
+//  immediately before unlink / rmdir / rename-onto-existing[/R19.4] a
+//  write-intent open or truncate of an existing regular file, on the guest
 //  thread, and blocks that thread until this file answers. A refusal returns
-//  EPERM to the guest, so the command really fails and nothing was removed.
+//  EPERM to the guest, so the command really fails and nothing was changed.
+//
+//  Recovery Trash ([R19.4])
+//  ------------------------
+//  Once the user allowed an operation on a protected folder, `commitAllowed`
+//  saves the pre-change state to FileGuardTrashStore BEFORE returning true to
+//  fakefs (so for `> file` it is the old contents). If the copy cannot be
+//  saved the operation is refused instead (fail closed). Only paths that the
+//  fakefs hook resolved to a host path (bind mounts + the per-session
+//  path-translate hook, i.e. shared/memory/skills/mcp-servers/external
+//  folders/workspace) can be copied; a plain virtual fakefs path is still
+//  guarded but not recoverable. Trash can be switched off with
+//  `files.trash.enabled` = false.
 //
 //  Threading contract (the reason this file is not an actor)
 //  --------------------------------------------------------
@@ -108,6 +121,8 @@ final class FileDeletionGuard: @unchecked Sendable {
     var commandOverProvider: (String?) -> Bool = { _ in false }
     /// Uptime clock in seconds (monotonic).
     var uptime: () -> Double = { ProcessInfo.processInfo.systemUptime }
+    /// [R19.4] Recoverable trash (injectable for tests; shared by default).
+    var trashStore: FileGuardTrashStore = FileGuardTrashStore.shared
 
     // MARK: Timing (mirrors the shipped rules)
 
@@ -355,11 +370,53 @@ final class FileDeletionGuard: @unchecked Sendable {
                              key: key, sessionKey: sessionKey)
         switch verdict {
         case .allowOnce, .allowForCommand:
-            return true
+            return commitAllowed(request, root: root, commandKey: key.command)
         case .deny:
             return false
         }
     }
+
+    /// [R19.4] The operation has been allowed. Save a recovery copy of what it
+    /// is about to remove/overwrite before the guest syscall runs. Any failure
+    /// to save that copy keeps the original: the caller gets `false` (EPERM).
+    /// The copy is host-side Foundation file I/O — it never re-enters fakefs,
+    /// so there is no recursion into the hook.
+    private func commitAllowed(_ request: FileGuardRequest, root: FileGuardRoot,
+                               commandKey: String) -> Bool {
+        // A plain virtual fakefs path has no host path to copy; keep the
+        // existing allow-only behaviour there.
+        guard !request.hostPath.isEmpty else { return true }
+        let enabled = settingsReader(FileGuardSettings.trashEnabledKey, true)
+        guard enabled else { return true }
+        do {
+            _ = try trashStore.stash(guestPath: request.guestPath,
+                                     hostPath: request.hostPath,
+                                     operation: request.op)
+            return true
+        } catch {
+            lock.lock()
+            recordRefusalLocked(command: commandKey, folder: root.guestPath, why: .trashFailed)
+            lock.unlock()
+            fileGuardLog.warning("recovery copy failed — kept original in \(root.guestPath): \(String(describing: error))")
+            return false
+        }
+    }
+
+    // MARK: Recovery Trash API
+
+    /// Restore one saved item to its original place. Destinations are limited
+    /// to `allowedRoots` (default: the host paths of the current protected
+    /// roots). Workspace/offload files live under per-session host roots that
+    /// are not part of the configuration table; callers restoring those pass
+    /// the session's host workspace root explicitly.
+    @discardableResult
+    func restoreTrashItem(id: String, allowedRoots: [String]? = nil) throws -> FileGuardTrashItem {
+        let roots = allowedRoots ?? currentConfiguration.roots.compactMap(\.hostPath)
+        return try trashStore.restore(id: id, allowedRoots: roots)
+    }
+
+    /// Items currently kept in the Recovery Trash (newest first).
+    func trashItems() -> [FileGuardTrashItem] { trashStore.list() }
 
     /// The note a command's deletes produced, or nil. Removes it.
     func takeNote(commandId: String?) -> String? {

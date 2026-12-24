@@ -388,6 +388,103 @@ static bool fakefs_file_guard_should_block(const char *path, int op, bool is_dir
     return !hook(guest, host_abs, op, is_dir, fs_context);
 }
 
+/* [R19.4] In-place write / truncate guard (ops FAKEFS_GUARD_WRITE and
+ * FAKEFS_GUARD_TRUNCATE). Same contract as fakefs_file_guard_should_block:
+ * called on the guest thread, BEFORE the file is opened or truncated, and
+ * OUTSIDE the fakefs db lock; it may block while the host asks the user.
+ *
+ * Only an EXISTING REGULAR FILE under "/var/minis" is ever handed to the host.
+ * Read-only opens, creation of a new file, O_CREAT|O_EXCL, directories and
+ * special files skip this entirely, so the common package-install / /tmp /
+ * /usr paths pay a hook-null check and one flag test. */
+static bool fakefs_file_guard_path_is_monitored(const char *path) {
+    char normalized[MAX_PATH];
+    const char *guest = path;
+    if (path[0] != '/') {
+        snprintf(normalized, sizeof(normalized), "/%s", path);
+        guest = normalized;
+    }
+    return strncmp(guest, "/var/minis", 10) == 0 &&
+           (guest[10] == '/' || guest[10] == '\0');
+}
+
+static bool fakefs_file_guard_should_block_write(const char *path, int op) {
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (hook == NULL || path == NULL)
+        return false;
+    if (!fakefs_file_guard_path_is_monitored(path))
+        return false;
+    char normalized[MAX_PATH];
+    const char *guest = path;
+    if (path[0] != '/') {
+        snprintf(normalized, sizeof(normalized), "/%s", path);
+        guest = normalized;
+    }
+    char host_abs[MAX_PATH];
+    host_abs[0] = '\0';
+    if (!bind_mount_translate_path_ex(guest, host_abs, sizeof(host_abs), NULL))
+        host_abs[0] = '\0';
+    uint64_t fs_context = (current != NULL && current->group != NULL)
+        ? current->group->fs_context : 0;
+    /* true = allow, false = refuse → invert. */
+    return !hook(guest, host_abs, op, false, fs_context);
+}
+
+/* open(2): the file already exists (stat succeeded) and the open may change
+ * its contents (O_WRONLY / O_RDWR / O_TRUNC / O_APPEND). `translated` is true
+ * when host_abs is a valid host absolute path (bind mount / path-translate
+ * hook); otherwise the existence probe goes through the fakefs root fd. */
+static bool fakefs_file_guard_should_block_open(struct mount *mount, const char *path,
+                                                int flags, bool translated,
+                                                const char *host_abs) {
+    if (path == NULL)
+        return false;
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (hook == NULL)
+        return false;
+    if (!(flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_ | O_APPEND_)))
+        return false;
+    /* O_CREAT|O_EXCL on an existing name fails EEXIST and touches nothing. */
+    if ((flags & O_CREAT_) && (flags & O_EXCL_))
+        return false;
+    if (!fakefs_file_guard_path_is_monitored(path))
+        return false;
+    struct stat guard_st;
+    if (translated) {
+        if (host_abs == NULL || stat(host_abs, &guard_st) != 0)
+            return false;
+    } else {
+        if (fstatat(mount->root_fd, fix_path(path), &guard_st, 0) != 0)
+            return false;
+    }
+    if (!S_ISREG(guard_st.st_mode))
+        return false;
+    return fakefs_file_guard_should_block_write(path, FAKEFS_GUARD_WRITE);
+}
+
+/* truncate(2)/truncate64(2) -> fakefs_setattr(attr_size). */
+static bool fakefs_file_guard_should_block_truncate(struct mount *mount, const char *path) {
+    if (path == NULL)
+        return false;
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (hook == NULL)
+        return false;
+    if (!fakefs_file_guard_path_is_monitored(path))
+        return false;
+    char guard_host[MAX_PATH];
+    struct stat guard_st;
+    if (bind_mount_translate_path_ex(path, guard_host, sizeof(guard_host), NULL)) {
+        if (stat(guard_host, &guard_st) != 0)
+            return false;
+    } else {
+        if (fstatat(mount->root_fd, fix_path(path), &guard_st, 0) != 0)
+            return false;
+    }
+    if (!S_ISREG(guard_st.st_mode))
+        return false;
+    return fakefs_file_guard_should_block_write(path, FAKEFS_GUARD_TRUNCATE);
+}
+
 /* Auto-create a meta.db entry for a path under a bind mount.
  * Probes the host filesystem to determine if it's a file or directory. */
 static inode_t bind_mount_ensure_inode(struct fakefs_db *fs, struct mount *mount,
@@ -444,6 +541,11 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
     struct fd *fd;
     bool via_hook = false;
     bool via_bind = bind_mount_translate_path_ex(path, host_abs, sizeof(host_abs), &via_hook);
+    /* [R19.4] In-place write guard: a write-intent open of an existing regular
+     * file asks the host BEFORE anything is opened or truncated. Runs outside
+     * the fakefs db lock. A refusal returns EPERM and the file is untouched. */
+    if (fakefs_file_guard_should_block_open(mount, path, flags, via_bind, host_abs))
+        return ERR_PTR(_EPERM);
     if (via_bind) {
         int real_flags = 0;
         if (flags & O_RDONLY_) real_flags |= O_RDONLY;
@@ -1002,6 +1104,12 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
     struct fakefs_db *fs = &mount->fakefs;
     if (is_under_readonly_bind_mount(path))
         return _EROFS;
+    /* [R19.4] truncate(2) on an existing regular file in a protected folder
+     * asks the host before the size is changed. (ftruncate(2) needs a fd
+     * opened for writing, which the open guard above has already asked about.) */
+    if (attr.type == attr_size &&
+        fakefs_file_guard_should_block_truncate(mount, path))
+        return _EPERM;
     /* Hook-routed paths bypass meta.db (see fakefs_open). Apply size and
      * mode/owner changes directly on the host abs path; ignore the meta.db
      * side. For non-size attrs we use host syscalls so callers get a real

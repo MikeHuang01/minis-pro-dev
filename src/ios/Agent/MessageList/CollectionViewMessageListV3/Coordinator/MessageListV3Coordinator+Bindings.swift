@@ -56,7 +56,9 @@ extension CollectionViewMessageListV3.Coordinator {
             // Re-apply from the new VM's authoritative messages (identity may
             // be equal content-wise; applySnapshot no-ops on identical ids)
             // and push the CURRENT geometry into the new VM's published flags.
-            if !newVM.isLoadingSession {
+            // R19.4 P2: also when a bounded first-screen preview is committed
+            // during a still-running load (hasCommittedDisplayPreview).
+            if !newVM.isLoadingSession || newVM.hasCommittedDisplayPreview {
                 applySnapshot(messages: newVM.messages, caller: "rebind")
             }
             syncScrollFlags()
@@ -88,7 +90,10 @@ extension CollectionViewMessageListV3.Coordinator {
                     // flipped false in the same cycle), nothing ever re-applied —
                     // the list stayed on its stale/empty snapshot while the VM
                     // (and toolbar) had the full messages.
-                    if self.vm?.isLoadingSession == true {
+                    // R19.4 P2: a bounded first-screen preview committed by
+                    // Phase A has a session/generation-scoped pass while the
+                    // load is still running; everything else keeps deferring.
+                    if self.vm?.isLoadingSession == true, !vm.hasCommittedDisplayPreview {
                         self.hasPendingSnapshot = true
                         return
                     }

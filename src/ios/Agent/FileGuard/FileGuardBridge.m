@@ -4,8 +4,9 @@
 //
 //  [FEAT-minis-fileguard] The C ↔ Swift trampoline. iSH calls
 //  `fakefs_file_guard_hook_t` (deps/ish/fs/fake.c) on the guest thread that
-//  issued unlink/rmdir/rename-onto-existing; this file turns that into
-//  `[FileDeletionGuard evaluate:]` and returns the boolean verdict.
+//  issued unlink/rmdir/rename-onto-existing or (R19.4) a write-intent open /
+//  truncate of an existing file; this file turns that into
+//  `[FileGuardHook evaluate…]` and returns the boolean verdict.
 //
 //  Why Objective-C and not a Swift closure: the hook is a plain C function
 //  pointer with no context argument and no block support, and Swift cannot
@@ -51,7 +52,9 @@ static bool minis_file_guard_hook(const char *guest_path,
             if (h != nil) host = h;
         }
         // Map the C op code onto the Swift enum. op comes from fake.h
-        // (FAKEFS_GUARD_*); 1=unlink, 2=rmdir, 3=replace.
+        // (FAKEFS_GUARD_*); 1=unlink, 2=rmdir, 3=replace, 4=write (open for
+        // writing an existing file), 5=truncate (truncate(2)). Unknown codes
+        // are allowed by FileGuardHook (never block what we do not understand).
         return [FileGuardHook evaluateWithGuestPath:guest
                                             hostPath:host
                                                   op:op
@@ -67,7 +70,7 @@ static bool minis_file_guard_hook(const char *guest_path,
         return;
     fakefs_set_file_guard_hook(minis_file_guard_hook);
     atomic_store_explicit(&gFileGuardInstalled, true, memory_order_release);
-    NSLog(@"[FileGuard] delete-guard hook installed into iSH fakefs");
+    NSLog(@"[FileGuard] file-guard hook (delete / replace / write / truncate) installed into iSH fakefs");
 }
 
 + (BOOL)isInstalled {

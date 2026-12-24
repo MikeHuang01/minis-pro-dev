@@ -57,6 +57,10 @@ final class ImageAttachment: NSTextAttachment {
     /// shows grey boxes, re-entering fixes it" family).
     private var loadGeneration: Int = 0
     private var isLoading = false
+    /// [R19.4 P6/E3] Shared ThumbnailCache request this attachment is waiting
+    /// on. `invalidateLoadedImage` cancels this waiter only; a decode another
+    /// waiter still needs keeps running in the shared cache.
+    private var activeThumbnailRequest: ThumbnailCache.ThumbnailRequest?
     /// Set when a minis:// file was not found; allows retry on next render.
     private var fileNotFound = false
     /// Number of file-not-found retries remaining (prevents infinite polling).
@@ -143,6 +147,8 @@ final class ImageAttachment: NSTextAttachment {
         // is about to trigger.
         loadGeneration &+= 1
         isLoading = false
+        activeThumbnailRequest?.cancel()
+        activeThumbnailRequest = nil
     }
 
     @available(*, unavailable)
@@ -430,7 +436,9 @@ final class ImageAttachment: NSTextAttachment {
         imgLogger.info("[MinisImage][Load] START gen=\(gen) src=\(canonicalSrc) scheme=\(parsedURL?.scheme ?? "nil") host=\(parsedURL?.host ?? "nil") path=\(parsedURL?.path ?? "nil") ext=\(parsedURL?.pathExtension ?? "nil") retriesRemaining=\(self.retriesRemaining)")
 
         let src = canonicalSrc
-        let isMinisURL = URL(string: src).map { $0.scheme == "minis" } ?? false
+        let scheme = URL(string: src)?.scheme?.lowercased()
+        let isMinisURL = scheme == "minis"
+        let isHTTPSource = scheme == "http" || scheme == "https"
         // [T-ios-failed-image-refetch-storm] For remote (non-minis) URLs that
         // failed recently, don't re-dispatch a network fetch on every cell
         // recycle — render the placeholder and bail. minis:// is exempt: those
@@ -447,120 +455,182 @@ final class ImageAttachment: NSTextAttachment {
         // `displayTargetPixels` needs it off-main where UIScreen is off-limits.
         let screenScale = UIScreen.main.scale
         Task.detached(priority: .userInitiated) {
-            var fileURL: URL?
-            let img: UIImage?
-            if let url = URL(string: src), url.scheme == "minis" {
-                imgLogger.info("[MinisImage][Load] resolving minis:// URL src=\(src) host=\(url.host ?? "nil") path=\(url.path)")
-                if let resolved = resolveMinisFileURLForNativeText(url: url) {
-                    imgLogger.info("[MinisImage][Load] minis:// resolved to localPath=\(resolved.path)")
-                    fileURL = resolved
-                    // [T-ios-image-squish-probe] Publish the true aspect ratio
-                    // from the file header before paying for the full decode.
-                    Self.probeAndPublishSize(at: resolved, canonicalSrc: src)
-                    if let data = try? Data(contentsOf: resolved) {
-                        imgLogger.info("[MinisImage][Load] read \(data.count) bytes from localPath=\(resolved.path)")
-                        // [T-ios-image-single-writer] Decode straight to display
-                        // size — the one and only decode this image gets.
-                        let downsampled = downsampleImageData(data, maxPixelSize: displayTargetPixels(for: data, screenScale: screenScale))
-                        if let downsampled {
-                            imgLogger.info("[MinisImage][Load] downsample OK src=\(src) resultSize=\(downsampled.size.width)x\(downsampled.size.height)")
-                        } else {
-                            imgLogger.error("[MinisImage][Load] downsample FAILED src=\(src) dataSize=\(data.count)")
-                        }
-                        img = downsampled
+            // [R19.4 P6/E3] Local files (minis://, file://, relative) decode
+            // through ThumbnailCache.shared: one decode per file version,
+            // charged to the shared `.fileDecode` lease, bounded by the shared
+            // memory budget. Remote HTTP(S) keeps its direct fetch+decode
+            // below because ThumbnailCache only owns local files.
+            if !isHTTPSource {
+                var localURL: URL?
+                if isMinisURL, let url = URL(string: src) {
+                    imgLogger.info("[MinisImage][Load] resolving minis:// URL src=\(src) host=\(url.host ?? "nil") path=\(url.path)")
+                    if let resolved = resolveMinisFileURLForNativeText(url: url) {
+                        imgLogger.info("[MinisImage][Load] minis:// resolved to localPath=\(resolved.path)")
+                        localURL = resolved
                     } else {
-                        imgLogger.error("[MinisImage][Load] Data(contentsOf:) FAILED localPath=\(resolved.path)")
-                        img = nil
+                        imgLogger.warning("[MinisImage][Load] resolveMinisFileURLForNativeText returned nil src=\(src)")
                     }
+                } else if let url = URL(string: src) {
+                    imgLogger.info("[MinisImage][Load] local file/relative URL scheme=\(url.scheme ?? "nil") path=\(url.path)")
+                    localURL = url
                 } else {
-                    imgLogger.warning("[MinisImage][Load] resolveMinisFileURLForNativeText returned nil src=\(src)")
-                    img = nil
+                    imgLogger.error("[MinisImage][Load] cannot parse URL src=\(src)")
                 }
-            } else if let url = URL(string: src), url.scheme == "http" || url.scheme == "https" {
-                imgLogger.info("[MinisImage][Load] fetching HTTP(S) url=\(src)")
-                if let data = try? Data(contentsOf: url) {
-                    imgLogger.info("[MinisImage][Load] HTTP fetched \(data.count) bytes src=\(src)")
-                    img = downsampleImageData(data, maxPixelSize: displayTargetPixels(for: data, screenScale: screenScale))
-                } else {
-                    imgLogger.warning("[MinisImage][Load] HTTP fetch FAILED src=\(src)")
-                    img = nil
+
+                guard let fileURL = localURL else {
+                    await MainActor.run {
+                        guard gen == self.loadGeneration else { return }
+                        self.resolvedFileURL = nil
+                        self.isLoading = false
+                        if isMinisURL && self.retriesRemaining > 0 {
+                            imgLogger.info("[MinisImage][Load] RETRY scheduled src=\(src) retriesRemaining=\(self.retriesRemaining)")
+                            self.fileNotFound = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                                guard let self, self.fileNotFound else { return }
+                                self.beginLoadingIfNeeded()
+                            }
+                        } else {
+                            imgLogger.error("[MinisImage][Load] GAVE UP src=\(src) — could not resolve local file")
+                            self.onLoad?()
+                        }
+                    }
+                    return
                 }
-            } else if let url = URL(string: src) {
-                // file URL or relative
-                imgLogger.info("[MinisImage][Load] trying file/relative URL scheme=\(url.scheme ?? "nil") path=\(url.path)")
-                fileURL = url
-                // [T-ios-image-squish-probe] Same early header probe as the
-                // minis:// branch. HTTP(S) is deliberately NOT probed — a
-                // range-request header fetch isn't worth the complexity; the
-                // full download records the size as before.
-                Self.probeAndPublishSize(at: url, canonicalSrc: src)
-                if let data = try? Data(contentsOf: url) {
-                    imgLogger.info("[MinisImage][Load] file loaded \(data.count) bytes src=\(src)")
-                    img = downsampleImageData(data, maxPixelSize: displayTargetPixels(for: data, screenScale: screenScale))
-                } else {
-                    imgLogger.warning("[MinisImage][Load] file load FAILED src=\(src)")
-                    img = nil
+
+                // [T-ios-image-squish-probe] Publish the true aspect ratio from
+                // the file header before paying for the shared decode.
+                Self.probeAndPublishSize(at: fileURL, canonicalSrc: src)
+                let fingerprint = mediaFileVersionFingerprint(at: fileURL.path)
+                let targetPixels = displayTargetPixels(forFileAt: fileURL, screenScale: screenScale)
+                imgLogger.info("[MinisImage][Load] ThumbnailCache request path=\(fileURL.path) maxSize=\(Int(targetPixels)) fingerprint=\(fingerprint)")
+                let request = ThumbnailCache.shared.loadThumbnail(
+                    for: fileURL,
+                    fingerprint: fingerprint,
+                    maxSize: targetPixels
+                ) { [weak self] image in
+                    guard let self else { return }
+                    // Completion runs on the loader thread (or synchronously on
+                    // a cache hit): keep post-load stat / NSCache work here and
+                    // hop to main only for UIKit state.
+                    let currentFingerprint = mediaFileVersionFingerprint(at: fileURL.path)
+                    let postLoadKey = minisMediaCacheKey(for: src)
+                    let versionChanged = currentFingerprint != fingerprint
+                    var adopted: UIImage?
+                    if let image, !versionChanged {
+                        imgLogger.info("[MinisImage][Load] SUCCESS via ThumbnailCache src=\(src) finalSize=\(image.size.width)x\(image.size.height)")
+                        // Mirror the bitmap under the fingerprint key for the
+                        // synchronous cache-hit path on cell recreation (and
+                        // the existing NativeMediaImageCache consumers).
+                        NativeMediaImageCache.shared.set(image, for: postLoadKey)
+                        // Also record the size (keyed by canonical source) so
+                        // future ImageAttachment instances can compute correct
+                        // bounds before the bitmap reload finishes.
+                        NativeMediaImageCache.shared.recordSize(image.size, forSource: src)
+                        NativeMediaImageCache.shared.clearFailure(src)
+                        adopted = image
+                    } else if image != nil {
+                        // The file was overwritten while the old bytes were
+                        // being decoded: never mirror/adopt the stale bitmap
+                        // under the new fingerprint key. The retry below loads
+                        // the new version.
+                        imgLogger.info("[MinisImage][Load] STALE version during decode src=\(src) — discarding")
+                    } else {
+                        imgLogger.warning("[MinisImage][Load] FAILED via ThumbnailCache src=\(src) — no image produced")
+                    }
+                    DispatchQueue.main.async {
+                        // [T-ios-image-single-writer] Stale-completion gate. If
+                        // the generation moved on (invalidateLoadedImage ran,
+                        // or a newer dispatch superseded this one), this result
+                        // belongs to a dead request — drop it.
+                        guard gen == self.loadGeneration else {
+                            imgLogger.info("[MinisImage][Load] DROP STALE completion gen=\(gen) current=\(self.loadGeneration) src=\(src)")
+                            return
+                        }
+                        self.activeThumbnailRequest = nil
+                        self.resolvedFileURL = fileURL
+                        if let adopted {
+                            self.adoptLoaded(adopted, fingerprint: postLoadKey, canonicalSrc: src, via: "thumbnail-cache")
+                        } else {
+                            self.isLoading = false
+                            if (isMinisURL || versionChanged) && self.retriesRemaining > 0 {
+                                imgLogger.info("[MinisImage][Load] RETRY scheduled src=\(src) retriesRemaining=\(self.retriesRemaining)")
+                                self.fileNotFound = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                                    guard let self, self.fileNotFound else { return }
+                                    self.beginLoadingIfNeeded()
+                                }
+                            } else {
+                                imgLogger.error("[MinisImage][Load] GAVE UP src=\(src) — all retries exhausted")
+                                // Failure still signals: views waiting on this
+                                // load must get a pass to render their
+                                // file-not-found state.
+                                self.onLoad?()
+                            }
+                        }
+                    }
                 }
-            } else {
-                imgLogger.error("[MinisImage][Load] cannot parse URL src=\(src)")
-                img = nil
+                // Keep the request handle so invalidateLoadedImage can
+                // unsubscribe this waiter; a decode other waiters still share
+                // keeps running in the cache.
+                DispatchQueue.main.async {
+                    if gen == self.loadGeneration, !request.isFinished {
+                        self.activeThumbnailRequest = request
+                    } else if gen != self.loadGeneration {
+                        request.cancel()
+                    }
+                }
+                return
             }
 
-            // Recompute the fingerprint post-load in case the file was
-            // rewritten between the pre-check at entry and this point.
+            // Remote HTTP(S) image: ThumbnailCache only decodes local files, so
+            // the existing fetch + downsample stays here (documented residual).
+            guard let url = URL(string: src) else {
+                await MainActor.run {
+                    guard gen == self.loadGeneration else { return }
+                    self.isLoading = false
+                    self.onLoad?()
+                }
+                return
+            }
+            imgLogger.info("[MinisImage][Load] fetching HTTP(S) url=\(src)")
+            let img: UIImage?
+            if let data = try? Data(contentsOf: url) {
+                imgLogger.info("[MinisImage][Load] HTTP fetched \(data.count) bytes src=\(src)")
+                img = downsampleImageData(data, maxPixelSize: displayTargetPixels(for: data, screenScale: screenScale))
+            } else {
+                imgLogger.warning("[MinisImage][Load] HTTP fetch FAILED src=\(src)")
+                img = nil
+            }
+            // Recompute the fingerprint post-load in case the URL changed
+            // state while the fetch was in flight (remote caches are managed
+            // by the URL itself; minis:// now goes through the branch above).
             let postLoadKey = minisMediaCacheKey(for: src)
             if let img {
                 imgLogger.info("[MinisImage][Load] SUCCESS src=\(src) finalSize=\(img.size.width)x\(img.size.height) — caching in memory")
                 NativeMediaImageCache.shared.set(img, for: postLoadKey)
-                // Also record the size (keyed by canonical source) so future
-                // ImageAttachment instances can compute correct bounds before
-                // the bitmap reload finishes. [AttachHang preload-bounds]
                 NativeMediaImageCache.shared.recordSize(img.size, forSource: src)
                 // [T-ios-failed-image-refetch-storm] A previously-failed URL
                 // that now succeeded — clear its negative-cache entry.
-                if !isMinisURL { NativeMediaImageCache.shared.clearFailure(src) }
+                NativeMediaImageCache.shared.clearFailure(src)
             } else {
                 imgLogger.warning("[MinisImage][Load] FAILED src=\(src) — no image produced")
                 // [T-ios-failed-image-refetch-storm] Negative-cache remote
                 // failures so cell recycling during scroll doesn't re-fetch the
-                // same broken URL every recycle (the image-session decel storm).
-                // minis:// is exempt — its not-yet-written-file case is handled
-                // by the retriesRemaining-scheduled retry below.
-                if !isMinisURL { NativeMediaImageCache.shared.recordFailure(src) }
+                // same broken URL every recycle.
+                NativeMediaImageCache.shared.recordFailure(src)
             }
-
             await MainActor.run {
-                // [T-ios-image-single-writer] Stale-completion gate. If the
-                // generation moved on (invalidateLoadedImage ran, or a newer
-                // dispatch superseded this one), this result belongs to a dead
-                // request — drop it. The bitmap is already in the shared cache
-                // above, so the live generation adopts it from there anyway;
-                // nothing is lost, and nothing stale ever lands.
                 guard gen == self.loadGeneration else {
                     imgLogger.info("[MinisImage][Load] DROP STALE completion gen=\(gen) current=\(self.loadGeneration) src=\(src)")
                     return
                 }
-                self.resolvedFileURL = fileURL
+                self.activeThumbnailRequest = nil
+                self.resolvedFileURL = nil
                 if let img {
-                    self.adoptLoaded(img, fingerprint: postLoadKey, canonicalSrc: src, via: "disk-load")
+                    self.adoptLoaded(img, fingerprint: postLoadKey, canonicalSrc: src, via: "http-load")
                 } else {
                     self.isLoading = false
-                    if isMinisURL && self.retriesRemaining > 0 {
-                        imgLogger.info("[MinisImage][Load] RETRY scheduled src=\(src) retriesRemaining=\(self.retriesRemaining)")
-                        self.fileNotFound = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                            guard let self, self.fileNotFound else { return }
-                            self.beginLoadingIfNeeded()
-                        }
-                    } else {
-                        if isMinisURL {
-                            imgLogger.error("[MinisImage][Load] GAVE UP src=\(src) — all retries exhausted")
-                        }
-                        // Failure still signals: views waiting on this load
-                        // must get a pass to render their file-not-found state
-                        // instead of a placeholder that never resolves.
-                        self.onLoad?()
-                    }
+                    self.onLoad?()
                 }
             }
         }

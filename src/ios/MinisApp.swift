@@ -432,6 +432,17 @@ struct MinisApp: App {
                     // voice rows recover promptly without waiting for a natural refresh.
                     ProviderConfigStore.shared.migrateVoiceModalityIfNeeded()
                     ProviderConfigStore.shared.repairMisdetectedEndpointFormats()
+                    // [R19.4 perf] Warm the models.dev release index off the
+                    // main thread, after a short delay so the first frame and
+                    // launch burst settle first. The Providers list used to
+                    // build it inline on its first row render (504 ms stall in
+                    // the R19.3 device log); synchronous accessors still work
+                    // unchanged if a caller arrives before this finishes.
+                    Task.detached(priority: .utility) {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        guard !Task.isCancelled else { return }
+                        ModelsDevAPI.prewarmReleaseIndex()
+                    }
                     // [T-tools-granular-switches] Carry the one-round master
                     // Tools switch forward into the per-tool Agents switch.
                     AgentToolSwitch.migrateLegacyIfNeeded()

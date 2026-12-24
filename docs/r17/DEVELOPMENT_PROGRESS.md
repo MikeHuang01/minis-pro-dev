@@ -2,14 +2,14 @@
 
 > 维护规则：每个版本开始时更新本表；只有源码、代码审查、自动化测试、CI 产物、包体对比、安装说明和回退方式都完成后，才可把该版本标为“待机主验收”。**“CI 通过/静态检查通过”不等于真机验证通过。**
 >
-> 当前在制版本：**R18.2（1.8.4 build 12）**。真实 CI run `51288705180` 已构建成功：source gate PASS、Xcode Release ARCHIVE SUCCEEDED（0 error）、TIPA 静态审计通过。新 TIPA `deliverables/R18.2/MinisPro-R18.2-1.8.4-12-TrollStore.tipa`（116,538,439 B，SHA-256 `d0514f1d…b9ce3`）。本版加入 MinisDev 多格式安全导入、受管 receipt 一致状态、Agent 动态能力发现与会话刷新，并保留 R18.1/R17 修复。**待机主真机验收，不进入 R19。** 详见 `docs/r18/R18.2_FINAL_BUILD_REPORT.md`。
+> 当前在制版本：**R19（1.9.0 build 13）**。真实 CI run `51358919567` 已构建成功：source gate PASS、Xcode Release ARCHIVE SUCCEEDED（0 error）、TIPA 静态审计通过。新 TIPA `deliverables/R19/MinisPro-R19-1.9.0-13-TrollStore.tipa`（113,909,305 B，SHA-256 `3ce57cb9…ae37f7`）。本版修 R18.2 唯一真机反馈 Skills `SKILL.md` 文件页卡死；纳入用户20:21新反馈上下文百分比一致性修复；主程序/Share/FileProvider最低iOS16.0（Widget保持16.2）；并实现 P2 UI分页、D1多槽、E1/N3、E2深层、E3/E4、N2价格/搜索归因、存储预览与真实包体缩小。**待机主真机验收，不自动进入 R20。** 详见 `docs/r19/R19_FINAL_BUILD_REPORT.md`；实现边界见其§6。
 
 ## 1. 基线、规则与当前状态
 
 - 基线：OpenMinis 1.15 + build60 二改 + R4–R16；R16 源码包 `SHA-256 71d8c4025e346aa453ee75726327f52b0a1c403766cbd01d05bb9c41e95c59b2`。
 - R16 历史提交：`04b1544961d59523de2db8c0d34893aa5c6e87fe`（本地历史 `d2b641bb7936bc80052ef59c41742f0a66474bab`）；R17 私有开发基线标签 `r16-baseline`。
 - 私有开发/构建仓库：`MikeHuang01/minis-pro-dev`（private；不得公开发布测试版本）。
-- 最低系统：R17–R18 保持 R16 的 iOS 14.0 兼容面；R19 才按要求提升主程序最低到 iOS 16.0。这样避免把兼容改造和数据/构建修复混在同一版。
+- 最低系统：R17–R18 保持 iOS14兼容面；**R19起主程序/Share/FileProvider最低iOS16.0，AgentWidget保持16.2**；Compat层保留iOS16.x/17/26兼容与VAD stub（边界见R19报告）。
 - 保留 AOJIT/JIT、Linux 环境、网络、工具、Skills、MCP、原始 bundle ID `com.openminis.app`、App Group、数据容器和覆盖升级路径。
 - 真机已知环境（仅来自历史证据）：iPhone15,3 / iOS 16.0.2；本轮交付前须请机主确认当前机型、系统版本及已有 R16 TIPA。
 
@@ -132,3 +132,27 @@
 - MinisDev：exact legacy/v3 digest 路由、legacy SHA256SUMS/inner tar 校验、generic allowlist receipt+结构校验、部署真实 state 检查、Agent 能力片段注入与 revision 冻结键；补齐 23 个本地化 key。
 - R17 D1：fresh SQLite createTables 建表后补列修复并加回归 XCTest；R18.1 UTF8View 测试编译错误改为 elementsEqual。
 - 模拟器 XCTest：run `51295365829` 真实执行 51 tests/1 个测试隔离失败（dirty 残留），仅在冲突子用例前清理 dirty 后重跑 run `51306135736` **SUCCESS**：`Executed 51 tests, with 0 failures`、`** TEST SUCCEEDED **`；artifact `17653830684` 601,989 B digest `50a6db6d…58193` 已下载。真机验收前不标最终完成。
+
+### R19（1.9.0 / 13）最终构建记录（2026-12-24 00:24 +08）
+- 真实 CI run **`51358919567`**（`r18-build.yml`，ref `r19/dev`，head `f28b2470`）**success**；runner `1000000635`，macos-26，macOS26.7.3 arm64，Xcode26.3(17C529)/SDK26.2/Swift6.2.4/Go1.25.5；source gate PASS → `** ARCHIVE SUCCEEDED **` → 包/审计/上传成功。此前5次排队未取 runner 的取消不交付；smoke3 `51328790709` 暴露的D1/E1类型错误已在ceb2747修复，最终编译通过。
+- 产物：TIPA **113,909,305 B**，SHA-256 `3ce57cb9869b7cb16f975d82bae883067ba9ff92cb52c9b2b72fb55835ae37f7`；主1.9.0(13)，三扩展同版本；minOS主/Share/FileProvider16.0，Widget16.2；AOJIT段115,241,820 B、25镜像、rootfs3,984,116 B不变；ArchiveEntries299文件/418 ZIP，CRC None，dSYM未混入。unsigned IPA110,522,129 B sha`5cb88614…9f9dda`；packages/dSYMs/xcodebuild/standalone artifacts下载SHA均=GitHub digest。
+- 包体：vs R18.2 -2,629,134 B / **-2.256%**（展开.app -8,081,681/-2.405%）；vs R18.1 -2,604,224；vs R18.0 -2,557,887；vs R17 -2,246,882。压缩主要来源：不再嵌入 libswift_Concurrency.dylib -2,521,475 compressed/-7,723,792 raw；主程序-103,144 compressed/-351,888 raw；assets raw0（图标移动仅源码树）；AOJIT/rootfs/功能框架保持。无真机安装后存储/性能收益数据。
+- R18.2唯一反馈 Skills `SKILL.md` 文件页卡死：用户日志/诊断确认UITextView被量成414×10000000，AG/SwiftUI循环内存76→245.8MB(前次301MB)后SIGKILL；改全UIKit UIViewControllerRepresentable+有限约束+独立dirty/Save/alert与skills.file.*面包屑；最终编译通过、等待真机复测。
+- 用户20:21新反馈上下文24% vs33%：下方遥测实时值是当时准确值，上方hint是上一回合残留；ead7807改为每次contextUsage变化同步hint（同源实时）+已显示提示立即更新+统一取整/0–100钳制；纳入最终TIPA并补真机复测步骤。
+- R17/R18/R19实现一并进入包：D1多pending队列(4c6329e/ceb2747)、P2 V3尾部轮次对齐分页/上滚旧页/全item锚点(c43447b)、E1只读隔离连接异步读+首公式8s预算+模型发现让出/N3凭据SHA256域+指数退避(7d3eefb)、E2检查点/通知jobId+plannedAt去重/低耗/租约台账(cc0b9e9/808ff73/2b30b9a)、E3 .network/.terminal真实租约+E4 per-job abandon/统一运行任务UI(7eb47ad)、N2已核验DeepSeek峰时价表/搜索归因/子代理usage/缓存分桶(7c84f95)、C4存储Details/预览确认/真实释放量(81a0e34)、C3设计源归档(cbbdd38)；主程序iOS16(360d605)。明确边界保留：P2 DB仍全量读取后窗口、E1无全启动统一配额、E2部分策略未全交互/动画接线、N2仅已核实价/独立搜索未知/子代理缓存内、Compat未全删/VAD仍关；详见R19_FINAL_BUILD_REPORT §6。
+- 模拟器 XCTest：重跑 run **`51373806831`**（head f28b2470，runner1000000637）**SUCCESS**，`Executed 51 tests, with 0 failures (0 unexpected)`、`** TEST SUCCEEDED **`，artifact17681894696 611,846 B digest `7bbd1ff9…26e6b911`；执行原有选择4套件（BackupJSONL18/RoundTrip13/Permission5/MessageWriteReliability15）。首次run51338800071因恢复原生依赖缓存基础设施失败未执行测试、不计通过。R19新增XCTest源由target编译，纯策略由source gate执行，不宣称所有XCTest全量通过或真机验收。
+- 交付：`deliverables/R19/README.txt`、最终TIPA与unsigned、4 artifacts、独立审计、包体对比、真机步骤 `docs/r19/R19_真机测试步骤.md`、最终报告 `docs/r19/R19_FINAL_BUILD_REPORT.md`。**R19待机主真机验收，不自动进入R20。**
+
+### R19.2（1.10.0 / 14）最终记录（2026-12-24）
+
+- 真实 CI run **51547328516**（head 650dd9c3，macos-26，runner 1000000701）success：source gate 81 日志全 PASS → `** ARCHIVE SUCCEEDED **`（2,752,816 B，errors 0）→ 打包/审计成功。TIPA **114,313,181 B**，SHA-256 `efaca6fa4ed4e2683d756b5c92b0b0d5fc9f881ecd10d8eda1e8ea7919988006`；1.10.0(14)，minOS 主/Share/FileProvider16.0，Widget16.2。证据与包在 `deliverables/R19.2/`，tag `r19.2-rc1`（9bd976b）。
+- 修复：Skills `SKILL.md` 分页/受控编辑；16:24 新闪退（iOS<16.4 Quick Look 系统 Share 按钮绕过 AirDrop 排除导致 CoreImage/MobileIcons 崩溃）改自托管 Quick Look+MinisSharePolicy；R17–R19 欠账与 7 项 Bot 功能按 `docs/r19.2/R19_2_IMPLEMENTATION_REPORT.md`。**仍有 §6 性能/产品边界未清零，详见最终报告。**
+- 模拟器 XCTest run **51558532825**（head c4049a63，macos-26）SUCCESS：**80 tests，0 failures，TEST SUCCEEDED**（7 套件，artifact 17758608013，678,799 B，sha256 `3986e19e…be9017eed9a`）。首跑 macos-15 因缺 libswiftWebKit 未加载测试（不算通过）；macos-26 首跑 80 中 78 通过，2 个新增 XCTest 旧断言在 c4049a63 改为正确语义后全绿，未删测试/未放宽生产逻辑。
+- 仍待机主真机验收，不进入 R20。
+
+### R19.3（1.10.1 / 15）最终记录（2026-12-24）
+
+- 用户 18:05–18:26 新反馈四项：① 点击 AI 服务商定义文件页卡死（1.10.0/14，18:05 日志 SIGKILL，HangDetector 27s；根因 ProviderDefinitionViews `reload()` 同时换 `.id(refreshId)` 造成 onAppear 无限重建）；② Soul「你」界面要对齐 Bot 图3；③ 环境变量要移植 Bot 导入文件/粘贴；④ 点击深色按压反馈仍看不到。
+- 修复：ProviderDefinitionViews 去掉 identity churn；Soul 改为独立分享 Toggle 卡 + 三行 LabeledContent「你」并用 Bot 文案/localization；新增 EnvVarImportParser（.env/JSON、500上限、invalid行、覆盖保备注开关）+ 顶部导入 Menu（粘贴/选择文件…）+ 预览/结果 sheet；按压样式改为按下立即全色、松手0.12s淡出，设置根行保持0.12s深色再推页防双击。
+- 真实 CI run **51575945298**（remote head ab3f014c，本地5408cd0树；macos-26 runner1000000724）success：source gate **84 日志全 PASS**（含 R193ProviderDefinitionHangTests / R193EnvImportTests（真实 swift 执行 parser25+断言）/ R193PressFeedbackTests）→ `ARCHIVE SUCCEEDED`（2,752,817 B，errors0）→ 独立审计 exit0。TIPA **114,343,715 B**，SHA-256 `c7cdf613db1d84ab56b65ba258885b8b5322400c8c0386010bf4a12873eb9254`；1.10.1(15)，minOS主/Share/FileProvider16.0、Widget16.2；AOJIT115,241,820 B/rootfs3,984,116 B 不变；tag `r19.3-rc1`；交付 `deliverables/R19.3/`、`docs/r19.3/`。
+- R19.3 模拟器 XCTest（同一 7 套件）排队中；R19.2 的 80/80 证据保留在 deliverables/R19.2。R17–R19 欠账复核：已落实项见 R19_3_FINAL_BUILD_REPORT §4，**仍未清零边界见 §5，不能宣称全部理想化边界 100% 完成**。四项新修复全部待机主真机验收；不进入 R20。

@@ -9,31 +9,32 @@
 
 - 文件：`deliverables/R19.2/MinisPro-R19.2-1.10.0-14-TrollStore.tipa`
   （与 `package/MinisPro-TrollStore.tipa` 字节一致）
-- 大小：**114,302,193 B**
-- SHA-256：`ca887c98b8a3684b6586d52ff0bc27a8c7a2bbf10d5e347b9d32b5497a15d8e7`
+- 大小：**114,313,181 B**
+- SHA-256：`efaca6fa4ed4e2683d756b5c92b0b0d5fc9f881ecd10d8eda1e8ea7919988006`
 - bundle：`com.openminis.app`；`CFBundleName = Minis Pro`
 - 版本：**1.10.0 (build 14)** 主程序 / Share / FileProvider / AgentWidget 全部一致
 - 最低系统：主程序 / Share / FileProvider **16.0**；AgentWidget **16.2**
 - 主 Mach-O LC_BUILD_VERSION：minos 16.0.0，sdk 26.2.0，platform 2 (iOS)
 - `dsymInsideArchive = []`；dSYM 单独留存，不混入安装包。
-- unsigned IPA：`MinisPro-R19.2-1.10.0-14-unsigned.ipa`，110,903,805 B，
-  SHA-256 `f4a57112a294e1d8b120d5bb88f1dbfc7361c2cadaa13173022a0715a247cc4c`。
+- unsigned IPA：`MinisPro-R19.2-1.10.0-14-unsigned.ipa`，110,913,002 B，
+  SHA-256 `f7358f7667107e15f2e2479aa9cd669b9be62330efc8fc983b3411bfc0093d3f`。
 
 ## 2. 构建与验证来源
 
-- GitHub Actions **run `51530659629`**（`r18-build.yml`，workflow_dispatch，
-  ref `r19.2/dev`），云端 head_sha **`7d10a5f5ec8cb977ad94cce9e33bf2da968a11a5`**
-  （本地提交 `eef9ee6` 的内容）。
-- runner **`1000000693`**，`macos-26`（macOS 26.7.3 arm64）；Xcode **26.3 (17C529)**，
+- GitHub Actions **run `51547328516`**（`r18-build.yml`，workflow_dispatch，
+  ref `r19.2/dev`），云端 head_sha **`650dd9c342baefa2c78a39e9c5c6a356d8b32a12`**
+  （本地提交 `89e839f` 的内容；含 16:24 闪退修复。其后 `c4049a63` 仅修正两条
+  XCTest 旧断言/文档，app 源码与本包相同）。
+- runner **`1000000701`**，`macos-15`（macOS 15.8.3 arm64）；Xcode **26.3 (17C529)**，
   SDK **26.2**，Swift **6.2.4**，Go **1.25.5**。
 - 作业步骤全部成功：standalone source gate **PASS** → Xcode Release
-  **`** ARCHIVE SUCCEEDED **`**（xcodebuild.log 2,751,394 B，`: error:` 计数 0）
+  **`** ARCHIVE SUCCEEDED **`**（xcodebuild.log 2,752,816 B，`: error:` 计数 0）
   → unsigned IPA/TIPA 打包 → 静态验证/审计 → 上传成功。
 - 本地独立审计（`scripts/r17_package_audit.py --expected-version 1.10.0
   --expected-build 14 --expected-min-ios 16.0 --min-aot-bytes 100000000`）exit 0，
   结果见 `deliverables/R19.2/independent-audit.json`：
   - AOJIT ABI `c7e70f43` / 25 images / 段 **115,241,820 B** 完整；
-    rootfs **3,984,116 B**；`dsymInsideArchive=[]`。
+    rootfs **3,984,116 B**；`dsymInsideArchive=[]`；展开 **328,891,680 B**。
   - 299 文件条目、70 sections、60 commands、29 Bonjour、129 localizations；
     6 shell frameworks / FFmpeg / Rclone 保留。
 - 最终源码在 R19 `d45c29d` 之上共 113+ 文件改动（含新增 28 个文件）；新增/变更
@@ -44,17 +45,18 @@
 
 | artifact | GitHub artifact id | 大小 (B) | SHA-256（本地下载 = API digest） |
 |---|---:|---:|---|
-| packages（含最终 TIPA/unsigned/audit/metadata） | 17746864755 | 223,880,327 | `9a8f785ce2518de9e01843ef3e836685e295876726cdbb185603efabf677424f` |
-| dSYMs | 17746984357 | 46,212,814 | `0f303de6c586474e8f867a6431ea4e95a9f761a5ad7ebca635fa3a49ef4dd7ae` |
-| xcodebuild-log | 17746909677 | 169,964 | `2c21dbb848a7d2362f6dbed6bed4d38cff623fb343b8980d2663f050e77f4fb8` |
-| standalone-test-logs | 17746003158 | 76,308 | `82ba153d2d2112cd509f26962b8786263d161740040f14120a3ff6da955ca9b3` |
+| packages（含最终 TIPA/unsigned/audit/metadata） | 17754537032 | 223,906,989 | `8699158c9b37fc457a69f9619900ab0de1a6833d62edcdd6c5c29cc767c6c415` |
+| dSYMs | 17753199347 | 46,228,295 | `2f95e742b2fc4843f0792be854b325185d806fc53d84fe9791aa06f69c6c872c` |
+| xcodebuild-log | 17753603789 | 172,477 | `b3d4adebdb1396af8e22fae8d11df5c5e38e7f1dd2c623362add5cdf81ee3777` |
+| standalone-test-logs | 17751189417 | 76,700 | `145b04f8e3eebe3046690699b39eae092bcff9328d5f94c4e9a1a9d99fed5b69` |
 
 以上 zip 与解压目录保存在 `deliverables/R19.2/`；`ZipFile.testzip()=None`。
 
 ### 独立静态/纯逻辑验证
 
 - source gate 汇总 `SUMMARY.txt`：**Standalone gate aggregate result: PASS**
-  （2026-12-24T07:06:08Z），80 个日志中失败计数 0。
+  （2026-12-24T08:41:14Z），81 个日志中失败计数 0；新增
+  `R192QuickLookShareCrashTests` 5 条契约全部 PASS。
 - 重点通过：`PriceCatalogTests`、`UsageMetricsVectorTests`（1685 断言）、
   `R192UsageLedgerTests`、`R192LaunchBudgetTests`、`R192SchedulerFairnessTests`、
   `R192SkillFilePagingTests`、`R19DisplayPagingWiringTests`、
@@ -63,6 +65,15 @@
   `R18BackgroundStatusPolicyTests`、`SkillSettingsNavigationInvariantTests`、
   `ComposerThinkingControlTests`。
 - **XCTest（模拟器）**：`[XCTEST_RESULT]`
+- 说明：首次 macos-15 run `51538416870` 因该 runner 的模拟器运行库缺
+  `libswiftWebKit.dylib`，测试宿主未加载（不是断言失败）；改 macos-26 后
+  run `51544827609` 实际执行 80 项，78 项通过，2 项为 R19.2 新加入但从未运行
+  的 XCTest 旧断言/实现不一致：`belongsToJob("job-abc-next-123", jobId:"abc-next")`
+  实际是该 job 的合法 slot（应为 true；短 job `abc` 不得认领由另一条断言覆盖），
+  以及 `testReleaseIsIdempotent` 在 limit=2、只持有 1 个 lease 时错误期待第三个
+  acquire 排队（应被立即接纳，重复 release 不应释放其他 holder）。已修正测试为
+  正确语义并加入 release b 后 c 仍占一格的断言；最终提交 `c4049a63` 待 macos-26
+  重跑确认。未删减任何测试、未放宽生产逻辑。
 
 ## 3. 本版改动摘要
 
@@ -88,9 +99,16 @@
    snapshot 管线/隐私 scrub/代际防旧写/15s 限频/原子写。
 7. **点击反馈与胶囊**：设置/侧栏行、胶囊、slash 菜单按压态只改透明度不缩放；
    「最大」胶囊高度 34pt、文字图标不变。
-8. **R17–R19 欠账**：D1 失败保留/重试、P2 DB keyset 分页与 V3 首屏/上滚接线、
+   8. **R17–R19 欠账**：D1 失败保留/重试、P2 DB keyset 分页与 V3 首屏/上滚接线、
    E1 预算接线、E3 租约扩展、N2 持久账本、E4 spool、E2 检查点/恢复/低耗、通知取消、
    C1/C2 最小清理。边界见 §6。
+9. **16:24 新闪退（1.9.0 build 13 用户日志）**：诊断 ZIP 中多次崩溃均为系统
+   ShareSheet 的 AirDrop 活动图标在 SharingUI→MobileIcons/CoreImage 渲染时
+   EXC_BAD_ACCESS；日志显示当时正在 SwiftUI Quick Look 预览（QLRemotePreviewCollection），
+   其系统 Share 按钮绕过 R19 的 `MinisSharePolicy` AirDrop 排除。本版 iOS<16.4
+   改为自托管 `QLPreviewController` + 自有 Done/Share（Share 走 MinisSharePolicy），
+   iOS>=16.4 保持原生 `.quickLookPreview`；新增 `R192QuickLookShareCrashTests`。
+   崩溃日志同时记录设备注入了第三方 tweak dylibs；此修复仅覆盖 Minis 内预览。
 
 ## 4. 本地化
 

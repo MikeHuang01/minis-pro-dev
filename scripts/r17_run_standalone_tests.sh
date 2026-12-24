@@ -344,8 +344,8 @@ if [ -f src/ios/Providers/ProviderDefinitionRuntime.swift ] && [ -f src/ios/Mini
   r195_pd_tmp="$(mktemp -d)"
   if (
     cp src/ios/Providers/ProviderDefinitionRuntime.swift "$r195_pd_tmp/ProviderDefinitionRuntime.swift"
-    cp src/ios/MinisTests/Standalone/R195ProviderDefinitionRuntimeTests.swift "$r195_pd_tmp/main.swift"
-    swiftc "$r195_pd_tmp/ProviderDefinitionRuntime.swift" "$r195_pd_tmp/main.swift" -o "$r195_pd_tmp/r195-provider-runtime"
+    cp src/ios/MinisTests/Standalone/R195ProviderDefinitionRuntimeTests.swift "$r195_pd_tmp/ProviderDefinitionHarness.swift"
+    swiftc "$r195_pd_tmp/ProviderDefinitionRuntime.swift" "$r195_pd_tmp/ProviderDefinitionHarness.swift" -o "$r195_pd_tmp/r195-provider-runtime"
     "$r195_pd_tmp/r195-provider-runtime"
   ) 2>&1 | tee test-logs/R195ProviderDefinitionRuntimeTests.log; then
     echo "PASS R195ProviderDefinitionRuntimeTests"

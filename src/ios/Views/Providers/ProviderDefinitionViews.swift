@@ -415,8 +415,12 @@ private struct ProviderDefinitionBotView: View {
             Section("Bot 定义") {
                 Text(definition.name).font(.body.weight(.medium))
                 if let cls = definition.botClassName {
-                    Text("类：\(cls)\(definition.botBaseClass.map { " · 基类：\($0)" } ?? "")")
+                    Text("类：\(cls)")
                         .font(.caption).foregroundStyle(.secondary)
+                    if let base = definition.botBaseClass {
+                        Text("基类：\(base)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if let providerId = definition.botProviderId {
                     Text("Provider ID：\(providerId)")
@@ -441,7 +445,11 @@ private struct ProviderDefinitionBotView: View {
                     Button {
                         save()
                     } label: {
-                        Label(saved ? "已保存字段配置" : "保存字段配置", systemImage: saved ? "checkmark.circle.fill" : "square.and.arrow.down")
+                        if saved {
+                            Label("已保存字段配置", systemImage: "checkmark.circle.fill")
+                        } else {
+                            Label("保存字段配置", systemImage: "square.and.arrow.down")
+                        }
                     }
                     .buttonStyle(SettingsRowButtonStyle())
                     .listRowInsets(EdgeInsets())

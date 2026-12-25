@@ -320689,6 +320689,742 @@
           }
         }
       }
+    },
+    "A copy that is larger than the size limit by itself is kept as well; the trash is then shown as over the limit until you raise the limit or empty it." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A copy that is larger than the size limit by itself is kept as well; the trash is then shown as over the limit until you raise the limit or empty it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单个副本自身超过大小上限时也会保留；在你提高上限或清空回收站之前，回收站会显示为超出上限。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "單一副本本身超過大小上限時也會保留；在你提高上限或清空回收桶之前，回收桶會顯示為超出上限。"
+          }
+        }
+      }
+    },
+    "A shell command may %@ in “%@”: it uses a variable, wildcard or other shell feature that Minis cannot check beforehand." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A shell command may %@ in “%@”: it uses a variable, wildcard or other shell feature that Minis cannot check beforehand."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一条 shell 命令可能会在“%2$@”中%1$@：它使用了变量、通配符或其他 Minis 无法事先检查的 shell 特性。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有一條 shell 指令可能會在「%2$@」中%1$@：它使用了變數、萬用字元或其他 Minis 無法事先檢查的 shell 特性。"
+          }
+        }
+      }
+    },
+    "Add to this file?" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to this file?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向此文件追加内容？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向此檔案附加內容？"
+          }
+        }
+      }
+    },
+    "Allow this command to change protected files?" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow this command to change protected files?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许此命令更改受保护的文件？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允許此命令變更受保護的檔案？"
+          }
+        }
+      }
+    },
+    "Bot 定义" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bot definition"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bot 定义"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bot 定義"
+          }
+        }
+      }
+    },
+    "Emptying the Recovery Trash…" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Emptying the Recovery Trash…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在清空恢复回收站…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在清空復原回收桶…"
+          }
+        }
+      }
+    },
+    "Minis wants to %@ in “%@”." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minis wants to %@ in “%@”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minis 想在“%2$@”中%1$@。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minis 想在「%2$@」中%1$@。"
+          }
+        }
+      }
+    },
+    "Nothing was restored: the saved copy is damaged or incomplete." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing was restored: the saved copy is damaged or incomplete."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未恢复任何内容：保存的副本已损坏或不完整。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未還原任何內容：儲存的副本已損壞或不完整。"
+          }
+        }
+      }
+    },
+    "Over the size limit: a saved copy is larger than the limit. It is kept so your confirmed change stays recoverable; open Saved Copies for details." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Over the size limit: a saved copy is larger than the limit. It is kept so your confirmed change stays recoverable; open Saved Copies for details."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已超过大小上限：保存的副本大于上限。系统保留该副本，以便你确认的更改仍可恢复；打开“已保存副本”查看详情。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已超過大小上限：儲存的副本大於上限。系統保留該副本，以便你確認的變更仍可復原；開啟「已儲存副本」查看詳情。"
+          }
+        }
+      }
+    },
+    "Over the size limit: a single saved copy is larger than the limit. It is kept because you allowed the change; older copies were removed to make room. Raise the size limit or empty the Recovery Trash to get back under it." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Over the size limit: a single saved copy is larger than the limit. It is kept because you allowed the change; older copies were removed to make room. Raise the size limit or empty the Recovery Trash to get back under it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已超过大小上限：单个保存的副本大于上限。由于你允许了此更改，系统保留了该副本；为腾出空间，较旧的副本已被移除。请提高大小上限或清空恢复回收站，以回到上限内。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已超過大小上限：單一儲存的副本大於上限。由於你允許了此變更，系統保留了該副本；為騰出空間，較舊的副本已被移除。請提高大小上限或清空復原回收桶，以回到上限內。"
+          }
+        }
+      }
+    },
+    "Provider ID：%@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider ID: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider ID：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider ID：%@"
+          }
+        }
+      }
+    },
+    "Using %@ of the %@ size limit · %lld item(s)" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using %@ of the %@ size limit · %lld item(s)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已使用 %@（上限 %@）· %lld 项"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已使用 %@（上限 %@）· %lld 項"
+          }
+        }
+      }
+    },
+    "add new content to an existing file, keeping its current contents" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "add new content to an existing file, keeping its current contents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在保留现有内容的情况下向已有文件添加新内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在保留現有內容的情況下向既有檔案新增內容"
+          }
+        }
+      }
+    },
+    "保存字段配置" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save field configuration"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存字段配置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "儲存欄位設定"
+          }
+        }
+      }
+    },
+    "基类：%@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Base class: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基类：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基底類別：%@"
+          }
+        }
+      }
+    },
+    "字段值会传给定义中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有声明过的字段会保存。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Field values are passed to the definition's headers / onRequest / onResponse / onStreamEvent via ctx.config. Only declared fields are saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字段值会传给定义中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有声明过的字段会保存。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "欄位值會傳給定義中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有宣告過的欄位會儲存。"
+          }
+        }
+      }
+    },
+    "字段配置" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Field configuration"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字段配置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "欄位設定"
+          }
+        }
+      }
+    },
+    "实例方法：%@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instance methods: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "实例方法：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "實例方法：%@"
+          }
+        }
+      }
+    },
+    "已保存" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已儲存"
+          }
+        }
+      }
+    },
+    "已保存字段配置" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Field configuration saved"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存字段配置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已儲存欄位設定"
+          }
+        }
+      }
+    },
+    "新的字段值将在下一次请求中生效。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The new field values will take effect on the next request."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新的字段值将在下一次请求中生效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新的欄位值將在下一次請求中生效。"
+          }
+        }
+      }
+    },
+    "未声明模型，使用服务商自身的模型目录。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No models are declared; the provider's own model catalog is used."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未声明模型，使用服务商自身的模型目录。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未宣告模型，使用服務商自身的模型目錄。"
+          }
+        }
+      }
+    },
+    "未选择" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选择"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未選擇"
+          }
+        }
+      }
+    },
+    "模型" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型"
+          }
+        }
+      }
+    },
+    "模型：%@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型：%@"
+          }
+        }
+      }
+    },
+    "没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No declarative request rules are declared. Instance methods or script onRequest/onResponse/onStreamEvent hooks can still run."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有宣告式請求規則。仍可執行實例方法或腳本 onRequest/onResponse/onStreamEvent。"
+          }
+        }
+      }
+    },
+    "类：%@" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Class: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "类：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "類別：%@"
+          }
+        }
+      }
+    },
+    "该定义没有声明可配置字段。" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This definition declares no configurable fields."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该定义没有声明可配置字段。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此定義沒有宣告可設定的欄位。"
+          }
+        }
+      }
+    },
+    "请求规则" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求规则"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請求規則"
+          }
+        }
+      }
+    },
+    "请求规则：%lld 条" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request rules: %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求规则：%lld 条"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請求規則：%lld 條"
+          }
+        }
+      }
+    },
+    "配置 Bot 定义" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configure Bot Definition"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置 Bot 定义"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定 Bot 定義"
+          }
+        }
+      }
+    },
+    "配置 Bot 定义、字段、模型与规则" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configure Bot definition, fields, models and rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置 Bot 定义、字段、模型与规则"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定 Bot 定義、欄位、模型與規則"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

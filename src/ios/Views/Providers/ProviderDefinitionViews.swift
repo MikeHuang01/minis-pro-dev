@@ -412,87 +412,10 @@ private struct ProviderDefinitionBotView: View {
 
     var body: some View {
         List {
-            Section("Bot 定义") {
-                Text(definition.name).font(.body.weight(.medium))
-                if let cls = definition.botClassName {
-                    Text("类：\(cls)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let base = definition.botBaseClass {
-                        Text("基类：\(base)")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if let providerId = definition.botProviderId {
-                    Text("Provider ID：\(providerId)")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if !(definition.botMethods ?? []).isEmpty {
-                    Text("实例方法：\((definition.botMethods ?? []).joined(separator: ", "))")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Text("字段值会传给定义中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有声明过的字段会保存。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-
-            Section("字段配置") {
-                if fields.isEmpty {
-                    Text("该定义没有声明可配置字段。")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(fields, id: \.key) { field in
-                        fieldRow(field)
-                    }
-                    Button {
-                        save()
-                    } label: {
-                        if saved {
-                            Label("已保存字段配置", systemImage: "checkmark.circle.fill")
-                        } else {
-                            Label("保存字段配置", systemImage: "square.and.arrow.down")
-                        }
-                    }
-                    .buttonStyle(SettingsRowButtonStyle())
-                    .listRowInsets(EdgeInsets())
-                }
-            }
-
-            Section("模型") {
-                if models.isEmpty {
-                    Text("未声明模型，使用服务商自身的模型目录。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(models.enumerated()), id: \.offset) { item in
-                        let model = item.element
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(model.name ?? model.id).font(.body)
-                            if model.name != nil && model.name != model.id {
-                                Text(model.id).font(.caption2).foregroundStyle(.secondary)
-                            }
-                            var tokens: [String] = []
-                            if let context = model.contextWindow { tokens.append("上下文 \(context)") }
-                            if let output = model.maxOutputTokens { tokens.append("输出 \(output)") }
-                            if model.supportsVision == true { tokens.append("视觉") }
-                            if model.supportsReasoning == true { tokens.append("推理") }
-                            if !tokens.isEmpty {
-                                Text(tokens.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section("请求规则") {
-                if rules.isEmpty {
-                    Text("没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(rules.enumerated()), id: \.offset) { item in
-                        Text(ruleSummary(item.element, index: item.offset + 1))
-                            .font(.caption).textSelection(.enabled)
-                    }
-                }
-            }
+            headerSection
+            fieldsSection
+            modelsSection
+            rulesSection
         }
         .compatInsetGroupedList()
         .navigationTitle("配置 Bot 定义")
@@ -507,6 +430,110 @@ private struct ProviderDefinitionBotView: View {
             Button(AppLocalized("OK"), role: .cancel) {}
         } message: {
             Text("新的字段值将在下一次请求中生效。")
+        }
+    }
+
+    private var headerSection: some View {
+        Section("Bot 定义") {
+            Text(definition.name).font(.body.weight(.medium))
+            if let cls = definition.botClassName {
+                Text("类：\(cls)")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let base = definition.botBaseClass {
+                    Text("基类：\(base)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let providerId = definition.botProviderId {
+                Text("Provider ID：\(providerId)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let methods = definition.botMethods, !methods.isEmpty {
+                Text("实例方法：\(methods.joined(separator: ", "))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("字段值会传给定义中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有声明过的字段会保存。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var fieldsSection: some View {
+        Section("字段配置") {
+            if fields.isEmpty {
+                Text("该定义没有声明可配置字段。")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(fields, id: \.key) { field in
+                    fieldRow(field)
+                }
+                saveButton
+            }
+        }
+    }
+
+    private var saveButton: some View {
+        Button {
+            save()
+        } label: {
+            if saved {
+                Label("已保存字段配置", systemImage: "checkmark.circle.fill")
+            } else {
+                Label("保存字段配置", systemImage: "square.and.arrow.down")
+            }
+        }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
+    }
+
+    @ViewBuilder
+    private var modelsSection: some View {
+        Section("模型") {
+            if models.isEmpty {
+                Text("未声明模型，使用服务商自身的模型目录。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(models.enumerated()), id: \.offset) { item in
+                    modelRow(item.element)
+                }
+            }
+        }
+    }
+
+    private func modelRow(_ model: BotModel) -> some View {
+        let details = modelDetails(model)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(model.name ?? model.id).font(.body)
+            if let name = model.name, name != model.id {
+                Text(model.id).font(.caption2).foregroundStyle(.secondary)
+            }
+            if !details.isEmpty {
+                Text(details).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func modelDetails(_ model: BotModel) -> String {
+        var tokens: [String] = []
+        if let context = model.contextWindow { tokens.append("上下文 \(context)") }
+        if let output = model.maxOutputTokens { tokens.append("输出 \(output)") }
+        if model.supportsVision == true { tokens.append("视觉") }
+        if model.supportsReasoning == true { tokens.append("推理") }
+        return tokens.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var rulesSection: some View {
+        Section("请求规则") {
+            if rules.isEmpty {
+                Text("没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(rules.enumerated()), id: \.offset) { item in
+                    Text(ruleSummary(item.element, index: item.offset + 1))
+                        .font(.caption).textSelection(.enabled)
+                }
+            }
         }
     }
 

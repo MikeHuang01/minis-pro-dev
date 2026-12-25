@@ -444,3 +444,11 @@ R19.5 只做了 Bot 的 `headers(headers,ctx)` + static 元数据 + flat hooks�
 - FileGuard hard-link alias：锁内 roots snapshot，host scan/reverse hook 在 alias 锁外用临时表，独立 rebuild mutex+TLS 防重入，generation 校验锁内 swap；失败保留旧表。
 - P2 最终审计修复：deferred wakeup 不超时越过 Phase A，捕获 session 取消；搜索/历史只按稳定 id 去重不按内容误吞重复。
 - 最终重建 run51829726296 SUCCESS：gate95 PASS/ARCHIVE SUCCEEDED，TIPA124,809,818 B SHA256 a8d94aaf…d8c840；模拟器 XCTest run51833655358 SUCCESS 83 tests 1 device-only skipped 0 failures。真机仍待验收。
+
+
+## 11. 最终真机反馈：iOS16.0.2 左上角设置闪退（最终修复取代 §1 的根 closure 实现）
+
+- 真机 `.ips`（1.10.4(18)/iPhone15,3/iOS16.0.2）主线程 EXC_BAD_ACCESS SIGSEGV，Swift libswiftCore `_gatherGenericParameterCounts`/`decodeGenericArgs` 递归至栈保护失败，触发在 SwiftUI AttributeGraph 更新。
+- 根因：R19.6 的 `settingsNavigationRow` 用 `NavigationLink { settingsDestination(destination) }`，每行 Destination 泛型是整个嵌套设置 switch 巨型视图；iOS16 runtime 解构元数据递归溢出。早先"closure NavigationLink 持续高亮"实现不能用此方式。
+- 最终修复 `66778b6`：根完全回归 R19.5 已证实结构 `@State var navPath: [SettingsDestination]` + `Compat14PathStack(path:) { List ... } destination: { settingsDestination($0) }`；根行 `NavigationLink(value: destination)`，原生整行按压/高亮持续到 push；定义管理器已并入同一 `SettingsDestination.providerDefinitions` 枚举，无需第二 value 类型。
+- 最终验证：run51853880910 Release SUCCESS（95 gate PASS，ARCHIVE SUCCEEDED errors0 warnings1417，audit exit0）；模拟器 run51852130377 SUCCESS 83 tests/1 device-only skipped/0 failures；TIPA124,810,445B SHA256 e6857f26…683e82。真机需最终复测。

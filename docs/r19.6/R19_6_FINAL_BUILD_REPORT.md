@@ -5,24 +5,24 @@
 ## 1. 最终候选包（重建后，取代较早候选）
 
 - TIPA：`deliverables/R19.6/MinisPro-R19.6-1.10.4-18-TrollStore.tipa`
-- 大小 / SHA-256：**124,809,818 B**；**SHA-256 `a8d94aaf08b5176826611f9c53c3857422c450de72d61831709db7a5c9d8c840`**
-- unsigned IPA：`MinisPro-R19.6-1.10.4-18-unsigned.ipa` **121,396,864 B**，SHA-256 `885f194fd6184f276d9479dc4382d281c433b151f4769454f402c0f53b4f544d`
+- 大小 / SHA-256：**124,810,445 B**；**SHA-256 `e6857f26d611a4e732e9c75cd6efefdce558699e71bdea427f0eb0c72a683e82`**
+- unsigned IPA：`MinisPro-R19.6-1.10.4-18-unsigned.ipa` **121,397,528 B**，SHA-256 `788eaacc12c5b6c09bf7b6d6140e7658c44aec877e209a939a9e3c06f863ebef`
 - bundle `com.openminis.app`；主程序 / Share / FileProvider / AgentWidget **1.10.4 (18)**；minOS 主/Share/FileProvider 16.0、AgentWidget 16.2。
-- 展开 `.app` **351,818,116 B**；AOJIT 25 images **115,241,820 B**、rootfs **3,984,116 B**；archive entries 305，localized resources 129，mainBinary 264,044,448 B，dSYM 不在包内。
+- 展开 `.app` **351,800,965 B**；AOJIT 25 images **115,241,820 B**、rootfs **3,984,116 B**；archive entries 305，localized resources 129，mainBinary 264,027,312 B，dSYM 不在包内。
 - 本地独立审计 `scripts/r17_package_audit.py --expected-version 1.10.4 --expected-build 18 --expected-min-ios 16.0 --min-aot-bytes 100000000` **exit 0**（independent-audit.json/stdout）；四 target 版本一致，AOJIT/rootfs 不变。
 
 ## 2. 真实构建来源
 
-- GitHub Actions **run `51829726296`**（`r18-build.yml` workflow_dispatch，ref `r19.2/dev`）**SUCCESS**。
-- 编译代码 remote commit **`a7815ec5f1dfb0bbabc6d0da2deb7af82779d0ef`**（对应本地代码提交 `544fa24`；其后仅 docs）。
+- GitHub Actions **run `51853880910`**（`r18-build.yml` workflow_dispatch，ref `r19.2/dev`）**SUCCESS**。
+- 编译代码 remote commit **`a732c78f5f20666fa7caf712f698a7c41863136d`**（对应本地代码提交 `66778b6`；其后仅 docs）。
 - runner **1000000863**，`macos-26`，macOS 26.7.3 (25G342) arm64 / Xcode 26.3 (17C529) / SDK 26.2 / Swift 6.2.4 / Go 1.25.5。
 - `deps/ish/fs/fake.c` 的硬链接锁审计修复改变依赖哈希，native deps 实际重建（LAME/FFmpeg/iSH/rootfs/Rclone/AOJIT 全部成功）→ Release 编译/归档。
-- standalone gate **PASS，95 个日志全通过**（SUMMARY UTC 2026-12-25T18:35:24Z）：真实 JavaScriptCore Bot 全功能 harness、真实 C 编译运行 TTY 队列、N2 单 turn 跨模型用量可执行场景、FileGuard/ProviderQuota/VAD 等。
-- Xcode **`** ARCHIVE SUCCEEDED **`**，`xcodebuild.log` **2,829,284 B**，`: error:` **0**，`: warning:` **1412**（不称 0 warning）；unsigned/TIPA 打包、静态核验、包审计、上传全部 success。
+- standalone gate **PASS，95 个日志全通过**（SUMMARY UTC 2026-12-25T22:00:18Z）：真实 JavaScriptCore Bot 全功能 harness、真实 C 编译运行 TTY 队列、N2 单 turn 跨模型用量可执行场景、FileGuard/ProviderQuota/VAD 等。
+- Xcode **`** ARCHIVE SUCCEEDED **`**，`xcodebuild.log` **2,831,305 B**，`: error:` **0**，`: warning:` **1417**（不称 0 warning）；unsigned/TIPA 打包、静态核验、包审计、上传全部 success。
 
 ## 3. 真实模拟器 XCTest
 
-- 与最终构建并行：run **`51833655358`**（macos-26，runner 1000000867，测试代码 a7815ec5 同最终代码）**SUCCESS**。
+- 与最终构建并行：run **`51852130377`**（macos-26，runner 1000000896，测试代码 a7815ec5 同最终代码）**SUCCESS**。
 - 日志实测：`Executed 83 tests, with 1 test skipped and 0 failures (0 unexpected)`；`** TEST SUCCEEDED **`。
 - 原有 7 套 **80 tests 全通过**；`VADBackendSelectionTests`：资源在测试 bundle 定位通过、缺资源回退 Energy 通过；`testFactorySelectsRealSileroBackendWhenLinked` 在模拟器 **明确 XCTSkip**（RealTimeCutVADLibrary 静态产物同时链入 Minis host 模块和 XCTest 以解析模块；重复 ObjC/C++ 类实例化仅在模拟器会 abort，真机保留运行分支）。真 VAD 模型推理质量仍待真机。
 - 此前最终验证 run `51818222582` 在旧二进制 a2250c2 也 **SUCCESS 83 tests / 1 skipped / 0 failures**；重建后的 run `51833655358` 再次全通过。
@@ -43,6 +43,14 @@
 
 ## 6. 交付与校验
 
-- artifact digests（下载校验一致）：packages `sha256:59c16f30847529d3ab14ef68c8f9c78a49dc9310afda2743bd427be336e51471`（244,695,064 B）；dSYMs `sha256:b8874605c8c47ecb1124269373fa35dc7e024cfe0c0e07fa0457c1d47bfdb1a9`（46,840,999 B）；xcode log `sha256:9028d2bc39ff1da36bfc64cbf37d2d7512a6c379835fbfb9a941dfbe2aa203b6`（173,735 B）；standalone logs `sha256:b3fabbb0f2a69599d206eaae0d96f6ff4522d8fabaaea82af4204404bfdb2583`（99,207 B）。
+- artifact digests（下载校验一致）：packages `sha256:78adcee40dd837bab1ab0b47ee4cd0d062bc76407926d8858dee02305ad4f817`（244,693,802 B）；dSYMs `sha256:13bdfcdf5dfcf6f107b2ce296c4e67fe65d136eb279488b8b1c0beb11e53d261`（46,851,535 B）；xcode log `sha256:412a162cb6e51db7fea8b75add69374bb42e47620cba81ee1dbe1a7816c6aa45`（176,241 B）；standalone logs `sha256:7e7165ee0f34c62e913b1072a17a6851695bf86a94ef791a3261674d2e678946`（99,274 B）。
 - 目录 `deliverables/R19.6/`：TIPA/unsigned、package/、dSYMs(.zip+解压)、xcodebuild-log、final-standalone-test-logs(95)、independent-audit.json/.stdout.txt、github-packages.zip、全/轻量源码 zip（最终 docs 后生成）、README.txt。
-- 回退：同 bundle 可用 R19.5 1.10.3(17) 或更早 TIPA 覆盖；代码回退 R19.5 tag `r19.5-rc1`/`ee4af29`；最终代码 `544fa24`（a7815ec5 remote）。
+- 回退：同 bundle 可用 R19.5 1.10.3(17) 或更早 TIPA 覆盖；代码回退 R19.5 tag `r19.5-rc1`/`ee4af29`；最终代码 `66778b6`（a7815ec5 remote）。
+
+
+## 7. 真机新反馈修复：左上角设置闪退（最终包已并入）
+
+- 用户真机 `.ips`（iPhone15,3 / iOS **16.0.2 (20A380)** / 1.10.4(18)，2026-12-26 04:40:48）：main thread `EXC_BAD_ACCESS / SIGSEGV / KERN_PROTECTION_FAILURE`，栈在 libswiftCore `_gatherGenericParameterCounts`、`_gatherGenericParameters`、`decodeMangledType`、`decodeGenericArgs` 递归，经 SwiftUI/AttributeGraph update 触发。
+- 根因：R19.6 将设置根行改为 closure `NavigationLink { settingsDestination(destination) }`，使每行 Destination 泛型等于整个嵌套条件 switch 的巨型视图；iOS16 运行时在打开设置解构泛型元数据时递归耗尽栈。并非数据/业务逻辑崩溃。
+- 修复（`66778b6`）：根列表完整回归已证实可打开的 R19.5 结构——`@State var navPath: [SettingsDestination]` + `Compat14PathStack(path:) { List... } destination: { settingsDestination($0) }`；`settingsNavigationRow` 回归原生 `NavigationLink(value: destination)`，不再有 closure Destination；定义管理器仍是同一 `SettingsDestination.providerDefinitions` case，所以不需要第二 value 类型，仍可 push 且整行原生按压持续。R193/SkillNavigation source contracts 更新并 gate PASS。
+- 验证：最终崩溃修复+远程视频代码 run **51853880910** gate95 PASS → ARCHIVE SUCCEEDED errors0 warnings1417 → 打包/审计/上传；模拟器 run **51852130377** SUCCESS `83 tests, 1 skipped, 0 failures`。真机需安装本最终包复测左上角设置连开/滚动/进入各子页。

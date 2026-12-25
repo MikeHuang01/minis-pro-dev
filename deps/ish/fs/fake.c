@@ -1,6 +1,8 @@
 #include <stdarg.h>
 #include "util/verbosetrace.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
 #include <limits.h>
 #include <string.h>
 #include <fcntl.h>
@@ -21,6 +23,8 @@
 
 #include "debug.h"
 #include "kernel/errno.h"
+#include "kernel/calls.h"
+#include "kernel/fs.h"
 #include "kernel/task.h"
 #include "fs/fd.h"
 #include "fs/dev.h"
@@ -347,6 +351,284 @@ static bool is_under_readonly_bind_mount(const char *path) {
     return false;
 }
 
+/* ===== [R19.6] Hard-link alias protection =====
+ *
+ * A protected file can have another name OUTSIDE every protected root: a
+ * hard link created before the folder was protected, by the guest via
+ * link(2)/linkat(2), or by host-side code. A path-only guard sees the alias
+ * path, which matches no protected root.
+ *
+ * The host (Swift FileGuard) registers the host-side paths of the protected
+ * roots with fakefs_file_guard_set_protected_roots(). We lazily scan them for
+ * regular files with st_nlink > 1 and keep (st_dev, st_ino) -> representative
+ * GUEST path. The representative path is what the hook receives as
+ * `guest_path` (so FileGuard classifies/asks under the protected root); the
+ * hook receives the REAL host path that is being written as `host_abs` (so
+ * the recovery copy contains the bytes being overwritten).
+ *
+ * The guest prefix for a host root is derived without a second Swift API:
+ *   - the static bind table / reverse path hook maps the host root back to
+ *     its guest mount point (external folders, shared dirs, workspaces);
+ *   - a rootfs shadow (<data>/<guest path>) loses the mount->root_fd host
+ *     prefix (F_GETPATH) to yield the guest path directly.
+ * A per-session workspace host root whose sid has no reverse mapping yet
+ * falls back to the workspace guest root shape ("/var/minis/workspace").
+ */
+#define FAKEFS_GUARD_MAX_PROTECTED_ROOTS 512
+#define FAKEFS_GUARD_MAX_SCAN_DEPTH 64
+
+struct fakefs_guard_alias {
+    dev_t dev;
+    ino_t ino;
+    char guest[MAX_PATH];
+};
+
+static pthread_mutex_t g_guard_alias_lock = PTHREAD_MUTEX_INITIALIZER;
+static char (*g_guard_host_roots)[PATH_MAX] = NULL;
+static int g_guard_host_root_count = 0;
+static _Atomic int g_guard_roots_active = 0;
+static struct fakefs_guard_alias *g_guard_aliases = NULL;
+static size_t g_guard_alias_count = 0;
+static size_t g_guard_alias_cap = 0;
+static bool g_guard_aliases_ready = false;
+
+static bool fakefs_file_guard_aliases_active(void) {
+    return atomic_load_explicit(&g_guard_roots_active, memory_order_acquire) != 0;
+}
+
+static bool fakefs_guard_copy_abs_path(char *dst, size_t dst_size, const char *src) {
+    if (src == NULL || dst_size < 2 || src[0] != '/')
+        return false;
+    size_t n = strlen(src);
+    if (n == 0 || n >= dst_size)
+        return false;
+    while (n > 1 && src[n - 1] == '/')
+        n--;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+    return true;
+}
+
+static int fakefs_guard_join_path(char *out, size_t out_size, const char *base,
+                                  const char *name) {
+    if (strcmp(base, "/") == 0)
+        return snprintf(out, out_size, "/%s", name);
+    return snprintf(out, out_size, "%s/%s", base, name);
+}
+
+static bool fakefs_guard_alias_add(const struct stat *st, const char *guest_path) {
+    if (st == NULL || guest_path == NULL || !S_ISREG(st->st_mode) || st->st_nlink <= 1)
+        return true;
+    if (guest_path[0] != '/' || strlen(guest_path) >= MAX_PATH)
+        return true;
+    for (size_t i = 0; i < g_guard_alias_count; i++) {
+        if (g_guard_aliases[i].dev == st->st_dev && g_guard_aliases[i].ino == st->st_ino)
+            return true;
+    }
+    if (g_guard_alias_count == g_guard_alias_cap) {
+        size_t new_cap = g_guard_alias_cap == 0 ? 64 : g_guard_alias_cap * 2;
+        struct fakefs_guard_alias *grown =
+            realloc(g_guard_aliases, new_cap * sizeof(*grown));
+        if (grown == NULL)
+            return false;
+        g_guard_aliases = grown;
+        g_guard_alias_cap = new_cap;
+    }
+    struct fakefs_guard_alias *entry = &g_guard_aliases[g_guard_alias_count++];
+    entry->dev = st->st_dev;
+    entry->ino = st->st_ino;
+    strlcpy(entry->guest, guest_path, sizeof(entry->guest));
+    return true;
+}
+
+static bool fakefs_guard_scan_dir(const char *host_dir, const char *guest_dir, int depth) {
+    if (depth > FAKEFS_GUARD_MAX_SCAN_DEPTH) {
+        fprintf(stderr, "fakefs: file-guard alias scan: depth limit at \"%s\"\n", host_dir);
+        return false;
+    }
+    DIR *dir = opendir(host_dir);
+    if (dir == NULL) {
+        fprintf(stderr, "fakefs: file-guard alias scan: cannot open host dir \"%s\"\n", host_dir);
+        return false;
+    }
+    bool ok = true;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        char host_child[PATH_MAX];
+        int hn = fakefs_guard_join_path(host_child, sizeof(host_child), host_dir, ent->d_name);
+        if (hn < 0 || (size_t)hn >= sizeof(host_child)) {
+            ok = false;
+            continue;
+        }
+        struct stat st;
+        if (lstat(host_child, &st) != 0)
+            continue;
+        char guest_child[MAX_PATH];
+        int gn = fakefs_guard_join_path(guest_child, sizeof(guest_child), guest_dir, ent->d_name);
+        if (gn < 0 || (size_t)gn >= sizeof(guest_child)) {
+            ok = false;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!fakefs_guard_scan_dir(host_child, guest_child, depth + 1))
+                ok = false;
+        } else if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
+            if (!fakefs_guard_alias_add(&st, guest_child))
+                ok = false;
+        }
+    }
+    closedir(dir);
+    return ok;
+}
+
+static bool fakefs_guard_guest_root_for_host(const char *host_root,
+                                             char *guest_out, size_t guest_size) {
+    if (fakefs_bind_mount_resolve_path(host_root, guest_out, guest_size))
+        return guest_out[0] == '/';
+    if (g_fakefs_mount != NULL) {
+        char data_abs[PATH_MAX];
+        if (fcntl(g_fakefs_mount->root_fd, F_GETPATH, data_abs) == 0) {
+            data_abs[PATH_MAX - 1] = '\0';
+            size_t dlen = strlen(data_abs);
+            while (dlen > 1 && data_abs[dlen - 1] == '/')
+                dlen--;
+            data_abs[dlen] = '\0';
+            if (dlen > 1) {
+                char real_root[PATH_MAX];
+                const char *candidate = host_root;
+                if (realpath(host_root, real_root) != NULL)
+                    candidate = real_root;
+                size_t rlen = strlen(candidate);
+                if (rlen > dlen && strncmp(candidate, data_abs, dlen) == 0 &&
+                    candidate[dlen] == '/') {
+                    const char *suffix = candidate + dlen;
+                    if (strlen(suffix) < guest_size) {
+                        strlcpy(guest_out, suffix, guest_size);
+                        return true;
+                    }
+                }
+                if (strncmp(data_abs, "/private/var/", 13) == 0) {
+                    const char *alt = data_abs + 8; /* "/var/..." */
+                    size_t alen = strlen(alt);
+                    if (rlen > alen && strncmp(candidate, alt, alen) == 0 &&
+                        candidate[alen] == '/') {
+                        const char *suffix = candidate + alen;
+                        if (strlen(suffix) < guest_size) {
+                            strlcpy(guest_out, suffix, guest_size);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    size_t hlen = strlen(host_root);
+    if (hlen > 10 && strcmp(host_root + hlen - 10, "/workspace") == 0) {
+        strlcpy(guest_out, "/var/minis/workspace", guest_size);
+        return true;
+    }
+    return false;
+}
+
+static void fakefs_guard_rebuild_aliases_locked(void) {
+    g_guard_alias_count = 0;
+    bool complete = true;
+    for (int i = 0; i < g_guard_host_root_count; i++) {
+        const char *host_root = g_guard_host_roots[i];
+        char guest_root[MAX_PATH];
+        guest_root[0] = '\0';
+        if (!fakefs_guard_guest_root_for_host(host_root, guest_root, sizeof(guest_root))) {
+            fprintf(stderr,
+                    "fakefs: file-guard alias scan: no guest mapping for protected root \"%s\"\n",
+                    host_root);
+            complete = false;
+            continue;
+        }
+        struct stat st;
+        if (lstat(host_root, &st) != 0) {
+            complete = false;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!fakefs_guard_scan_dir(host_root, guest_root, 0))
+                complete = false;
+        } else if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
+            if (!fakefs_guard_alias_add(&st, guest_root))
+                complete = false;
+        }
+    }
+    g_guard_aliases_ready = complete;
+    if (!complete)
+        fprintf(stderr,
+                "fakefs: file-guard alias scan incomplete (%zu hard-linked file(s)); will retry\n",
+                g_guard_alias_count);
+}
+
+/* Returns true when (st_dev, st_ino) is a hard-linked file inside a protected
+ * root, and copies its representative guest path. Caller must NOT hold any
+ * fakefs db lock: the lazy scan touches the host filesystem and, through the
+ * reverse path hook, the host router. */
+static bool fakefs_guard_alias_lookup(const struct stat *st,
+                                      char *guest_out, size_t guest_size) {
+    if (st == NULL || st->st_nlink <= 1 || guest_out == NULL || guest_size == 0)
+        return false;
+    if (!fakefs_file_guard_aliases_active())
+        return false;
+    bool found = false;
+    pthread_mutex_lock(&g_guard_alias_lock);
+    if (!g_guard_aliases_ready && g_guard_host_root_count > 0)
+        fakefs_guard_rebuild_aliases_locked();
+    for (size_t i = 0; i < g_guard_alias_count; i++) {
+        if (g_guard_aliases[i].dev == st->st_dev && g_guard_aliases[i].ino == st->st_ino) {
+            strlcpy(guest_out, g_guard_aliases[i].guest, guest_size);
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_guard_alias_lock);
+    return found;
+}
+
+void fakefs_file_guard_set_protected_roots(const char *const *host_roots, int count) {
+    int registered = 0;
+    pthread_mutex_lock(&g_guard_alias_lock);
+    free(g_guard_host_roots);
+    g_guard_host_roots = NULL;
+    g_guard_host_root_count = 0;
+    g_guard_alias_count = 0;
+    g_guard_aliases_ready = false;
+    atomic_store_explicit(&g_guard_roots_active, 0, memory_order_release);
+    if (host_roots != NULL && count > 0) {
+        if (count > FAKEFS_GUARD_MAX_PROTECTED_ROOTS)
+            count = FAKEFS_GUARD_MAX_PROTECTED_ROOTS;
+        g_guard_host_roots = calloc((size_t)count, sizeof(*g_guard_host_roots));
+        if (g_guard_host_roots != NULL) {
+            for (int i = 0; i < count; i++) {
+                char root[PATH_MAX];
+                if (!fakefs_guard_copy_abs_path(root, sizeof(root), host_roots[i]))
+                    continue;
+                strlcpy(g_guard_host_roots[g_guard_host_root_count], root, PATH_MAX);
+                g_guard_host_root_count++;
+            }
+            registered = g_guard_host_root_count;
+        }
+    }
+    atomic_store_explicit(&g_guard_roots_active, registered > 0 ? 1 : 0,
+                          memory_order_release);
+    pthread_mutex_unlock(&g_guard_alias_lock);
+    fprintf(stderr, "fakefs: file-guard protected host roots registered: %d\n", registered);
+}
+
+void fakefs_file_guard_invalidate_aliases(void) {
+    if (!fakefs_file_guard_aliases_active())
+        return;
+    pthread_mutex_lock(&g_guard_alias_lock);
+    g_guard_aliases_ready = false;
+    pthread_mutex_unlock(&g_guard_alias_lock);
+}
+
 /* [FEAT-minis-fileguard] Ask the host whether a delete/replace may proceed.
  * Called from fakefs_unlink / fakefs_rmdir / fakefs_rename(onto existing)
  * BEFORE anything is removed and OUTSIDE the fakefs db lock. The host may
@@ -408,9 +690,55 @@ static bool fakefs_file_guard_path_is_monitored(const char *path) {
            (guest[10] == '/' || guest[10] == '\0');
 }
 
-/* [R19.5] Ask the hook for a verdict (0 allow, 1 allow-protected, 2 deny) on
- * a guest path. Returns 0 when there is no hook or the path is not under
- * /var/minis; an unexpected verdict is treated as a denial (fail closed). */
+/* [R19.6] Resolve a guest path to the REAL host file (not just bind mounts):
+ * bind/translate paths use the forward table; a plain fakefs virtual path is
+ * <host path of mount->root_fd>/<path relative to the mount>. Returns false
+ * and leaves out empty when no host path can be produced. */
+static bool fakefs_file_guard_host_path(struct mount *mount, const char *guest_path,
+                                        char *out, size_t out_size) {
+    if (out == NULL || out_size < 2)
+        return false;
+    out[0] = '\0';
+    if (mount == NULL || guest_path == NULL || guest_path[0] != '/')
+        return false;
+    char translated[PATH_MAX];
+    if (bind_mount_translate_path_ex(guest_path, translated, sizeof(translated), NULL) &&
+        translated[0] == '/') {
+        strlcpy(out, translated, out_size);
+        return true;
+    }
+    char root_abs[PATH_MAX];
+    if (fcntl(mount->root_fd, F_GETPATH, root_abs) != 0)
+        return false;
+    root_abs[PATH_MAX - 1] = '\0';
+    const char *rel = fix_path(guest_path);
+    if (rel == NULL)
+        return false;
+    while (*rel == '/')
+        rel++;
+    int n = snprintf(out, out_size, "%s/%s", root_abs, rel);
+    return n > 0 && (size_t)n < out_size;
+}
+
+/* [R19.5/R19.6] Ask the hook for a verdict (0 allow, 1 allow-protected, 2
+ * deny) with an explicit guest path and the REAL host path being changed.
+ * Returns 0 when there is no hook; an unexpected verdict is a denial. */
+static int fakefs_file_guard_call_hook_ex(const char *guest_path, const char *host_abs,
+                                          int op, bool is_dir) {
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (hook == NULL || guest_path == NULL)
+        return FAKEFS_GUARD_ALLOW;
+    uint64_t fs_context = (current != NULL && current->group != NULL)
+        ? current->group->fs_context : 0;
+    int verdict = hook(guest_path, host_abs != NULL ? host_abs : "", op, is_dir, fs_context);
+    if (verdict == FAKEFS_GUARD_ALLOW || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
+        return verdict;
+    return FAKEFS_GUARD_DENY;
+}
+
+/* [R19.6] Same for a /var/minis guest path: passes the real host file path
+ * for plain fakefs virtual files too, so the Swift side can stash the bytes
+ * (it falls back to allowing when host_abs is empty). */
 static int fakefs_file_guard_call_hook(const char *path, int op) {
     fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
     if (hook == NULL || path == NULL)
@@ -423,16 +751,11 @@ static int fakefs_file_guard_call_hook(const char *path, int op) {
         snprintf(normalized, sizeof(normalized), "/%s", path);
         guest = normalized;
     }
-    char host_abs[MAX_PATH];
+    char host_abs[PATH_MAX];
     host_abs[0] = '\0';
-    if (!bind_mount_translate_path_ex(guest, host_abs, sizeof(host_abs), NULL))
+    if (!fakefs_file_guard_host_path(g_fakefs_mount, guest, host_abs, sizeof(host_abs)))
         host_abs[0] = '\0';
-    uint64_t fs_context = (current != NULL && current->group != NULL)
-        ? current->group->fs_context : 0;
-    int verdict = hook(guest, host_abs, op, false, fs_context);
-    if (verdict == FAKEFS_GUARD_ALLOW || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
-        return verdict;
-    return FAKEFS_GUARD_DENY;
+    return fakefs_file_guard_call_hook_ex(guest, host_abs, op, false);
 }
 
 /* open(2): the file already exists (stat succeeded) and the open may change
@@ -452,7 +775,10 @@ static int fakefs_file_guard_call_hook(const char *path, int op) {
  *   - an existing regular file allowed as NOT protected (folder switch off):
  *     NO — the folder may become protected while this fd is open, so the
  *     first write/ftruncate re-checks the path through the hook;
- *   - no hook installed yet: NO (the first write re-checks once installed). */
+ *   - no hook installed yet: NO (the first write re-checks once installed);
+ *   - [R19.6] a hard-link alias of a protected inode reached through any
+ *     guest path: the hook is asked about the representative protected guest
+ *     path with host_abs = the real host file being opened. */
 static int fakefs_file_guard_open_check(struct mount *mount, const char *path,
                                         int flags, bool translated,
                                         const char *host_abs, bool *out_checked) {
@@ -465,13 +791,19 @@ static int fakefs_file_guard_open_check(struct mount *mount, const char *path,
         *out_checked = true;
         return FAKEFS_GUARD_ALLOW;
     }
-    if (!fakefs_file_guard_path_is_monitored(path)) {
-        *out_checked = true;
-        return FAKEFS_GUARD_ALLOW;
-    }
     /* O_CREAT|O_EXCL either fails EEXIST on an existing name (nothing is
      * touched) or creates a brand-new file. */
     if ((flags & O_CREAT_) && (flags & O_EXCL_)) {
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
+    bool monitored = fakefs_file_guard_path_is_monitored(path);
+    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    if (!monitored && hook == NULL) {
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
+    if (!monitored && !fakefs_file_guard_aliases_active()) {
         *out_checked = true;
         return FAKEFS_GUARD_ALLOW;
     }
@@ -489,10 +821,37 @@ static int fakefs_file_guard_open_check(struct mount *mount, const char *path,
         *out_checked = true;
         return FAKEFS_GUARD_ALLOW;
     }
-    fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
+    char normalized[MAX_PATH];
+    const char *guest = path;
+    if (path[0] != '/') {
+        snprintf(normalized, sizeof(normalized), "/%s", path);
+        guest = normalized;
+    }
+    char alias_guest[MAX_PATH];
+    alias_guest[0] = '\0';
+    bool promoted = false;
+    if (guard_st.st_nlink > 1 && fakefs_file_guard_aliases_active() &&
+        fakefs_guard_alias_lookup(&guard_st, alias_guest, sizeof(alias_guest)))
+        promoted = true;
+    if (!monitored && !promoted) {
+        *out_checked = true;
+        return FAKEFS_GUARD_ALLOW;
+    }
     if (hook == NULL)
         return FAKEFS_GUARD_ALLOW;      /* re-check at first write */
-    int verdict = fakefs_file_guard_call_hook(path, FAKEFS_GUARD_WRITE);
+    char actual_host[PATH_MAX];
+    actual_host[0] = '\0';
+    if (translated) {
+        if (host_abs != NULL && host_abs[0] != '\0')
+            strlcpy(actual_host, host_abs, sizeof(actual_host));
+    } else if (!fakefs_file_guard_host_path(mount, guest, actual_host, sizeof(actual_host))) {
+        actual_host[0] = '\0';
+    }
+    /* The alias promotion path always has a real host file; a plain monitored
+     * path without a resolved host path keeps the old empty-host behaviour and
+     * Swift decides from guest_path alone. */
+    int verdict = fakefs_file_guard_call_hook_ex(promoted ? alias_guest : guest,
+                                                 actual_host, FAKEFS_GUARD_WRITE, false);
     if (verdict == FAKEFS_GUARD_DENY)
         return verdict;
     if (!writable || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
@@ -500,18 +859,23 @@ static int fakefs_file_guard_open_check(struct mount *mount, const char *path,
     return verdict;
 }
 
-/* truncate(2)/truncate64(2) -> fakefs_setattr(attr_size). */
+/* truncate(2)/truncate64(2) -> fakefs_setattr(attr_size). [R19.6] Hard-link
+ * aliases of protected inodes are promoted here too: any guest path whose
+ * real host file has st_nlink > 1 may hit the protected inode set. */
 static int fakefs_file_guard_truncate_verdict(struct mount *mount, const char *path) {
     if (path == NULL)
         return FAKEFS_GUARD_ALLOW;
     fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
     if (hook == NULL)
         return FAKEFS_GUARD_ALLOW;
-    if (!fakefs_file_guard_path_is_monitored(path))
+    bool monitored = fakefs_file_guard_path_is_monitored(path);
+    if (!monitored && !fakefs_file_guard_aliases_active())
         return FAKEFS_GUARD_ALLOW;
-    char guard_host[MAX_PATH];
+    char guard_host[PATH_MAX];
+    guard_host[0] = '\0';
     struct stat guard_st;
-    if (bind_mount_translate_path_ex(path, guard_host, sizeof(guard_host), NULL)) {
+    bool translated = bind_mount_translate_path_ex(path, guard_host, sizeof(guard_host), NULL);
+    if (translated) {
         if (stat(guard_host, &guard_st) != 0)
             return FAKEFS_GUARD_ALLOW;
     } else {
@@ -520,56 +884,144 @@ static int fakefs_file_guard_truncate_verdict(struct mount *mount, const char *p
     }
     if (!S_ISREG(guard_st.st_mode))
         return FAKEFS_GUARD_ALLOW;
-    return fakefs_file_guard_call_hook(path, FAKEFS_GUARD_TRUNCATE);
+    char normalized[MAX_PATH];
+    const char *guest = path;
+    if (path[0] != '/') {
+        snprintf(normalized, sizeof(normalized), "/%s", path);
+        guest = normalized;
+    }
+    char alias_guest[MAX_PATH];
+    alias_guest[0] = '\0';
+    bool promoted = false;
+    if (guard_st.st_nlink > 1 && fakefs_file_guard_aliases_active() &&
+        fakefs_guard_alias_lookup(&guard_st, alias_guest, sizeof(alias_guest)))
+        promoted = true;
+    if (!monitored && !promoted)
+        return FAKEFS_GUARD_ALLOW;
+    if (!translated) {
+        char computed_host[PATH_MAX];
+        if (fakefs_file_guard_host_path(mount, guest, computed_host, sizeof(computed_host)))
+            strlcpy(guard_host, computed_host, sizeof(guard_host));
+        else
+            guard_host[0] = '\0';
+    }
+    return fakefs_file_guard_call_hook_ex(promoted ? alias_guest : guest, guard_host,
+                                          FAKEFS_GUARD_TRUNCATE, false);
 }
 
-/* [R19.5] First write / ftruncate on a descriptor that was NOT settled at
- * open (opened while its folder was unprotected, or before the hook was
- * installed). The host fd is resolved back to a guest path and handed to the
- * same hook. Once allowed (or once nothing can be protected through it) the
- * fd is marked settled, so later writes pay one relaxed atomic load only. */
+/* [R19.5/R19.6] First write / ftruncate / mmap on a descriptor that was NOT
+ * settled at open, or on a settled descriptor whose inode is now a hard-link
+ * alias of a protected file. The host fd is resolved back to a guest path and
+ * handed to the same hook. Once allowed (or once nothing can be protected
+ * through it) the fd is marked settled; when the hook is not installed yet it
+ * stays unsettled so the first write after installation re-checks. */
 #define FAKEFS_GUARD_FD_NO_HOOK    (-2)
+
+/* True only when a SETTLED fd must be re-checked because fstat(2) says its
+ * inode has a hard link inside a protected root (e.g. the file was linked
+ * into a protected folder, or a protected folder was enabled, after open).
+ * An unlinked fd (st_nlink == 0) is NOT a reason to re-check a settled fd:
+ * it was already allowed/backed up at open or on its first write. */
+static bool fakefs_file_guard_fd_alias_risk(struct fd *fd) {
+    if (fd == NULL || fd->real_fd < 0 || !fakefs_file_guard_aliases_active())
+        return false;
+    struct stat st;
+    if (fstat(fd->real_fd, &st) != 0)
+        return false;
+    if (st.st_nlink <= 1)
+        return false;
+    char alias_guest[MAX_PATH];
+    return fakefs_guard_alias_lookup(&st, alias_guest, sizeof(alias_guest));
+}
+
 static int fakefs_file_guard_fd_check(struct fd *fd, int op) {
     if (fd == NULL || fd->real_fd < 0)
-        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* nothing can be resolved: settle */
+        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* no host file behind it */
     fakefs_file_guard_hook_t hook = atomic_load_explicit(&g_file_guard_hook, memory_order_acquire);
     if (hook == NULL)
         return FAKEFS_GUARD_FD_NO_HOOK;
     int host_flags = fcntl(fd->real_fd, F_GETFL, 0);
     if (host_flags >= 0 && (host_flags & O_ACCMODE) == O_RDONLY)
         return FAKEFS_GUARD_ALLOW_PROTECTED;    /* cannot write through it */
+    struct stat fst;
+    if (fstat(fd->real_fd, &fst) != 0)
+        return FAKEFS_GUARD_DENY;               /* cannot inspect: fail closed */
+    if (fst.st_nlink == 0)
+        return FAKEFS_GUARD_DENY;               /* unlinked inode: no host backup */
     char host_path[PATH_MAX];
     host_path[0] = '\0';
-    if (fcntl(fd->real_fd, F_GETPATH, host_path) != 0) {
-        host_path[0] = '\0';
-        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* unlinked/anon: no named file */
-    }
-    host_path[PATH_MAX - 1] = '\0';
+    bool got_host = (fcntl(fd->real_fd, F_GETPATH, host_path) == 0 && host_path[0] != '\0');
+    if (got_host)
+        host_path[PATH_MAX - 1] = '\0';
     char guest[MAX_PATH];
     guest[0] = '\0';
-    if (!fakefs_bind_mount_resolve_path(host_path, guest, sizeof(guest))) {
-        /* Not a bind-mount / path-translate host path. A plain fakefs file is
-         * not reverse-mapped here: rely on the path-level open guard. */
-        return FAKEFS_GUARD_ALLOW_PROTECTED;
+    bool got_guest = false;
+    if (got_host && fakefs_bind_mount_resolve_path(host_path, guest, sizeof(guest))) {
+        got_guest = (guest[0] == '/');
     }
-    uint64_t fs_context = (current != NULL && current->group != NULL)
-        ? current->group->fs_context : 0;
-    int verdict = hook(guest, host_path, op, false, fs_context);
-    if (verdict == FAKEFS_GUARD_ALLOW || verdict == FAKEFS_GUARD_ALLOW_PROTECTED)
-        return verdict;
-    return FAKEFS_GUARD_DENY;
+    if (!got_guest) {
+        guest[0] = '\0';
+        /* [R19.6] Plain fakefs virtual files: generic_getpath() maps the real
+         * host fd (data/...) back to the guest path through the mount table
+         * (realfs_getpath + mount->point). "/" is the "outside source"
+         * fallback of realfs_getpath and is never trusted as a guest path. */
+        if (generic_getpath(fd, guest) == 0 && guest[0] == '/' &&
+            strcmp(guest, "/") != 0)
+            got_guest = true;
+        else
+            guest[0] = '\0';
+    }
+    char alias_guest[MAX_PATH];
+    alias_guest[0] = '\0';
+    bool promoted = false;
+    if (fst.st_nlink > 1 && fakefs_file_guard_aliases_active() &&
+        fakefs_guard_alias_lookup(&fst, alias_guest, sizeof(alias_guest)))
+        promoted = true;
+    if (!got_host || (!got_guest && !promoted)) {
+        /* An unlinked/renamed-away or otherwise unresolvable fd: the Swift
+         * side treats a non-lstat-able hostPath as "nothing to save" and
+         * allows, so never hand it an uncertain path. Fail closed. */
+        return FAKEFS_GUARD_DENY;
+    }
+    if (!promoted && !fakefs_file_guard_path_is_monitored(guest))
+        return FAKEFS_GUARD_ALLOW_PROTECTED;    /* ordinary path: settle */
+    return fakefs_file_guard_call_hook_ex(promoted ? alias_guest : guest,
+                                          host_path, op, false);
 }
 
-/* Shared by the write/pwrite wrappers. */
+/* Shared by the write/pwrite/ftruncate/mmap wrappers. */
 static bool fakefs_file_guard_before_write(struct fd *fd) {
-    if (atomic_load_explicit(&fd->file_guard_checked, memory_order_acquire))
+    bool checked = atomic_load_explicit(&fd->file_guard_checked, memory_order_acquire);
+    if (checked && !fakefs_file_guard_fd_alias_risk(fd))
         return true;
     int verdict = fakefs_file_guard_fd_check(fd, FAKEFS_GUARD_WRITE);
     if (verdict == FAKEFS_GUARD_DENY)
         return false;
-    if (verdict != FAKEFS_GUARD_FD_NO_HOOK)
+    if (!checked && verdict != FAKEFS_GUARD_FD_NO_HOOK)
         atomic_store_explicit(&fd->file_guard_checked, true, memory_order_release);
     return true;
+}
+
+/* [R19.6] ftruncate(2) shares the same rules as write: an unsettled fd is
+ * checked once (TRUNCATE op) and settled; a settled fd is re-checked only
+ * when its inode is a protected hard-link alias. A read-only fd is left to
+ * the filesystem to refuse. */
+static bool fakefs_file_guard_before_ftruncate(struct fd *fd) {
+    bool checked = atomic_load_explicit(&fd->file_guard_checked, memory_order_acquire);
+    if (!checked) {
+        int host_flags = fcntl(fd->real_fd, F_GETFL, 0);
+        if (host_flags >= 0 && (host_flags & O_ACCMODE) == O_RDONLY)
+            return true;
+        int verdict = fakefs_file_guard_fd_check(fd, FAKEFS_GUARD_TRUNCATE);
+        if (verdict == FAKEFS_GUARD_DENY)
+            return false;
+        if (verdict != FAKEFS_GUARD_FD_NO_HOOK)
+            atomic_store_explicit(&fd->file_guard_checked, true, memory_order_release);
+        return true;
+    }
+    if (!fakefs_file_guard_fd_alias_risk(fd))
+        return true;
+    return fakefs_file_guard_fd_check(fd, FAKEFS_GUARD_TRUNCATE) != FAKEFS_GUARD_DENY;
 }
 
 /* fakefs_fdops.write / .pwrite [R19.5]. The realfs implementations are one
@@ -584,6 +1036,30 @@ static ssize_t fakefs_pwrite(struct fd *fd, const void *buf, size_t bufsize, off
     if (!fakefs_file_guard_before_write(fd))
         return _EPERM;
     return realfs_pwrite(fd, buf, bufsize, off);
+}
+
+/* [R19.6] Writable shared mappings write memory directly after mmap returns,
+ * so a later write(2) check would never see the change. Check BEFORE the
+ * mapping is established: DENY -> EPERM and nothing is mapped; allow (or an
+ * already protected+backed-up fd) -> proceed and settle. MAP_PRIVATE copies
+ * on write and never changes the file, so it is not intercepted here. */
+static int fakefs_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages,
+                       off_t offset, int prot, int flags) {
+    if ((flags & MMAP_SHARED) && (prot & P_WRITE) &&
+        !fakefs_file_guard_before_write(fd))
+        return _EPERM;
+    return realfs_mmap(fd, mem, start, pages, offset, prot, flags);
+}
+
+/* Called from kernel/mmap.c outside the mm lock (pre-check, may prompt) and
+ * from kernel/memory.c pt_set_flags() when mprotect upgrades an existing
+ * P_SHARED file page to P_WRITE. Only fakefs fds are ours. */
+bool fakefs_file_guard_shared_write_check(struct fd *fd) {
+    if (fd == NULL || fd->mount == NULL || fd->mount->fs != &fakefs)
+        return true;
+    if (fd->real_fd < 0)
+        return true;    /* no host regular file behind it */
+    return fakefs_file_guard_before_write(fd);
 }
 
 /* Auto-create a meta.db entry for a path under a bind mount.
@@ -624,6 +1100,11 @@ static inode_t bind_mount_ensure_inode(struct fakefs_db *fs, struct mount *mount
 
 // this exists only to override readdir to fix the returned inode numbers
 static struct fd_ops fakefs_fdops;
+/* [R19.6] fds opened through the path-translate hook keep realfs_fdops'
+ * readdir/read semantics but get fakefs' write/pwrite/mmap wrappers so the
+ * first-write/ftruncate/mmap guard covers per-session workspace and offloads
+ * too. (They used to return early with realfs_fdops, skipping the re-check.) */
+static struct fd_ops fakefs_hook_fdops;
 
 static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, int mode) {
     struct fakefs_db *fs = &mount->fakefs;
@@ -695,6 +1176,8 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
             fd->fake_inode = (ino_t)host_stat.st_ino;
         else
             fd->fake_inode = 1;  /* non-zero so the ENOENT branch below is skipped */
+        fd->ops = &fakefs_hook_fdops;
+        fd->fake_via_hook = true;
         if (guard_checked)
             atomic_store_explicit(&fd->file_guard_checked, true, memory_order_relaxed);
         return fd;
@@ -811,6 +1294,7 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
         if (link(host_src, host_dst) < 0)
             return errno_map();
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_WRITE);
+        fakefs_file_guard_invalidate_aliases();
         return 0;
     }
     (void)src_bind; (void)dst_bind;
@@ -822,6 +1306,7 @@ static int fakefs_link(struct mount *mount, const char *src, const char *dst) {
     }
     path_link(fs, src, dst);
     db_commit(fs);
+    fakefs_file_guard_invalidate_aliases();
     return 0;
 }
 
@@ -842,6 +1327,7 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
         if (unlink(host_abs) < 0)
             return errno_map();
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
+        fakefs_file_guard_invalidate_aliases();
         return 0;
     }
     /* Auto-create entry if under bind mount so path_unlink won't die */
@@ -870,6 +1356,7 @@ static int fakefs_unlink(struct mount *mount, const char *path) {
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     inode_check_orphaned(mount, ino);
+    fakefs_file_guard_invalidate_aliases();
     return 0;
 }
 
@@ -887,6 +1374,7 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
         if (rmdir(host_abs) < 0)
             return errno_map();
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
+        fakefs_file_guard_invalidate_aliases();
         return 0;
     }
     if (is_under_bind_mount(path))
@@ -907,6 +1395,7 @@ static int fakefs_rmdir(struct mount *mount, const char *path) {
     if (via_bind)
         fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     inode_check_orphaned(mount, ino);
+    fakefs_file_guard_invalidate_aliases();
     return 0;
 }
 
@@ -949,6 +1438,7 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
         if (rename(host_src, host_dst) < 0)
             return errno_map();
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_RENAME);
+        fakefs_file_guard_invalidate_aliases();
         return 0;
     }
     /* [T-ish-bind-host-op-unlocked] Host call first, outside fs->lock. */
@@ -978,6 +1468,7 @@ static int fakefs_rename(struct mount *mount, const char *src, const char *dst) 
         fakefs_record_change(dst, FAKEFS_CHANGE_OP_RENAME);
     if (replaced_ino != 0 && replaced_ino != src_ino)
         inode_check_orphaned(mount, replaced_ino);
+    fakefs_file_guard_invalidate_aliases();
     return 0;
 }
 
@@ -1276,18 +1767,10 @@ static int fakefs_setattr(struct mount *mount, const char *path, struct attr att
 static int fakefs_fsetattr(struct fd *fd, struct attr attr) {
     struct fakefs_db *fs = &fd->mount->fakefs;
     if (attr.type == attr_size) {
-        /* [R19.5] ftruncate(2) on an fd that was not settled at open (opened
-         * for writing while the folder was unprotected) re-checks now. */
-        if (!atomic_load_explicit(&fd->file_guard_checked, memory_order_acquire)) {
-            int host_flags = fcntl(fd->real_fd, F_GETFL, 0);
-            if (host_flags >= 0 && (host_flags & O_ACCMODE) != O_RDONLY) {
-                int verdict = fakefs_file_guard_fd_check(fd, FAKEFS_GUARD_TRUNCATE);
-                if (verdict == FAKEFS_GUARD_DENY)
-                    return _EPERM;
-                if (verdict != FAKEFS_GUARD_FD_NO_HOOK)
-                    atomic_store_explicit(&fd->file_guard_checked, true, memory_order_release);
-            }
-        }
+        /* [R19.5/R19.6] ftruncate on an unsettled fd (or a settled fd that is
+         * now a protected hard-link alias) re-checks before the size change. */
+        if (!fakefs_file_guard_before_ftruncate(fd))
+            return _EPERM;
         return realfs.fsetattr(fd, attr);
     }
     /* If this fd was opened on a hook-routed path, its fake_inode is the
@@ -1449,6 +1932,12 @@ static void __attribute__((constructor)) init_fake_fdops() {
     /* [R19.5] First write / pwrite on an unsettled fd re-checks the FileGuard. */
     fakefs_fdops.write = fakefs_write;
     fakefs_fdops.pwrite = fakefs_pwrite;
+    /* [R19.6] Writable shared mappings must be checked before they exist. */
+    fakefs_fdops.mmap = fakefs_mmap;
+    fakefs_hook_fdops = realfs_fdops;
+    fakefs_hook_fdops.write = fakefs_write;
+    fakefs_hook_fdops.pwrite = fakefs_pwrite;
+    fakefs_hook_fdops.mmap = fakefs_mmap;
 }
 
 /* ===== Public Bind Mount API ===== */
@@ -1747,6 +2236,7 @@ static int fakefs_mount(struct mount *mount) {
     /* Store global reference for bind mount API */
     g_fakefs_mount = mount;
     memset(g_bind_mounts, 0, sizeof(g_bind_mounts));
+    fakefs_file_guard_invalidate_aliases();
 
     return 0;
 }
@@ -1756,6 +2246,7 @@ static int fakefs_umount(struct mount *mount) {
     if (err != SQLITE_OK) {
         printk("sqlite failed to close: %d\n", err);
     }
+    fakefs_file_guard_invalidate_aliases();
     /* return realfs.umount(mount); */
     return 0;
 }

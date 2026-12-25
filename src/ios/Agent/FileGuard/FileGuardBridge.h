@@ -10,6 +10,9 @@
 //  Public surface used from Swift:
 //    FileGuardBridge.installSafely()   — install once, at boot.
 //    FileGuardBridge.isInstalled       — diagnostics / tests.
+//    FileGuardBridge.setProtectedRoots(_:) — [R19.6] report the protected host
+//      roots to fakefs so its hard-link alias index (st_dev, st_ino) can catch
+//      writes through an unprotected alias of a file inside a protected root.
 //
 
 #import <Foundation/Foundation.h>
@@ -28,6 +31,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Diagnostics: how many times the hook was entered (any decision).
 + (NSUInteger)hookCallCount;
+
+/// [R19.6] Register the host absolute paths of the currently protected
+/// folders with fakefs (`fakefs_file_guard_set_protected_roots`). Pass an
+/// empty array to clear. The C side copies the strings.
++ (void)setProtectedRoots:(NSArray<NSString *> *)roots;
 
 @end
 

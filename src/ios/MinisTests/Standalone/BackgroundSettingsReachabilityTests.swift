@@ -104,7 +104,7 @@ let backupDestinations = between(backup,
 check("Backup destination rows are Buttons that capture the tapped value; they and the add entry use the shared row press style",
       backupDestinations.contains("destinationDetail = .remote(r)")
       && backupDestinations.contains("destinationDetail = .folder(folder)")
-      && backupDestinations.components(separatedBy: ".buttonStyle(SettingsRowButtonStyle())").count - 1 == 3
+      && backupDestinations.components(separatedBy: ".buttonStyle(SettingsNavigationButtonStyle())").count - 1 == 3
       && backupDestinations.components(separatedBy: ".padding(.trailing, 16)").count - 1 == 2)
 check("Backup detail views are constructed only inside the sheet closure",
       backup.contains(".sheet(item: $destinationDetail) { detail in")

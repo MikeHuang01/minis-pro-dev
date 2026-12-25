@@ -79,6 +79,154 @@ final class ProviderDefinitionRuntime {
         var botFieldsSummary: String?
         var botModelsSummary: String?
         var botRulesCount: Int?
+        // [R19.6 BOT-ENGINE] Structured Bot metadata extracted from the script's
+        // literal `fields` / `models` / `rules` declarations and instance hook
+        // names. All optional so R19.4/R19.5 state.json decodes unchanged; when
+        // nil the runtime re-extracts from the installed script on demand.
+        var botFields: [BotField]?
+        var botModels: [BotModel]?
+        var botRules: [BotRule]?
+        var botMethods: [String]?
+    }
+
+    // MARK: - Bot Definition Data Model (R19.6)
+
+    /// One value in a Bot definition's declarative metadata (fields/models/rules).
+    /// Used both for the static extractor and for rule conditions/actions.
+    enum BotValue: Codable, Equatable, Sendable {
+        case string(String)
+        case number(Double)
+        case bool(Bool)
+        case null
+        case array([BotValue])
+        case object([String: BotValue])
+
+        var stringValue: String? {
+            switch self {
+            case .string(let s): return s
+            case .number(let n): return n.rounded() == n ? String(Int(n)) : String(n)
+            case .bool(let b): return b ? "true" : "false"
+            default: return nil
+            }
+        }
+        var intValue: Int? {
+            switch self {
+            case .number(let n): return Int(n)
+            case .string(let s): return Int(s)
+            default: return nil
+            }
+        }
+        var boolValue: Bool? {
+            switch self {
+            case .bool(let b): return b
+            case .number(let n): return n != 0
+            case .string(let s):
+                switch s.lowercased() {
+                case "true", "1", "yes", "on": return true
+                case "false", "0", "no", "off": return false
+                default: return nil
+                }
+            default: return nil
+            }
+        }
+        var objectValue: [String: BotValue]? {
+            if case .object(let o) = self { return o }
+            return nil
+        }
+        var arrayValue: [BotValue]? {
+            if case .array(let a) = self { return a }
+            return nil
+        }
+        /// Bridge back to Foundation for JSONSerialization / JS bridging.
+        var anyValue: Any {
+            switch self {
+            case .string(let s): return s
+            case .number(let n): return n
+            case .bool(let b): return b
+            case .null: return NSNull()
+            case .array(let a): return a.map(\.anyValue)
+            case .object(let o): return o.mapValues(\.anyValue)
+            }
+        }
+        static func from(_ any: Any?) -> BotValue? {
+            guard let any else { return nil }
+            if any is NSNull { return .null }
+            if let s = any as? String { return .string(s) }
+            if let b = any as? Bool { return .bool(b) }
+            if let n = any as? NSNumber {
+                // Distinguish CFBoolean from numeric NSNumber.
+                if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
+                return .number(n.doubleValue)
+            }
+            if let a = any as? [Any] { return .array(a.compactMap { from($0) }) }
+            if let o = any as? [String: Any] {
+                var out: [String: BotValue] = [:]
+                for (k, v) in o { if let value = from(v) { out[k] = value } }
+                return .object(out)
+            }
+            return nil
+        }
+    }
+
+    struct BotFieldOption: Codable, Equatable, Sendable {
+        var value: String
+        var label: String?
+    }
+
+    /// Declarative configuration field from a Bot class's `static fields = [...]`.
+    /// Supported types (normalized): secret, text, select, textarea, url, number, boolean.
+    struct BotField: Codable, Equatable, Sendable {
+        var key: String
+        var type: String
+        var label: String?
+        var defaultValue: String?
+        var options: [BotFieldOption]
+        var placeholder: String?
+        var help: String?
+        var required: Bool
+
+        var displayLabel: String {
+            if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty { return label }
+            return key
+        }
+        var isSecret: Bool { type == "secret" }
+        var isBoolean: Bool { type == "boolean" }
+        var isNumber: Bool { type == "number" }
+        var isSelect: Bool { type == "select" && !options.isEmpty }
+    }
+
+    /// Declarative model from `models = [...]` (instance or static property).
+    struct BotModel: Codable, Equatable, Sendable {
+        var id: String
+        var name: String?
+        var contextWindow: Int?
+        var maxOutputTokens: Int?
+        var supportsReasoning: Bool?
+        var supportsVision: Bool?
+        var provider: String?
+    }
+
+    /// Declarative request rule from `rules = [...]`. Coexists with flat hooks.
+    /// - `when`: optional condition object. Keys: `model` (glob or glob array),
+    ///   `providerId` (string/array), `url` (glob), `method` (string/array),
+    ///   `stream` (bool), `headers` (name→glob), `body` (dotted path→value/glob).
+    ///   All present keys must match; an absent/empty `when` matches everything.
+    /// - `default`: body fields applied only when missing/null in the JSON body.
+    /// - `set`: body fields always overwritten (dotted paths supported).
+    /// - `remove`: dotted body paths deleted.
+    /// - `headers`: header name → string value, or null to remove the header.
+    /// - `stop`: true stops evaluating later rules of the same definition.
+    struct BotRule: Codable, Equatable, Sendable {
+        var when: BotValue?
+        var defaults: [String: BotValue]?
+        var set: [String: BotValue]?
+        var remove: [String]?
+        var headers: [String: BotValue]?
+        var stop: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case when, defaults = "default", set, remove, headers, stop
+        }
     }
     struct Entry: Codable, Identifiable, Equatable, Sendable {
         var id: UUID = UUID()
@@ -131,34 +279,166 @@ final class ProviderDefinitionRuntime {
 
     var isEnabled: Bool { get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true } set { UserDefaults.standard.set(newValue, forKey: enabledKey) } }
 
-    /// [R19.5 BOT-SHIM] Bot `headers(headers, ctx)` reads `ctx.config`. The Pro
-    /// app has no Bot fields/config UI yet, so this is a best-effort read of
-    /// optional UserDefaults entries (`modelProviderDefinition.config.<id>`
-    /// / `providerDefinition.config.<id>`, JSON Data/String or dictionary) and
-    /// otherwise an empty object. It never executes definition code.
+    /// [R19.5 BOT-SHIM] Bot `headers(headers, ctx)` reads `ctx.config`. This is
+    /// the R19.5 signature kept for source-contract stability: it reads optional
+    /// UserDefaults entries (`modelProviderDefinition.config.<id>` /
+    /// `providerDefinition.config.<id>`, JSON Data/String or dictionary) and
+    /// otherwise an empty object. R19.6 adds field defaults + typed coercion in
+    /// the overload below. It never executes definition code.
     static func botConfig(for definition: Definition) -> [String: Any] {
+        botConfig(for: definition, fields: definition.botFields ?? [])
+    }
+
+    /// [R19.6 BOT-ENGINE] Effective `ctx.config`: field defaults overlaid by the
+    /// persisted config values (highest precedence: `modelProviderDefinition.config.<definition.id>`,
+    /// then `<botProviderId>`, then the legacy `providerDefinition.config.*`
+    /// keys). Values are coerced to the field's declared type (number → Double,
+    /// boolean → Bool) so scripts can use `ctx.config.region` / `ctx.config.timeout`
+    /// naturally.
+    static func botConfig(for definition: Definition, fields: [BotField]) -> [String: Any] {
+        let types = Dictionary(fields.map { ($0.key, $0.type) }, uniquingKeysWith: { a, _ in a })
+        func coerce(_ value: Any, key: String) -> Any {
+            switch types[key] {
+            case "number":
+                if let n = value as? NSNumber, !(value is String) { return n.doubleValue }
+                if let s = value as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return d }
+            case "boolean":
+                if let b = value as? Bool { return b }
+                if let n = value as? NSNumber { return n.boolValue }
+                if let s = value as? String {
+                    switch s.lowercased() {
+                    case "true", "1", "yes", "on": return true
+                    case "false", "0", "no", "off": return false
+                    default: break
+                    }
+                }
+            default:
+                if let s = value as? String { return s }
+                if let n = value as? NSNumber {
+                    if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+                    return n.doubleValue.rounded() == n.doubleValue ? String(n.intValue) : String(n.doubleValue)
+                }
+            }
+            return value
+        }
         var result: [String: Any] = [:]
+        for field in fields {
+            if let raw = field.defaultValue {
+                let value: Any
+                if field.isBoolean { value = (raw.lowercased() == "true" || raw == "1") }
+                else if field.isNumber, let d = Double(raw) { value = d }
+                else { value = raw }
+                result[field.key] = coerce(value, key: field.key)
+            }
+        }
         let defaults = UserDefaults.standard
         var ids: [String] = [definition.id]
         if let providerId = definition.botProviderId, !providerId.isEmpty, providerId != definition.id {
             ids.append(providerId)
         }
-        for id in ids {
-            for prefix in ["modelProviderDefinition.config.", "providerDefinition.config."] {
-                let key = prefix + id
-                if let data = defaults.data(forKey: key),
-                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    for (k, v) in object { result[k] = v }
-                } else if let string = defaults.string(forKey: key),
-                          let data = string.data(using: .utf8),
-                          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    for (k, v) in object { result[k] = v }
-                } else if let dictionary = defaults.dictionary(forKey: key) {
-                    for (k, v) in dictionary { result[k] = v }
-                }
+        // Lowest → highest precedence: legacy prefix for both ids, then the
+        // Bot provider id, then this installation's own definition id.
+        var readOrder: [(String, String)] = ids.map { ("providerDefinition.config.", $0) }
+            + ids.map { ("modelProviderDefinition.config.", $0) }
+        if let ownIndex = readOrder.firstIndex(where: { $0.0 == "modelProviderDefinition.config." && $0.1 == definition.id }) {
+            let own = readOrder.remove(at: ownIndex)
+            readOrder.append(own)
+        }
+        for (prefix, id) in readOrder {
+            let key = prefix + id
+            var object: [String: Any]?
+            if let data = defaults.data(forKey: key),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                object = parsed
+            } else if let string = defaults.string(forKey: key),
+                      let data = string.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                object = parsed
+            } else if let dictionary = defaults.dictionary(forKey: key) {
+                object = dictionary
+            }
+            if let object {
+                for (k, v) in object { result[k] = coerce(v, key: k) }
             }
         }
         return result
+    }
+
+    /// [R19.6 BOT-ENGINE] Persist the configuration form's values as JSON Data
+    /// under `modelProviderDefinition.config.<definition.id>` (and mirror to the
+    /// Bot provider id key when different, so both legacy and current readers
+    /// resolve the same values). Only declared field keys are written; unknown
+    /// keys are dropped. Returns the normalized dictionary that was stored.
+    @discardableResult
+    static func saveBotConfig(_ values: [String: String], for definition: Definition,
+                              fields: [BotField]? = nil) -> [String: String] {
+        var stored: [String: String] = [:]
+        let declared = fields ?? definition.botFields ?? []
+        for field in declared {
+            if let value = values[field.key] { stored[field.key] = value }
+        }
+        // Keep any previously stored keys not declared in the static field list
+        // (e.g. dynamic fields) instead of silently erasing them.
+        if let data = UserDefaults.standard.data(forKey: "modelProviderDefinition.config.\(definition.id)"),
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in existing where stored[k] == nil {
+                if let s = v as? String { stored[k] = s }
+                else if let n = v as? NSNumber {
+                    stored[k] = CFGetTypeID(n) == CFBooleanGetTypeID() ? (n.boolValue ? "true" : "false") : n.stringValue
+                }
+            }
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: stored, options: [.sortedKeys]) {
+            UserDefaults.standard.set(data, forKey: "modelProviderDefinition.config.\(definition.id)")
+            if let botId = definition.botProviderId, !botId.isEmpty, botId != definition.id {
+                UserDefaults.standard.set(data, forKey: "modelProviderDefinition.config.\(botId)")
+            }
+        }
+        return stored
+    }
+
+    /// [R19.6 BOT-ENGINE] Fields for the config form. Uses the structured copy
+    /// persisted at install; falls back to re-extracting from the installed
+    /// script for definitions installed by R19.4/R19.5 (old state.json).
+    func botFields(for definition: Definition) -> [BotField] {
+        if let fields = definition.botFields { return fields }
+        guard let source = sourceText(for: definition) else { return [] }
+        return Self.extractBotMetadata(from: source)?.fields ?? []
+    }
+
+    /// [R19.6 BOT-ENGINE] Rules for one definition, with the same old-state
+    /// fallback as `botFields(for:)`.
+    func botRules(for definition: Definition) -> [BotRule] {
+        if let rules = definition.botRules { return rules }
+        guard let source = sourceText(for: definition) else { return [] }
+        return Self.extractBotMetadata(from: source)?.rules ?? []
+    }
+
+    /// [R19.6 BOT-ENGINE] Union of models declared by every enabled definition
+    /// associated with `providerId`, in installation order, de-duplicated by
+    /// model id (first definition wins). Used by ProviderConfigStore to surface
+    /// Bot-provided models in the model list/picker/routing.
+    func botModels(for providerId: String) -> [BotModel] {
+        let active = activeState(providerId: providerId).definitions
+        var seen = Set<String>()
+        var result: [BotModel] = []
+        for definition in active {
+            let models = definition.botModels ?? sourceText(for: definition)
+                .flatMap { Self.extractBotMetadata(from: $0)?.models } ?? []
+            for model in models where seen.insert(model.id).inserted {
+                result.append(model)
+            }
+        }
+        return result
+    }
+
+    /// Reads the installed script text for a definition (nil when the record is
+    /// missing or the file name is not a plain file name). Never executes code.
+    private func sourceText(for definition: Definition) -> String? {
+        let name = definition.fileName
+        guard !name.isEmpty, URL(fileURLWithPath: name).lastPathComponent == name,
+              name != ".", name != ".." else { return nil }
+        return try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
     }
 
     /// One consistent, lock-brief read for UI refresh (`definitions` + newest-first `entries`).
@@ -239,7 +519,7 @@ final class ProviderDefinitionRuntime {
 
     @discardableResult func install(source: String, name: String? = nil, sourceLabel: String = "file") throws -> Definition {
         guard source.utf8.count <= maxSourceBytes else {
-            throw NSError(domain: "ProviderDefinition", code: 8, userInfo: [NSLocalizedDescriptionKey: "Definition source is too large (limit 1 MB)"])
+            throw NSError(domain: "ProviderDefinition", code: 8, userInfo: [NSLocalizedDescriptionKey: pdLocalized("Definition source is too large (limit 1 MB)")])
         }
         let digest = SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
         // R19.4/R19.5 PROV-SAFETY: validate syntax WITHOUT executing top-level
@@ -262,7 +542,9 @@ final class ProviderDefinitionRuntime {
                                 botProviderId: bot?.providerId, botClassName: bot?.className,
                                 botBaseClass: bot?.baseClass, botAPIVersion: bot?.apiVersion,
                                 botFieldsSummary: bot?.fieldsSummary,
-                                botModelsSummary: bot?.modelsSummary, botRulesCount: bot?.rulesCount)
+                                botModelsSummary: bot?.modelsSummary, botRulesCount: bot?.rulesCount,
+                                botFields: bot?.fields, botModels: bot?.models,
+                                botRules: bot?.rules, botMethods: bot?.methods)
         lock.lock(); defer { lock.unlock() }
         loadLocked()
         state.definitions.removeAll { $0.id == id }
@@ -308,6 +590,10 @@ final class ProviderDefinitionRuntime {
         let fieldsSummary: String?
         let modelsSummary: String?
         let rulesCount: Int?
+        let fields: [BotField]
+        let models: [BotModel]
+        let rules: [BotRule]
+        let methods: [String]
     }
 
     private static func extractBotMetadata(from source: String) -> BotMetadata? {
@@ -329,15 +615,16 @@ final class ProviderDefinitionRuntime {
             let version = props["version"]
             let api = props["api"].flatMap { Double($0) }.map { Int($0) }
             guard providerId != nil || displayName != nil || version != nil || base != nil else { continue }
-            let fields = Self.extractStringList(
-                in: body,
-                propertyPattern: #"(?:static\s+)?fields\s*=\s*\["#,
-                keyPattern: #"\bkey\s*:\s*(['"])([^'"]*)\1"#)
-            let models = Self.extractStringList(
-                in: body,
-                propertyPattern: #"(?:static\s+)?models\s*=\s*\["#,
-                keyPattern: #"\bid\s*:\s*(['"])([^'"]*)\1"#)
             let rulesCount = Self.extractRulesCount(from: body)
+            // [R19.6 BOT-ENGINE] Structured literal extraction. This is purely
+            // textual: install still never executes definition code. Dynamic
+            // (computed) fields/models/rules are outside the static contract.
+            let fieldsValue = Self.extractBotValue(in: body, propertyPattern: #"(?:static\s+)?fields\s*=\s*\["#)
+            let modelsValue = Self.extractBotValue(in: body, propertyPattern: #"(?:static\s+)?models\s*=\s*\["#)
+            let rulesValue = Self.extractBotValue(in: body, propertyPattern: #"(?:static\s+)?rules\s*=\s*\["#)
+            let fields = Self.parseBotFields(fieldsValue)
+            let models = Self.parseBotModels(modelsValue)
+            let rules = Self.parseBotRules(rulesValue)
             return BotMetadata(
                 className: className,
                 baseClass: base,
@@ -345,12 +632,329 @@ final class ProviderDefinitionRuntime {
                 displayName: displayName,
                 version: version,
                 apiVersion: api,
-                fieldsSummary: fields.isEmpty ? nil : fields.joined(separator: ", "),
-                modelsSummary: models.isEmpty ? nil : models.joined(separator: ", "),
-                rulesCount: rulesCount
+                fieldsSummary: fields.isEmpty ? nil : fields.map(\.key).joined(separator: ", "),
+                modelsSummary: models.isEmpty ? nil : models.map(\.id).joined(separator: ", "),
+                rulesCount: rulesCount,
+                fields: fields,
+                models: models,
+                rules: rules,
+                methods: Self.extractHookNames(from: body)
             )
         }
         return nil
+    }
+
+    private static func extractHookNames(from body: String) -> [String] {
+        let hooks = ["headers", "onRequest", "onResponse", "onStreamEvent"]
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?m)^\s*(?:async\s+)?(headers|onRequest|onResponse|onStreamEvent)\s*\([^)]*\)\s*\{"#) else { return [] }
+        let ns = body as NSString
+        var found = Set<String>()
+        var ordered: [String] = []
+        for match in regex.matches(in: body, options: [], range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: match.range(at: 1))
+            if hooks.contains(name), found.insert(name).inserted { ordered.append(name) }
+        }
+        return ordered
+    }
+
+    // MARK: - Bot Declarative Literal Parser (fields / models / rules)
+
+    private struct JSLiteralReader {
+        let chars: [Character]
+        var i = 0
+        init(_ text: String) { chars = Array(text) }
+
+        mutating func skipTrivia() {
+            while i < chars.count {
+                let c = chars[i]
+                if c.isWhitespace { i += 1; continue }
+                if c == "/", i + 1 < chars.count {
+                    if chars[i + 1] == "/" {
+                        i += 2
+                        while i < chars.count && chars[i] != "\n" { i += 1 }
+                        continue
+                    }
+                    if chars[i + 1] == "*" {
+                        i += 2
+                        while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                        i = min(chars.count, i + 2)
+                        continue
+                    }
+                }
+                break
+            }
+        }
+
+        private static func isIdentStart(_ c: Character) -> Bool {
+            c == "_" || c == "$" || c.isLetter
+        }
+        private static func isIdentPart(_ c: Character) -> Bool {
+            isIdentStart(c) || c.isNumber
+        }
+
+        mutating func parseIdentifier() -> String? {
+            skipTrivia()
+            guard i < chars.count, Self.isIdentStart(chars[i]) else { return nil }
+            let start = i
+            i += 1
+            while i < chars.count && Self.isIdentPart(chars[i]) { i += 1 }
+            return String(chars[start..<i])
+        }
+
+        mutating func parseString() -> String? {
+            skipTrivia()
+            guard i < chars.count, chars[i] == "\"" || chars[i] == "'" || chars[i] == "`" else { return nil }
+            let quote = chars[i]
+            i += 1
+            var out = ""
+            while i < chars.count {
+                let c = chars[i]
+                i += 1
+                if c == quote { return out }
+                if c == "\\" {
+                    guard i < chars.count else { return nil }
+                    let e = chars[i]
+                    i += 1
+                    switch e {
+                    case "n": out.append("\n")
+                    case "r": out.append("\r")
+                    case "t": out.append("\t")
+                    case "b": out.append("\u{08}")
+                    case "f": out.append("\u{0C}")
+                    case "0": out.append("\0")
+                    case "\\": out.append("\\")
+                    case "'": out.append("'")
+                    case "\"": out.append("\"")
+                    case "`": out.append("`")
+                    case "u":
+                        var hex = ""
+                        for _ in 0..<4 where i < chars.count { hex.append(chars[i]); i += 1 }
+                        if let value = UInt32(hex, radix: 16), let scalar = UnicodeScalar(value) {
+                            out.unicodeScalars.append(scalar)
+                        } else { return nil }
+                    case "x":
+                        var hex = ""
+                        for _ in 0..<2 where i < chars.count { hex.append(chars[i]); i += 1 }
+                        if let value = UInt32(hex, radix: 16), let scalar = UnicodeScalar(value) {
+                            out.unicodeScalars.append(scalar)
+                        } else { return nil }
+                    case "\n": break
+                    default: out.append(e)
+                    }
+                    continue
+                }
+                if quote == "`" && c == "$" && i < chars.count && chars[i] == "{" { return nil }
+                out.append(c)
+            }
+            return nil
+        }
+
+        mutating func parseNumber() -> Double? {
+            skipTrivia()
+            let start = i
+            if i < chars.count, chars[i] == "-" || chars[i] == "+" { i += 1 }
+            while i < chars.count {
+                let c = chars[i]
+                if c.isNumber || c == "." || c == "e" || c == "E" || c == "x" || c == "X" || c == "_"
+                    || ((c == "+" || c == "-") && (chars[i - 1] == "e" || chars[i - 1] == "E")) {
+                    i += 1
+                } else { break }
+            }
+            let raw = String(chars[start..<i]).replacingOccurrences(of: "_", with: "")
+            if raw.lowercased().hasPrefix("0x") { return Double(Int(raw.dropFirst(2), radix: 16) ?? 0) }
+            return Double(raw)
+        }
+
+        mutating func parseValue(depth: Int = 0) -> BotValue? {
+            guard depth < 32 else { return nil }
+            skipTrivia()
+            guard i < chars.count else { return nil }
+            let c = chars[i]
+            if c == "{" { return parseObject(depth: depth + 1) }
+            if c == "[" { return parseArray(depth: depth + 1) }
+            if c == "\"" || c == "'" || c == "`" { return parseString().map(BotValue.string) }
+            if c == "-" || c == "+" || c.isNumber { return parseNumber().map(BotValue.number) }
+            if c == "!" {
+                i += 1
+                guard let inner = parseValue(depth: depth + 1) else { return nil }
+                return .bool(!(inner.boolValue ?? true))
+            }
+            if let ident = parseIdentifier() {
+                switch ident {
+                case "true": return .bool(true)
+                case "false": return .bool(false)
+                case "null", "undefined": return .null
+                default: return nil
+                }
+            }
+            return nil
+        }
+
+        mutating func parseArray(depth: Int) -> BotValue? {
+            guard i < chars.count, chars[i] == "[" else { return nil }
+            i += 1
+            var items: [BotValue] = []
+            while true {
+                skipTrivia()
+                guard i < chars.count else { return nil }
+                if chars[i] == "]" { i += 1; return .array(items) }
+                guard let value = parseValue(depth: depth) else { return nil }
+                items.append(value)
+                skipTrivia()
+                guard i < chars.count else { return nil }
+                if chars[i] == "," { i += 1; continue }
+                if chars[i] == "]" { i += 1; return .array(items) }
+                return nil
+            }
+        }
+
+        mutating func parseObject(depth: Int) -> BotValue? {
+            guard i < chars.count, chars[i] == "{" else { return nil }
+            i += 1
+            var object: [String: BotValue] = [:]
+            while true {
+                skipTrivia()
+                guard i < chars.count else { return nil }
+                if chars[i] == "}" { i += 1; return .object(object) }
+                let key: String
+                if chars[i] == "\"" || chars[i] == "'" || chars[i] == "`" {
+                    guard let parsedKey = parseString() else { return nil }
+                    key = parsedKey
+                } else if let ident = parseIdentifier() {
+                    key = ident
+                } else {
+                    return nil
+                }
+                skipTrivia()
+                guard i < chars.count, chars[i] == ":" else { return nil }
+                i += 1
+                guard let value = parseValue(depth: depth) else { return nil }
+                object[key] = value
+                skipTrivia()
+                guard i < chars.count else { return nil }
+                if chars[i] == "," { i += 1; continue }
+                if chars[i] == "}" { i += 1; return .object(object) }
+                return nil
+            }
+        }
+    }
+
+    private static func parseJSValue(_ text: String) -> BotValue? {
+        var reader = JSLiteralReader(text)
+        guard let value = reader.parseValue() else { return nil }
+        reader.skipTrivia()
+        return reader.i >= reader.chars.count ? value : nil
+    }
+
+    private static func extractBotValue(in body: String, propertyPattern: String) -> BotValue? {
+        guard let regex = try? NSRegularExpression(pattern: propertyPattern) else { return nil }
+        let ns = body as NSString
+        guard let match = regex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let open = match.range.location + match.range.length - 1
+        guard let close = Self.matchingDelimiter(in: ns, open: open, openChar: 0x5B, closeChar: 0x5D) else { return nil }
+        let literal = ns.substring(with: NSRange(location: open, length: close - open + 1))
+        return Self.parseJSValue(literal)
+    }
+
+    private static func parseBotFields(_ value: BotValue?) -> [BotField] {
+        guard let items = value?.arrayValue else { return [] }
+        var seen = Set<String>()
+        var fields: [BotField] = []
+        for item in items {
+            guard let o = item.objectValue,
+                  let key = o["key"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !key.isEmpty, seen.insert(key).inserted else { continue }
+            let rawType = (o["type"]?.stringValue ?? "text").lowercased()
+            let type: String
+            switch rawType {
+            case "secret", "password", "apikey": type = "secret"
+            case "select", "enum", "picker", "choice", "dropdown": type = "select"
+            case "textarea", "multiline", "text_area": type = "textarea"
+            case "url", "uri", "endpoint": type = "url"
+            case "number", "int", "integer", "float", "double": type = "number"
+            case "boolean", "bool", "toggle", "switch", "checkbox": type = "boolean"
+            default: type = "text"
+            }
+            var options: [BotFieldOption] = []
+            if let rawOptions = o["options"]?.arrayValue {
+                for opt in rawOptions {
+                    if let s = opt.stringValue {
+                        options.append(BotFieldOption(value: s, label: nil))
+                    } else if let oo = opt.objectValue,
+                              let v = (oo["value"] ?? oo["id"] ?? oo["key"])?.stringValue {
+                        options.append(BotFieldOption(value: v, label: (oo["label"] ?? oo["name"] ?? oo["title"])?.stringValue))
+                    }
+                }
+            }
+            let label = (o["label"] ?? o["title"] ?? o["name"])?.stringValue
+            let placeholder = (o["placeholder"] ?? o["hint"])?.stringValue
+            let help = (o["help"] ?? o["description"] ?? o["desc"] ?? o["tooltip"])?.stringValue
+            let defaultValue = (o["default"] ?? o["defaultValue"])?.stringValue
+            fields.append(BotField(
+                key: key, type: type, label: label, defaultValue: defaultValue, options: options,
+                placeholder: placeholder, help: help, required: o["required"]?.boolValue ?? false))
+        }
+        return fields
+    }
+
+    private static func parseBotModels(_ value: BotValue?) -> [BotModel] {
+        guard let items = value?.arrayValue else { return [] }
+        var seen = Set<String>()
+        var models: [BotModel] = []
+        for item in items {
+            var o: [String: BotValue] = [:]
+            var rawId: String?
+            if let s = item.stringValue {
+                rawId = s
+            } else if let obj = item.objectValue {
+                o = obj
+                rawId = (obj["id"] ?? obj["model"] ?? obj["modelId"] ?? obj["value"])?.stringValue
+            }
+            guard let id = rawId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty, seen.insert(id).inserted else { continue }
+            var model = BotModel(id: id)
+            model.name = (o["name"] ?? o["displayName"] ?? o["label"])?.stringValue
+            model.contextWindow = (o["contextWindow"] ?? o["context_window"] ?? o["contextLength"] ?? o["maxContext"] ?? o["context"])?.intValue
+            model.maxOutputTokens = (o["maxOutputTokens"] ?? o["max_output_tokens"] ?? o["outputTokens"])?.intValue
+            model.supportsReasoning = (o["supportsReasoning"] ?? o["reasoning"] ?? o["supportsReasoningEffort"])?.boolValue
+            if let vision = (o["supportsVision"] ?? o["vision"] ?? o["imageInput"] ?? o["supportsImageInput"])?.boolValue {
+                model.supportsVision = vision
+            } else if let modality = (o["modalities"] ?? o["modality"]) {
+                let joined: String
+                if let s = modality.stringValue { joined = s }
+                else if let arr = modality.arrayValue { joined = arr.compactMap { $0.stringValue }.joined(separator: ",") }
+                else { joined = "" }
+                if !joined.isEmpty {
+                    let lower = joined.lowercased()
+                    model.supportsVision = lower.contains("vision") || lower.contains("image")
+                }
+            }
+            model.provider = (o["provider"] ?? o["vendor"])?.stringValue
+            models.append(model)
+        }
+        return models
+    }
+
+    private static func parseBotRules(_ value: BotValue?) -> [BotRule] {
+        guard let items = value?.arrayValue else { return [] }
+        var rules: [BotRule] = []
+        for item in items {
+            guard let o = item.objectValue else { continue }
+            var rule = BotRule()
+            rule.when = o["when"]
+            rule.defaults = (o["default"] ?? o["defaults"])?.objectValue
+            rule.set = (o["set"] ?? o["body"] ?? o["apply"])?.objectValue
+            if let remove = o["remove"]?.arrayValue {
+                let paths = remove.compactMap { $0.stringValue }
+                if !paths.isEmpty { rule.remove = paths }
+            }
+            rule.headers = (o["headers"] ?? o["header"])?.objectValue
+            rule.stop = o["stop"]?.boolValue
+            let hasAction = rule.defaults != nil || rule.set != nil || rule.remove != nil || rule.headers != nil
+            if hasAction { rules.append(rule) }
+        }
+        return rules
     }
 
     private static func extractStaticProperties(from body: String) -> [String: String] {
@@ -368,22 +972,6 @@ final class ProviderDefinitionRuntime {
             }
         }
         return result
-    }
-
-    private static func extractStringList(in body: String, propertyPattern: String, keyPattern: String) -> [String] {
-        guard let propertyRegex = try? NSRegularExpression(pattern: propertyPattern),
-              let keyRegex = try? NSRegularExpression(pattern: keyPattern) else { return [] }
-        let ns = body as NSString
-        guard let match = propertyRegex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: ns.length)) else { return [] }
-        let open = match.range.location + match.range.length - 1
-        guard let close = Self.matchingDelimiter(in: ns, open: open, openChar: 0x5B, closeChar: 0x5D) else { return [] }
-        let content = ns.substring(with: NSRange(location: open + 1, length: close - open - 1)) as NSString
-        var values: [String] = []
-        for keyMatch in keyRegex.matches(in: content as String, options: [], range: NSRange(location: 0, length: content.length)) {
-            guard keyMatch.numberOfRanges >= 3 else { continue }
-            values.append(content.substring(with: keyMatch.range(at: 2)))
-        }
-        return values
     }
 
     private static func extractRulesCount(from body: String) -> Int? {
@@ -512,13 +1100,13 @@ final class ProviderDefinitionRuntime {
               URL(fileURLWithPath: definition.fileName).lastPathComponent == definition.fileName,
               definition.fileName != ".", definition.fileName != ".." else {
             throw NSError(domain: "ProviderDefinition", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "Installed definition is missing"])
+                          userInfo: [NSLocalizedDescriptionKey: pdLocalized("Installed definition is missing")])
         }
         guard let source = try? String(contentsOf: directory.appendingPathComponent(definition.fileName), encoding: .utf8) else {
             lock.lock(); loadLocked()
             let stillActive = state.definitions.contains { $0.id == definition.id && $0.enabled && $0.providerIds.contains(providerId) }
             lock.unlock()
-            if stillActive { throw NSError(domain: "ProviderDefinition", code: 2, userInfo: [NSLocalizedDescriptionKey: "Installed definition is missing"]) }
+            if stillActive { throw NSError(domain: "ProviderDefinition", code: 2, userInfo: [NSLocalizedDescriptionKey: pdLocalized("Installed definition is missing")]) }
             return nil
         }
         return source
@@ -556,7 +1144,7 @@ final class ProviderDefinitionRuntime {
 
     private static func timeoutError(_ stage: String) -> NSError {
         NSError(domain: "ProviderDefinition", code: 7,
-                userInfo: [NSLocalizedDescriptionKey: "Definition execution timed out (\(stage))"])
+                userInfo: [NSLocalizedDescriptionKey: pdLocalizedFormat("Definition execution timed out (%@)", stage)])
     }
 
     // MARK: - Request Hook
@@ -1014,6 +1602,8 @@ final class ProviderDefinitionRuntime {
         private let source: String
         private let fetchHandler: ProviderDefinitionRuntime.FetchHandler?
         private let botConfig: [String: Any]
+        private let botFields: [BotField]
+        private let botRules: [BotRule]
         private var botProviderInstance: JSValue?
         private var botInstanceError: String?
         private var botInstanceTimedOut = false
@@ -1034,7 +1624,11 @@ final class ProviderDefinitionRuntime {
             self.definition = definition
             self.source = source
             self.fetchHandler = fetchHandler
-            self.botConfig = ProviderDefinitionRuntime.botConfig(for: definition)
+            let extracted = ProviderDefinitionRuntime.extractBotMetadata(from: source)
+            let fields = definition.botFields ?? extracted?.fields ?? []
+            self.botFields = fields
+            self.botRules = definition.botRules ?? extracted?.rules ?? []
+            self.botConfig = ProviderDefinitionRuntime.botConfig(for: definition, fields: fields)
             self.callDeadline = Date().addingTimeInterval(max(0.05, startupTimeout))
             let thread = Thread { [weak self] in
                 guard let self else { return }
@@ -1104,6 +1698,8 @@ final class ProviderDefinitionRuntime {
                 return self.nativeFetch(urlString: urlString, optionsJSON: optionsJSON)
             }
             ctx.setObject(fetchBlock, forKeyedSubscript: "__minisPdFetchNative" as NSString)
+            let localizeBlock: @convention(block) (String) -> String = { key in pdLocalized(key) }
+            ctx.setObject(localizeBlock, forKeyedSubscript: "__minisPdLocalizeNative" as NSString)
 
             self.jsException = nil
             _ = ctx.evaluateScript(ProviderDefinitionRuntime.jsPreamble)
@@ -1126,7 +1722,7 @@ final class ProviderDefinitionRuntime {
                     self.captureBotProvider(context: ctx)
                 } else {
                     self.startupError = NSError(domain: "ProviderDefinition", code: 3,
-                                               userInfo: [NSLocalizedDescriptionKey: "JS load did not produce hooks"])
+                                               userInfo: [NSLocalizedDescriptionKey: pdLocalized("JS load did not produce hooks")])
                 }
             }
             self.baseConsoleMessages = self.consoleMessages
@@ -1153,15 +1749,17 @@ final class ProviderDefinitionRuntime {
         }
 
         /// Bot-style definitions call `registerProvider(Class)` at top level.
-        /// Capture the first registered class and construct one instance for
-        /// `headers(headers, ctx)`. Constructor failure is remembered and only
-        /// raised when a Bot hook is actually needed (flat hooks stay usable).
+        /// Capture the first registered class and construct one instance with the
+        /// effective config (`ctx.config`) so `headers`/`onRequest`/`onResponse`/
+        /// `onStreamEvent` and the base-class shim's `this.config` all share it.
+        /// Constructor failure is remembered and raised when a Bot hook is needed.
         private func captureBotProvider(context: JSContext) {
             guard let active = context.objectForKeyedSubscript("__minisPdActiveProviderClass"),
                   !active.isUndefined, !active.isNull else { return }
             self.jsException = nil
             self.timedOut = false
-            _ = context.evaluateScript("(function(){try{globalThis.__minisPdBotInstance=new __minisPdActiveProviderClass();globalThis.__minisPdBotInstanceError=null;}catch(e){globalThis.__minisPdBotInstance=null;globalThis.__minisPdBotInstanceError=String(e);}})();")
+            let configLiteral = ProviderDefinitionRuntime.jsStringLiteral(Self.jsonString(botConfig))
+            _ = context.evaluateScript("(function(){try{globalThis.__minisPdBotInstance=new __minisPdActiveProviderClass(JSON.parse(\(configLiteral)));globalThis.__minisPdBotInstanceError=null;}catch(e){globalThis.__minisPdBotInstance=null;globalThis.__minisPdBotInstanceError=String(e);}})();")
             if self.timedOut {
                 self.botInstanceTimedOut = true
                 self.botInstanceError = "__MINIS_PROVIDER_DEFINITION_TIMEOUT__"
@@ -1183,7 +1781,7 @@ final class ProviderDefinitionRuntime {
             let job: () -> Void = { [weak self] in
                 guard let self, let context = self.context, let hooks = self.hooks else {
                     box.set(.failure(NSError(domain: "ProviderDefinition", code: 3,
-                                             userInfo: [NSLocalizedDescriptionKey: "Definition worker is not available"])))
+                                             userInfo: [NSLocalizedDescriptionKey: pdLocalized("Definition worker is not available")])))
                     done.signal()
                     return
                 }
@@ -1205,7 +1803,7 @@ final class ProviderDefinitionRuntime {
             condition.lock()
             if stopping || !ready {
                 let error = startupError ?? NSError(domain: "ProviderDefinition", code: 3,
-                                                    userInfo: [NSLocalizedDescriptionKey: "Definition worker is stopped"])
+                                                    userInfo: [NSLocalizedDescriptionKey: pdLocalized("Definition worker is stopped")])
                 condition.unlock()
                 throw error
             }
@@ -1219,7 +1817,7 @@ final class ProviderDefinitionRuntime {
             }
             guard let result = box.take() else {
                 throw NSError(domain: "ProviderDefinition", code: 3,
-                              userInfo: [NSLocalizedDescriptionKey: "Definition worker returned no result"])
+                              userInfo: [NSLocalizedDescriptionKey: pdLocalized("Definition worker returned no result")])
             }
             return try result.get()
         }
@@ -1244,41 +1842,135 @@ final class ProviderDefinitionRuntime {
 
         private func runRequestHook(context: JSContext, hooks: JSValue, request: URLRequest,
                                     providerId: String) throws -> RequestHookResult {
-            let headers = request.allHTTPHeaderFields ?? [:]
+            var updated = request
+            var invoked = false
+            // 1. Flat `onRequest(request)` (R19.5 contract, unchanged).
+            if let fn = hooks.forProperty("onRequest"), !fn.isUndefined, !fn.isNull {
+                invoked = true
+                let payload = try callHook(fn: fn, arguments: [flatRequestPayload(request, providerId: providerId)], context: context,
+                                           stage: "onRequest", errorCode: 4)
+                if let payload {
+                    guard let object = Self.parseDictionary(payload) else {
+                        throw Self.invalidReturn("onRequest", code: 8)
+                    }
+                    try applyRequestMutation(object, to: &updated)
+                }
+            }
+            // 2. Bot declarative `rules` (native evaluation, no extra JSContext work).
+            if !botRules.isEmpty, applyRules(botRules, to: &updated, providerId: providerId) {
+                invoked = true
+            }
+            // 3. Bot instance `onRequest(request, ctx)` — same payload/mutation
+            //    contract as flat onRequest, plus `config`/`model` in the payload.
+            let botRequestCall = try botHookCall(
+                name: "onRequest",
+                arguments: [flatRequestPayload(updated, providerId: providerId, includeConfig: true),
+                            botContext(request: updated, providerId: providerId)],
+                context: context, stage: "onRequest", errorCode: 4)
+            if botRequestCall.invoked {
+                invoked = true
+                if let payload = botRequestCall.payload {
+                    guard let object = Self.parseDictionary(payload) else {
+                        throw Self.invalidReturn("onRequest", code: 8)
+                    }
+                    try applyRequestMutation(object, to: &updated)
+                }
+            }
+            // 4. Bot instance `headers(headers, ctx)` — sees the request after
+            //    flat hooks, rules and onRequest.
+            if let botHeaders = try runBotHeaders(context: context, request: updated, providerId: providerId) {
+                updated.allHTTPHeaderFields = botHeaders
+                invoked = true
+            }
+            return RequestHookResult(request: updated, invoked: invoked)
+        }
+
+        private func flatRequestPayload(_ request: URLRequest, providerId: String, includeConfig: Bool = false) -> [String: Any] {
             let body: Any
             if let data = request.httpBody, let string = String(data: data, encoding: .utf8) {
                 body = string
             } else {
                 body = NSNull()
             }
-            var updated = request
-            var invoked = false
-            if let fn = hooks.forProperty("onRequest"), !fn.isUndefined, !fn.isNull {
-                invoked = true
-                let input: [String: Any] = ["url": request.url?.absoluteString ?? "", "method": request.httpMethod ?? "GET",
-                                            "headers": headers, "body": body, "providerId": providerId]
-                let payload = try callHook(fn: fn, arguments: [input], context: context,
-                                           stage: "onRequest", errorCode: 4)
-                if let payload {
-                    guard let object = Self.parseDictionary(payload) else {
-                        throw Self.invalidReturn("onRequest", code: 8)
-                    }
-                    if let url = object["url"] as? String {
-                        guard let parsed = URL(string: url) else {
-                            throw NSError(domain: "ProviderDefinition", code: 5, userInfo: [NSLocalizedDescriptionKey: "Definition returned invalid URL"])
-                        }
-                        updated.url = parsed
-                    }
-                    if let method = object["method"] as? String { updated.httpMethod = method }
-                    if let newHeaders = object["headers"] as? [String: String] { updated.allHTTPHeaderFields = newHeaders }
-                    if let newBody = object["body"] as? String { updated.httpBody = Data(newBody.utf8) }
+            var payload: [String: Any] = ["url": request.url?.absoluteString ?? "", "method": request.httpMethod ?? "GET",
+                                          "headers": request.allHTTPHeaderFields ?? [:], "body": body,
+                                          "providerId": providerId]
+            if let model = Self.requestModel(request) {
+                payload["model"] = model
+                payload["stream"] = Self.requestStream(request) ?? false
+            }
+            if includeConfig { payload["config"] = botConfig }
+            return payload
+        }
+
+        private func botContext(request: URLRequest, providerId: String) -> [String: Any] {
+            var requestInfo: [String: Any] = [
+                "url": request.url?.absoluteString ?? "",
+                "method": request.httpMethod ?? "GET",
+                "headers": request.allHTTPHeaderFields ?? [:],
+                "body": request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? "",
+            ]
+            var ctx: [String: Any] = ["config": botConfig, "providerId": providerId, "request": requestInfo]
+            if let model = Self.requestModel(request) {
+                requestInfo["model"] = model
+                ctx["request"] = requestInfo
+                ctx["model"] = model
+            }
+            return ctx
+        }
+
+        private static func requestModel(_ request: URLRequest) -> String? {
+            guard let data = request.httpBody,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return object["model"] as? String
+        }
+
+        private static func requestStream(_ request: URLRequest) -> Bool? {
+            guard let data = request.httpBody,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            if let b = object["stream"] as? Bool { return b }
+            if let n = object["stream"] as? NSNumber { return n.boolValue }
+            return nil
+        }
+
+        private func applyRequestMutation(_ object: [String: Any], to request: inout URLRequest) throws {
+            if let url = object["url"] as? String {
+                guard let parsed = URL(string: url) else {
+                    throw NSError(domain: "ProviderDefinition", code: 5, userInfo: [NSLocalizedDescriptionKey: pdLocalized("Definition returned invalid URL")])
                 }
+                request.url = parsed
             }
-            if let botHeaders = try runBotHeaders(context: context, request: updated, providerId: providerId) {
-                updated.allHTTPHeaderFields = botHeaders
-                invoked = true
+            if let method = object["method"] as? String { request.httpMethod = method }
+            if let newHeaders = object["headers"] as? [String: Any] {
+                var out: [String: String] = [:]
+                for (key, value) in newHeaders {
+                    if let string = value as? String { out[key] = string }
+                    else if let number = value as? NSNumber { out[key] = number.stringValue }
+                    else if value is NSNull { continue }
+                    else { out[key] = "\(value)" }
+                }
+                request.allHTTPHeaderFields = out
             }
-            return RequestHookResult(request: updated, invoked: invoked)
+            if let newBody = object["body"] as? String { request.httpBody = Data(newBody.utf8) }
+        }
+
+        /// Calls a Bot instance hook (`onRequest` / `onResponse` / `onStreamEvent`).
+        /// Returns `invoked: false` when the registered instance does not define
+        /// the method. A constructor failure surfaces as code 3 (timeout → 7) so
+        /// a broken Bot class aborts instead of silently dropping its logic.
+        private func botHookCall(name: String, arguments: [Any], context: JSContext,
+                                 stage: String, errorCode: Int) throws -> (invoked: Bool, payload: String?) {
+            guard let instance = botProviderInstance, instance.isObject, !instance.isUndefined, !instance.isNull else {
+                if let error = botInstanceError {
+                    if botInstanceTimedOut { throw ProviderDefinitionRuntime.timeoutError(stage) }
+                    throw NSError(domain: "ProviderDefinition", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: pdLocalizedFormat("Provider class failed to initialize: %@", error)])
+                }
+                return (false, nil)
+            }
+            guard let fn = instance.forProperty(name), !fn.isUndefined, !fn.isNull else { return (false, nil) }
+            let payload = try callHook(fn: fn, arguments: arguments, context: context, stage: stage, errorCode: errorCode)
+            return (true, payload)
         }
 
         /// Bot class `headers(headers, ctx)` shim. Returns nil when the
@@ -1290,8 +1982,9 @@ final class ProviderDefinitionRuntime {
                 let headers = request.allHTTPHeaderFields ?? [:]
                 let bodyString: String
                 if let data = request.httpBody, let string = String(data: data, encoding: .utf8) { bodyString = string } else { bodyString = "" }
-                let requestInfo: [String: Any] = ["url": request.url?.absoluteString ?? "", "method": request.httpMethod ?? "GET",
+                var requestInfo: [String: Any] = ["url": request.url?.absoluteString ?? "", "method": request.httpMethod ?? "GET",
                                                   "headers": headers, "body": bodyString]
+                if let model = Self.requestModel(request) { requestInfo["model"] = model }
                 let ctxInfo: [String: Any] = ["config": botConfig, "providerId": providerId, "request": requestInfo]
                 guard let helper = context.objectForKeyedSubscript("__minisPdCallBotHeaders") else { return nil }
                 jsException = nil
@@ -1318,7 +2011,7 @@ final class ProviderDefinitionRuntime {
             if let error = botInstanceError {
                 if botInstanceTimedOut { throw ProviderDefinitionRuntime.timeoutError("headers") }
                 throw NSError(domain: "ProviderDefinition", code: 3,
-                              userInfo: [NSLocalizedDescriptionKey: "Provider class failed to initialize: \(error)"])
+                              userInfo: [NSLocalizedDescriptionKey: pdLocalizedFormat("Provider class failed to initialize: %@", error)])
             }
             return nil
         }
@@ -1332,44 +2025,318 @@ final class ProviderDefinitionRuntime {
 
         private func runResponseHook(context: JSContext, hooks: JSValue, response: HookResponse,
                                      providerId: String) throws -> ResponseHookResult {
-            guard let fn = hooks.forProperty("onResponse"), !fn.isUndefined, !fn.isNull else {
-                return ResponseHookResult(response: response, originalStatus: response.statusCode, invoked: false)
-            }
-            let input: [String: Any] = ["url": response.urlString, "status": response.statusCode,
-                                        "headers": response.headers, "body": response.bodyString,
-                                        "providerId": providerId, "streaming": false]
-            let payload = try callHook(fn: fn, arguments: [input], context: context,
-                                       stage: "onResponse", errorCode: 8)
-            guard let payload else { return ResponseHookResult(response: response, originalStatus: response.statusCode, invoked: true) }
-            guard let object = Self.parseDictionary(payload) else { throw Self.invalidReturn("onResponse", code: 8) }
             var out = response
+            var invoked = false
+            if let fn = hooks.forProperty("onResponse"), !fn.isUndefined, !fn.isNull {
+                invoked = true
+                let input: [String: Any] = ["url": response.urlString, "status": response.statusCode,
+                                            "headers": response.headers, "body": response.bodyString,
+                                            "providerId": providerId, "streaming": false]
+                let payload = try callHook(fn: fn, arguments: [input], context: context,
+                                           stage: "onResponse", errorCode: 8)
+                if let payload {
+                    guard let object = Self.parseDictionary(payload) else { throw Self.invalidReturn("onResponse", code: 8) }
+                    try applyResponseMutation(object, to: &out)
+                }
+            }
+            // Bot instance `onResponse(response, ctx)` (same subset contract).
+            let botInput: [String: Any] = ["url": out.urlString, "status": out.statusCode,
+                                           "headers": out.headers, "body": out.bodyString,
+                                           "providerId": providerId, "streaming": false, "config": botConfig]
+            let botCtx: [String: Any] = ["config": botConfig, "providerId": providerId,
+                                         "response": ["url": out.urlString, "status": out.statusCode,
+                                                      "headers": out.headers, "body": out.bodyString]]
+            let botCall = try botHookCall(name: "onResponse", arguments: [botInput, botCtx],
+                                          context: context, stage: "onResponse", errorCode: 8)
+            if botCall.invoked {
+                invoked = true
+                if let payload = botCall.payload {
+                    guard let object = Self.parseDictionary(payload) else { throw Self.invalidReturn("onResponse", code: 8) }
+                    try applyResponseMutation(object, to: &out)
+                }
+            }
+            return ResponseHookResult(response: out, originalStatus: response.statusCode, invoked: invoked)
+        }
+
+        private func applyResponseMutation(_ object: [String: Any], to out: inout HookResponse) throws {
             if let number = object["status"] as? NSNumber {
                 let status = number.intValue
                 guard (100...599).contains(status) else { throw Self.invalidReturn("onResponse status", code: 8) }
                 out.statusCode = status
             }
-            if let headers = object["headers"] as? [String: String] { out.headers = headers }
+            if let headers = object["headers"] as? [String: Any] {
+                var normalized: [String: String] = [:]
+                for (key, value) in headers {
+                    if let string = value as? String { normalized[key] = string }
+                    else if let number = value as? NSNumber { normalized[key] = number.stringValue }
+                }
+                out.headers = normalized
+            } else if let headers = object["headers"] as? [String: String] {
+                out.headers = headers
+            }
             if let body = object["body"] as? String { out.bodyString = body }
-            return ResponseHookResult(response: out, originalStatus: response.statusCode, invoked: true)
         }
 
         private func runStreamHook(context: JSContext, hooks: JSValue, line: String,
                                    providerId: String, urlString: String, statusCode: Int) throws -> StreamHookResult {
-            guard let fn = hooks.forProperty("onStreamEvent"), !fn.isUndefined, !fn.isNull else {
-                return StreamHookResult(line: nil, invoked: false)
+            var current: String? = nil
+            var invoked = false
+            if let fn = hooks.forProperty("onStreamEvent"), !fn.isUndefined, !fn.isNull {
+                invoked = true
+                let input: [String: Any] = ["providerId": providerId, "url": urlString, "status": statusCode, "line": line]
+                let payload = try callHook(fn: fn, arguments: [input], context: context,
+                                           stage: "onStreamEvent", errorCode: 8)
+                if let payload { current = try Self.streamLine(from: payload) }
             }
-            let input: [String: Any] = ["providerId": providerId, "url": urlString, "status": statusCode, "line": line]
-            let payload = try callHook(fn: fn, arguments: [input], context: context,
-                                       stage: "onStreamEvent", errorCode: 8)
-            guard let payload else { return StreamHookResult(line: nil, invoked: true) }
+            let effectiveLine = current ?? line
+            let botInput: [String: Any] = ["providerId": providerId, "url": urlString, "status": statusCode,
+                                           "line": effectiveLine, "config": botConfig]
+            let botCtx: [String: Any] = ["config": botConfig, "providerId": providerId,
+                                         "event": ["url": urlString, "status": statusCode, "line": effectiveLine]]
+            let botCall = try botHookCall(name: "onStreamEvent", arguments: [botInput, botCtx],
+                                          context: context, stage: "onStreamEvent", errorCode: 8)
+            if botCall.invoked {
+                invoked = true
+                if let payload = botCall.payload { current = try Self.streamLine(from: payload) }
+            }
+            return StreamHookResult(line: current, invoked: invoked)
+        }
+
+        private static func streamLine(from payload: String) throws -> String? {
             if let dict = Self.parseDictionary(payload) {
-                return StreamHookResult(line: dict["line"] as? String, invoked: true)
+                if let line = dict["line"] as? String { return line }
+                if dict["line"] is NSNull { return nil }
+                throw Self.invalidReturn("onStreamEvent", code: 8)
             }
             if let data = payload.data(using: .utf8),
                let string = try? JSONDecoder().decode(String.self, from: data) {
-                return StreamHookResult(line: string, invoked: true)
+                return string
             }
             throw Self.invalidReturn("onStreamEvent", code: 8)
+        }
+
+        // MARK: - Bot Declarative Rules Engine (R19.6)
+
+        /// Applies declarative `rules` to a request. Rules only touch JSON object
+        /// bodies (`default`/`set`/`remove`); header actions also work for
+        /// non-JSON bodies. Returns true when the request actually changed.
+        private func applyRules(_ rules: [BotRule], to request: inout URLRequest, providerId: String) -> Bool {
+            var headers = request.allHTTPHeaderFields ?? [:]
+            var bodyObject: [String: Any]?
+            var bodyIsJSON = false
+            if let data = request.httpBody, !data.isEmpty {
+                if let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    bodyObject = parsed
+                    bodyIsJSON = true
+                }
+            } else {
+                bodyIsJSON = true
+            }
+            var bodyChanged = false
+            var headersChanged = false
+            for rule in rules {
+                let model = bodyObject?["model"] as? String
+                guard Self.ruleMatches(rule.when, model: model, request: request,
+                                       headers: headers, body: bodyObject, providerId: providerId) else { continue }
+                if bodyIsJSON {
+                    if var body = bodyObject {
+                        var mutated = false
+                        if let set = rule.set {
+                            for (path, value) in set {
+                                Self.setPath(&body, path: path, value: value.anyValue)
+                                mutated = true
+                            }
+                        }
+                        if let defaults = rule.defaults {
+                            for (path, value) in defaults where !Self.hasPath(body, path: path) || Self.isNullAtPath(body, path: path) {
+                                Self.setPath(&body, path: path, value: value.anyValue)
+                                mutated = true
+                            }
+                        }
+                        if let remove = rule.remove {
+                            for path in remove where Self.removePath(&body, path: path) { mutated = true }
+                        }
+                        if mutated { bodyObject = body; bodyChanged = true }
+                    } else if rule.set != nil || rule.defaults != nil {
+                        var body: [String: Any] = [:]
+                        if let set = rule.set {
+                            for (path, value) in set { Self.setPath(&body, path: path, value: value.anyValue) }
+                        }
+                        if let defaults = rule.defaults {
+                            for (path, value) in defaults where !Self.hasPath(body, path: path) {
+                                Self.setPath(&body, path: path, value: value.anyValue)
+                            }
+                        }
+                        if !body.isEmpty { bodyObject = body; bodyChanged = true }
+                    }
+                }
+                if let ruleHeaders = rule.headers {
+                    for (name, value) in ruleHeaders {
+                        if case .null = value {
+                            if let existing = headers.keys.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                                headers.removeValue(forKey: existing)
+                                headersChanged = true
+                            }
+                        } else if let string = value.stringValue {
+                            if let existing = headers.keys.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }), existing != name {
+                                headers.removeValue(forKey: existing)
+                            }
+                            if headers[name] != string {
+                                headers[name] = string
+                                headersChanged = true
+                            }
+                        }
+                    }
+                }
+                if rule.stop == true { break }
+            }
+            if bodyChanged, let bodyObject,
+               let data = try? JSONSerialization.data(withJSONObject: bodyObject, options: []) {
+                request.httpBody = data
+            }
+            if headersChanged { request.allHTTPHeaderFields = headers }
+            return bodyChanged || headersChanged
+        }
+
+        private static func ruleMatches(_ when: BotValue?, model: String?, request: URLRequest,
+                                        headers: [String: String], body: [String: Any]?,
+                                        providerId: String) -> Bool {
+            guard let when else { return true }
+            guard let cond = when.objectValue, !cond.isEmpty else { return true }
+            for (key, expected) in cond {
+                switch key.lowercased() {
+                case "model":
+                    guard let model, matchesAny(expected, model, glob: true, caseInsensitive: true) else { return false }
+                case "providerid":
+                    guard matchesAny(expected, providerId, glob: false, caseInsensitive: false) else { return false }
+                case "url":
+                    guard let url = request.url?.absoluteString,
+                          matchesAny(expected, url, glob: true, caseInsensitive: true) else { return false }
+                case "method":
+                    guard matchesAny(expected, request.httpMethod ?? "GET", glob: false, caseInsensitive: true) else { return false }
+                case "stream":
+                    guard let want = expected.boolValue, want == ((requestStream(request)) ?? false) else { return false }
+                case "headers":
+                    guard let wanted = expected.objectValue else { return false }
+                    for (name, pattern) in wanted {
+                        guard let actual = headers.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value,
+                              matchesAny(pattern, actual, glob: true, caseInsensitive: true) else { return false }
+                    }
+                case "body":
+                    guard let wanted = expected.objectValue else { return false }
+                    for (path, pattern) in wanted {
+                        guard let actual = valueAtPath(body, path: path), valueMatches(pattern, actual) else { return false }
+                    }
+                default:
+                    // Unknown condition keys are ignored for forward compatibility.
+                    break
+                }
+            }
+            return true
+        }
+
+        private static func matchesAny(_ expected: BotValue, _ actual: String,
+                                       glob: Bool, caseInsensitive: Bool) -> Bool {
+            func one(_ pattern: String) -> Bool {
+                glob ? globMatch(pattern, actual, caseInsensitive: caseInsensitive)
+                     : (caseInsensitive ? pattern.caseInsensitiveCompare(actual) == .orderedSame : pattern == actual)
+            }
+            switch expected {
+            case .string(let s): return one(s)
+            case .number(let n): return one(n.rounded() == n ? String(Int(n)) : String(n))
+            case .bool(let b): return one(b ? "true" : "false")
+            case .array(let items): return items.contains { matchesAny($0, actual, glob: glob, caseInsensitive: caseInsensitive) }
+            default: return false
+            }
+        }
+
+        private static func valueMatches(_ pattern: BotValue, _ actual: Any) -> Bool {
+            switch pattern {
+            case .null: return actual is NSNull
+            case .bool(let b):
+                if let n = actual as? NSNumber { return n.boolValue == b }
+                return (actual as? Bool) == b
+            case .number(let n):
+                if let num = actual as? NSNumber { return num.doubleValue == n }
+                if let s = actual as? String { return Double(s) == n }
+                return false
+            case .string(let s):
+                if let a = actual as? String { return globMatch(s, a) }
+                if let n = actual as? NSNumber { return globMatch(s, n.stringValue) }
+                return false
+            default:
+                return false
+            }
+        }
+
+        private static func globMatch(_ pattern: String, _ text: String, caseInsensitive: Bool = true) -> Bool {
+            let p = Array(pattern), t = Array(text)
+            var dp = Array(repeating: Array(repeating: false, count: t.count + 1), count: p.count + 1)
+            dp[0][0] = true
+            if !p.isEmpty {
+                for i in 1...p.count where p[i - 1] == "*" { dp[i][0] = dp[i - 1][0] }
+            }
+            if !t.isEmpty && !p.isEmpty {
+                for i in 1...p.count {
+                    for j in 1...t.count {
+                        let pc = p[i - 1], tc = t[j - 1]
+                        let equal = caseInsensitive
+                            ? String(pc).lowercased() == String(tc).lowercased()
+                            : pc == tc
+                        if pc == "*" {
+                            dp[i][j] = dp[i - 1][j] || dp[i][j - 1]
+                        } else if pc == "?" || equal {
+                            dp[i][j] = dp[i - 1][j - 1]
+                        }
+                    }
+                }
+            }
+            return dp[p.count][t.count]
+        }
+
+        private static func pathComponents(_ path: String) -> [String] {
+            path.split(separator: ".", omittingEmptySubsequences: true).map(String.init)
+        }
+
+        private static func valueAtPath(_ body: [String: Any]?, path: String) -> Any? {
+            var current: Any? = body
+            for part in pathComponents(path) {
+                guard let dict = current as? [String: Any], let next = dict[part] else { return nil }
+                current = next
+            }
+            return current
+        }
+
+        private static func hasPath(_ body: [String: Any], path: String) -> Bool {
+            valueAtPath(body, path: path) != nil
+        }
+
+        private static func isNullAtPath(_ body: [String: Any], path: String) -> Bool {
+            valueAtPath(body, path: path) is NSNull
+        }
+
+        private static func setPath(_ body: inout [String: Any], path: String, value: Any) {
+            let parts = pathComponents(path)
+            guard let first = parts.first else { return }
+            if parts.count == 1 {
+                body[first] = value
+                return
+            }
+            var child = body[first] as? [String: Any] ?? [:]
+            setPath(&child, path: parts.dropFirst().joined(separator: "."), value: value)
+            body[first] = child
+        }
+
+        private static func removePath(_ body: inout [String: Any], path: String) -> Bool {
+            let parts = pathComponents(path)
+            guard let first = parts.first else { return false }
+            if parts.count == 1 {
+                return body.removeValue(forKey: first) != nil
+            }
+            guard var child = body[first] as? [String: Any] else { return false }
+            let removed = removePath(&child, path: parts.dropFirst().joined(separator: "."))
+            if removed { body[first] = child }
+            return removed
         }
 
         private func callHook(fn: JSValue, arguments: [Any], context: JSContext,
@@ -1416,7 +2383,7 @@ final class ProviderDefinitionRuntime {
             let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: trimmed),
                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-                return NSDictionary(dictionary: ["error": "fetch only supports http/https URLs"])
+                return NSDictionary(dictionary: ["error": pdLocalized("fetch only supports http/https URLs")])
             }
             var method = "GET"
             var headers: [String: String] = [:]
@@ -1453,7 +2420,7 @@ final class ProviderDefinitionRuntime {
                     (data, response) = try Self.performHostFetch(request, timeout: remaining)
                 }
                 guard data.count <= 2_000_000 else {
-                    return NSDictionary(dictionary: ["error": "fetch response is too large (limit 2 MB)"])
+                    return NSDictionary(dictionary: ["error": pdLocalized("fetch response is too large (limit 2 MB)")])
                 }
                 let http = response as? HTTPURLResponse
                 let status = http?.statusCode ?? 0
@@ -1488,7 +2455,7 @@ final class ProviderDefinitionRuntime {
                     box.set(.success((data ?? Data(), response)))
                 } else {
                     box.set(.failure(NSError(domain: "ProviderDefinition", code: 7,
-                                             userInfo: [NSLocalizedDescriptionKey: "fetch returned no response"])))
+                                             userInfo: [NSLocalizedDescriptionKey: pdLocalized("fetch returned no response")])))
                 }
                 semaphore.signal()
             }
@@ -1513,7 +2480,7 @@ final class ProviderDefinitionRuntime {
 
         private static func invalidReturn(_ stage: String, code: Int) -> NSError {
             NSError(domain: "ProviderDefinition", code: code,
-                    userInfo: [NSLocalizedDescriptionKey: "\(stage) returned an unsupported value"])
+                    userInfo: [NSLocalizedDescriptionKey: pdLocalizedFormat("%@ returned an unsupported value", stage)])
         }
 
         private static func hookError(from message: String, stage: String, code: Int) -> NSError {
@@ -1521,7 +2488,7 @@ final class ProviderDefinitionRuntime {
                 return ProviderDefinitionRuntime.timeoutError(stage)
             }
             return NSError(domain: "ProviderDefinition", code: code,
-                           userInfo: [NSLocalizedDescriptionKey: "\(stage) failed: \(message)"])
+                           userInfo: [NSLocalizedDescriptionKey: pdLocalizedFormat("%@ failed: %@", stage, message)])
         }
     }
 
@@ -1537,15 +2504,17 @@ final class ProviderDefinitionRuntime {
       return true;
     }
     function __minisPdBlockedDynamicCode() {
-      throw new Error("Dynamic code evaluation is disabled in provider definitions");
+      throw new Error(__minisPdLocalizeNative("Dynamic code evaluation is disabled in provider definitions"));
     }
     try { globalThis.eval = __minisPdBlockedDynamicCode; } catch (e) {}
     try { globalThis.Function = __minisPdBlockedDynamicCode; } catch (e) {}
     try { Function.prototype.constructor = __minisPdBlockedDynamicCode; } catch (e) {}
     try { Object.defineProperty(Object.getPrototypeOf(async function(){}), "constructor", {value: __minisPdBlockedDynamicCode, writable: false, configurable: false}); } catch (e) {}
     try { Object.defineProperty(Object.getPrototypeOf(function*(){}), "constructor", {value: __minisPdBlockedDynamicCode, writable: false, configurable: false}); } catch (e) {}
-    // [R19.5 BOT-SHIM] Minis Bot class-style definition base symbols.
-    function __MinisProviderBase() {}
+    // [R19.5 BOT-SHIM / R19.6 BOT-ENGINE] Minis Bot class-style definition
+    // base symbols. The constructor stores the effective config so subclasses
+    // can read `this.config` as well as the `ctx.config` hook argument.
+    function __MinisProviderBase(config) { this.config = (config && typeof config === "object") ? config : {}; }
     var OpenAIResponsesProvider = __MinisProviderBase;
     var OpenAIProvider = __MinisProviderBase;
     var OpenAICompatibleProvider = __MinisProviderBase;
@@ -1576,7 +2545,7 @@ final class ProviderDefinitionRuntime {
     };
     function __minisPdMakeResponse(raw) {
       if (!raw || raw.error) {
-        throw new Error(raw && raw.error ? String(raw.error) : "fetch failed");
+        throw new Error(raw && raw.error ? String(raw.error) : __minisPdLocalizeNative("fetch failed"));
       }
       var body = raw.body == null ? "" : String(raw.body);
       return {
@@ -1852,3 +2821,14 @@ final class ProviderDefinitionRuntime {
 }
 
 typealias ProviderDefinitionFetchHandler = (URLRequest, TimeInterval) throws -> (Data, URLResponse)
+
+/// [R19.6] Runtime error localization. NSLocalizedString is used instead of the
+/// app's AppLocalized helper so ProviderDefinitionRuntime.swift stays
+/// compilable on its own in the standalone JavaScriptCore harness.
+private func pdLocalized(_ key: String) -> String {
+    NSLocalizedString(key, comment: "Provider definition")
+}
+
+private func pdLocalizedFormat(_ format: String, _ args: CVarArg...) -> String {
+    String(format: NSLocalizedString(format, comment: "Provider definition"), arguments: args)
+}

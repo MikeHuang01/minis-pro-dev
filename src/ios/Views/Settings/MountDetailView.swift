@@ -149,6 +149,7 @@ struct MountDetailView: View {
                     rootLabel: context.linuxPath
                 )
             }
+            .settingsNavigationResponse()
         }
         .compatAlert(
             AppLocalized("Unmount this folder?"),
@@ -282,6 +283,8 @@ struct MountDetailView: View {
                         .frame(width: 25, height: 25)
                 }
             }
+            .buttonStyle(SettingsNavigationButtonStyle())
+            .listRowInsets(EdgeInsets())
         }
     }
 

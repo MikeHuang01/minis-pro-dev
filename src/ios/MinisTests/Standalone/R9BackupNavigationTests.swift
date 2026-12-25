@@ -181,17 +181,18 @@ check("no eager or hidden link plumbing is used for destination rows",
       && !destinationSection.contains("first(where:"))
 check("server rows open the sheet from a feedback Button setting the captured remote",
       destinationSection.contains("destinationDetail = .remote(r)")
-      && destinationSection.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && destinationSection.contains(".buttonStyle(SettingsNavigationButtonStyle())")
       && destinationSection.contains("Toggle(AppLocalized(\"\"), isOn: Binding(")
       && destinationSection.contains("RcloneRemoteStore.setEnabled(r.name, on)"))
 check("folder rows open the sheet from a feedback Button setting the captured folder",
       destinationSection.contains("destinationDetail = .folder(folder)")
-      && destinationSection.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && destinationSection.contains(".buttonStyle(SettingsNavigationButtonStyle())")
       && destinationSection.contains("Toggle(AppLocalized(\"\"), isOn: destinationBinding(for: folder))"))
 // The section also owns the "Add Backup Destination…" row, so the shared
 // style appears three times: two Toggle-sibling rows plus that add entry.
 check("the row buttons fill the leading space with whole-row feedback next to the switches",
-      occurrenceCount(".buttonStyle(SettingsRowButtonStyle())", in: destinationSection) == 3
+      occurrenceCount(".buttonStyle(SettingsNavigationButtonStyle())", in: destinationSection) == 3
+      && backupCode.contains(".settingsNavigationResponse()")
       && occurrenceCount(".listRowInsets(EdgeInsets())", in: destinationSection) == 3
       && occurrenceCount(".padding(.trailing, 16)", in: destinationSection) == 2
       && occurrenceCount(".fixedSize()", in: destinationSection) == 2

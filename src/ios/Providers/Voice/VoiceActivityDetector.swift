@@ -1,8 +1,9 @@
 import Foundation
 import AVFoundation
-// All shipping builds define IOS14_NO_VAD, which keeps RealTimeCutVADLibrary
-// out of the target and selects the energy-detector backend in
-// Shared/Compat14/Compat14VAD.swift instead.
+// Xcode builds link RealTimeCutVADLibrary (Silero v5). The Theos build has no
+// SwiftPM and defines IOS14_NO_VAD, which selects the energy-detector fallback
+// in Shared/Compat14/Compat14VAD.swift. That file also owns runtime fallback
+// selection (`VoiceVADBackendFactory`) when the bundled model is unavailable.
 #if !IOS14_NO_VAD
 import RealTimeCutVADLibrary
 #endif
@@ -82,7 +83,10 @@ final class VoiceActivityDetector: NSObject {
     /// staying put reused the poisoned one forever.
     private var audioEngine = AVAudioEngine()
     private let vadQueue = DispatchQueue(label: "com.openminis.app.vad", qos: .userInteractive)
-    private var vad: VADWrapper?
+    /// Created, configured, detached and released only through `installVAD` /
+    /// `detachVAD`, so every access is serialized with the process blocks on
+    /// `vadQueue` (the real library wrapper is not thread-safe).
+    private var vad: (any VoiceVADBackend)?
 
     // MARK: - Adaptive gain (noise-aware AGC)
     /// Smoothed gain carried frame-to-frame so it doesn't jump on transients.
@@ -415,8 +419,7 @@ final class VoiceActivityDetector: NSObject {
     private func tearDownEngineOnly() {
         audioEngine.stop()
         _ = noff_try_objc { self.audioEngine.inputNode.removeTap(onBus: 0) }
-        vad?.delegate = nil
-        vad = nil
+        detachVAD()
         // Don't clear rawAudioBuffer here — it may be needed for fallback flush
         // Don't reset isSpeaking or captureSamples — preserve segment continuity
     }
@@ -589,8 +592,7 @@ final class VoiceActivityDetector: NSObject {
         interruptedWhileRunning = false
         audioEngine.stop()
         _ = noff_try_objc { self.audioEngine.inputNode.removeTap(onBus: 0) }
-        vad?.delegate = nil
-        vad = nil
+        detachVAD()
         isRunning = false
         isSpeaking = false
         // Belt-and-braces: drop any segment residue so the NEXT start() begins
@@ -700,21 +702,18 @@ final class VoiceActivityDetector: NSObject {
             throw VoiceProviderError.parseError("Microphone input unavailable")
         }
 
-        guard let wrapper = VADWrapper() else {
+        guard let backend = VoiceVADBackendFactory.makeConfigured(
+            sampleRate: sampleRate,
+            startProbability: configuration.startProbability,
+            endProbability: configuration.endProbability,
+            startTrueRatio: configuration.voiceStartTrueRatio,
+            endFalseRatio: configuration.voiceEndFalseRatio,
+            startFrameCount: configuration.voiceStartFrameCount,
+            endFrameCount: configuration.voiceEndFrameCount
+        ) else {
             throw VoiceProviderError.parseError("Failed to initialize VAD")
         }
-        wrapper.setSileroModel(.v5)
-        wrapper.setSamplerate(Self.sampleRateEnum(for: sampleRate))
-        wrapper.setThresholdWithVadStartDetectionProbability(
-            configuration.startProbability,
-            vadEndDetectionProbability: configuration.endProbability,
-            voiceStartVadTrueRatio: configuration.voiceStartTrueRatio,
-            voiceEndVadFalseRatio: configuration.voiceEndFalseRatio,
-            voiceStartFrameCount: Int32(configuration.voiceStartFrameCount),
-            voiceEndFrameCount: Int32(configuration.voiceEndFrameCount)
-        )
-        wrapper.delegate = self
-        self.vad = wrapper
+        installVAD(backend)
 
         // 512-frame buffer (~10 ms @ 48 kHz) matches the VAD frame size.
         // installTap can also throw an ObjC NSException — wrap it.
@@ -734,20 +733,32 @@ final class VoiceActivityDetector: NSObject {
                 }
             }
             guard retried else {
-                self.vad = nil
+                detachVAD()
                 throw VoiceProviderError.parseError("Failed to attach microphone tap")
             }
         }
         audioEngine.prepare()
     }
 
-    private static func sampleRateEnum(for sampleRate: Double) -> SL {
-        switch Int(sampleRate) {
-        case 48000: return .SAMPLERATE_48
-        case 24000: return .SAMPLERATE_24
-        case 16000: return .SAMPLERATE_16
-        case 8000:  return .SAMPLERATE_8
-        default:    return .SAMPLERATE_48  // engine input is typically 48 kHz
+    /// Publishes a freshly configured backend (or nil) to `vadQueue`. `sync`
+    /// waits for already-enqueued process blocks to finish first, so the
+    /// backend's delegate is never set or cleared concurrently with a
+    /// `process` call. Only called from the main thread; `vadQueue` never
+    /// blocks on the main thread, so this cannot deadlock.
+    private func installVAD(_ backend: (any VoiceVADBackend)?) {
+        vadQueue.sync {
+            backend?.delegate = self
+            vad = backend
+        }
+    }
+
+    /// Detaches the delegate and releases the backend on `vadQueue`. For the
+    /// Silero backend the release deallocates `VADWrapper`, which calls
+    /// `destroy_vad_instance` and frees the ONNX Runtime session.
+    private func detachVAD() {
+        vadQueue.sync {
+            vad?.delegate = nil
+            vad = nil
         }
     }
 
@@ -860,10 +871,7 @@ final class VoiceActivityDetector: NSObject {
         }
 
         vadQueue.async { [weak self] in
-            samples.withUnsafeBufferPointer { ptr in
-                guard let base = ptr.baseAddress else { return }
-                self?.vad?.processAudioData(withBuffer: base, count: UInt(samples.count))
-            }
+            self?.vad?.process(samples: samples)
         }
     }
 }

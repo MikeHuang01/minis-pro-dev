@@ -36,7 +36,7 @@ struct MCPIntegrationsView: View {
                     } label: {
                         row(for: server)
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                     // [T-mcp-tools-refresh] Per-server tools entry: opens the
                     // sheet, which force-reconnects + re-pulls tools/list.
@@ -104,7 +104,7 @@ struct MCPIntegrationsView: View {
             MCPFormSheet(server: nil)
         }
         .sheet(item: $editingServer) { server in
-            MCPFormSheet(server: server)
+            MCPFormSheet(server: server).settingsNavigationResponse()
         }
         .sheet(isPresented: $showJSONImport) {
             MCPJSONImportSheet()

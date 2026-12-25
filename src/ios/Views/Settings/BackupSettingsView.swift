@@ -410,14 +410,14 @@ struct BackupSettingsView: View {
                         } label: {
                             Label(LKey("Share…"), systemImage: CompatSymbol.resolve("square.and.arrow.up"))
                         }
-                        .buttonStyle(SettingsRowButtonStyle())
+                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                         Button {
                             showSaveToFiles = true
                         } label: {
                             Label(LKey("Save to Files…"), systemImage: CompatSymbol.resolve("folder"))
                         }
-                        .buttonStyle(SettingsRowButtonStyle())
+                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
 
@@ -550,6 +550,7 @@ struct BackupSettingsView: View {
                     }
                 }
             }
+            .settingsNavigationResponse()
         }
         .sheet(isPresented: $showAddDestination) {
             BackupDestinationPicker {
@@ -557,15 +558,16 @@ struct BackupSettingsView: View {
                 remotes = RcloneRemoteStore.remotes
                 destinationWarning = nil
             }
+            .settingsNavigationResponse()
         }
         .sheet(isPresented: $showShare) {
             if let shareURL {
-                BackupShareSheet(url: shareURL)
+                BackupShareSheet(url: shareURL).settingsNavigationResponse()
             }
         }
         .sheet(isPresented: $showSaveToFiles) {
             if let shareURL {
-                BackupDocumentExportPicker(url: shareURL)
+                BackupDocumentExportPicker(url: shareURL).settingsNavigationResponse()
             }
         }
         // [review S14] The `pendingPackage` sheet used to live here. It is now
@@ -881,7 +883,7 @@ struct BackupSettingsView: View {
                             Spacer(minLength: 8)
                         }
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                     // The button takes the flexible space and the switch keeps
                     // the trailing edge. Same shape as the session Memory rows
@@ -949,7 +951,7 @@ struct BackupSettingsView: View {
                                 Spacer(minLength: 8)
                             }
                         }
-                        .buttonStyle(SettingsRowButtonStyle())
+                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                         // Same sibling layout as the server rows above: the
                         // detail button flexes, the switch owns the trailing
@@ -989,7 +991,7 @@ struct BackupSettingsView: View {
                     Text(AppLocalized("Add Backup Destination…"))
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
 
             if let destinationWarning {

@@ -114,7 +114,7 @@ struct SkillsManagementView: View {
                             Spacer(minLength: 8)
                         }
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                     Toggle(AppLocalized(""), isOn: Binding(
                         get: { skill.isEnabled },
@@ -359,8 +359,9 @@ private struct ImportSkillSheet: View {
                     Section(footer: Text(LKey("Supports SKILL.md, .skill, and .zip files."))) {
                         Button(AppLocalized("Choose File…")) {
                             showFilePicker = true
+                            SettingsRowPressSignal.resolveAfterPresentation()
                         }
-                        .buttonStyle(SettingsRowButtonStyle())
+                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
                 }
@@ -650,14 +651,17 @@ struct SkillDetailView: View {
                         .disabled(isUpdating)
                     }
 
-                    Button { showFilePicker = true } label: {
+                    Button {
+                        showFilePicker = true
+                        SettingsRowPressSignal.resolveAfterPresentation()
+                    } label: {
                         Label {
                             Text(AppLocalized("Update from File…"))
                         } icon: {
                             SettingsActionIcon(systemImage: CompatSymbol.resolve("doc.badge.arrow.up"), color: .blue)
                         }
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
 
                     Button {
@@ -739,6 +743,7 @@ struct SkillDetailView: View {
                                 refreshUpdatedAgo()
                                 reloadDetailSnapshot()
                             }
+                            SettingsRowPressSignal.resolveAfterPresentation()
                         } label: {
                             Label {
                                 Text(relativePath)
@@ -748,7 +753,7 @@ struct SkillDetailView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
-                        .buttonStyle(SettingsRowButtonStyle())
+                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
                 }

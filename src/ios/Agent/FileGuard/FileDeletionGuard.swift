@@ -68,6 +68,10 @@ struct FileGuardPrompt {
     let canStopCommand: Bool
     /// False when the app is not truly foreground: the dialog cannot be shown.
     let canAsk: Bool
+    /// [R19.6] True when the shell pre-check could not statically resolve the
+    /// write/delete target (variable, substitution, glob near a protected
+    /// folder): the dialog then says the target cannot be checked beforehand.
+    var uncertain: Bool = false
 }
 
 /// The answer the user gave (or the runtime decided on their behalf).
@@ -326,6 +330,10 @@ final class FileDeletionGuard: @unchecked Sendable {
         lock.unlock()
         if changed { publishCurrentPrompt() }
         fileGuardLog.info("config: \(roots.filter(\.isProtected).count) protected root(s), workspace=\(workspaceOn)")
+        // [R19.6] Keep the kernel's hard-link alias index aligned with the
+        // protected table (protected host roots + plain-fakefs shadows +
+        // known workspace host roots while the workspace switch is on).
+        FileGuardBridge.setProtectedRoots(protectedHostRoots(for: next))
     }
 
     var currentConfiguration: FileGuardConfiguration {
@@ -388,14 +396,9 @@ final class FileDeletionGuard: @unchecked Sendable {
         case .allowOnce, .allowForCommand:
             // Record the protected host root for restore. For static roots it
             // is in the table; for a hook-routed per-session workspace it is
-            // derived from the item's host path minus its guest-relative tail.
-            var rootHost: String? = root.hostPath
-            if rootHost == nil {
-                let relative = placement.relativePath
-                if relative.isEmpty == false, request.hostPath.hasSuffix("/" + relative) {
-                    rootHost = String(request.hostPath.dropLast(relative.count + 1))
-                }
-            }
+            // `<minisBase>/<sid>/workspace`; for a plain-fakefs shadow the
+            // guest-relative tail is dropped from the real host path.
+            let rootHost = recordedRootHost(for: request, root: root, placement: placement)
             return commitAllowed(request, root: root, commandKey: key.command, rootHost: rootHost) ? 1 : 2
         case .deny:
             return 2
@@ -420,11 +423,25 @@ final class FileDeletionGuard: @unchecked Sendable {
             let maxItems = intSettingsReader(FileGuardSettings.trashMaxItemsKey,
                                              FileGuardSettings.defaultTrashMaxItems)
             let limits = FileGuardSettings.trashLimits(maxBytes: Int64(maxBytes), maxItems: maxItems)
-            _ = try trashStore.stash(guestPath: request.guestPath,
-                                     hostPath: request.hostPath,
-                                     operation: request.op,
-                                     limits: limits,
-                                     allowedRoot: rootHost)
+            let item = try trashStore.stash(guestPath: request.guestPath,
+                                            hostPath: request.hostPath,
+                                            operation: request.op,
+                                            limits: limits,
+                                            allowedRoot: rootHost)
+            // [R19.6] A single copy larger than maxBytes is kept (the allowed
+            // change must stay recoverable) and every other item was evicted;
+            // say so in the log instead of exceeding the cap silently.
+            if let item {
+                let usage = trashStore.usage(limits: limits)
+                if usage.isOverLimit {
+                    let sizeText = item.size.map { "\($0) bytes" } ?? "unknown size"
+                    fileGuardLog.warning(
+                        "recovery copy for \(item.guestPath) (\(sizeText)) exceeds the trash limits "
+                        + "(\(limits.maxBytes) bytes / \(limits.maxItems) items); it was kept and older copies were evicted — "
+                        + "Recovery Trash now uses \(usage.bytes) bytes and \(usage.count) item(s), "
+                        + "over the size limit by \(usage.overLimitBytes) byte(s)")
+                }
+            }
             return true
         } catch {
             lock.lock()
@@ -438,29 +455,27 @@ final class FileDeletionGuard: @unchecked Sendable {
     // MARK: Recovery Trash API
 
     /// Restore one saved item to its original place. Destinations are limited
-    /// to `allowedRoots`. Default: the host paths of the current protected
-    /// roots, plus — for an item saved from a hook-routed per-session workspace
-    /// — the host root recorded on that item, and only while its guest path is
-    /// still inside a protected folder in the current table.
+    /// to `allowedRoots`. Default: `FileGuardRestorePolicy.allowedRoots` — the
+    /// host paths of the current protected roots, their plain-fakefs shadows,
+    /// plus the workspace host root while the workspace switch is on. For a
+    /// workspace item that root comes from the recorded `rootHostPath`, the
+    /// item's own host path (legacy R19.4 entries) or the guest prefix mapped
+    /// to `<minisBase>/<sid>/workspace`; every candidate is still validated by
+    /// `placeForHostChange` and the store's canonical containment check.
     @discardableResult
     func restoreTrashItem(id: String, allowedRoots: [String]? = nil) throws -> FileGuardTrashItem {
         if let allowedRoots {
             return try trashStore.restore(id: id, allowedRoots: allowedRoots)
         }
-        let config = currentConfiguration
-        var roots = config.roots.filter(\.isProtected).compactMap(\.hostPath)
-        if let item = trashStore.list().first(where: { $0.id == id }),
-           let recorded = item.rootHostPath, recorded.isEmpty == false {
-            let placement = FileGuardClassifier.placeForHostChange(
-                guestPath: item.guestPath, hostPath: item.hostPath, config: config)
-            // Only trust a recorded root that is a per-session workspace root
-            // under the app's own minis directory (never "/" or another tree).
-            let base = AIChatViewModel.minisPersistentBase.path
-            if placement.isProtected, placement.keyRoot?.id.isWorkspace == true,
-               recorded.hasPrefix(base + "/"), recorded.hasSuffix("/workspace") {
-                roots.append(recorded)
-            }
+        guard let item = trashStore.list().first(where: { $0.id == id }) else {
+            // Let the store report invalidPath / notFound / ioFailure exactly.
+            return try trashStore.restore(id: id, allowedRoots: [])
         }
+        let config = currentConfiguration
+        let roots = FileGuardRestorePolicy.allowedRoots(
+            item: item, config: config,
+            minisBase: AIChatViewModel.minisPersistentBase.path,
+            rootfsDataPath: RootfsManager.shared.dataPath.path)
         return try trashStore.restore(id: id, allowedRoots: roots)
     }
 
@@ -810,6 +825,49 @@ final class FileDeletionGuard: @unchecked Sendable {
             return lstat(request.hostPath, &st) == 0
         }
         return true   // cannot tell from a bare guest path; ask anyway
+    }
+
+    /// [R19.6] The real host root a recovered item belongs to. Static roots
+    /// use their configured host path; a plain-fakefs shadow drops the
+    /// guest-relative tail; a hook-routed workspace uses the host layout
+    /// `<minisBase>/<sid>/workspace` (its guest-relative path starts with the
+    /// sid, so a plain suffix drop would not match the host path).
+    private func recordedRootHost(for request: FileGuardRequest, root: FileGuardRoot,
+                                  placement: FileGuardPlacement) -> String? {
+        let rawHost = FileGuardPaths.canonicalAllowingMissing(request.hostPath)
+            ?? FileGuardPaths.tidy(request.hostPath)
+        if let explicit = root.hostPath, explicit.isEmpty == false {
+            let configured = FileGuardPaths.canonicalAllowingMissing(explicit) ?? FileGuardPaths.tidy(explicit)
+            if rawHost == configured || FileGuardPaths.isInside(rawHost, configured) { return explicit }
+            return FileGuardPaths.hostRoot(forHostPath: rawHost, relativePath: placement.relativePath) ?? explicit
+        }
+        if root.id.isWorkspace {
+            let basePath = AIChatViewModel.minisPersistentBase.path
+            let base = FileGuardPaths.canonicalAllowingMissing(basePath) ?? FileGuardPaths.tidy(basePath)
+            if let ws = FileGuardPaths.workspaceHostRoot(forHostPath: rawHost, minisBase: base) { return ws }
+            return FileGuardPaths.hostRoot(forHostPath: rawHost, relativePath: placement.relativePath)
+        }
+        return nil
+    }
+
+    /// [R19.6] Host folders reported to the kernel's hard-link alias index:
+    /// every protected static root, its plain-fakefs shadow and each known
+    /// session's workspace host root while the workspace switch is on.
+    private func protectedHostRoots(for config: FileGuardConfiguration) -> [String] {
+        var roots: [String] = []
+        let rootfsData = FileGuardPaths.tidy(RootfsManager.shared.dataPath.path)
+        for root in config.roots where root.isProtected {
+            if let host = root.hostPath, host.isEmpty == false { roots.append(host) }
+            let guest = FileGuardPaths.tidy(root.guestPath)
+            if guest.hasPrefix("/"), rootfsData.hasPrefix("/") {
+                roots.append(rootfsData == "/" ? guest : rootfsData + guest)
+            }
+        }
+        if config.workspaceProtected {
+            roots.append(contentsOf: MinisFsRouter.shared.workspaceHostRoots())
+        }
+        var seen = Set<String>()
+        return roots.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     // MARK: Test seams

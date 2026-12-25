@@ -12,8 +12,21 @@ import SwiftUI
 
 // MARK: - Settings Sheet
 
-private enum SettingsDestination: Hashable {
+/// Settings routes. R19.6 made this internal so rows on pushed pages (for
+/// example the AI provider definitions manager) can push through the SAME
+/// typed navigation path as the settings root. Before that, the definitions
+/// row used its own value type on a stack whose path binding was
+/// `[SettingsDestination]`; UIKit showed the row highlight but the stack could
+/// not represent the value, so the push never happened (the row only
+/// "flashed").
+enum SettingsDestination: Hashable {
     case providers
+    /// Lazy value route for the (heavy) provider definitions manager. It must
+    /// stay a value-driven row resolved by the root `navigationDestination`:
+    /// a closure `NavigationLink { ProviderDefinitionViews() }` would build the
+    /// view value on every list render and brought back the R19.4 diagnostic
+    /// noise (`definition.init route constructed` every second).
+    case providerDefinitions
     case providerDetail(instanceId: String)
     case modelGroups
     case modelGroupDetail(groupId: String)
@@ -65,10 +78,14 @@ struct SettingsSheet: View {
     /// being laid out. Reads go through the singleton; the one event we actually
     /// care about is subscribed below.
     private var deepLink: DeepLinkCoordinator { DeepLinkCoordinator.shared }
-    /// [ios14] `NavigationPath` is iOS 16; the sheet keeps a typed array and
-    /// `Compat14PathStack` maps it onto `NavigationStack(path:)` (16) or a
-    /// hidden `NavigationLink(isActive:)` push (14/15).
-    @State private var navPath: [SettingsDestination] = []
+    /// R19.6: type-erased `NavigationPath`, exactly like the official Minis
+    /// Bot settings stack. The previous `[SettingsDestination]` array could
+    /// only represent one route type; it also made value-driven rows behave
+    /// differently from Bot's closure `NavigationLink` rows (transient
+    /// highlight instead of a highlight that stays until the pushed page
+    /// appears). With `NavigationPath` both row forms coexist, and the
+    /// typed deep-link appends still append a `SettingsDestination` value.
+    @State private var navPath = NavigationPath()
     @State private var showFeedbackDialog = false
     /// [T-ios26-settings-hang] Present-time probe: `init` runs when the sheet
     /// is created, `onAppear` once its body has been built and laid out, so the
@@ -142,7 +159,7 @@ struct SettingsSheet: View {
 
     var body: some View {
         let bodyStartedAt = CFAbsoluteTimeGetCurrent()
-        let root = Compat14PathStack(path: $navPath) {
+        let root = NavigationStack(path: $navPath) {
             List {
                 providersSection
                 appearanceSection
@@ -154,6 +171,9 @@ struct SettingsSheet: View {
                 aboutSection
             }
             .compatInsetGroupedList()
+            .navigationDestination(for: SettingsDestination.self) { dest in
+                settingsDestination(dest)
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -207,8 +227,6 @@ struct SettingsSheet: View {
                 // next genuine open through.
                 Self.presentationInFlight = false
             }
-        } destination: { dest in
-            settingsDestination(dest)
         }
         let decoratedRoot = root
         .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
@@ -225,18 +243,17 @@ struct SettingsSheet: View {
     }
 
 
-    /// Settings push destination.
-    ///
-    /// [ios14] Extracted from the old `.navigationDestination(for:)` modifier:
-    /// that modifier is iOS 16, so the same switch has to be callable from
-    /// `NavigationLink(destination:)` on the 14/15 `NavigationView` fallback
-    /// inside `Compat14PathStack`.
+    /// Settings push destination, resolved once by the root
+    /// `navigationDestination(for:)` on the `NavigationPath` stack (the same
+    /// shape as the official Bot settings).
     @ViewBuilder
     fileprivate func settingsDestination(_ dest: SettingsDestination) -> some View {
         Group {
             switch dest {
             case .providers:
                 ProviderInstancesView()
+            case .providerDefinitions:
+                ProviderDefinitionViews()
             case .providerDetail(let id):
                 ProviderInstanceDetailView(instanceId: id)
             case .modelGroups:
@@ -322,11 +339,13 @@ struct SettingsSheet: View {
                 MCPIntegrationsView(initialEditServerId: serverId)
             }
         }
+        // R19.6: the pushed page answered the row tap — release any held
+        // `SettingsNavigationButtonStyle` fill on the page underneath.
+        .settingsNavigationResponse()
     }
 
-    /// Every root settings row drives the same typed path used by the native
-    /// NavigationStack and the iOS 14/15 compatibility stack. Keeping the
-    /// append in one place avoids mixing path-driven and closure-driven pushes.
+    /// Deep links and page-level programmatic pushes append a typed value to
+    /// the same `NavigationPath` the native rows push onto.
     private func pushSettings(_ destination: SettingsDestination) {
         appendSettingsDestination(destination)
     }
@@ -343,21 +362,27 @@ struct SettingsSheet: View {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            navPath = []
+            navPath = NavigationPath()
         }
     }
 
-    /// A native disclosure row. `NavigationLink(value:)` gives the platform's
-    /// full-row hit target and transient row highlight, keeps the inset-grouped
-    /// white card background untouched (no custom `.listRowBackground`), and
-    /// lets NavigationStack own the push. It does not rebuild destination
-    /// views or feed pressed state back into SettingsSheet.body.
+    /// A native disclosure row, built like Bot's settings rows: a closure
+    /// `NavigationLink` in a native `List`. UIKit keeps the row's selection
+    /// fill from touch-down until the pushed page covers it (verified frame by
+    /// frame against the Bot recording: ~2 frames of highlight on Pro vs the
+    /// whole push transition on Bot). The closure only builds the lightweight
+    /// destination value; destination bodies run on push. The heavy
+    /// ProviderDefinitionViews stays a value route (`providerDefinitions`).
+    /// No `.listRowBackground`/custom pressed state is involved, so the
+    /// inset-grouped white cards stay intact.
     private func settingsNavigationRow<Label: View>(
         _ destination: SettingsDestination,
         id: String,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        NavigationLink(value: destination) {
+        NavigationLink {
+            settingsDestination(destination)
+        } label: {
             label()
                 .font(.body)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -50,7 +50,7 @@ struct HelperSettingsView: View {
                     } label: {
                         row(def)
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                     // The built-in is the target of every delegation that names
                     // no agent, so it must not be deletable.
@@ -65,7 +65,7 @@ struct HelperSettingsView: View {
                 } label: {
                     Label(LKey("Add Sub Agent"), systemImage: CompatSymbol.resolve("plus.circle"))
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
                 .disabled(!store.canAddSubAgent)
             } header: {
@@ -93,7 +93,7 @@ struct HelperSettingsView: View {
         .navigationTitle(LKey("Sub Agents"))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $editorTarget) { target in
-            SubAgentEditorView(existing: target.definition)
+            SubAgentEditorView(existing: target.definition).settingsNavigationResponse()
         }
     }
 

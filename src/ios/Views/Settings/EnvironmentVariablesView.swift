@@ -851,7 +851,8 @@ private struct EnvVarExportSheet: View {
                                 }
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsRowButtonStyle())
+                        .listRowInsets(EdgeInsets())
                         .accessibilityAddTraits(option == mode ? [.isSelected] : [])
                     }
                 } header: {

@@ -47,7 +47,7 @@ check("every Agent Runtime row has an explicit stable identity",
       stableAgentIDs.count == 8 && idPositions.count == stableAgentIDs.count)
 check("Agent Runtime identities follow the visual row order",
       idPositions.elementsEqual(idPositions.sorted { $0 < $1 }))
-check("root settings sections no longer use closure NavigationLinks or LazyDestination",
+check("root settings sections route through the shared row helper (no inline NavigationLink or LazyDestination)",
       !rootSections.contains("NavigationLink {") && !rootSections.contains("LazyDestination"))
 let rootRouteNames = [
     "providers", "modelGroups", "usage", "appearance", "tools", "subAgents",
@@ -87,11 +87,21 @@ check("the new Background row follows Skills, preserving existing row positions"
 print("\n[2] Path append, highlight and disclosure invariants")
 let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: some View {") ?? ""
 let appendAction = section(settings, from: "private func appendSettingsDestination(", to: "private func resetSettingsPath()") ?? ""
-check("shared row is a native NavigationLink with a full-width target and stable accessibility id",
-      sharedRow.contains("NavigationLink(value: destination) {")
+check("shared row is Bot's closure NavigationLink with a full-width target and stable accessibility id",
+      sharedRow.contains("NavigationLink {")
+      && sharedRow.contains("settingsDestination(destination)")
       && sharedRow.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && sharedRow.contains(".contentShape(Rectangle())")
       && sharedRow.contains(".accessibilityIdentifier(id)"))
+check("settings navigation is the Bot-shaped NavigationPath stack with a root typed destination",
+      settings.contains("@State private var navPath = NavigationPath()")
+      && settings.contains("NavigationStack(path: $navPath) {")
+      && settings.contains(".navigationDestination(for: SettingsDestination.self) { dest in")
+      && !settings.contains("Compat14PathStack(path: $navPath)"))
+check("R19.6 the definitions manager is a SettingsDestination value route and every pushed page reports its response",
+      settings.contains("case providerDefinitions")
+      && destinationSwitch.contains("case .providerDefinitions:\n                ProviderDefinitionViews()")
+      && settings.contains(".settingsNavigationResponse()"))
 check("all Settings path appends are centralized through a disabled-animation transaction",
       appendAction.contains("Transaction(animation: nil)")
       && appendAction.contains("transaction.disablesAnimations = true")
@@ -117,7 +127,7 @@ check("root rows keep the grouped white card background and no listRowBackground
       && !settings.contains(".listRowBackground(")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("heldSettingsRowID"))
-let settingsBody = section(settings, from: "var body: some View {", to: "/// Settings push destination.") ?? ""
+let settingsBody = section(settings, from: "var body: some View {", to: "/// Settings push destination,") ?? ""
 check("Settings root keeps low-frequency body-build and first-appearance timing markers",
       settingsBody.contains("[SettingsSheet] body build took")
       && settingsBody.contains("initToAppear=")

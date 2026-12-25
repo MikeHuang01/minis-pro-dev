@@ -1,9 +1,9 @@
 import AppIntents
 import Foundation
 
-// [ios14] App Intents is iOS 16: the whole file is compiled only when the
-// SDK ships it, and every AppIntents-conforming type below is annotated
-// `@available(iOS 16.0, *)` so a 14.0 deployment target stays valid.
+// App Intents is iOS 16 (the app floor), so the whole file is compiled only
+// when the SDK ships it. The Live Activity button intent below additionally
+// needs iOS 17 (`Button(intent:)`); it is annotated `@available(iOS 17.0, *)`.
 #if canImport(AppIntents)
 
 /// [T-ios-live-activity-audio-toggle] Shared constants for the Live Activity

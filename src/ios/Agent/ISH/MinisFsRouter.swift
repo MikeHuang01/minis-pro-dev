@@ -61,6 +61,22 @@ final class MinisFsRouter: @unchecked Sendable {
         return contextToSid[context]
     }
 
+    /// [R19.6] Host workspace roots of the sessions that have been issued an
+    /// fs_context: `<minisBase>/<sid>/workspace`. Read by FileGuard when it
+    /// reports protected roots to the kernel's hard-link alias index, and by
+    /// restore for legacy workspace entries. Thread-safe snapshot.
+    func workspaceHostRoots() -> [String] {
+        lock.lock()
+        let sids = Array(sidToContext.keys)
+        lock.unlock()
+        return sids.map {
+            minisBaseURL
+                .appendingPathComponent($0, isDirectory: true)
+                .appendingPathComponent("workspace", isDirectory: true)
+                .path
+        }
+    }
+
     /// Install the path-translate hook on ISHKernel. Idempotent; call once
     /// at boot before any session task is spawned. Installs both the
     /// forward hook (guest→host) and the reverse hook (host→guest) — the

@@ -77,14 +77,16 @@ struct ProviderInstanceDetailView: View {
                     }
                 }
             )
+            .settingsNavigationResponse()
         }
         .sheet(isPresented: $showAddCustomModel) {
             if let instance = instance {
-                AddCustomModelSheet(instanceId: instance.id)
+                AddCustomModelSheet(instanceId: instance.id).settingsNavigationResponse()
             }
         }
         .sheet(item: $editingModelEntry) { entry in
             ModelEntryDetailSheet(entry: entry)
+                .settingsNavigationResponse()
         }
         .sheet(isPresented: $showCopilotLogin) {
             if let instance = instance {
@@ -247,12 +249,12 @@ struct ProviderInstanceDetailView: View {
                 let runtime = ProviderDefinitionRuntime.shared
                 let associated = runtime.definitions.filter { $0.providerIds.contains(instance.id) }
                 if associated.isEmpty {
-                    NavigationLink("管理定义文件") { ProviderDefinitionViews() }
+                    NavigationLink("管理定义文件", value: SettingsDestination.providerDefinitions)
                 } else {
                     ForEach(associated) { definition in
                         HStack { Text(definition.name); Spacer(); Text("已关联").foregroundColor(.secondary).font(.caption) }
                     }
-                    NavigationLink("管理定义文件") { ProviderDefinitionViews() }
+                    NavigationLink("管理定义文件", value: SettingsDestination.providerDefinitions)
                 }
                 Toggle("记录定义文件日志", isOn: Binding(get: { runtime.isLogging(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, logs: $0) }))
                 Toggle("记录定义文件追踪", isOn: Binding(get: { runtime.isTracing(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, trace: $0) }))
@@ -450,7 +452,7 @@ struct ProviderInstanceDetailView: View {
                 Button(AppLocalized("Add Custom Model")) {
                     showAddCustomModel = true
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             }
 
@@ -1018,10 +1020,14 @@ struct ProviderInstanceDetailView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundColor(Color(UIColor.tertiaryLabel))
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .settingsRowPressFeedback(holdsUntilResponse: true)
         .contentShape(Rectangle())
         .onTapGesture {
             editingModelEntry = entry
         }
+        .listRowInsets(EdgeInsets())
         .contextMenu {
             Button {
                 UIPasteboard.general.string = "entry:\(entry.compositeKey)"
@@ -1719,7 +1725,7 @@ struct ModelEntryDetailSheet: View {
                     } label: {
                         Label(LKey("Quick Test"), systemImage: CompatSymbol.resolve("bolt.badge.checkmark"))
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 } footer: {
                     Text(AppLocalized("Run a quick test matching this model's main capability."))
@@ -1771,6 +1777,7 @@ struct ModelEntryDetailSheet: View {
                     .id(entry.id)
                     .compatDetents([.medium, .large])
                     .compatDragIndicator(.visible)
+                    .settingsNavigationResponse()
             }
             .compatAlert(
                 AppLocalized("Force Enable Thinking"),

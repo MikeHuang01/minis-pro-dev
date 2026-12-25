@@ -685,7 +685,7 @@ private struct MinisImageView: View {
         } else if let url {
             // [R19.5] Remote images go through ThumbnailCache.shared too
             // (network + fileDecode leases, same-URL revalidation) instead of
-            // Compat14AsyncImage's uncoordinated URLSession decode.
+            // an uncoordinated URLSession decode.
             remoteImageContent(url: url)
                 .compatTask(id: minisMediaCacheKey(for: url)) {
                     await loadRemoteImage(url: url)

@@ -202,9 +202,7 @@ final class SystemVoiceProvider: NSObject, VoiceInputCapable, VoiceOutputCapable
         // the watchdog below, we always resume with the best text we got.
         recognitionRequest.shouldReportPartialResults = true
         recognitionRequest.requiresOnDeviceRecognition = useOnDevice
-        if #available(iOS 16.0, *) {
-            recognitionRequest.addsPunctuation = true      // iOS 16+ auto punctuation
-        }
+        recognitionRequest.addsPunctuation = true          // auto punctuation (iOS 16 floor)
         recognitionRequest.taskHint = .dictation           // optimize for free-form speech
         VoiceLog.log("system ASR loc=\(loc.identifier) onDevice=\(useOnDevice) (wanted=\(request.onDeviceRecognition.map(String.init(describing:)) ?? "auto"), supports=\(recognizer.supportsOnDeviceRecognition))")
         if let prompt = request.prompt {
@@ -496,4 +494,3 @@ private extension Data {
         Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
     }
 }
-

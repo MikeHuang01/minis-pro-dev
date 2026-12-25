@@ -229,7 +229,7 @@ struct ModelGroupDetailView: View {
                     Label(LKey("Add Models"), systemImage: CompatSymbol.resolve("plus.circle"))
                         .font(.subheadline)
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             } header: {
                 HStack {
@@ -369,6 +369,7 @@ struct ModelGroupDetailView: View {
             CompatNavigationStack {
                 UnifiedModelPicker(config: addModelsConfig())
             }
+            .settingsNavigationResponse()
         }
         .sheet(item: $quotaDetailProviderId) { target in
             QuotaDetailSheet(instanceId: target.id)

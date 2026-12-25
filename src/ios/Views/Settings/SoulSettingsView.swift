@@ -317,7 +317,8 @@ struct SoulSettingsView: View {
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
             .contentShape(Rectangle())
             .accessibilityLabel(AppLocalized("Picture"))
             .accessibilityValue(Text(userIcon.isEmpty ? AppLocalized("Not Set") : AppLocalized("Set")))

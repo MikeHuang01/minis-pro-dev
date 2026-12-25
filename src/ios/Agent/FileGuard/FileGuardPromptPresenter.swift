@@ -101,6 +101,9 @@ final class FileGuardPromptPresenter {
     // MARK: - Wording
 
     private static func title(for prompt: FileGuardPrompt) -> String {
+        if prompt.uncertain {
+            return AppLocalized("Allow this command to change protected files?")
+        }
         switch prompt.operation {
         case .rmdir:
             return AppLocalized("Delete this folder?")
@@ -112,6 +115,8 @@ final class FileGuardPromptPresenter {
             return AppLocalized("Overwrite this file?")
         case .truncate:
             return AppLocalized("Truncate this file?")
+        case .append:
+            return AppLocalized("Add to this file?")
         }
     }
 
@@ -123,8 +128,18 @@ final class FileGuardPromptPresenter {
         case .unlink: verb = AppLocalized("delete a file")
         case .overwrite: verb = AppLocalized("overwrite an existing file")
         case .truncate: verb = AppLocalized("truncate an existing file")
+        case .append: verb = AppLocalized("add new content to an existing file, keeping its current contents")
         }
-        var text = AppLocalized("A shell command wants to \(verb) in “\(prompt.folderName)”.")
+        var text: String
+        if prompt.uncertain {
+            text = AppLocalized("A shell command may \(verb) in “\(prompt.folderName)”: it uses a variable, wildcard or other shell feature that Minis cannot check beforehand.")
+        } else if prompt.operation == .append {
+            // [R19.6] memory_write adds a new entry and keeps the old ones; it
+            // is not an overwrite, so the wording must not say "Overwrite".
+            text = AppLocalized("Minis wants to \(verb) in “\(prompt.folderName)”.")
+        } else {
+            text = AppLocalized("A shell command wants to \(verb) in “\(prompt.folderName)”.")
+        }
         if let first = prompt.samplePaths.first {
             text += "\n\n" + first
         }

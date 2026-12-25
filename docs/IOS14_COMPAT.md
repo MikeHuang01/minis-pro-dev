@@ -8,6 +8,11 @@
 > capability branches remain). This document is kept as the historical record
 > of the R17/R18 iOS-14 port, not as a promise that the R19 package installs
 > on iOS 14.
+>
+> R19.6 extended the sweep to the last three `#available(iOS 16.0, *)` sites
+> and one `@available(iOS 16.0, *)` attribute, and wired the real Silero VAD
+> into the Xcode app (see [VAD](#vad)). `IOS14_NO_VAD` now exists only in the
+> Theos build.
 
 The `ios14-on-1.15` branch lowers Minis' deployment target from iOS 16 to
 **iOS 14.0** without dropping any shipped feature except voice-activity
@@ -25,7 +30,7 @@ IPHONEOS_DEPLOYMENT_TARGET = 14.0         # every config in Minis.xcodeproj
 | Directory | What it replaces | Notes |
 |---|---|---|
 | `src/ios/Shared/Compat/` | SwiftUI/UIKit API renamed or introduced in iOS 15/16 | drop-in modifiers; R19.5 removed all below-floor fallback branches |
-| `src/ios/Shared/Compat14/` | Source-compatible names for iOS 15/16 helpers | no availability ladder remains; `Compat14VAD` is the active fallback VAD backend |
+| `src/ios/Shared/Compat14/` | Source-compatible names for iOS 15/16 helpers | no availability ladder remains; `Compat14VAD.swift` holds both VAD backends (real Silero + energy runtime fallback) and their factory |
 
 Both are plain app-target sources — no `@available` ladder at the call site,
 the ladder lives inside the shim.
@@ -104,57 +109,79 @@ The pbxproj is already edited — nothing to do by hand. If Xcode ever rewrites
 that section, re-add it with
 `File > Add Package Dependencies… > Add Local… -> deps/spm/SwiftAnthropic`.
 
-### RealTimeCutVADLibrary — vendored, deliberately not wired
+### RealTimeCutVADLibrary — local package, wired into the app (R19.6)
 
-- `deps/spm/RealTimeCutVADLibrary` @ `1.0.14`, patched to `.iOS(.v14)` so it
-  *would* resolve for a 14.0 target
-- its binary target `RealTimeCutVADCXXLibrary.xcframework` is prebuilt and its
-  iOS slice declares `MinimumOSVersion = 15.6` (verified from the shipped
-  Info.plist). Patching `platforms:` cannot change that, and dyld refuses to
-  load a framework with a newer minos than the OS — the app would crash on
-  launch, not fall back.
-- therefore the package is **not a dependency of any target** on this branch:
-  no `XCRemoteSwiftPackageReference`, no product in
-  `packageProductDependencies`, no entry in the Frameworks or embed phases.
-  Keeping the remote reference would only make Xcode download a 30 MB artifact
-  that cannot run.
+- `deps/spm/RealTimeCutVADLibrary` @ `1.0.14` (patched `Package.swift` to
+  `.iOS(.v14)`). Its `RealTimeCutVADCXXLibrary` binary target is a **remote**
+  URL/checksum artifact (v1.0.3 zip, 31,839,644 bytes) — the zip is not
+  committed, so the first Xcode resolve/build needs network access. The
+  checksum in `Package.swift` was verified against the downloaded zip.
+- Slices verified by inspecting the downloaded xcframework:
+  `ios-arm64` and `ios-arm64_x86_64-simulator`, both `MinimumOSVersion = 15.6`
+  (iOS SDK 18.4). ONNX Runtime (+ MLAS kernels) and WebRTC APM are statically
+  linked inside the single dynamic `RealTimeCutVADCXXLibrary.framework`
+  (~27.7 MB arm64 unstripped; Release strips local symbols in the existing
+  "Strip Third-Party VAD Framework Symbols" phase). 15.6 ≤ the R19 iOS 16.0
+  floor, so dyld accepts it on every shipped configuration.
+- `src/ios/Minis.xcodeproj/project.pbxproj` (Minis target only):
+  `XCLocalSwiftPackageReference "RealTimeCutVADLibrary"` with
+  `relativePath = ../../deps/spm/RealTimeCutVADLibrary`, its
+  `XCSwiftPackageProductDependency` product `RealTimeCutVADLibrary`, the
+  product in the project's `packageReferences` and Minis'
+  `packageProductDependencies`, and a `PBXBuildFile` in the minis `Frameworks`
+  phase. Xcode auto-embeds the binaryTarget framework and copies the SwiftPM
+  resource bundle `RealTimeCutVADLibrary_RealTimeCutVADLibrary.bundle` into the
+  app bundle root. If Xcode ever rewrites the project, re-add it with
+  `File > Add Package Dependencies… > Add Local… -> deps/spm/RealTimeCutVADLibrary`
+  and link the `RealTimeCutVADLibrary` product to the Minis target.
+- `IOS14_NO_VAD` was removed from the Minis Debug and Release
+  `SWIFT_ACTIVE_COMPILATION_CONDITIONS`; it remains only in the Theos
+  `Minis_SWIFTFLAGS` (Theos has no SwiftPM, so the real module cannot be
+  imported there).
 
-If you ever need it on 15+: add the local package
-(`deps/spm/RealTimeCutVADLibrary`) and remove `-D IOS14_NO_VAD`. For iOS 14 it
-must be rebuilt first:
-
-1. build `RealTimeCutVADLibraryForXCFramework` with
-   `IPHONEOS_DEPLOYMENT_TARGET=14.0` (ONNX Runtime + WebRTC APM included),
-2. publish it, update the `url`/`checksum` in the binaryTarget,
-3. drop `IOS14_NO_VAD` from `SWIFT_ACTIVE_COMPILATION_CONDITIONS` (Xcode) and
-   `Minis_SWIFTFLAGS` (Makefile),
-4. re-add the product to the app target and re-run the strip phase check.
+Historical iOS-14 note: a 14.0 build would still need the prebuilt
+xcframework rebuilt with `IPHONEOS_DEPLOYMENT_TARGET=14.0`; that is outside the
+R19 iOS 16 floor and is not done.
 
 ## VAD
 
-`RealTimeCutVADLibrary` is still compiled out of every shipping build:
+All voice backends live in `src/ios/Shared/Compat14/Compat14VAD.swift`:
 
-- Xcode: `SWIFT_ACTIVE_COMPILATION_CONDITIONS = "IOS14_NO_VAD $(inherited)"`
-  in both the Debug and Release app configs
-- Theos: `Minis_SWIFTFLAGS ... -DIOS14_NO_VAD` (without it the Theos build
-  fails on `import RealTimeCutVADLibrary`, since Theos has no SPM)
-
-`VoiceActivityDetector.swift` imports the library only under
-`#if !IOS14_NO_VAD`. With the flag set, `Shared/Compat14/Compat14VAD.swift`
-supplies `VADWrapper`, `VADDelegate`, `SL` and the Silero model enum as an
-**active energy-detector backend** (32 ms frames, tracked noise floor, the
-library's start/end ratio rules). `VADWrapper.init?()` succeeds, so voice
-segments and recognition work on every shipping target, with less robustness
-than Silero in noisy rooms. It is not a dead stub and must not be deleted until
-the real library is wired in.
-
-The prebuilt `RealTimeCutVADCXXLibrary.xcframework` declares
-MinimumOSVersion 15.6, which is below the R19 iOS 16.0 floor, so the old
-"dyld refuses to load" blocker no longer applies; the remaining work is target
-wiring and verification. Upgrade path: add the vendored
-`RealTimeCutVADLibrary` package/product to the app target, verify the
-"Strip Third-Party VAD Framework Symbols" phase on macOS, remove
-`IOS14_NO_VAD` from Xcode and the Makefile, then run a device mic smoke test.
+- `SileroVADBackend` (`#if !IOS14_NO_VAD`, Xcode app builds) wraps the real
+  `RealTimeCutVADLibrary.VADWrapper`. `configure` loads the Silero v5 ONNX model
+  once via `setSileroModel(.v5)`, sets the sample rate and thresholds;
+  `process(samples:)` forwards the mono float PCM to
+  `processAudioData(withBuffer:count:)`. Delegate callbacks are the library's
+  `voiceStarted` / `voiceDidContinue` / `voiceEnded`, implemented by
+  `VoiceActivityDetector`.
+- `EnergyVADBackend` is the pure-Swift 32 ms energy detector with a tracked
+  noise floor and the same start/end ratio rules. It is always compiled: the
+  runtime fallback and the only backend in the Theos build
+  (`IOS14_NO_VAD`), which has no `RealTimeCutVADLibrary` module.
+- `VoiceVADBackendFactory.makeConfigured(...)` picks the real backend only
+  when it is linked **and** `SileroVADModelLocator.isAvailable(in: .main)`
+  finds a non-empty model at the exact path `VADWrapper.setSileroModel:` uses
+  under `SWIFT_PACKAGE`:
+  `<main bundle resourceURL>/RealTimeCutVADLibrary_RealTimeCutVADLibrary.bundle/silero_vad_v5.onnx`.
+  Wrapper creation and model load run inside `noff_try_objc`. A missing/empty
+  model, an ObjC exception during init, or a Theos build logs the reason via
+  `AppLogger(category: "VAD")` and returns a configured `EnergyVADBackend`
+  instead, so voice input still produces segments with less robustness in
+  noisy rooms.
+- Threading / lifetime in `VoiceActivityDetector`: one backend per capture.
+  `installVAD` / `detachVAD` and the per-buffer `process` block all run
+  serialized on `vadQueue` (`vadQueue.sync` from the main thread; delegate
+  callbacks only hop `DispatchQueue.main.async`, never sync, so it cannot
+  deadlock). `detachVAD` clears the delegate and drops the backend, which
+  deallocates `VADWrapper` → `destroy_vad_instance`, releasing the ONNX
+  session. The model is loaded once per capture in `configure`, not per audio
+  buffer; it is deliberately not cached across captures (the library has no
+  reset API, so a fresh wrapper per capture avoids stale speech state and
+  frees the session between recordings).
+- Limit of the fallback: `noff_try_objc` catches ObjC `NSException`s, and the
+  resource check catches a missing model. A C++ abort/terminate inside ONNX
+  Runtime (e.g. a corrupt model that still exists on disk) cannot be caught
+  from Swift; that case is not covered by the runtime fallback.
 
 ## Verifying
 
@@ -177,13 +204,25 @@ third-party calls, not Apple API:
 - `tint(` ×1 — `Glass.regular.tint(…)`, an in-repo type
 - `String(localized:)` ×1 — inside `@available(iOS 16.0, *) AppLocalized(resource:)`
 
+```sh
+# Shipping backends compiled with -DIOS14_NO_VAD against an AppLogger shim:
+# factory fallback logging, energy start/continue/end, model locator, wiring.
+swift src/ios/MinisTests/Standalone/VADBackendTests.swift
+```
+
 ## Known gaps
 
 - No Swift toolchain on the Windows workspace, so R19.5 cleanup is verified by
   tree-sitter parse, call-site census and source-contract updates — not by a
   real `xcodebuild`. A Mac/Xcode build and iOS 16.x / 17 / 26 smoke run remain
   the acceptance gate.
-- VAD still uses the active energy-detector fallback (above) until the vendored
-  library is wired and device-tested.
+- VAD is wired to the real Silero backend in Xcode builds (R19.6). Verified on
+  Windows: binaryTarget zip checksum, xcframework slices/Info.plist/headers,
+  Swift syntax, source guards. Not yet verified: a real `xcodebuild` archive,
+  the Release strip/re-sign phase with the framework embedded, simulator
+  `VADBackendSelectionTests`, and a device microphone smoke test (on-device
+  model load, real-mic start/end accuracy, ONNX memory/latency). If CI shows
+  the resource bundle at a different path, fix `SileroVADModelLocator` (and
+  re-check `VADWrapper.setSileroModel:`'s lookup) before touching the backend.
 - Liquid Glass (`UIGlassEffect`, iOS 26) degrades to the pre-26 chrome below
   26 — expected, not a 14-specific gap.

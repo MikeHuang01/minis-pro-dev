@@ -231,20 +231,28 @@ extension AIChatViewModel {
         let guardInstance = FileDeletionGuard.shared
         let config = guardInstance.currentConfiguration
         guard !config.nothingProtected else { return nil }
-        let scan = FileGuardShellPrecheck.scan(command: command, config: config)
-        guard !scan.isEmpty else { return nil }
+        // [R19.6] Device/builtin shells run with HOME=/var/mobile. Targets the
+        // pre-check cannot resolve statically (variable, substitution, glob
+        // near a protected folder) also need a question here — these routes
+        // have no fakefs kernel hook to fall back on.
+        let scan = FileGuardShellPrecheck.scan(command: command, config: config, home: "/var/mobile")
+        guard scan.needsConfirmation else { return nil }
         let folder = scan.folder ?? ""
+        let folderName = scan.folder.map { FileGuardPromptName.forGuestPath($0, config: config) }
+            ?? AppLocalized("Protected Folders")
+        let targets = scan.protectedTargets + scan.uncertainTargets
         let prompt = FileGuardPrompt(
             id: UUID().uuidString,
-            folderName: FileGuardPromptName.forGuestPath(folder, config: config),
+            folderName: folderName,
             folderGuestPath: folder,
-            samplePaths: scan.protectedTargets,
-            waitingCount: scan.protectedTargets.count,
+            samplePaths: targets,
+            waitingCount: targets.count,
             othersWaiting: 0,
             operation: scan.operation,
             sessionId: self.sessionId,
             canStopCommand: false,
-            canAsk: true)
+            canAsk: true,
+            uncertain: !scan.uncertainTargets.isEmpty)
         let verdict = await withCheckedContinuation { (continuation: CheckedContinuation<FileGuardVerdict, Never>) in
             Task { @MainActor in
                 FileGuardPromptPresenter.shared.present(prompt) { continuation.resume(returning: $0) }
@@ -258,7 +266,7 @@ extension AIChatViewModel {
             tally.record(folder: folder, refusal: why)
             let note = tally.note() ?? "Operation not permitted"
             return CommandResult(
-                output: "rm: \(scan.protectedTargets.joined(separator: ", ")): Operation not permitted\n\n" + note,
+                output: "FileGuard: \(targets.joined(separator: ", ")): Operation not permitted\n\n" + note,
                 exitCode: 1)
         }
     }

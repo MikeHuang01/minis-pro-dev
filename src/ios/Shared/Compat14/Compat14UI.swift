@@ -160,57 +160,6 @@ struct Compat14TimelineView<Content: View>: View {
     }
 }
 
-// MARK: - AsyncImage — iOS 15
-//
-// Same `phase` shape as the SDK (.empty / .success(Image) / .failure), backed by
-// URLSession. No caching here: the app's own MinisMediaTile path has its own
-// cache, and this shim only serves the "any other http(s) image" fallback.
-
-enum Compat14AsyncImagePhase {
-    case empty
-    case success(Image)
-    case failure(Error)
-}
-
-struct Compat14AsyncImage<Content: View>: View {
-    let url: URL?
-    let content: (Compat14AsyncImagePhase) -> Content
-
-    @State private var phase: Compat14AsyncImagePhase = .empty
-
-    init(url: URL?, @ViewBuilder content: @escaping (Compat14AsyncImagePhase) -> Content) {
-        self.url = url
-        self.content = content
-    }
-
-    var body: some View {
-        content(phase)
-            .onAppear { load() }
-            .onChange(of: url) { _ in load() }
-    }
-
-    private func load() {
-        guard let url = url else {
-            phase = .failure(URLError(.badURL))
-            return
-        }
-        phase = .empty
-        URLSession.shared.dataTask(with: url) { data, _, error in
-            DispatchQueue.main.async {
-                if let error = error {
-                    phase = .failure(error)
-                    return
-                }
-                guard let data = data, let image = UIImage(data: data) else {
-                    phase = .failure(URLError(.cannotDecodeContentData))
-                    return
-                }
-                phase = .success(Image(uiImage: image))
-            }
-        }.resume()
-    }
-}
-
 // MARK: - .listRowSeparator — iOS 15
 
 enum Compat14VerticalEdgeSet { case all, top, bottom }

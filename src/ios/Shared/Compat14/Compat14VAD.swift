@@ -1,57 +1,164 @@
 //
 //  Compat14VAD.swift
-//  Energy-detector VAD backend used when `IOS14_NO_VAD` is defined.
+//  VAD backends for `VoiceActivityDetector` (R19.6, iOS 16 floor).
 //
-//  Current shipping state (iOS 16.0 app floor):
-//  * Every Xcode app config sets `SWIFT_ACTIVE_COMPILATION_CONDITIONS =
-//    "IOS14_NO_VAD $(inherited)"` and the Theos build passes `-DIOS14_NO_VAD`.
-//  * `VoiceActivityDetector` imports `RealTimeCutVADLibrary` only under
-//    `#if !IOS14_NO_VAD`; that import path is inactive in every shipping build.
-//  * The real-time library package is vendored but not a target dependency. Its
-//    prebuilt `RealTimeCutVADCXXLibrary.xcframework` has MinimumOSVersion 15.6,
-//    so it can load on iOS 16+, but enabling it still requires wiring the
-//    package/product/embed phase and verifying the strip script on Mac/device.
+//  Runtime selection:
+//  * Xcode builds link the vendored `RealTimeCutVADLibrary` local package
+//    (`deps/spm/RealTimeCutVADLibrary`: Silero v5 ONNX + ONNX Runtime + WebRTC
+//    APM inside its prebuilt `RealTimeCutVADCXXLibrary.xcframework`, minos
+//    15.6). `SileroVADBackend` is the primary backend. `VADWrapper` silently
+//    assumes its resource bundle is present, so the factory first verifies
+//    the exact `silero_vad_v5.onnx` the wrapper looks up. Wrapper creation and
+//    model load run inside `noff_try_objc`; a missing model or an ObjC
+//    exception during init logs a warning and falls back to `EnergyVADBackend`.
+//  * `EnergyVADBackend` is the pure-Swift 32 ms energy detector with a tracked
+//    noise floor and the same start/end ratio rules (no model files, no native
+//    dependencies). It is the runtime fallback above and the only backend in
+//    the Theos build, which has no SwiftPM and defines `IOS14_NO_VAD`.
 //
-//  The code below is NOT a dead stub: `VoiceActivityDetector` instantiates
-//  `VADWrapper` and feeds it mic audio on every shipping target. It implements
-//  the library's interface as a 32 ms energy detector with a tracked noise
-//  floor and the same start/end ratio rules, reading samples after the
-//  detector's noise-gated AGC. Voice segments and recognition work, with less
-//  robustness than Silero in noisy rooms.
-//
-//  Upgrade path: add `RealTimeCutVADLibrary` to the app target, verify the
-//  embed/strip phase on macOS, remove `IOS14_NO_VAD` from Xcode and Makefile,
-//  and run a mic smoke test on device. Keep the `#if IOS14_NO_VAD` guard until
-//  that build change lands so the two Wrapper definitions cannot collide.
+//  Threading / lifetime: `VoiceActivityDetector` creates one backend per
+//  capture; configure, delegate attach/detach, process and release are all
+//  confined to its serial `vadQueue`. The Silero model is loaded once in
+//  `configure` (not per audio buffer). Releasing the backend runs
+//  `VADWrapper.dealloc` -> `destroy_vad_instance`, freeing the ONNX session.
 //
 
-#if IOS14_NO_VAD
 import Foundation
 
-/// Stand-in for the library's sample-rate enum (`SL`).
-enum SL {
-    case SAMPLERATE_48
-    case SAMPLERATE_24
-    case SAMPLERATE_16
-    case SAMPLERATE_8
-}
+#if !IOS14_NO_VAD
+import RealTimeCutVADLibrary
+#endif
 
-/// Stand-in for the library's Silero model enum. Only `.v5` is ever named.
-enum Compat14SileroModel {
-    case v5
-}
-
-/// Stand-in for the library's delegate protocol, same requirements.
-/// `VoiceActivityDetector` implements them in VoiceActivityDetector.swift.
+#if IOS14_NO_VAD
+/// Theos builds compile without SwiftPM, so `RealTimeCutVADLibrary` (and its
+/// `VADDelegate` protocol) do not exist. This stand-in keeps the app sources
+/// compiling; only `EnergyVADBackend` is used in those builds.
 protocol VADDelegate: AnyObject {
     func voiceStarted()
     func voiceEnded(withWavData wavData: Data!)
     func voiceDidContinue(withPCMFloat pcmFloatData: Data!)
 }
+#endif
 
-/// Stand-in for `VADWrapper`: an energy detector. Called on one serial queue
-/// (`VoiceActivityDetector.vadQueue`), like the real library.
-final class VADWrapper {
+// MARK: - Backend interface
+
+/// Backend-agnostic VAD surface used by `VoiceActivityDetector`.
+/// All calls are serialized on the detector's `vadQueue`.
+protocol VoiceVADBackend: AnyObject {
+    var delegate: VADDelegate? { get set }
+
+    /// One-time setup for a capture: loads the model (Silero) and applies the
+    /// sample rate and detection thresholds. Never called per audio buffer.
+    func configure(
+        sampleRate: Double,
+        startProbability: Float,
+        endProbability: Float,
+        startTrueRatio: Float,
+        endFalseRatio: Float,
+        startFrameCount: Int32,
+        endFrameCount: Int32
+    )
+
+    /// Feeds mono Float32 PCM at the sample rate passed to `configure`.
+    func process(samples: [Float])
+}
+
+// MARK: - Bundled model check
+
+/// Locates the Silero model exactly the way `RealTimeCutVADLibrary`'s
+/// `VADWrapper.setSileroModel:` does under SwiftPM (`SWIFT_PACKAGE`):
+/// `<main bundle resourceURL>/RealTimeCutVADLibrary_RealTimeCutVADLibrary.bundle/silero_vad_v5.onnx`.
+enum SileroVADModelLocator {
+    static let resourceBundleName = "RealTimeCutVADLibrary_RealTimeCutVADLibrary.bundle"
+    static let modelResourceName = "silero_vad_v5"
+    static let modelResourceExtension = "onnx"
+
+    static func bundledModelURL(in mainBundle: Bundle = .main) -> URL? {
+        guard let bundleURL = mainBundle.resourceURL?.appendingPathComponent(resourceBundleName),
+              let resources = Bundle(url: bundleURL) else { return nil }
+        return resources.url(forResource: modelResourceName, withExtension: modelResourceExtension)
+    }
+
+    /// True when the model file exists and is non-empty. The library has no
+    /// error return for a missing or corrupt model, so this precondition is
+    /// the factory's only safe initialization check before creating the wrapper.
+    static func isAvailable(in mainBundle: Bundle = .main) -> Bool {
+        guard let url = bundledModelURL(in: mainBundle),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size > 0 else { return false }
+        return true
+    }
+}
+
+// MARK: - Silero backend (RealTimeCutVADLibrary)
+
+#if !IOS14_NO_VAD
+/// Primary backend: Silero VAD v5 through RealTimeCutVADLibrary's ObjC
+/// wrapper. Like the wrapper, it is not thread-safe by itself; the detector
+/// calls it only on its serial `vadQueue`.
+final class SileroVADBackend: VoiceVADBackend {
+    private let wrapper: VADWrapper
+
+    init() {
+        wrapper = VADWrapper()
+    }
+
+    var delegate: VADDelegate? {
+        get { wrapper.delegate }
+        set { wrapper.delegate = newValue }
+    }
+
+    func configure(
+        sampleRate: Double,
+        startProbability: Float,
+        endProbability: Float,
+        startTrueRatio: Float,
+        endFalseRatio: Float,
+        startFrameCount: Int32,
+        endFrameCount: Int32
+    ) {
+        wrapper.setSileroModel(.v5)
+        wrapper.setSamplerate(Self.sampleRateEnum(for: sampleRate))
+        wrapper.setThresholdWithVadStartDetectionProbability(
+            startProbability,
+            vadEndDetectionProbability: endProbability,
+            voiceStartVadTrueRatio: startTrueRatio,
+            voiceEndVadFalseRatio: endFalseRatio,
+            voiceStartFrameCount: startFrameCount,
+            voiceEndFrameCount: endFrameCount
+        )
+    }
+
+    func process(samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            wrapper.processAudioData(withBuffer: base, count: UInt(buffer.count))
+        }
+    }
+
+    private static func sampleRateEnum(for sampleRate: Double) -> SL {
+        switch Int(sampleRate) {
+        case 48000: return .SAMPLERATE_48
+        case 24000: return .SAMPLERATE_24
+        case 16000: return .SAMPLERATE_16
+        case 8000:  return .SAMPLERATE_8
+        default:    return .SAMPLERATE_48  // engine input is typically 48 kHz
+        }
+    }
+}
+#endif
+
+// MARK: - Energy fallback backend
+
+/// Fallback VAD implementing the same interface as `VADWrapper`: a 32 ms
+/// energy detector with a tracked noise floor and the same start/end ratio
+/// rules, reading samples after the detector's noise-gated AGC. Used when the
+/// real library is not linked (Theos) or its model resource is unavailable or
+/// fails to initialize, so voice segments and recognition still work with
+/// less robustness than Silero in noisy rooms.
+final class EnergyVADBackend: VoiceVADBackend {
     weak var delegate: VADDelegate?
 
     private var sampleRate: Double = 48000
@@ -67,38 +174,27 @@ final class VADWrapper {
     private var speaking = false
     private var noiseFloor: Float = 0.003
 
-    init?() {}
-
-    func setSileroModel(_ model: Compat14SileroModel) {}
-
-    func setSamplerate(_ rate: SL) {
-        switch rate {
-        case .SAMPLERATE_48: sampleRate = 48000
-        case .SAMPLERATE_24: sampleRate = 24000
-        case .SAMPLERATE_16: sampleRate = 16000
-        case .SAMPLERATE_8: sampleRate = 8000
-        }
-    }
-
-    func setThresholdWithVadStartDetectionProbability(
-        _ startProbability: Float,
-        vadEndDetectionProbability: Float,
-        voiceStartVadTrueRatio: Float,
-        voiceEndVadFalseRatio: Float,
-        voiceStartFrameCount: Int32,
-        voiceEndFrameCount: Int32
+    func configure(
+        sampleRate: Double,
+        startProbability: Float,
+        endProbability: Float,
+        startTrueRatio: Float,
+        endFalseRatio: Float,
+        startFrameCount: Int32,
+        endFrameCount: Int32
     ) {
+        self.sampleRate = sampleRate > 0 ? sampleRate : 48000
         self.startProbability = startProbability
-        endProbability = vadEndDetectionProbability
-        startTrueRatio = voiceStartVadTrueRatio
-        endFalseRatio = voiceEndVadFalseRatio
-        startFrameCount = max(1, Int(voiceStartFrameCount))
-        endFrameCount = max(1, Int(voiceEndFrameCount))
+        self.endProbability = endProbability
+        self.startTrueRatio = startTrueRatio
+        self.endFalseRatio = endFalseRatio
+        self.startFrameCount = max(1, Int(startFrameCount))
+        self.endFrameCount = max(1, Int(endFrameCount))
     }
 
-    func processAudioData(withBuffer buffer: UnsafePointer<Float>?, count: UInt) {
-        guard let buffer, count > 0 else { return }
-        pending.append(contentsOf: UnsafeBufferPointer(start: buffer, count: Int(count)))
+    func process(samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        pending.append(contentsOf: samples)
         let frameSize = max(1, Int(sampleRate * 0.032))
         while pending.count >= frameSize {
             let frame = Array(pending.prefix(frameSize))
@@ -150,4 +246,63 @@ final class VADWrapper {
         }
     }
 }
-#endif
+
+// MARK: - Selection with runtime fallback
+
+enum VoiceVADBackendFactory {
+    /// Builds and configures the best available backend:
+    /// 1. `SileroVADBackend` when linked and its bundled v5 model is present
+    ///    (creation + model load guarded by `noff_try_objc`);
+    /// 2. `EnergyVADBackend` otherwise, with the reason logged via AppLogger.
+    static func makeConfigured(
+        sampleRate: Double,
+        startProbability: Float,
+        endProbability: Float,
+        startTrueRatio: Float,
+        endFalseRatio: Float,
+        startFrameCount: Int32,
+        endFrameCount: Int32,
+        logger: AppLogger = AppLogger(category: "VAD"),
+        bundle: Bundle = .main
+    ) -> (any VoiceVADBackend)? {
+        #if !IOS14_NO_VAD
+        if SileroVADModelLocator.isAvailable(in: bundle) {
+            var real: SileroVADBackend?
+            let configured = noff_try_objc {
+                let backend = SileroVADBackend()
+                backend.configure(
+                    sampleRate: sampleRate,
+                    startProbability: startProbability,
+                    endProbability: endProbability,
+                    startTrueRatio: startTrueRatio,
+                    endFalseRatio: endFalseRatio,
+                    startFrameCount: startFrameCount,
+                    endFrameCount: endFrameCount
+                )
+                real = backend
+            }
+            if configured, let real {
+                logger.info("VAD backend: Silero v5 (RealTimeCutVADLibrary)")
+                return real
+            }
+            logger.warning("VAD backend: RealTimeCutVADLibrary failed to initialize — falling back to energy detector")
+        } else {
+            logger.warning("VAD backend: Silero v5 model missing from bundle (\(SileroVADModelLocator.resourceBundleName)) — falling back to energy detector")
+        }
+        #else
+        logger.info("VAD backend: energy detector (IOS14_NO_VAD build without RealTimeCutVADLibrary)")
+        #endif
+
+        let fallback = EnergyVADBackend()
+        fallback.configure(
+            sampleRate: sampleRate,
+            startProbability: startProbability,
+            endProbability: endProbability,
+            startTrueRatio: startTrueRatio,
+            endFalseRatio: endFalseRatio,
+            startFrameCount: startFrameCount,
+            endFrameCount: endFrameCount
+        )
+        return fallback
+    }
+}

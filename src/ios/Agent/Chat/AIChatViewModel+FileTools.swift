@@ -1059,6 +1059,29 @@ extension AIChatViewModel {
             return FileToolResult(output: "Error: old_string must not be empty. Use file_write to create or overwrite files.", success: false)
         }
 
+        let replaceAll = (dict["replace_all"] as? Bool) ?? false
+
+        // [R19.6 FileGuard] Match BEFORE asking the user or saving a recovery
+        // copy: an old_string that is not found, or is ambiguous without
+        // replace_all, must fail right here — no confirmation dialog and no
+        // Recovery Trash entry for an edit that cannot apply. The pre-flight
+        // uses the same matcher/coordination as FileToolIO.editFile, off the
+        // main thread and with the same timeout.
+        do {
+            let preflightFailure: String? = try await FileToolIO.run("Checking \(path)", url: hostURL) { cancellation in
+                try FileToolIO.preflightEdit(hostURL, path: path, oldString: oldString, newString: newString,
+                                             replaceAll: replaceAll, cancellation: cancellation)
+            }
+            if let preflightFailure {
+                return FileToolResult(output: preflightFailure, success: false)
+            }
+        } catch let ioError as FileToolIO.IOError {
+            AppLogger(category: "FileTool").warning("[FileTool] edit preflight failed path=\(path): \(ioError)")
+            return FileToolResult(output: "Error editing \(path): \(ioError)", success: false)
+        } catch {
+            return FileToolResult(output: "Error editing \(path): \(error.localizedDescription)", success: false)
+        }
+
         // [R19.5 FileGuard] file_edit rewrites an existing file through
         // FileManager (outside fakefs). Confirm + save the pre-edit bytes to
         // Recovery Trash first; a refusal returns here and nothing is edited.
@@ -1066,8 +1089,6 @@ extension AIChatViewModel {
             guestPath: path, hostPath: hostURL.path, operation: .overwrite, sessionId: sessionId) {
             return FileToolResult(output: fileGuardRefusal, success: false)
         }
-
-        let replaceAll = (dict["replace_all"] as? Bool) ?? false
 
         // [T-filetool-io-offmain] Read, match/replace and write back off the
         // main thread, with a timeout. An iCloud file is downloaded first and

@@ -27,6 +27,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdlib.h>
 
 // iSH internal header. ISH_INTERNAL is defined for this target in
 // project.pbxproj (the same define ISHKernel.m needs for fs/fake.h).
@@ -83,6 +84,31 @@ static int minis_file_guard_hook(const char *guest_path,
 
 + (NSUInteger)hookCallCount {
     return (NSUInteger)atomic_load_explicit(&gFileGuardHookCalls, memory_order_relaxed);
+}
+
+// [R19.6] Hand the protected host roots to fakefs for its hard-link alias
+// index. `fakefs_file_guard_set_protected_roots` copies the array and its
+// strings, so the temporary C buffer below is released right after the call.
++ (void)setProtectedRoots:(NSArray<NSString *> *)roots {
+    NSUInteger count = roots == nil ? 0 : roots.count;
+    if (count == 0) {
+        fakefs_file_guard_set_protected_roots(NULL, 0);
+        return;
+    }
+    const char **paths = calloc(count, sizeof(const char *));
+    if (paths == NULL)
+        return;
+    int n = 0;
+    for (NSString *root in roots) {
+        if (![root isKindOfClass:[NSString class]])
+            continue;
+        const char *c = root.UTF8String;
+        if (c == NULL || c[0] != '/')
+            continue;
+        paths[n++] = c;
+    }
+    fakefs_file_guard_set_protected_roots(paths, n);
+    free(paths);
 }
 
 @end

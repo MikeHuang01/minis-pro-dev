@@ -274,7 +274,9 @@ done
 # R19.4 executable policy/source-contract harnesses. Kept deliberately small:
 # R194PerfStallTests is a source-contract audit helper and is not part of the
 # required gate; the behavior-bearing tests below are.
-for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests ProviderQuotaTests; do
+# R19.6 adds VADBackendTests (shipping Compat14VAD.swift compiled with
+# -DIOS14_NO_VAD against a tiny AppLogger shim, plus selection/wiring guards).
+for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests ProviderQuotaTests VADBackendTests; do
   if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
     run_swift "$name"
   fi

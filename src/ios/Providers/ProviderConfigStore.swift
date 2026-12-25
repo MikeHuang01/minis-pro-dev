@@ -390,6 +390,9 @@ final class ProviderConfigStore: ObservableObject {
         self.lastSavedSnapshot = self.config
         if loaded.degradation == .none {
             ensureVoiceTemplateModels()
+            // [R19.6 BOT-ENGINE] Surface Bot-defined models on first frame
+            // (memory only; persisted on the next save / explicit sync).
+            reconcileDefinitionModels(persist: false)
         } else {
             registerDegradedRecovery()
         }
@@ -495,6 +498,7 @@ final class ProviderConfigStore: ObservableObject {
                 }
                 logger.info("[GroupLoad] init: loaded authoritative config from V3 DB — groups=\(deduped.modelGroups.count) entries=\(deduped.modelEntries.count) groupMembers(json=\(jsonGroupMembers)→db=\(dbGroupMembers)) prunedDuplicates=\(prunedAtLoad.count)")
                 self.ensureVoiceTemplateModels()
+                self.reconcileDefinitionModels(persist: false)
                 self.objectWillChange.send()
                 if !prunedAtLoad.isEmpty {
                     let snapshot = deduped
@@ -1064,6 +1068,7 @@ final class ProviderConfigStore: ObservableObject {
             config = fresh
             lastSavedSnapshot = fresh
             logger.info("[GroupLoad] reloadFromDisk: V3 DB dump — groups=\(fresh.modelGroups.count) groupMembers(\(priorMembers)→\(freshMembers))")
+            reconcileDefinitionModels(persist: false)
             objectWillChange.send()
             return
         }
@@ -1072,6 +1077,7 @@ final class ProviderConfigStore: ObservableObject {
         GroupOrderLog.noteAll(reason: "reload-json", before: config.modelGroups,
                               after: reloadedFromJSON.modelGroups, detail: "stage=reloadFromDisk")   // [T-group-order-log]
         config = reloadedFromJSON
+        reconcileDefinitionModels(persist: false)
         objectWillChange.send()
     }
 
@@ -1976,8 +1982,13 @@ final class ProviderConfigStore: ObservableObject {
         // 974c19cbf appended an absent voice-template seed twice per refresh
         // (see `preservedVoice` below), so a store can hold the same entry
         // 2^n times; collapsing the copies here heals it on the next refresh.
+        // [R19.6 BOT-ENGINE] Definition-provided models are not part of the
+        // vendor's /models catalog: keep them out of the absence/grace diff and
+        // re-add them via reconcileDefinitionModels below, so a refresh can
+        // never mark them unavailable, duplicate them, or delete them.
+        let definitionModelIds = Set(ProviderDefinitionRuntime.shared.botModels(for: instanceId).map(\.id))
         let existing = Self.collapsingRepeatedEntries(
-            config.modelEntries.filter { $0.providerInstanceId == instanceId })
+            config.modelEntries.filter { $0.providerInstanceId == instanceId && !definitionModelIds.contains($0.baseModel.id) })
         // Capture UUIDs that existed before the refresh. Any that are absent afterward
         // must be pruned from groups / agent-loop list so stale references don't linger.
         let existingEntryIds = Set(existing.map(\.id))
@@ -2193,11 +2204,90 @@ final class ProviderConfigStore: ObservableObject {
             }
         }
 
+        // Re-attach Bot-defined models (if any definition still provides them).
+        _ = reconcileDefinitionModels(for: instanceId, persist: false)
         save()
         // `removed` is what really left the list now; a model the provider
         // merely stopped listing stays for the grace window and is `unlisted`.
         return ModelListDiff(total: models.count, added: added.count,
                              removed: expiredAbsent.count, unlisted: keptAbsent.count)
+    }
+
+    // MARK: - [R19.6 BOT-ENGINE] Provider-definition (Bot) models
+
+    private static let definitionAppliedModelsKeyPrefix = "modelProviderDefinition.appliedModels."
+
+    /// Convert a Bot-declared model into the app's LLMModel shape.
+    static func definitionLLMModel(from bot: ProviderDefinitionRuntime.BotModel,
+                                   instance: ProviderInstance) -> LLMModel {
+        var modality: ModelModality?
+        if let vision = bot.supportsVision {
+            modality = vision ? [.textInput, .textOutput, .imageInput, .pdfInput] : [.textInput, .textOutput]
+        }
+        return LLMModel(
+            id: bot.id,
+            displayName: bot.name ?? bot.id,
+            provider: bot.provider ?? instance.providerType.displayName,
+            modalityOverride: modality,
+            contextWindow: bot.contextWindow,
+            maxOutputTokens: bot.maxOutputTokens,
+            supportsReasoning: bot.supportsReasoning
+        )
+    }
+
+    /// Reconcile definition-provided models for all instances (or one).
+    ///
+    /// Each enabled definition associated with an instance contributes its
+    /// `models` list; they become ordinary `ModelEntry` rows under that
+    /// instance, so the model list, pickers, groups, router and request builders
+    /// treat them like any other model (merged and de-duplicated by
+    /// providerInstanceId + baseModel.id). Entries that came from an API refresh
+    /// or were added manually are never touched. Entries this feature previously
+    /// added are removed when the definition stops providing them, unless the
+    /// user customized them. No schema change: old provider-config state loads
+    /// unchanged.
+    ///
+    /// - Returns: true when `config.modelEntries` changed.
+    @discardableResult
+    func reconcileDefinitionModels(for instanceId: String? = nil, persist: Bool = true) -> Bool {
+        let runtime = ProviderDefinitionRuntime.shared
+        let defaults = UserDefaults.standard
+        var changed = false
+        for instance in config.instances where instanceId == nil || instance.id == instanceId {
+            let provided = runtime.botModels(for: instance.id)
+            let providedIds = Set(provided.map(\.id))
+            let key = Self.definitionAppliedModelsKeyPrefix + instance.id
+            let previous = Set(defaults.stringArray(forKey: key) ?? [])
+            let stale = previous.subtracting(providedIds)
+            if !stale.isEmpty {
+                let before = config.modelEntries.count
+                config.modelEntries.removeAll { entry in
+                    entry.providerInstanceId == instance.id
+                        && stale.contains(entry.baseModel.id)
+                        && !entry.isCustom && entry.overrides.isEmpty && !entry.isHidden
+                }
+                if config.modelEntries.count != before { changed = true }
+            }
+            var existingIds = Set(config.modelEntries
+                .filter { $0.providerInstanceId == instance.id }
+                .map { $0.baseModel.id })
+            for bot in provided where !existingIds.contains(bot.id) {
+                config.modelEntries.append(ModelEntry(
+                    providerInstanceId: instance.id,
+                    model: Self.definitionLLMModel(from: bot, instance: instance)))
+                existingIds.insert(bot.id)
+                changed = true
+                logger.info("[ModelList] definition model added: instance=\(instance.label)(\(instance.id.prefix(8))) model=\(bot.id)")
+            }
+            defaults.set(Array(providedIds), forKey: key)
+        }
+        if changed && persist { save() }
+        return changed
+    }
+
+    /// Called by the definition UI after install / association / enable changes.
+    func syncDefinitionModels() {
+        if reconcileDefinitionModels() { objectWillChange.send() }
     }
 
     // MARK: - Model Groups

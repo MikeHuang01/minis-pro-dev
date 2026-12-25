@@ -1037,22 +1037,25 @@ do {
     let body = String(picker[r.lowerBound..<picker.range(of: "quickTestButton(entry)", range: r.upperBound..<picker.endIndex)!.lowerBound])
     let stackedR = picker.range(of: "private func stackedMemberRow(")!
     let stacked = String(picker[stackedR.lowerBound..<picker.range(of: "private func memberRowTags(", range: stackedR.upperBound..<picker.endIndex)!.lowerBound])
-    check("group member row: name + tags on one line when they fit, else tags on their own line (ViewThatFits + iOS 14 stacked fallback)",
+    check("group member row: name + tags on one line when they fit, else tags on their own line (ViewThatFits only)",
           body.contains("ViewThatFits(in: .horizontal)") && body.contains(".fixedSize(horizontal: true, vertical: false)")
           && body.components(separatedBy: "memberRowTags(entry,").count - 1 == 1
-          && body.components(separatedBy: "stackedMemberRow(entry,").count - 1 == 2
+          && body.components(separatedBy: "stackedMemberRow(entry,").count - 1 == 1
+          && body.contains("ViewThatFits(in: .horizontal) {\n                    HStack(alignment: .quotaCapCenter, spacing: 4) {")
+          && !body.contains("#available")
           && stacked.contains("VStack(alignment: .leading") && stacked.contains("memberRowTags(entry,"))
     check("group member row: the text column takes the free width, no Spacer",
           body.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !body.contains("\n            Spacer()\n"))
     let e = picker.range(of: "private func entryRow(_ entry: ModelEntry)")!
     let ebody = String(picker[e.lowerBound..<picker.range(of: "quickTestButton(entry)", range: e.upperBound..<picker.endIndex)!.lowerBound])
     check("provider-section row: same Spacer fix", ebody.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !ebody.contains("\n                Spacer()\n"))
-    check("provider-section row: id + tags on one line when they fit, else the id keeps the width and tags drop below (ViewThatFits + iOS 14 fallback)",
+    check("provider-section row: id + tags on one line when they fit, else the id keeps the width and tags drop below (ViewThatFits only)",
           ebody.contains("ViewThatFits(in: .horizontal)")
-          && ebody.components(separatedBy: "entryRowSubtitle(entry, traits: traits)").count - 1 == 3
-          && ebody.components(separatedBy: "entryRowTags(badges, disabled: disabled)").count - 1 == 3
-          && ebody.contains("entryRowSubtitle(entry, traits: traits)\n                                    .fixedSize(horizontal: true, vertical: false)")
-          && ebody.contains("} else {\n                        VStack(alignment: .leading, spacing: 2) {"))
+          && ebody.components(separatedBy: "entryRowSubtitle(entry, traits: traits)").count - 1 == 2
+          && ebody.components(separatedBy: "entryRowTags(badges, disabled: disabled)").count - 1 == 2
+          && ebody.contains("entryRowSubtitle(entry, traits: traits)\n                                .fixedSize(horizontal: true, vertical: false)")
+          && ebody.contains("                        }\n                        VStack(alignment: .leading, spacing: 2) {\n                            entryRowSubtitle(entry, traits: traits)")
+          && !ebody.contains("#available"))
 }
 do {
     let chatModelsSrc = source("Agent/Chat/ChatModels.swift")

@@ -287,7 +287,7 @@ struct ToolsSettingsView: View {
                         } label: {
                             Label(LKey("Set Up JIT…"), systemImage: CompatSymbol.resolve("bolt.fill"))
                         }
-                        .buttonStyle(SettingsRowButtonStyle())
+                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
                 }
@@ -378,7 +378,7 @@ struct ToolsSettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             } footer: {
                 Text(AppLocalized("Searches the public web with Tavily, Brave Search, or Exa. The API key is kept in the Keychain and is not sent to the chat model. When off, web_search is removed from the tool schema."))
@@ -395,7 +395,7 @@ struct ToolsSettingsView: View {
                     } label: {
                         Label(AppLocalized("All Scheduled Tasks"), systemImage: CompatSymbol.resolve("list.bullet"))
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 }
             } footer: {
@@ -467,20 +467,22 @@ struct ToolsSettingsView: View {
             }
         }
         .sheet(isPresented: $showJITSetup) {
-            JITSetupSheet(attached: $jitDebugger)
+            JITSetupSheet(attached: $jitDebugger).settingsNavigationResponse()
         }
         .sheet(item: $runtimeDestination) { destination in
-            RuntimeEnvironmentSheet(destination: destination)
+            RuntimeEnvironmentSheet(destination: destination).settingsNavigationResponse()
         }
         .sheet(isPresented: $showScheduledTasks) {
             CompatNavigationStack {
                 ScheduledTasksSettingsView()
             }
+            .settingsNavigationResponse()
         }
         .sheet(isPresented: $showWebSearchSettings) {
             CompatNavigationStack {
                 WebSearchSettingsView()
             }
+            .settingsNavigationResponse()
         }
         .compatTask {
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
@@ -502,7 +504,7 @@ struct ToolsSettingsView: View {
                     .foregroundColor(.secondary)
             }
         }
-        .buttonStyle(SettingsRowButtonStyle())
+        .buttonStyle(SettingsNavigationButtonStyle())
         .listRowInsets(EdgeInsets())
     }
 

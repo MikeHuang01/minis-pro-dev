@@ -98,6 +98,15 @@ struct FileGuardSettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("fileGuard.trash.open")
+
+                if model.trashOverLimit {
+                    // [R19.6] A single saved copy larger than the size limit is
+                    // kept on purpose; show it here, not only in the sub-page.
+                    Text(AppLocalized("Over the size limit: a saved copy is larger than the limit. It is kept so your confirmed change stays recoverable; open Saved Copies for details."))
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .compatInsetGroupedList()
@@ -162,6 +171,7 @@ final class FileGuardSettingsModel: ObservableObject {
     @Published var trashEnabled: Bool = true
     @Published var trashCount: Int = 0
     @Published var trashBytes: Int64 = 0
+    @Published var trashOverLimit: Bool = false
 
     private var defaults: UserDefaults {
         SharedContainerStore.sharedDefaults ?? .standard
@@ -213,9 +223,19 @@ final class FileGuardSettingsModel: ObservableObject {
     }
 
     private func refreshTrash() {
-        let stats = FileGuardTrashStore.shared.statistics()
-        trashCount = stats.count
-        trashBytes = stats.bytes
+        // [R19.6] Show the ACTUAL usage against the stored limits, including
+        // the explicit over-limit state of a kept oversized copy.
+        let storedBytes = defaults.object(forKey: FileGuardSettings.trashMaxBytesKey) == nil
+            ? Int(FileGuardSettings.defaultTrashMaxBytes)
+            : defaults.integer(forKey: FileGuardSettings.trashMaxBytesKey)
+        let storedItems = defaults.object(forKey: FileGuardSettings.trashMaxItemsKey) == nil
+            ? FileGuardSettings.defaultTrashMaxItems
+            : defaults.integer(forKey: FileGuardSettings.trashMaxItemsKey)
+        let limits = FileGuardSettings.trashLimits(maxBytes: Int64(storedBytes), maxItems: storedItems)
+        let usage = FileGuardTrashStore.shared.usage(limits: limits)
+        trashCount = usage.count
+        trashBytes = usage.bytes
+        trashOverLimit = usage.isOverLimit
     }
 
     func setTrashEnabled(_ on: Bool) {
@@ -296,6 +316,20 @@ struct FileGuardTrashListView: View {
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                Text(AppLocalized("A copy that is larger than the size limit by itself is kept as well; the trash is then shown as over the limit until you raise the limit or empty it."))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                // [R19.6] Actual usage against the configured limits.
+                Text(model.usageSummary)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                if model.overLimit {
+                    Text(AppLocalized("Over the size limit: a single saved copy is larger than the limit. It is kept because you allowed the change; older copies were removed to make room. Raise the size limit or empty the Recovery Trash to get back under it."))
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Section(header: Text(AppLocalized("Saved Copies"))) {
@@ -304,7 +338,7 @@ struct FileGuardTrashListView: View {
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(model.items, id: \.id) { item in
-                        FileGuardTrashRow(item: item, subtitle: model.subtitle(for: item)) {
+                        FileGuardTrashRow(item: item, subtitle: model.subtitle(for: item), isBusy: model.busy) {
                             pendingRestore = item
                         }
                     }
@@ -326,7 +360,7 @@ struct FileGuardTrashListView: View {
                 } label: {
                     Text(AppLocalized("Empty Recovery Trash"))
                 }
-                .disabled(model.items.isEmpty && model.corrupt == false)
+                .disabled(model.busy || (model.items.isEmpty && model.corrupt == false))
             }
         }
         .compatInsetGroupedList()
@@ -359,6 +393,7 @@ struct FileGuardTrashListView: View {
 private struct FileGuardTrashRow: View {
     let item: FileGuardTrashItem
     let subtitle: String
+    let isBusy: Bool
     let onRestore: () -> Void
 
     var body: some View {
@@ -383,10 +418,22 @@ private struct FileGuardTrashRow: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(isBusy)
         }
         .padding(.vertical, 2)
         .accessibilityIdentifier("fileGuard.trash.item.\(item.id)")
     }
+}
+
+/// [R19.6] Outcome carried back from the detached trash worker.
+private enum FileGuardTrashRestoreOutcome: Sendable {
+    case restored
+    case failed(FileGuardTrashError)
+}
+
+private enum FileGuardTrashEmptyOutcome: Sendable {
+    case removed(Int)
+    case failed
 }
 
 @MainActor
@@ -396,6 +443,14 @@ final class FileGuardTrashModel: ObservableObject {
     @Published var message: String?
     @Published var maxBytesChoice: Int64 = FileGuardTrashLimits.standard.maxBytes
     @Published var maxItemsChoice: Int = FileGuardTrashLimits.standard.maxItems
+    /// [R19.6] True while a restore or empty runs on a background worker; the
+    /// main actor only updates this state / the UI.
+    @Published var busy: Bool = false
+    /// [R19.6] Actual usage against the configured limits, including the
+    /// explicit over-limit state of a kept oversized copy.
+    @Published var usageCount: Int = 0
+    @Published var usageBytes: Int64 = 0
+    @Published var overLimit: Bool = false
 
     private static let byteOptions: [Int64] = [
         256 * 1024 * 1024, 512 * 1024 * 1024,
@@ -421,7 +476,15 @@ final class FileGuardTrashModel: ObservableObject {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
 
+    /// Actual usage line shown above the list.
+    var usageSummary: String {
+        let used = Self.byteLabel(usageBytes)
+        let limit = Self.byteLabel(maxBytesChoice)
+        return AppLocalized("Using \(used) of the \(limit) size limit · \(usageCount) item(s)")
+    }
+
     func reload() {
+        guard !busy else { return }
         let store = FileGuardTrashStore.shared
         items = store.list()
         corrupt = store.manifestIsReadable() == false
@@ -434,6 +497,24 @@ final class FileGuardTrashModel: ObservableObject {
         let limits = FileGuardSettings.trashLimits(maxBytes: Int64(storedBytes), maxItems: storedItems)
         maxBytesChoice = limits.maxBytes
         maxItemsChoice = limits.maxItems
+        refreshUsage()
+    }
+
+    private func refreshUsage() {
+        let limits = FileGuardSettings.trashLimits(maxBytes: maxBytesChoice, maxItems: maxItemsChoice)
+        let usage = FileGuardTrashStore.shared.usage(limits: limits)
+        usageCount = usage.count
+        usageBytes = usage.bytes
+        overLimit = usage.isOverLimit
+    }
+
+    /// Re-read the manifest and usage after a background mutation finished.
+    /// Only small manifest reads happen here, on the main actor.
+    private func reloadAfterMutation() {
+        let store = FileGuardTrashStore.shared
+        items = store.list()
+        corrupt = store.manifestIsReadable() == false
+        refreshUsage()
     }
 
     func subtitle(for item: FileGuardTrashItem) -> String {
@@ -454,6 +535,7 @@ final class FileGuardTrashModel: ObservableObject {
             case .replace: action = AppLocalized("Replace")
             case .overwrite: action = AppLocalized("Overwrite")
             case .truncate: action = AppLocalized("Truncate")
+            case .append: action = AppLocalized("Add")
             }
         } else {
             action = AppLocalized("Change")
@@ -488,13 +570,37 @@ final class FileGuardTrashModel: ObservableObject {
             message = String(format: AppLocalized("Removed the %d oldest saved copies to fit the new limit."), evicted)
         }
         items = FileGuardTrashStore.shared.list()
+        refreshUsage()
     }
 
+    /// [R19.6] Restore on a non-isolated background task (large payloads and
+    /// tree copies must not run on the main thread). The main actor only sets
+    /// `busy`/`message` and refreshes the list when the worker finishes.
     func restore(_ item: FileGuardTrashItem) {
-        do {
-            _ = try FileDeletionGuard.shared.restoreTrashItem(id: item.id)
+        guard !busy else { return }
+        busy = true
+        message = AppLocalized("Restoring \(item.guestPath)…")
+        Task.detached(priority: .userInitiated) {
+            let outcome: FileGuardTrashRestoreOutcome
+            do {
+                _ = try FileDeletionGuard.shared.restoreTrashItem(id: item.id)
+                outcome = .restored
+            } catch let error as FileGuardTrashError {
+                outcome = .failed(error)
+            } catch {
+                outcome = .failed(.ioFailure)
+            }
+            await MainActor.run {
+                self.finishRestore(item, outcome: outcome)
+            }
+        }
+    }
+
+    private func finishRestore(_ item: FileGuardTrashItem, outcome: FileGuardTrashRestoreOutcome) {
+        switch outcome {
+        case .restored:
             message = AppLocalized("Restored \(item.guestPath).")
-        } catch let error as FileGuardTrashError {
+        case .failed(let error):
             switch error {
             case .destinationExists:
                 message = AppLocalized("Nothing was restored: \(item.guestPath) already exists. Remove or rename it first.")
@@ -504,24 +610,43 @@ final class FileGuardTrashModel: ObservableObject {
                 message = AppLocalized("That saved copy is no longer in the Recovery Trash.")
             case .missingPayload:
                 message = AppLocalized("Nothing was restored: the saved bytes are missing.")
+            case .corruptPayload:
+                message = AppLocalized("Nothing was restored: the saved copy is damaged or incomplete.")
             case .invalidPath, .unsupportedType, .ioFailure:
                 message = AppLocalized("Could not restore \(item.guestPath).")
             }
-        } catch {
-            message = AppLocalized("Could not restore \(item.guestPath).")
         }
-        items = FileGuardTrashStore.shared.list()
+        busy = false
+        reloadAfterMutation()
     }
 
+    /// [R19.6] Empty on a non-isolated background task; see `restore`.
     func emptyAll() {
-        do {
-            let removed = try FileGuardTrashStore.shared.empty()
+        guard !busy else { return }
+        busy = true
+        message = AppLocalized("Emptying the Recovery Trash…")
+        Task.detached(priority: .userInitiated) {
+            let outcome: FileGuardTrashEmptyOutcome
+            do {
+                outcome = .removed(try FileGuardTrashStore.shared.empty())
+            } catch {
+                outcome = .failed
+            }
+            await MainActor.run {
+                self.finishEmpty(outcome)
+            }
+        }
+    }
+
+    private func finishEmpty(_ outcome: FileGuardTrashEmptyOutcome) {
+        switch outcome {
+        case .removed(let removed):
             message = String(format: AppLocalized("Removed %d saved copies permanently."), removed)
-        } catch {
+        case .failed:
             message = AppLocalized("Could not empty the Recovery Trash.")
         }
-        items = FileGuardTrashStore.shared.list()
-        corrupt = FileGuardTrashStore.shared.manifestIsReadable() == false
+        busy = false
+        reloadAfterMutation()
     }
 }
 

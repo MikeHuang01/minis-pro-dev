@@ -425,13 +425,14 @@ struct ComposerModelSheet: View {
                                         .foregroundColor(Color(UIColor.tertiaryLabel))
                                 }
                             }
-                            .buttonStyle(SettingsRowButtonStyle())
+                            .buttonStyle(SettingsNavigationButtonStyle())
                             .listRowInsets(EdgeInsets())
                         }
                     }
                     card {
                         NavigationLink {
                             SessionModelPicker(sessionId: sessionId, ensureSessionId: ensureSessionId)
+                                .settingsNavigationResponse()
                         } label: {
                             HStack {
                                 Text(AppLocalized("More Models"))
@@ -446,7 +447,7 @@ struct ComposerModelSheet: View {
                             .padding(.vertical, 18)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsNavigationPlainButtonStyle())
                     }
                 }
                 .padding(16)
@@ -475,6 +476,7 @@ struct ComposerModelSheet: View {
                 }
             )
             .compatDetents([.medium])
+            .settingsNavigationResponse()
         }
     }
 

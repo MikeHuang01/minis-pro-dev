@@ -54,7 +54,7 @@ struct OffloadPermissionSettingsView: View {
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             }
 
@@ -146,6 +146,7 @@ struct OffloadPermissionSettingsView: View {
                         }
                     }
             }
+            .settingsNavigationResponse()
         }
         .toolbar {
             ToolbarItem(placement: .compatTopBarTrailing) {

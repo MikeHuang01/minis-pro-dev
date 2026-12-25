@@ -152,6 +152,8 @@ struct CrashDiagnosticsView: View {
                         if exporting { ProgressView() }
                     }
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
                 .disabled(exporting)
             } footer: {
                 Text("A zip of the breadcrumbs, crash contexts, MetricKit reports, the last 2 MB of the running log and the crash reports. Keys, tokens, URL parameters, e-mail addresses and request bodies are removed first.")

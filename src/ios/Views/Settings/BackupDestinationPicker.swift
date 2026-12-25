@@ -57,6 +57,7 @@ struct BackupDestinationPicker: View {
                     reload()
                     onChanged()
                 }
+                .settingsNavigationResponse()
             }
             .sheet(isPresented: $showFolderPicker) {
                 BackupFolderPicker { url in
@@ -68,6 +69,7 @@ struct BackupDestinationPicker: View {
                         errorText = error.localizedDescription
                     }
                 }
+                .settingsNavigationResponse()
             }
             .onAppear(perform: reload)
         }
@@ -176,7 +178,7 @@ struct BackupDestinationPicker: View {
                     }
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
 
             Button {
@@ -194,7 +196,7 @@ struct BackupDestinationPicker: View {
                     }
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
         } header: {
             Text(AppLocalized("Add New"))

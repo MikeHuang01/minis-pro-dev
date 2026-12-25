@@ -51,7 +51,7 @@ check("the row's detail opener is a whole-row feedback Button that routes the sk
       row.contains("Button {")
       && row.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
       && row.contains("} label: {")
-      && row.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && row.contains(".buttonStyle(SettingsNavigationButtonStyle())")
       && row.contains(".listRowInsets(EdgeInsets())"))
 check("the row keeps the name, source badge, 2-line description and the Toggle",
       row.contains("Text(skill.name).font(.body)")
@@ -59,7 +59,7 @@ check("the row keeps the name, source badge, 2-line description and the Toggle",
       && row.contains(".lineLimit(2)")
       && row.contains("Toggle(AppLocalized(\"\"), isOn: Binding("))
 check("the Toggle is a sibling after the style's Button (not inside its label) and still writes the store",
-      row.contains("                    .buttonStyle(SettingsRowButtonStyle())\n                    .listRowInsets(EdgeInsets())\n                    Toggle(AppLocalized(\"\"), isOn: Binding(\n                        get: { skill.isEnabled },\n                        set: { store.setEnabled(skill.id, enabled: $0) }\n                    ))\n                    .labelsHidden()"))
+      row.contains("                    .buttonStyle(SettingsNavigationButtonStyle())\n                    .listRowInsets(EdgeInsets())\n                    Toggle(AppLocalized(\"\"), isOn: Binding(\n                        get: { skill.isEnabled },\n                        set: { store.setEnabled(skill.id, enabled: $0) }\n                    ))\n                    .labelsHidden()"))
 check("the disclosure chevron stays for sighted users, is hidden from VoiceOver and opens the detail",
       row.contains("Image(systemName: CompatSymbol.resolve(\"chevron.right\"))")
       && row.contains(".onTapGesture { onOpenSkill?(skill.id) }")

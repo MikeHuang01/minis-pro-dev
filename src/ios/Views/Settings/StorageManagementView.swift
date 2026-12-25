@@ -992,7 +992,7 @@ struct StorageManagementView: View {
                 }
             }
             .sheet(isPresented: $showUsageDetails) {
-                StorageUsageDetailSheet(vm: vm, isPresented: $showUsageDetails)
+                StorageUsageDetailSheet(vm: vm, isPresented: $showUsageDetails).settingsNavigationResponse()
             }
     }
 
@@ -1036,7 +1036,7 @@ struct StorageManagementView: View {
                             .foregroundColor(.secondary)
                     }
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             } header: {
                 Text(AppLocalized("Storage"))

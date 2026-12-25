@@ -102,7 +102,7 @@ struct ThinkingRulesSection: View {
                 } label: {
                     ruleRow(rule, isBuiltIn: false)
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             }
             .onDelete(perform: deleteUserRules)
@@ -117,7 +117,7 @@ struct ThinkingRulesSection: View {
                     } label: {
                         ruleRow(rule, isBuiltIn: true)
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 }
             } label: {
@@ -140,7 +140,7 @@ struct ThinkingRulesSection: View {
             } label: {
                 Label(LKey("Add Rule"), systemImage: CompatSymbol.resolve("plus.circle"))
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
         } header: {
             HStack {

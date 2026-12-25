@@ -678,7 +678,7 @@ struct UnifiedModelPicker: View {
                         Label(LKey("Create group from models…"), systemImage: CompatSymbol.resolve("plus.rectangle.on.folder"))
                             .font(.subheadline)
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 }
             }
@@ -726,6 +726,7 @@ struct UnifiedModelPicker: View {
             CompatNavigationStack {
                 UnifiedModelPicker(config: createGroupConfig())
             }
+            .settingsNavigationResponse()
         }
         .sheet(isPresented: $showGroupsManager) {
             CompatNavigationStack {
@@ -968,6 +969,9 @@ struct UnifiedModelPicker: View {
             }
             .buttonStyle(.plain)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .settingsRowPressFeedback()
         .contentShape(Rectangle())
         .onTapGesture {
             config.onSelectGroup?(group)
@@ -981,6 +985,7 @@ struct UnifiedModelPicker: View {
                 Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
             }
         }
+        .listRowInsets(EdgeInsets())
     }
 
     private func isGroupSelected(_ group: ModelGroup) -> Bool {
@@ -1174,18 +1179,12 @@ struct UnifiedModelPicker: View {
                 // to make room for the fixed-size tags ("Claude / Sonnet 5 [pill]
                 // [Active]"), and a wrapped text is only as wide as its longest
                 // line, which left the unused space on the right.
-                // [ios14] `ViewThatFits` is iOS 16; below it the stacked
-                // variant (name on its own line, tags underneath) is used.
-                if #available(iOS 16.0, *) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .quotaCapCenter, spacing: 4) {
-                            memberRowName(entry, disabled: disabled)
-                                .fixedSize(horizontal: true, vertical: false)
-                            memberRowTags(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
-                        }
-                        stackedMemberRow(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .quotaCapCenter, spacing: 4) {
+                        memberRowName(entry, disabled: disabled)
+                            .fixedSize(horizontal: true, vertical: false)
+                        memberRowTags(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
                     }
-                } else {
                     stackedMemberRow(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
                 }
                 HStack(spacing: 4) {
@@ -1210,6 +1209,9 @@ struct UnifiedModelPicker: View {
 
             quickTestButton(entry)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .settingsRowPressFeedback()
         .contentShape(Rectangle())
         .onTapGesture {
             guard !disabled else { return }
@@ -1220,6 +1222,7 @@ struct UnifiedModelPicker: View {
             }
             dismissIfNeeded()
         }
+        .listRowInsets(EdgeInsets())
         .contextMenu {
             Button {
                 UIPasteboard.general.string = "entry:\(entry.compositeKey)"
@@ -1522,32 +1525,23 @@ struct UnifiedModelPicker: View {
                     // of a 245 pt column). One line when it all fits; otherwise the
                     // id keeps the full width and the tags drop below it.
                     let badges = traits.subtitle == nil ? modalityBadges(entry.model) : []
-                    if #available(iOS 16.0, *) {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 4) {
-                                entryRowSubtitle(entry, traits: traits)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                if !badges.isEmpty {
-                                    Text("·")
-                                        .font(.caption2)
-                                        .foregroundColor(Color(UIColor.quaternaryLabel))
-                                }
-                                entryRowTags(badges, disabled: disabled)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
+                            entryRowSubtitle(entry, traits: traits)
+                                .fixedSize(horizontal: true, vertical: false)
+                            if !badges.isEmpty {
+                                Text("·")
+                                    .font(.caption2)
+                                    .foregroundColor(Color(UIColor.quaternaryLabel))
                             }
-                            VStack(alignment: .leading, spacing: 2) {
-                                entryRowSubtitle(entry, traits: traits)
-                                if !badges.isEmpty || disabled {
-                                    HStack(spacing: 4) {
-                                        entryRowTags(badges, disabled: disabled)
-                                    }
-                                }
-                            }
+                            entryRowTags(badges, disabled: disabled)
                         }
-                    } else {
                         VStack(alignment: .leading, spacing: 2) {
                             entryRowSubtitle(entry, traits: traits)
                             if !badges.isEmpty || disabled {
-                                HStack(spacing: 4) { entryRowTags(badges, disabled: disabled) }
+                                HStack(spacing: 4) {
+                                    entryRowTags(badges, disabled: disabled)
+                                }
                             }
                         }
                     }
@@ -1558,7 +1552,10 @@ struct UnifiedModelPicker: View {
 
                 quickTestButton(entry)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
         .opacity(disabled ? 0.6 : 1)
+        .settingsRowPressFeedback()
         .contentShape(Rectangle())
         .onTapGesture {
             guard !disabled else { return }
@@ -1572,6 +1569,7 @@ struct UnifiedModelPicker: View {
                 dismissIfNeeded()
             }
         }
+        .listRowInsets(EdgeInsets())
         .contextMenu {
             Button {
                 UIPasteboard.general.string = "entry:\(entry.compositeKey)"

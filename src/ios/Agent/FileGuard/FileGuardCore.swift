@@ -226,6 +226,54 @@ enum FileGuardPaths {
         if parts.isEmpty { return nil }   // the base itself, or "<sid>/workspace"
         return first
     }
+
+    /// [R19.6] The host root a workspace item belongs to, when the host path
+    /// has the per-session workspace layout `<minisBase>/<sid>/workspace/<tail>`.
+    /// Used to record a real `rootHostPath` for hook-routed workspaces (whose
+    /// guest relative path starts with `<sid>/` but whose host path has an
+    /// extra `workspace/` segment) and to recover R19.4 items that predate
+    /// `rootHostPath`. Pure string logic; nil for any other shape.
+    static func workspaceHostRoot(forHostPath hostPath: String, minisBase: String) -> String? {
+        let base = tidy(minisBase)
+        let host = tidy(hostPath)
+        guard base.hasPrefix("/"), host.hasPrefix(base + "/") else { return nil }
+        let parts = String(host.dropFirst(base.count + 1))
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard parts.count >= 2, !parts[0].isEmpty, parts[0] != ".", parts[0] != "..",
+              parts[1] == "workspace" else { return nil }
+        return base + "/" + parts[0] + "/workspace"
+    }
+
+    /// [R19.6] The current host workspace root for a guest workspace path
+    /// `/var/minis/workspace/<sid>/<tail>`: `<minisBase>/<sid>/workspace`.
+    /// Pure string logic; nil when the guest path is not below a per-session
+    /// workspace directory (the root itself, another folder, or a bad sid).
+    static func workspaceHostRoot(forGuestPath guestPath: String,
+                                  minisBase: String,
+                                  workspaceGuestPath: String = "/var/minis/workspace") -> String? {
+        let base = tidy(minisBase)
+        let guest = tidy(guestPath)
+        let guestRoot = tidy(workspaceGuestPath)
+        guard base.hasPrefix("/"), guestRoot.hasPrefix("/"),
+              isInside(guest, guestRoot), guest != guestRoot else { return nil }
+        let rest = String(guest.dropFirst(guestRoot.count + 1))
+        guard let sid = rest.split(separator: "/", omittingEmptySubsequences: false).first.map(String.init),
+              !sid.isEmpty, sid != ".", sid != ".." else { return nil }
+        return base + "/" + sid + "/workspace"
+    }
+
+    /// [R19.6] The host root obtained by dropping a guest-relative tail from a
+    /// host path (e.g. plain-fakefs shadow `<rootfsData>/var/minis/shared/a.txt`
+    /// with relative tail `a.txt` -> `<rootfsData>/var/minis/shared`).
+    /// Nil when `relativePath` is empty or does not match the host suffix.
+    static func hostRoot(forHostPath hostPath: String, relativePath: String) -> String? {
+        guard !relativePath.isEmpty else { return nil }
+        let suffix = "/" + relativePath
+        guard hostPath.hasSuffix(suffix) else { return nil }
+        let root = String(hostPath.dropLast(suffix.count))
+        return root.isEmpty ? nil : root
+    }
 }
 
 // MARK: - Classification
@@ -342,10 +390,16 @@ enum FileGuardOperation: Int, Sendable {
     case overwrite = 4
     /// [R19.4] truncate(2)/truncate64(2) on an existing regular file.
     case truncate = 5
+    /// [R19.6] Swift-only host operation: add content to an existing file
+    /// while keeping its current bytes (`memory_write` prepends today's entry
+    /// to the daily log). Never sent by the C hook; raw value 6 is reserved for
+    /// this manifest/operation identity. The prompt says "Add", not
+    /// "Overwrite", because no existing entry is discarded.
+    case append = 6
 
     var isDelete: Bool { self == .unlink || self == .rmdir }
     /// An in-place content change rather than a removal of the directory entry.
-    var isWrite: Bool { self == .overwrite || self == .truncate }
+    var isWrite: Bool { self == .overwrite || self == .truncate || self == .append }
 }
 
 /// Paths the question is never asked about.
@@ -519,31 +573,81 @@ enum FileGuardSettings {
 
 // MARK: - Device / Built-in Shell Pre-check (see FileGuardCore header note)
 //
+//  [R19.6] A quote-aware, static text pre-check for the shell routes that do
+//  NOT pass through iSH's fakefs kernel hook (device shell, built-in shell,
+//  hybrid before it decides a side, and `@device` in every mode). The kernel
+//  hook remains the enforcement for every iSH route and for anything a script
+//  interpreter executes. Here we catch the common forms that can be decided
+//  by text alone:
+//    - deletes/replacements: rm, rmdir, unlink, mv-onto;
+//    - output redirections: >, >>, >|, &>, 2>, attached operators;
+//    - in-place writers: cp, truncate, dd of=, tee, sed -i, perl -i,
+//      install, rsync, touch;
+//    - simple `NAME=value` assignments earlier in the same command line are
+//      expanded in later `$NAME` / `${NAME}` uses (quoted rules respected),
+//      a leading unquoted `~` / `~/...` becomes `home`;
+//    - a simple glob is checked by its static directory prefix: only a glob
+//      that could reach a protected folder becomes an uncertain target.
+//  Targets that still cannot be known statically (undefined variable, command
+//  substitution, `~user`, or a glob whose static prefix could reach a
+//  protected folder) are reported in `uncertainTargets`; the device/builtin
+//  caller asks the user instead of silently running them. Python/perl scripts
+//  are not parsed — the iSH kernel hook covers them; on a device route only
+//  their statically visible in-place options (`perl -i`) are caught.
+
 /// Result of scanning one shell command line.
 struct FileGuardShellScan {
-    /// Paths under a protected folder the command would delete/replace.
+    /// Paths under a protected folder the command would delete/replace/write.
     var protectedTargets: [String] = []
+    /// [R19.6] Write/delete targets that could not be resolved statically but
+    /// could concern a protected folder (undefined variable, substitution,
+    /// unexpandable tilde, or a glob whose static prefix can reach a protected
+    /// folder). Kept apart from confirmed hits so ordinary `rm $TMP/x` never
+    /// claims a protected target, while `needsConfirmation` still makes the
+    /// caller ask instead of silently allowing it.
+    var uncertainTargets: [String] = []
     /// The folder each target was filed under ("/var/minis/shared", …).
     var folder: String?
     var operation: FileGuardOperation = .unlink
 
+    /// True when at least one concrete target lies in a protected folder.
+    /// (Kept for R19.5 callers/tests; gate routes on `needsConfirmation`.)
     var isEmpty: Bool { protectedTargets.isEmpty }
+
+    /// [R19.6] True when this scan needs the user's confirmation: either a
+    /// concrete protected target was found or a write/delete target could not
+    /// be resolved by text.
+    var needsConfirmation: Bool { !protectedTargets.isEmpty || !uncertainTargets.isEmpty }
 }
 
 enum FileGuardShellPrecheck {
+    /// Per-character origin of a token, so variable expansion and redirection
+    /// detection stay quote-aware after word splitting.
+    private enum Origin: UInt8 {
+        case unquoted = 0
+        case singleQuoted = 1
+        case doubleQuoted = 2
+        case escaped = 3
+    }
+
+    private struct Token {
+        var text: String = ""
+        var origins: [Origin] = []
+        var isEmpty: Bool { text.isEmpty }
+    }
+
     /// Split a command line into simple commands on `;`, `&&`, `||`, `|`, and
-    /// newlines — enough to find the command word of each segment. Quoting is
-    /// respected so `echo "a;b"` stays one segment.
-    static func segments(_ command: String) -> [[String]] {
-        var out: [[String]] = []
-        var current: [String] = []
-        var word = ""
+    /// newlines, keeping per-character quoting origins for the scanner.
+    private static func tokenize(_ command: String) -> [[Token]] {
+        var out: [[Token]] = []
+        var current: [Token] = []
+        var token = Token()
         var inSingle = false
         var inDouble = false
         var i = command.startIndex
 
         func flushWord() {
-            if !word.isEmpty { current.append(word); word = "" }
+            if !token.isEmpty { current.append(token); token = Token() }
         }
         func flushSegment() {
             flushWord()
@@ -555,10 +659,10 @@ enum FileGuardShellPrecheck {
             let nextIndex = command.index(after: i)
             let next: Character? = nextIndex < command.endIndex ? command[nextIndex] : nil
             if inSingle {
-                if c == "'" { inSingle = false } else { word.append(c) }
+                if c == "'" { inSingle = false } else { token.text.append(c); token.origins.append(.singleQuoted) }
                 i = nextIndex
             } else if inDouble {
-                if c == "\"" { inDouble = false } else { word.append(c) }
+                if c == "\"" { inDouble = false } else { token.text.append(c); token.origins.append(.doubleQuoted) }
                 i = nextIndex
             } else if c == "'" {
                 inSingle = true
@@ -568,12 +672,13 @@ enum FileGuardShellPrecheck {
                 i = nextIndex
             } else if c == "\\" {
                 if let next {
-                    word.append(next)
+                    token.text.append(next)
+                    token.origins.append(.escaped)
                     i = command.index(after: nextIndex)
                 } else {
                     i = nextIndex
                 }
-            } else if c == "#" && word.isEmpty {
+            } else if c == "#" && token.isEmpty {
                 while i < command.endIndex && command[i] != "\n" { i = command.index(after: i) }
                 flushSegment()
             } else if c == ";" || c == "\n" {
@@ -589,12 +694,20 @@ enum FileGuardShellPrecheck {
                 flushWord()
                 i = nextIndex
             } else {
-                word.append(c)
+                token.text.append(c)
+                token.origins.append(.unquoted)
                 i = nextIndex
             }
         }
         flushSegment()
         return out
+    }
+
+    /// Split a command line into simple commands on `;`, `&&`, `||`, `|`, and
+    /// newlines — enough to find the command word of each segment. Quoting is
+    /// respected so `echo "a;b"` stays one segment.
+    static func segments(_ command: String) -> [[String]] {
+        tokenize(command).map { $0.map { $0.text } }
     }
 
     /// Skip a leading `VAR=value` / `sudo` / `env` prefix to find the command
@@ -657,6 +770,7 @@ enum FileGuardShellPrecheck {
 
     /// Literal `>` / `>>` targets of a command line (outside single/double
     /// quotes and comments). `>&2`-style fd duplications have no file target.
+    /// Kept as a standalone literal helper (quoted operators are ignored).
     static func redirectionTargets(_ command: String) -> [(path: String, append: Bool)] {
         var out: [(path: String, append: Bool)] = []
         let chars = Array(command)
@@ -734,10 +848,241 @@ enum FileGuardShellPrecheck {
         return out
     }
 
+    // MARK: [R19.6] Quote-aware expansion
+
+    private static func isNameStart(_ c: Character) -> Bool {
+        c == "_" || (c.isASCII && c.isLetter)
+    }
+
+    private static func isVariableName(_ name: String) -> Bool {
+        guard let first = name.first, isNameStart(first) else { return false }
+        return name.allSatisfy { $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }
+    }
+
+    /// Expand `$VAR` / `${VAR}` from simple `NAME=value` assignments seen
+    /// earlier in the same command line, and a leading unquoted `~` / `~/...`
+    /// to `home`. Single-quoted and backslash-escaped characters are left
+    /// untouched. `unresolved` is true when a variable, command substitution
+    /// or `~user` could not be resolved statically; the returned text keeps
+    /// the original marker (`$`, backtick, `~`) so `consider` flags it.
+    private static func expand(_ token: Token, vars: [String: String],
+                               home: String) -> (value: String, unresolved: Bool) {
+        let chars = Array(token.text)
+        let origins = token.origins
+        var out = ""
+        var unresolved = false
+        var i = 0
+        if let first = chars.first, first == "~", let origin = origins.first, origin == .unquoted {
+            if chars.count == 1 || (chars.count > 1 && chars[1] == "/") {
+                out += home
+                i = 1
+            } else {
+                // `~user` is not a path we can know statically.
+                unresolved = true
+            }
+        }
+        while i < chars.count {
+            let c = chars[i]
+            let origin = i < origins.count ? origins[i] : .unquoted
+            let expandable = origin == .unquoted || origin == .doubleQuoted
+            if c == "$", expandable, i + 1 < chars.count {
+                let n = chars[i + 1]
+                if n == "{" {
+                    var j = i + 2
+                    var name = ""
+                    while j < chars.count && chars[j] != "}" {
+                        name.append(chars[j])
+                        j += 1
+                    }
+                    if j < chars.count, isVariableName(name), let value = vars[name] {
+                        out += value
+                        i = j + 1
+                        continue
+                    }
+                    unresolved = true
+                    out.append("$")
+                    i += 1
+                    continue
+                }
+                if n == "(" {
+                    unresolved = true
+                    out.append("$")
+                    i += 1
+                    continue
+                }
+                if isNameStart(n) {
+                    var j = i + 1
+                    var name = ""
+                    while j < chars.count, isNameStart(chars[j]) || chars[j].isNumber {
+                        name.append(chars[j])
+                        j += 1
+                    }
+                    if let value = vars[name] {
+                        out += value
+                        i = j
+                        continue
+                    }
+                    unresolved = true
+                    out.append("$")
+                    i += 1
+                    continue
+                }
+                if n == "?" || n == "$" || n == "#" || n == "@" || n == "*" || n == "!" || n.isNumber {
+                    unresolved = true
+                    out.append("$")
+                    i += 1
+                    continue
+                }
+                out.append("$")
+                i += 1
+                continue
+            }
+            if c == "`", expandable {
+                unresolved = true
+                out.append(c)
+                i += 1
+                continue
+            }
+            out.append(c)
+            i += 1
+        }
+        return (out, unresolved)
+    }
+
+    /// `NAME` for a `NAME=value` token, nil for anything else.
+    private static func assignmentName(_ word: String) -> String? {
+        guard let eq = word.firstIndex(of: "=") else { return nil }
+        let name = String(word[..<eq])
+        return isVariableName(name) ? name : nil
+    }
+
+    /// Value of a `NAME=value` token expanded with the variables known so far;
+    /// nil when the value itself cannot be resolved statically.
+    private static func assignmentValue(_ token: Token, vars: [String: String],
+                                        home: String) -> String? {
+        guard let eq = token.text.firstIndex(of: "=") else { return nil }
+        let valueStart = token.text.index(after: eq)
+        let valueText = String(token.text[valueStart...])
+        let offset = token.text.distance(from: token.text.startIndex, to: valueStart)
+        let valueOrigins = offset <= token.origins.count ? Array(token.origins[offset...]) : []
+        let valueToken = Token(
+            text: valueText,
+            origins: valueOrigins.count == valueText.count
+                ? valueOrigins
+                : [Origin](repeating: .unquoted, count: valueText.count))
+        let expanded = expand(valueToken, vars: vars, home: home)
+        return expanded.unresolved ? nil : expanded.value
+    }
+
+    /// Read one token as an output redirection operator. Returns nil for a
+    /// quoted/literal word, an input redirection, or a plain fd duplication.
+    /// `rest` is the attached target text (possibly empty: the next token is
+    /// the target).
+    private static func redirectionOperator(_ token: Token) -> (append: Bool, rest: Token)? {
+        let chars = Array(token.text)
+        let origins = token.origins
+        guard chars.count == origins.count else { return nil }
+        var i = 0
+        while i < chars.count, chars[i].isNumber, origins[i] == .unquoted { i += 1 }
+        guard i < chars.count, origins[i] == .unquoted else { return nil }
+        if chars[i] == "&" {
+            guard i + 1 < chars.count, chars[i + 1] == ">", origins[i + 1] == .unquoted else { return nil }
+            var j = i + 2
+            var append = false
+            if j < chars.count, chars[j] == ">", origins[j] == .unquoted {
+                append = true
+                j += 1
+            }
+            return (append, Token(text: String(chars[j...]), origins: Array(origins[j...])))
+        }
+        guard chars[i] == ">" else { return nil }
+        var j = i + 1
+        var append = false
+        if j < chars.count, chars[j] == ">", origins[j] == .unquoted {
+            append = true
+            j += 1
+        } else if j < chars.count, chars[j] == "|", origins[j] == .unquoted {
+            j += 1
+        }
+        return (append, Token(text: String(chars[j...]), origins: Array(origins[j...])))
+    }
+
+    /// Output-redirection targets of one simple command, with variables
+    /// expanded and quoted operators/`echo "a > b"` ignored.
+    private static func redirectionTargets(in tokens: [Token], vars: [String: String],
+                                           home: String) -> [(path: String, append: Bool)] {
+        var out: [(path: String, append: Bool)] = []
+        var i = 0
+        while i < tokens.count {
+            guard let op = redirectionOperator(tokens[i]) else {
+                i += 1
+                continue
+            }
+            var target = op.rest
+            if target.isEmpty {
+                guard i + 1 < tokens.count else {
+                    i += 1
+                    continue
+                }
+                target = tokens[i + 1]
+                i += 2
+            } else {
+                i += 1
+            }
+            // `>&2`, `2>&1`: fd duplication has no file target.
+            if let first = target.origins.first, first == .unquoted, target.text.hasPrefix("&") {
+                continue
+            }
+            let expanded = expand(target, vars: vars, home: home)
+            if expanded.value.isEmpty == false {
+                out.append((path: expanded.value, append: op.append))
+            }
+        }
+        return out
+    }
+
+    /// True when a simple glob pattern (already absolute) could match a path
+    /// in a protected folder: its static directory prefix is inside a
+    /// protected root, or is an ancestor of one. Purely textual.
+    private static func globMayReachProtected(_ pattern: String, config: FileGuardConfiguration) -> Bool {
+        let globChars: Set<Character> = ["*", "?", "["]
+        guard let first = pattern.firstIndex(where: { globChars.contains($0) }) else {
+            let guest = FileGuardPaths.tidy(pattern)
+            return FileGuardClassifier.place(canonicalGuest: nil, written: guest, config: config).isProtected
+        }
+        let prefix = String(pattern[..<first])
+        var dir: String
+        if prefix.hasSuffix("/") {
+            dir = prefix
+        } else if let slash = prefix.lastIndex(of: "/") {
+            dir = String(prefix[..<slash])
+        } else {
+            dir = "/"
+        }
+        let staticDir = FileGuardPaths.tidy(dir.isEmpty ? "/" : dir)
+        var protectedSpellings: [String] = []
+        for root in config.roots where root.isProtected {
+            protectedSpellings.append(contentsOf: root.spellings)
+        }
+        if config.workspaceProtected {
+            protectedSpellings.append(config.workspaceGuestPath)
+        }
+        for spelling in protectedSpellings {
+            let root = FileGuardPaths.tidy(spelling)
+            if root.isEmpty { continue }
+            if FileGuardPaths.isInside(staticDir, root) || FileGuardPaths.isInside(root, staticDir) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: [R19.5/R19.6] Literal write/truncate forms
+
     /// [R19.5] Literal targets of commands that write or truncate in place:
-    /// `cp`, `truncate`, `truncate -s`, `dd of=`, `tee`. `mv` keeps its old
-    /// destination-only `.replace` handling in `scan`. Returns nil for any
-    /// other command word.
+    /// `cp`, `truncate`, `truncate -s`, `dd of=`, `tee`; [R19.6] `sed -i`,
+    /// `perl -i`, `install`, `rsync` and `touch`. Returns nil for any other
+    /// command word. `args` are already expanded and stripped of redirections.
     static func writeTargets(word: String, args: [String]) -> (targets: [String], op: FileGuardOperation)? {
         switch word {
         case "cp":
@@ -802,28 +1147,223 @@ enum FileGuardShellPrecheck {
             return (targets, .overwrite)
         case "tee":
             return (args.filter { $0.isEmpty == false && $0.hasPrefix("-") == false }, .overwrite)
+        case "sed":
+            // In-place only. `sed -i '' 's/a/b/' file` (BSD), `sed -i.bak ...`
+            // and `sed -i -e ... file` (GNU/BusyBox): skip options and the
+            // script operand, the remaining operands are files.
+            var inPlace = false
+            var hasScriptOption = false
+            var positional: [String] = []
+            var i = 0
+            var endOfOptions = false
+            while i < args.count {
+                let a = args[i]
+                if endOfOptions { positional.append(a); i += 1; continue }
+                if a == "--" { endOfOptions = true; i += 1; continue }
+                if a == "--in-place" || a.hasPrefix("--in-place=") { inPlace = true; i += 1; continue }
+                if a == "-e" || a == "--expression" { hasScriptOption = true; i += 2; continue }
+                if a.hasPrefix("--expression=") || (a.hasPrefix("-e") && a.count > 2) {
+                    hasScriptOption = true
+                    i += 1
+                    continue
+                }
+                if a == "-f" || a == "--file" { hasScriptOption = true; i += 2; continue }
+                if a.hasPrefix("--file=") || (a.hasPrefix("-f") && a.count > 2) {
+                    hasScriptOption = true
+                    i += 1
+                    continue
+                }
+                if a.hasPrefix("--") { i += 1; continue }
+                if a.hasPrefix("-") && a.count > 1 {
+                    if a.dropFirst().contains("i") { inPlace = true }
+                    i += 1
+                    continue
+                }
+                positional.append(a)
+                i += 1
+            }
+            guard inPlace else { return ([], .overwrite) }
+            var files = positional
+            if hasScriptOption == false, files.isEmpty == false { files.removeFirst() }
+            return (files, .overwrite)
+        case "perl":
+            // In-place only (`-i`, `-pi`, `-i.bak`). With `-e/-E` every
+            // operand is a file; without it the first operand is the script.
+            var inPlace = false
+            var hasScriptOption = false
+            var positional: [String] = []
+            var i = 0
+            var endOfOptions = false
+            while i < args.count {
+                let a = args[i]
+                if endOfOptions { positional.append(a); i += 1; continue }
+                if a == "--" { endOfOptions = true; i += 1; continue }
+                if a.hasPrefix("--") { i += 1; continue }
+                if a.hasPrefix("-") && a.count > 1 {
+                    let flags = a.dropFirst()
+                    if flags.contains("i") { inPlace = true }
+                    if flags.contains("e") || flags.contains("E") {
+                        hasScriptOption = true
+                        if let last = flags.last, last == "e" || last == "E" {
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                        continue
+                    }
+                    if a == "-I" || a == "-M" || a == "-m" || a == "-F" {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                positional.append(a)
+                i += 1
+            }
+            guard inPlace else { return ([], .overwrite) }
+            var files = positional
+            if hasScriptOption == false, files.isEmpty == false { files.removeFirst() }
+            return (files, .overwrite)
+        case "install":
+            // `install [-m MODE] ... SRC... DEST`; `-t DIR` names the target
+            // directory. `-d` only creates directories, which is creation, not
+            // an overwrite/truncate of existing content.
+            var positional: [String] = []
+            var targetDir: String?
+            var i = 0
+            var endOfOptions = false
+            while i < args.count {
+                let a = args[i]
+                if endOfOptions { positional.append(a); i += 1; continue }
+                if a == "--" { endOfOptions = true; i += 1; continue }
+                if a == "-d" || a == "--directory" { return ([], .overwrite) }
+                if a == "-t" || a == "--target-directory" {
+                    if i + 1 < args.count { targetDir = args[i + 1] }
+                    i += 2
+                    continue
+                }
+                if a.hasPrefix("--target-directory=") {
+                    targetDir = String(a.dropFirst("--target-directory=".count))
+                    i += 1
+                    continue
+                }
+                if a.hasPrefix("-t") && a.count > 2 && a.hasPrefix("--") == false {
+                    targetDir = String(a.dropFirst(2))
+                    i += 1
+                    continue
+                }
+                if a == "-m" || a == "--mode" || a == "-o" || a == "--owner" ||
+                    a == "-g" || a == "--group" || a == "-S" || a == "--suffix" {
+                    i += 2
+                    continue
+                }
+                if a.hasPrefix("-") && a.count > 1 { i += 1; continue }
+                positional.append(a)
+                i += 1
+            }
+            if let targetDir { return ([targetDir], .overwrite) }
+            guard positional.count >= 2, let last = positional.last else { return ([], .overwrite) }
+            return ([last], .overwrite)
+        case "rsync":
+            // Destination is the last local operand; remote destinations
+            // (host:/path, rsync://...) are not local files this guard can see.
+            let valueOptions: Set<String> = [
+                "-e", "--rsh", "--exclude", "--include", "--exclude-from", "--include-from",
+                "--filter", "-f", "--files-from", "--chmod", "--chown", "--usermap", "--groupmap",
+                "--backup-dir", "--suffix", "--temp-dir", "-T", "--compare-dest", "--copy-dest",
+                "--link-dest", "--partial-dir", "--log-file", "--password-file", "--port",
+                "--bwlimit", "--timeout", "--contimeout", "--max-size", "--min-size",
+                "--max-delete", "--rsync-path", "--remote-option", "--info", "--debug",
+                "--out-format", "--block-size", "-B",
+            ]
+            var positional: [String] = []
+            var i = 0
+            var endOfOptions = false
+            while i < args.count {
+                let a = args[i]
+                if endOfOptions { positional.append(a); i += 1; continue }
+                if a == "--" { endOfOptions = true; i += 1; continue }
+                if a.hasPrefix("-") && a.count > 1 {
+                    i += valueOptions.contains(a) ? 2 : 1
+                    continue
+                }
+                positional.append(a)
+                i += 1
+            }
+            guard positional.count >= 2, let last = positional.last else { return ([], .overwrite) }
+            if last.hasPrefix("rsync://") { return ([], .overwrite) }
+            if last.hasPrefix("/") == false && last.contains(":") { return ([], .overwrite) }
+            return ([last], .overwrite)
+        case "touch":
+            // Metadata/create form. On an existing file the iSH kernel sees a
+            // write-intent open; treat it the same way here. A brand-new path
+            // under a protected folder is reported conservatively because the
+            // text scanner cannot know existence.
+            var targets: [String] = []
+            var i = 0
+            while i < args.count {
+                let a = args[i]
+                if a == "--" {
+                    i += 1
+                    while i < args.count { targets.append(args[i]); i += 1 }
+                    break
+                }
+                if a == "-t" || a == "-r" || a == "-d" { i += 2; continue }
+                if a.hasPrefix("-") && a.count > 1 { i += 1; continue }
+                targets.append(a)
+                i += 1
+            }
+            return (targets, .overwrite)
         default:
             return nil
         }
     }
 
-    /// Scan a command for literal delete/replace forms AND [R19.5] literal
-    /// in-place write/truncate forms targeting a protected folder. `config`
-    /// is the guard's current table. Variables, globs and command substitution
-    /// are still skipped (they cannot be resolved by text); the iSH routes are
-    /// enforced by the kernel hook regardless.
+    /// Scan a command for literal delete/replace forms AND [R19.5/R19.6]
+    /// static in-place write forms targeting a protected folder, expanding
+    /// simple variables / `~` and classifying unresolvable or glob write/
+    /// delete targets as `uncertainTargets` instead of silently skipping them.
+    /// `config` is the guard's current table. Python/perl scripts are not
+    /// parsed: iSH routes are enforced by the kernel hook regardless.
     static func scan(command: String, config: FileGuardConfiguration,
-                     cwd: String = "/var/minis") -> FileGuardShellScan {
+                     cwd: String = "/var/minis", home: String = "/var/mobile") -> FileGuardShellScan {
         var result = FileGuardShellScan()
-        var hasPrimary = false
+        var hasClaim = false
+        var vars: [String: String] = [:]
+
+        func claim(_ op: FileGuardOperation, primary: Bool) {
+            if primary || !hasClaim {
+                result.operation = op
+                hasClaim = true
+            }
+        }
+
+        func noteUncertain(_ raw: String, op: FileGuardOperation, primary: Bool) {
+            let label = raw.isEmpty ? "?" : raw
+            if result.uncertainTargets.contains(label) == false {
+                result.uncertainTargets.append(label)
+            }
+            claim(op, primary: primary)
+        }
 
         func consider(_ raw: String, op: FileGuardOperation, primary: Bool) {
-            if raw.isEmpty { return }
-            // Resolve relative to the shell's usual cwd, and skip anything
-            // with a variable/glob/command substitution (cannot be known).
-            if raw.contains("$") || raw.contains("*") || raw.contains("?") ||
-                raw.contains("`") || raw.contains("~") { return }
+            guard raw.isEmpty == false else { return }
+            // Anything still carrying a shell marker could not be resolved by
+            // text; never silently allow it on a route without the kernel hook.
+            if raw.contains("$") || raw.contains("`") || raw.hasPrefix("~") {
+                noteUncertain(raw, op: op, primary: primary)
+                return
+            }
             let full = raw.hasPrefix("/") ? raw : cwd + "/" + raw
+            if raw.contains("*") || raw.contains("?") || raw.contains("[") {
+                // A glob cannot be expanded safely here, but its static
+                // directory prefix tells whether it can reach a protected folder.
+                if globMayReachProtected(full, config: config) {
+                    noteUncertain(raw, op: op, primary: primary)
+                }
+                return
+            }
             let guest = FileGuardPaths.tidy(full)
             let placement = FileGuardClassifier.place(
                 canonicalGuest: FileGuardPaths.canonical(guest, resolve: FileGuardPaths.realDirectory),
@@ -835,54 +1375,80 @@ enum FileGuardShellPrecheck {
                 result.protectedTargets.append(guest)
             }
             result.folder = root.guestPath
-            if primary || !hasPrimary {
-                result.operation = op
-            }
-            if primary { hasPrimary = true }
+            claim(op, primary: primary)
         }
 
-        // 1) Delete / rename-over forms (the original table, behaviour kept).
-        for segment in segments(command) {
-            guard let (word, args) = commandWord(segment) else { continue }
-            let targets: [String]
-            let op: FileGuardOperation
-            switch word {
-            case "rm":
-                targets = args.filter { !$0.hasPrefix("-") }
-                op = .unlink
-            case "rmdir":
-                targets = args.filter { !$0.hasPrefix("-") }
-                op = .rmdir
-            case "mv":
-                // "mv onto an existing file": the destination is the LAST
-                // non-flag argument. Only the destination can replace a file.
-                let positional = args.filter { !$0.hasPrefix("-") }
-                guard positional.count >= 2 else { continue }
-                targets = [positional[positional.count - 1]]
-                op = .replace
-            case "unlink":
-                targets = args.filter { !$0.hasPrefix("-") }
-                op = .unlink
-            default:
+        for segment in tokenize(command) {
+            // 1. Leading `NAME=value` words. A segment made only of them is a
+            //    plain assignment; otherwise they apply only AFTER this simple
+            //    command (POSIX: prefix assignments do not expand in it).
+            var leading: [(name: String, value: String?)] = []
+            var idx = 0
+            while idx < segment.count, let name = assignmentName(segment[idx].text) {
+                leading.append((name, assignmentValue(segment[idx], vars: vars, home: home)))
+                idx += 1
+            }
+            func applyLeading() {
+                for item in leading {
+                    if let value = item.value { vars[item.name] = value }
+                    else { vars.removeValue(forKey: item.name) }
+                }
+            }
+            if idx == segment.count {
+                applyLeading()
                 continue
             }
-            for raw in targets {
-                consider(raw, op: op, primary: true)
-            }
-        }
+            let words = Array(segment[idx...])
+            let expanded = words.map { expand($0, vars: vars, home: home).value }
 
-        // 2) [R19.5] Redirection targets: `> file`, `>> file`, `2> file`.
-        for redirect in redirectionTargets(command) {
-            consider(redirect.path, op: .overwrite, primary: false)
-        }
-        // 3) [R19.5] Literal in-place writers: cp / truncate / dd of= / tee.
-        for segment in segments(command) {
-            guard let (word, args) = commandWord(segment) else { continue }
-            let cleanArgs = strippingRedirections(args)
-            guard let (targets, op) = writeTargets(word: word, args: cleanArgs) else { continue }
-            for raw in targets {
-                consider(raw, op: op, primary: false)
+            // 2. `export NAME=value` / `declare NAME=value` etc. record simple
+            //    assignments for later segments instead of being a write verb.
+            let rawFirst = words[0].text
+            let firstWord = (rawFirst as NSString).lastPathComponent
+            if ["export", "declare", "typeset", "local", "readonly"].contains(firstWord) {
+                for token in words.dropFirst() {
+                    if let name = assignmentName(token.text) {
+                        if let value = assignmentValue(token, vars: vars, home: home) { vars[name] = value }
+                        else { vars.removeValue(forKey: name) }
+                    }
+                }
+                applyLeading()
+                continue
             }
+
+            // 3. Output redirections anywhere in the simple command are
+            //    in-place writes (`>`, `>>`, `>|`, `&>`, `2>`, attached forms).
+            for redirect in redirectionTargets(in: words, vars: vars, home: home) {
+                consider(redirect.path, op: .overwrite, primary: false)
+            }
+
+            // 4. Positional targets of delete / replace / known write verbs,
+            //    with redirections removed from the argument list.
+            let stripped = strippingRedirections(expanded)
+            if let (word, args) = commandWord(stripped) {
+                switch word {
+                case "rm", "unlink":
+                    for raw in args.filter({ !$0.hasPrefix("-") }) {
+                        consider(raw, op: .unlink, primary: true)
+                    }
+                case "rmdir":
+                    for raw in args.filter({ !$0.hasPrefix("-") }) {
+                        consider(raw, op: .rmdir, primary: true)
+                    }
+                case "mv":
+                    let positional = args.filter { !$0.hasPrefix("-") }
+                    if positional.count >= 2, let last = positional.last {
+                        consider(last, op: .replace, primary: true)
+                    }
+                default:
+                    if let (targets, op) = writeTargets(word: word, args: args) {
+                        for raw in targets {
+                            consider(raw, op: op, primary: false)
+                        }
+                    }
+                }
+            }
+            applyLeading()
         }
         return result
     }
@@ -900,21 +1466,48 @@ enum FileGuardTrashKind: String {
 }
 
 /// [R19.5] Automatic capacity limits. The item a confirmed change is about to
-/// save is ALWAYS kept (older items are evicted to make room, and a single
-/// oversized item may exceed `maxBytes` on its own); every other item is
-/// evicted oldest-first until both limits hold.
-struct FileGuardTrashLimits: Equatable {
+/// save is ALWAYS kept (older items are evicted to make room). [R19.6] A single
+/// copy that is larger than `maxBytes` on its own is the one explicit exception
+/// to the size cap: it is kept, every other item is evicted, and the store
+/// reports the state as over-limit (`FileGuardTrashUsage`) so the Settings UI
+/// and the guard log say so instead of silently exceeding the limit. The next
+/// ordinary copy evicts the oversized one like any other old item.
+struct FileGuardTrashLimits: Equatable, Sendable {
     var maxBytes: Int64
     var maxItems: Int
     static let standard = FileGuardTrashLimits(
         maxBytes: FileGuardSettings.defaultTrashMaxBytes,
         maxItems: FileGuardSettings.defaultTrashMaxItems)
+
+    /// True when an actual usage is beyond either configured limit.
+    func isExceeded(bytes: Int64, count: Int) -> Bool {
+        bytes > max(0, maxBytes) || count > max(1, maxItems)
+    }
+}
+
+/// [R19.6] Actual trash usage measured against the configured limits. The only
+/// way `isOverLimit` is true after a stash is a single saved copy larger than
+/// `maxBytes`: it is kept so the confirmed change stays recoverable, all other
+/// entries were evicted, and the UI/logs surface the overage explicitly.
+struct FileGuardTrashUsage: Equatable, Sendable {
+    let count: Int
+    let bytes: Int64
+    let limits: FileGuardTrashLimits
+
+    var overBytes: Bool { bytes > max(0, limits.maxBytes) }
+    var overItems: Bool { count > max(1, limits.maxItems) }
+    var isOverLimit: Bool { overBytes || overItems }
+    /// Bytes above the configured size limit (0 when within it).
+    var overLimitBytes: Int64 {
+        let cap = max(0, limits.maxBytes)
+        return bytes > cap ? bytes - cap : 0
+    }
 }
 
 /// One recoverable item. Stored in `<base>/manifest.json`; a file's bytes live
 /// in `<base>/items/<id>/payload`. `id` is a UUID minted by the store and is
 /// the ONLY manifest field ever used to build a path inside the trash.
-struct FileGuardTrashItem: Codable, Equatable {
+struct FileGuardTrashItem: Codable, Equatable, Sendable {
     let id: String
     /// Guest path as the command named it (for display).
     let guestPath: String
@@ -982,14 +1575,78 @@ struct FileGuardTrashItem: Codable, Equatable {
     }
 }
 
-enum FileGuardTrashError: Error, Equatable {
+enum FileGuardTrashError: Error, Equatable, Sendable {
     case invalidPath
     case notFound
     case unsupportedType
     case destinationOutsideProtectedFolder
     case destinationExists
     case missingPayload
+    /// [R19.6] The saved payload exists but failed verification (size differs
+    /// from the manifest, or the staged copy is incomplete/damaged). Nothing
+    /// was restored.
+    case corruptPayload
     case ioFailure
+}
+
+/// [R19.6] Which host folders `restoreTrashItem` may restore one item into.
+/// Pure decision table shared by the runtime and the standalone tests:
+///
+///  - static protected roots: their configured host path;
+///  - plain fakefs shadows: for every protected non-workspace root, the guest
+///    path under the rootfs data directory (`<rootfsData>/<guestPath>`), so a
+///    copy saved from the plain fakefs (whose host path is not the persistent
+///    bind directory) can be restored to the same place;
+///  - workspace: only while the workspace switch is ON and the item still
+///    classifies as protected workspace. The host root is taken from (a) the
+///    recorded `rootHostPath` when it is a well-formed `<minisBase>/<sid>/workspace`
+///    containing the item's host path, (b) the item's own host path for legacy
+///    R19.4 entries that predate `rootHostPath`, or (c) the guest prefix
+///    `/var/minis/workspace/<sid>/...` mapped to `<minisBase>/<sid>/workspace`
+///    (used only when the item's host path really lies inside that root).
+///    Every candidate is validated through `placeForHostChange`; the trash
+///    store still enforces canonical containment and never overwrites.
+enum FileGuardRestorePolicy {
+    static func allowedRoots(item: FileGuardTrashItem,
+                             config: FileGuardConfiguration,
+                             minisBase: String,
+                             rootfsDataPath: String? = nil) -> [String] {
+        var roots = config.roots.filter(\.isProtected).compactMap(\.hostPath)
+        if let rootfsDataPath {
+            let data = FileGuardPaths.tidy(rootfsDataPath)
+            if data.hasPrefix("/") {
+                for root in config.roots where root.isProtected && !root.id.isWorkspace {
+                    let guest = FileGuardPaths.tidy(root.guestPath)
+                    if guest.hasPrefix("/") {
+                        roots.append(data == "/" ? guest : data + guest)
+                    }
+                }
+            }
+        }
+        let placement = FileGuardClassifier.placeForHostChange(
+            guestPath: item.guestPath, hostPath: item.hostPath, config: config)
+        guard placement.isProtected, placement.keyRoot?.id.isWorkspace == true else { return roots }
+        let base = FileGuardPaths.canonicalAllowingMissing(minisBase) ?? FileGuardPaths.tidy(minisBase)
+        guard base.hasPrefix("/") else { return roots }
+        let host = FileGuardPaths.canonicalAllowingMissing(item.hostPath) ?? FileGuardPaths.tidy(item.hostPath)
+
+        if let recorded = item.rootHostPath, !recorded.isEmpty {
+            let tidyRecorded = FileGuardPaths.tidy(recorded)
+            if let shaped = FileGuardPaths.workspaceHostRoot(forHostPath: tidyRecorded, minisBase: base),
+               shaped == tidyRecorded, FileGuardPaths.isInside(host, shaped) {
+                roots.append(shaped)
+            }
+        }
+        if let fromHost = FileGuardPaths.workspaceHostRoot(forHostPath: host, minisBase: base),
+           FileGuardPaths.isInside(host, fromHost) {
+            roots.append(fromHost)
+        } else if let fromGuest = FileGuardPaths.workspaceHostRoot(
+            forGuestPath: item.guestPath, minisBase: base, workspaceGuestPath: config.workspaceGuestPath),
+            FileGuardPaths.isInside(host, fromGuest) {
+            roots.append(fromGuest)
+        }
+        return roots
+    }
 }
 
 /// [R19.4] The Recovery Trash: a simple, crash-tolerant directory under the
@@ -1016,6 +1673,10 @@ final class FileGuardTrashStore: @unchecked Sendable {
     let baseURL: URL
     private let fm: FileManager
     private let lock = NSLock()
+    /// Test seam: when true the next manifest save throws, so the rollback
+    /// paths (restore / stash) can be exercised without relying on file
+    /// permissions. Never set by the app.
+    var failManifestSaveForTesting = false
 
     private var itemsURL: URL { baseURL.appendingPathComponent("items", isDirectory: true) }
     private var manifestURL: URL { baseURL.appendingPathComponent("manifest.json") }
@@ -1071,6 +1732,10 @@ final class FileGuardTrashStore: @unchecked Sendable {
     }
 
     private func saveManifest(_ items: [FileGuardTrashItem]) throws {
+        if failManifestSaveForTesting {
+            failManifestSaveForTesting = false
+            throw FileGuardTrashError.ioFailure
+        }
         try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -1207,13 +1872,42 @@ final class FileGuardTrashStore: @unchecked Sendable {
 
     private func storedBytesLocked(_ item: FileGuardTrashItem) -> Int64 {
         guard Self.isSafeItemID(item.id) else { return 0 }
-        if item.kind != FileGuardTrashKind.file.rawValue { return 0 }
-        if let size = item.size, size >= 0 { return size }
-        if let attrs = try? fm.attributesOfItem(atPath: payloadURL(for: item.id).path),
-           let n = attrs[.size] as? NSNumber {
-            return n.int64Value
+        if item.kind == FileGuardTrashKind.file.rawValue {
+            if let size = item.size, size >= 0 { return size }
+            if let attrs = try? fm.attributesOfItem(atPath: payloadURL(for: item.id).path),
+               let n = attrs[.size] as? NSNumber {
+                return n.int64Value
+            }
+            return 0
+        }
+        if item.kind == FileGuardTrashKind.directory.rawValue {
+            // R19.4 / empty-directory entries have no payload. A payload-backed
+            // directory is a whole-tree snapshot; count the tree's file bytes.
+            let payload = payloadURL(for: item.id)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: payload.path, isDirectory: &isDir), isDir.boolValue else { return 0 }
+            return Self.treeStats(at: payload, fileManager: fm).bytes
         }
         return 0
+    }
+
+    /// Regular-file bytes and entry count under a directory (used for
+    /// whole-tree payload accounting and post-copy verification).
+    private static func treeStats(at url: URL, fileManager: FileManager) -> (entries: Int, bytes: Int64) {
+        guard let enumerator = fileManager.enumerator(
+            at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: []) else {
+            return (0, 0)
+        }
+        var entries = 0
+        var bytes: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            entries += 1
+            if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true, let size = values.fileSize {
+                bytes += Int64(size)
+            }
+        }
+        return (entries, bytes)
     }
 
     /// Evict oldest items (never `keepID`) until both limits hold. The kept
@@ -1278,6 +1972,16 @@ final class FileGuardTrashStore: @unchecked Sendable {
         return (items.count, bytes)
     }
 
+    /// [R19.6] Actual usage measured against `limits` (manifest read once).
+    /// `isOverLimit` is the explicit signal for a kept single oversized copy.
+    func usage(limits: FileGuardTrashLimits) -> FileGuardTrashUsage {
+        lock.lock()
+        defer { lock.unlock() }
+        let items = (try? loadManifest()) ?? []
+        let bytes = items.reduce(Int64(0)) { $0 + storedBytesLocked($1) }
+        return FileGuardTrashUsage(count: items.count, bytes: bytes, limits: limits)
+    }
+
     // MARK: Restore
 
     /// Put one saved item back where it came from. `allowedRoots` are the
@@ -1285,6 +1989,16 @@ final class FileGuardTrashStore: @unchecked Sendable {
     /// the destination must lie strictly inside one of them, every ".." is
     /// rejected, and an existing destination is never overwritten. Parent
     /// folders removed with the item are re-created inside that root.
+    ///
+    /// [R19.6] Transactional: the payload is verified and the COMPLETE result
+    /// (file, symlink, empty directory, or a whole directory tree when the
+    /// item carries a tree payload) is staged in a private sibling of the
+    /// destination first, verified, then published with one same-directory
+    /// `rename(2)`. On any failure the staged copy and every parent folder
+    /// this call created are removed again (empty folders only), so no
+    /// half-restored tree is left behind. The manifest is updated only after
+    /// the payload is in place; if that write fails the publish is renamed
+    /// back and rolled back, leaving the item in the trash.
     @discardableResult
     func restore(id: String, allowedRoots: [String]) throws -> FileGuardTrashItem {
         lock.lock()
@@ -1321,43 +2035,153 @@ final class FileGuardTrashStore: @unchecked Sendable {
 
         let itemDir = itemsURL.appendingPathComponent(item.id, isDirectory: true)
         let payloadURL = itemDir.appendingPathComponent("payload")
-        let destURL = URL(fileURLWithPath: item.hostPath)
         let kind = FileGuardTrashKind(rawValue: item.kind) ?? .file
-        var created: URL?
+        let destURL = URL(fileURLWithPath: item.hostPath)
+        let parentURL = destURL.deletingLastPathComponent()
+        let stageURL = parentURL.appendingPathComponent(
+            ".fileguard-restore-\(item.id)-\(UUID().uuidString.prefix(8))")
+        var createdParents: [URL] = []
+        var committed = false
         do {
-            try fm.createDirectory(at: destURL.deletingLastPathComponent(),
-                                   withIntermediateDirectories: true)
+            try verifyPayload(payloadURL: payloadURL, kind: kind, item: item)
+            try createParents(of: destURL, created: &createdParents)
             switch kind {
             case .file:
-                guard fm.fileExists(atPath: payloadURL.path) else {
-                    throw FileGuardTrashError.missingPayload
-                }
-                try fm.copyItem(at: payloadURL, to: destURL)
-                created = destURL
+                try fm.copyItem(at: payloadURL, to: stageURL)
             case .symlink:
                 guard let target = item.symlinkTarget, target.isEmpty == false else {
                     throw FileGuardTrashError.missingPayload
                 }
-                try fm.createSymbolicLink(atPath: item.hostPath, withDestinationPath: target)
-                created = destURL
+                try fm.createSymbolicLink(atPath: stageURL.path, withDestinationPath: target)
             case .directory:
-                try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
-                created = destURL
+                var pst = stat()
+                if lstat(payloadURL.path, &pst) == 0 {
+                    try fm.copyItem(at: payloadURL, to: stageURL)
+                } else {
+                    try fm.createDirectory(at: stageURL, withIntermediateDirectories: false)
+                }
             }
+            try verifyStaged(stageURL, kind: kind, item: item, payloadURL: payloadURL)
+            var now = stat()
+            if lstat(item.hostPath, &now) == 0 { throw FileGuardTrashError.destinationExists }
+            guard rename(stageURL.path, destURL.path) == 0 else {
+                throw FileGuardTrashError.destinationExists
+            }
+            committed = true
             items.remove(at: idx)
             do {
                 try saveManifest(items)
             } catch {
-                if let created { try? fm.removeItem(at: created) }
+                // Move the published copy back to the staging name so the
+                // unified rollback below removes it and the created parents.
+                _ = rename(destURL.path, stageURL.path)
+                committed = false
                 throw FileGuardTrashError.ioFailure
             }
-            try? fm.removeItem(at: itemDir)
-            return item
         } catch let error as FileGuardTrashError {
+            if !committed { rollbackRestore(stageURL: stageURL, createdParents: &createdParents) }
             throw error
         } catch {
+            if !committed { rollbackRestore(stageURL: stageURL, createdParents: &createdParents) }
             throw FileGuardTrashError.ioFailure
         }
+        // Committed: the item's payload folder is no longer referenced.
+        try? fm.removeItem(at: itemDir)
+        return item
+    }
+
+    /// [R19.6] Check the saved payload before staging or creating anything.
+    private func verifyPayload(payloadURL: URL, kind: FileGuardTrashKind, item: FileGuardTrashItem) throws {
+        var st = stat()
+        switch kind {
+        case .file:
+            guard lstat(payloadURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                throw FileGuardTrashError.missingPayload
+            }
+            if let expected = item.size, expected >= 0, Int64(st.st_size) != expected {
+                throw FileGuardTrashError.corruptPayload
+            }
+        case .symlink:
+            guard let target = item.symlinkTarget, target.isEmpty == false else {
+                throw FileGuardTrashError.missingPayload
+            }
+        case .directory:
+            if lstat(payloadURL.path, &st) == 0 {
+                guard (st.st_mode & S_IFMT) == S_IFDIR else { throw FileGuardTrashError.corruptPayload }
+            }
+        }
+    }
+
+    /// [R19.6] Verify the staged copy completely before it is published.
+    private func verifyStaged(_ url: URL, kind: FileGuardTrashKind, item: FileGuardTrashItem,
+                              payloadURL: URL) throws {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { throw FileGuardTrashError.ioFailure }
+        let mode = st.st_mode & S_IFMT
+        switch kind {
+        case .file:
+            guard mode == S_IFREG else { throw FileGuardTrashError.corruptPayload }
+            if let expected = item.size, expected >= 0, Int64(st.st_size) != expected {
+                throw FileGuardTrashError.corruptPayload
+            }
+        case .symlink:
+            guard mode == S_IFLNK, let target = item.symlinkTarget else {
+                throw FileGuardTrashError.corruptPayload
+            }
+            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+            let n = readlink(url.path, &buf, buf.count - 1)
+            guard n >= 0, String(cString: buf) == target else { throw FileGuardTrashError.corruptPayload }
+        case .directory:
+            guard mode == S_IFDIR else { throw FileGuardTrashError.corruptPayload }
+            var pst = stat()
+            if lstat(payloadURL.path, &pst) == 0, (pst.st_mode & S_IFMT) == S_IFDIR {
+                let expected = Self.treeStats(at: payloadURL, fileManager: fm)
+                let actual = Self.treeStats(at: url, fileManager: fm)
+                guard expected.entries == actual.entries, expected.bytes == actual.bytes else {
+                    throw FileGuardTrashError.corruptPayload
+                }
+            }
+        }
+    }
+
+    /// [R19.6] Create the missing parent folders of `dest`, recording each
+    /// folder this call created (in creation order). An existing non-directory
+    /// or dangling symlink along the way is an error.
+    private func createParents(of dest: URL, created: inout [URL]) throws {
+        var missing: [URL] = []
+        var cursor = dest.deletingLastPathComponent()
+        while true {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: cursor.path, isDirectory: &isDir) {
+                guard isDir.boolValue else { throw FileGuardTrashError.ioFailure }
+                break
+            }
+            var st = stat()
+            if lstat(cursor.path, &st) == 0 { throw FileGuardTrashError.ioFailure }
+            missing.append(cursor)
+            let up = cursor.deletingLastPathComponent()
+            if up.path == cursor.path { break }
+            cursor = up
+        }
+        for dir in missing.reversed() {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+                created.append(dir)
+            } catch {
+                throw FileGuardTrashError.ioFailure
+            }
+        }
+    }
+
+    /// [R19.6] Remove the private staging copy (if it was created) and only
+    /// the parent folders this restore created, and only while they are empty
+    /// (`rmdir(2)` refuses non-empty folders, so other files are never lost).
+    private func rollbackRestore(stageURL: URL, createdParents: inout [URL]) {
+        try? fm.removeItem(at: stageURL)
+        for dir in createdParents.reversed() {
+            _ = rmdir(dir.path)
+        }
+        createdParents.removeAll()
     }
 
     // MARK: Empty

@@ -164,23 +164,48 @@ void fakefs_set_rootfs_data_path(const char *abs_host_path);
  * Opening read-only, creating a NEW file, or a write-intent open of a
  * directory/special file never reaches the host hook.
  *
- * [R19.5] First write / ftruncate re-check: an fd whose open was NOT settled
- * as protected (typically opened for writing while its folder was unprotected,
- * or before the hook was installed) is re-checked on its first write(2) /
- * pwrite(2) / pwritev(2) / ftruncate(2) (fakefs_write / fakefs_pwrite /
- * fakefs_fsetattr). The host fd is resolved back to a guest path with
- * F_GETPATH + fakefs_bind_mount_resolve_path and handed to the same hook. Once
- * allowed, or when nothing can be protected through it, the fd is marked
- * settled and later writes pay one relaxed atomic load. Limits: plain fakefs
- * paths (no bind mount / translate hook) are not reverse-mapped for the fd
- * re-check (they remain covered by the path-level open guard); a writable
- * MAP_SHARED mmap() on a still-unsettled fd is not re-checked at mmap time
- * (the mapping writes memory directly after that); a fd opened before the
- * folder was protected that only ever mmaps stays unguarded. Hard-link aliases
- * (another unprotected path to the same inode) are not detected. A fd
- * received over a unix socket is re-checked on first write like any other
- * unsettled fd. Plain fakefs paths are guarded for the veto but cannot be
- * copied to the host-side recovery trash.
+ * [R19.5/R19.6] First write / ftruncate re-check: an fd whose open was NOT
+ * settled as protected (opened while its folder was unprotected, or before
+ * the hook was installed) is re-checked on its first write(2) / pwrite(2) /
+ * pwritev(2) / ftruncate(2) and on a writable MAP_SHARED mmap(2) (and when
+ * mprotect(2) upgrades an existing shared file mapping to writable).
+ *   - bind-mounted / path-translate fds: F_GETPATH + the reverse hook;
+ *   - plain fakefs virtual fds (rootfs data/...): F_GETPATH gives the real
+ *     host file (rootfs data/...) and generic_getpath() gives the guest path;
+ *   - MAP_SHARED + PROT_WRITE on a fakefs fd is checked BEFORE the mapping is
+ *     created; DENY returns EPERM with no mapping installed, ALLOW_PROTECTED
+ *     (backup already taken) settles the fd. MAP_PRIVATE is not intercepted.
+ *   - [R19.6] a regular fd whose fstat(2) reports st_nlink == 0 (unlinked) or
+ *     whose host/guest path cannot be resolved is handled fail-closed: when
+ *     the fd is still unsettled, fakefs refuses with EPERM and does NOT call
+ *     the hook (Swift treats an unresolvable hostPath as "nothing to back up"
+ *     and would allow it).
+ *   - [R19.6] hard-link aliases: the host registers the protected host roots
+ *     with fakefs_file_guard_set_protected_roots(). fakefs lazily scans them
+ *     for regular files with st_nlink > 1 and builds an inode set keyed by
+ *     (st_dev, st_ino). The set is rebuilt after fakefs link/unlink/rmdir/
+ *     rename/bind-mount changes. At open-for-write / truncate / fd first
+ *     write / mmap, a host file with st_nlink > 1 whose inode is in the set
+ *     is treated as protected even when reached through an UNPROTECTED guest
+ *     path: the hook is called with the representative guest path from the
+ *     protected root and the real host path being written (the alias). A
+ *     still-settled fd is re-checked on each write when aliases exist and its
+ *     fstat reports st_nlink > 1 and the inode is in the set.
+ *   - a fd received over a unix socket is re-checked on first write like any
+ *     other unsettled fd.
+ *   - via_hook fds (per-session workspace/offloads/... opened through the
+ *     path-translate hook) now use fakefs write/pwrite/mmap wrappers too;
+ *     they used to keep realfs_fdops and skip the first-write re-check.
+ *   - host-side writes that never enter fakefs (Foundation/FileManager in the
+ *     app) are outside this C hook; FileGuard's Swift layer guards those.
+ *
+ * Limits: an inode that gains a link while it is only reachable through a
+ * host-side link(2) (not fakefs link/linkat) is seen after the next
+ * fakefs_file_guard_invalidate_aliases() or protected-roots update; an
+ * already writable shared mapping established before the hook was installed
+ * is not retroactively remapped (a later mprotect upgrade is checked).
+ * Paths over PATH_MAX and unreadable roots are skipped by the alias scan
+ * (logged); a partially built set is retried on the next lookup.
  *
  * Contract:
  *   - `guest_path` is the absolute guest path (leading slash, normalised) the
@@ -231,5 +256,35 @@ typedef int (*fakefs_file_guard_hook_t)(
     uint64_t fs_context);
 
 void fakefs_set_file_guard_hook(fakefs_file_guard_hook_t hook);
+
+/* [R19.6] Register the host absolute paths of the PROTECTED folders (the host
+ * side of each protected root, i.e. the real external/shared directories and
+ * the per-session workspace host roots, optionally also the rootfs shadow
+ * <data>/<guestPath> for plain fakefs roots). The array and its strings are
+ * copied; the caller keeps ownership. count <= 0 or host_roots == NULL
+ * clears the registration. fakefs derives each root's guest prefix from the
+ * bind/translate reverse mapping or from the rootfs data prefix and scans
+ * only regular files with st_nlink > 1. Roots whose guest prefix cannot be
+ * derived are skipped. This function may be called from any thread (e.g.
+ * Swift reloadConfiguration); it does not call back into the host hook.
+ * Call fakefs_file_guard_invalidate_aliases() when host-side code moves or
+ * links/unlinks files inside a protected root without using fakefs. */
+void fakefs_file_guard_set_protected_roots(const char *const *host_roots, int count);
+
+/* [R19.6] Drop the lazily built inode set; the next alias lookup rescans.
+ * Cheap no-op when no protected roots are registered. Also called internally
+ * after successful fakefs link/unlink/rmdir/rename/bind-mount changes. */
+void fakefs_file_guard_invalidate_aliases(void);
+
+/* [R19.6] Pre-mapping guard for writable shared mappings. Returns false to
+ * refuse the operation with EPERM. Only acts for fds belonging to fakefs;
+ * returns true for every other filesystem, for non-writable/unsettled-allow
+ * cases and when no hook is installed. Callers:
+ *   - kernel/mmap.c: before fd->ops->mmap for MAP_SHARED + P_WRITE, and under
+ *     the mm write lock as a race re-check right before ops->mmap;
+ *   - kernel/memory.c pt_set_flags(): when mprotect upgrades a P_SHARED file
+ *     page to P_WRITE. May block on the hook (same contract as the other
+ *     guards), so callers must not hold the fakefs db lock. */
+bool fakefs_file_guard_shared_write_check(struct fd *fd);
 
 #endif

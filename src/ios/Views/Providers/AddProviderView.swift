@@ -559,6 +559,7 @@ struct AddProviderView: View {
         Section {
             Button {
                 showImportFile = true
+                SettingsRowPressSignal.resolveAfterPresentation()
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: CompatSymbol.resolve("square.and.arrow.down"))
@@ -579,7 +580,7 @@ struct AddProviderView: View {
                         .foregroundColor(Color(UIColor.tertiaryLabel))
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
         } footer: {
             Text(AppLocalized("Import a provider configuration that was exported from another device."))

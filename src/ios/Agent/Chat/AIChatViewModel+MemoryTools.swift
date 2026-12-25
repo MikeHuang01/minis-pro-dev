@@ -203,13 +203,15 @@ extension AIChatViewModel {
 
         // [R19.5 FileGuard] memory_write writes today's log through FileManager
         // (outside iSH fakefs). If the log already exists, the memory folder is
-        // protected and the write replaces its contents, so ask through the
-        // same FileDeletionGuard prompt and save the old bytes to Recovery
-        // Trash BEFORE writing. A refusal returns here and nothing is written;
-        // a brand-new daily log has no existing content to protect.
+        // protected, so ask through the same FileDeletionGuard prompt and save
+        // the old bytes to Recovery Trash BEFORE writing. [R19.6] The actual
+        // change is a prepend that keeps every existing entry, so the guard is
+        // called with `.append`: the confirmation says "Add to this file?",
+        // not "Overwrite this file?". A refusal returns here and nothing is
+        // written; a brand-new daily log has no existing content to protect.
         let linuxPath = "\(Self.minisMemoryLinuxDir)/\(fileName)"
         if let fileGuardRefusal = await FileDeletionGuard.shared.guardHostToolWrite(
-            guestPath: linuxPath, hostPath: fileURL.path, operation: .overwrite,
+            guestPath: linuxPath, hostPath: fileURL.path, operation: .append,
             sessionId: sessionId) {
             return FileToolResult(output: fileGuardRefusal, success: false)
         }

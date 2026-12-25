@@ -211,6 +211,8 @@ struct UsageStatsView: View {
                             } label: {
                                 Text(LKey("Show all time"))
                             }
+                            .buttonStyle(SettingsRowButtonStyle())
+                            .listRowInsets(EdgeInsets())
                         }
                     } else {
                         overviewSection(report)
@@ -383,6 +385,8 @@ struct UsageStatsView: View {
                 } label: {
                     Text(AppLocalized("Other (\(hidden))"))
                 }
+                .buttonStyle(SettingsRowButtonStyle())
+                .listRowInsets(EdgeInsets())
             }
         }
     }

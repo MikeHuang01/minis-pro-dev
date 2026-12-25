@@ -275,37 +275,92 @@ enum FileToolIO {
         _ url: URL, path: String, oldString: String, newString: String, replaceAll: Bool,
         cancellation: Cancellation
     ) throws -> EditOutcome {
-        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int,
-           size > maxEditBytes {
-            return .failed("Error: \(path) is \(size) bytes; file_edit handles files up to \(maxEditBytes) bytes. Use the shell (e.g. sed or a script) for larger files.")
+        if let failure = sizeCapFailure(url, path: path) {
+            return .failed(failure)
         }
-        let body: (URL) throws -> EditOutcome = { target in
-            guard let data = try? Data(contentsOf: target),
-                  let fileContent = String(data: data, encoding: .utf8) else {
-                return .failed("Error: Could not read \(path) as UTF-8 text")
-            }
-            switch applyEdit(fileContent: fileContent, oldString: oldString, newString: newString,
-                             replaceAll: replaceAll, path: path) {
-            case let .failure(failure):
-                return .failed(failure.message)
-            case let .success(edit):
-                guard let writeData = edit.updated.data(using: .utf8) else {
-                    return .failed("Error: Updated content is not valid UTF-8")
-                }
+        return try coordinatedEdit(url, cancellation: cancellation) { target in
+            switch prepareEdit(target, path: path, oldString: oldString, newString: newString,
+                               replaceAll: replaceAll) {
+            case let .failed(message):
+                return .failed(message)
+            case let .ready(writeData, replacements, fuzzyNote):
                 do {
                     try writeData.write(to: target)
                 } catch {
                     return .failed("Error writing \(path): \(error.localizedDescription)")
                 }
-                return .edited(replacements: edit.replacements, bytes: writeData.count, fuzzyNote: edit.fuzzyNote)
+                return .edited(replacements: replacements, bytes: writeData.count, fuzzyNote: fuzzyNote)
             }
         }
+    }
+
+    /// [R19.6] Match-only pre-flight for file_edit: reads through the same
+    /// iCloud coordination and runs the same strict/fuzzy matcher as
+    /// `editFile`, but writes nothing. Returns the tool error text when the
+    /// edit would fail (size cap, unreadable/binary, old_string not found or
+    /// ambiguous), nil when it would apply. `AIChatViewModel.executeFileEdit`
+    /// uses this to fail a non-matching edit BEFORE asking FileGuard for
+    /// confirmation or saving a recovery copy.
+    static func preflightEdit(
+        _ url: URL, path: String, oldString: String, newString: String, replaceAll: Bool,
+        cancellation: Cancellation
+    ) throws -> String? {
+        if let failure = sizeCapFailure(url, path: path) { return failure }
+        return try coordinatedEdit(url, cancellation: cancellation) { target in
+            switch prepareEdit(target, path: path, oldString: oldString, newString: newString,
+                               replaceAll: replaceAll) {
+            case let .failed(message):
+                return message
+            case .ready:
+                return nil
+            }
+        }
+    }
+
+    /// [R19.6] Shared read+match+encode step of editFile and preflightEdit.
+    private enum EditPreparation {
+        case ready(Data, replacements: Int, fuzzyNote: String?)
+        case failed(String)
+    }
+
+    private static func sizeCapFailure(_ url: URL, path: String) -> String? {
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int,
+           size > maxEditBytes {
+            return "Error: \(path) is \(size) bytes; file_edit handles files up to \(maxEditBytes) bytes. Use the shell (e.g. sed or a script) for larger files."
+        }
+        return nil
+    }
+
+    private static func prepareEdit(
+        _ target: URL, path: String, oldString: String, newString: String, replaceAll: Bool
+    ) -> EditPreparation {
+        guard let data = try? Data(contentsOf: target),
+              let fileContent = String(data: data, encoding: .utf8) else {
+            return .failed("Error: Could not read \(path) as UTF-8 text")
+        }
+        switch applyEdit(fileContent: fileContent, oldString: oldString, newString: newString,
+                         replaceAll: replaceAll, path: path) {
+        case let .failure(failure):
+            return .failed(failure.message)
+        case let .success(edit):
+            guard let writeData = edit.updated.data(using: .utf8) else {
+                return .failed("Error: Updated content is not valid UTF-8")
+            }
+            return .ready(writeData, replacements: edit.replacements, fuzzyNote: edit.fuzzyNote)
+        }
+    }
+
+    /// [R19.6] Run `body` under a coordinated read+write of `url` when it is
+    /// cloud-backed (asking for the download first), or directly otherwise.
+    private static func coordinatedEdit<T>(
+        _ url: URL, cancellation: Cancellation, _ body: (URL) throws -> T
+    ) throws -> T {
         if isCloudBacked(url) {
             try requestDownload(url)
             let coordinator = NSFileCoordinator()
             cancellation.attach(coordinator)
             var coordError: NSError?
-            var result: Result<EditOutcome, Error>?
+            var result: Result<T, Error>?
             coordinator.coordinate(readingItemAt: url, options: [], writingItemAt: url, options: .forMerging,
                                    error: &coordError) { readURL, _ in
                 result = Result { try body(readURL) }

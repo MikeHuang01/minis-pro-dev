@@ -219,6 +219,7 @@ struct BackupRestoreView: View {
         Section {
             Button {
                 showPicker = true
+                SettingsRowPressSignal.resolveAfterPresentation()
             } label: {
                 Label {
                     Text(AppLocalized("Choose from Files…"))
@@ -226,7 +227,7 @@ struct BackupRestoreView: View {
                     BackupActionIcon(systemName: "folder.fill", tint: .blue)
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
             .disabled(isWorking)
 
@@ -239,7 +240,7 @@ struct BackupRestoreView: View {
                     BackupActionIcon(systemName: "globe", tint: .purple)
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
             .disabled(isWorking)
         } header: {
@@ -1069,7 +1070,7 @@ struct ServerRestorePickerSheet: View {
                     } label: {
                         Label(LKey("Add Server…"), systemImage: CompatSymbol.resolve("plus"))
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 } footer: {
                     Text(AppLocalized("Add the server your backups were saved to. Servers added here are also available as backup destinations."))
@@ -1089,6 +1090,7 @@ struct ServerRestorePickerSheet: View {
                 RcloneAddServerView(
                     onAdded: { remotes = RcloneRemoteStore.remotes },
                     picksFolder: false)
+                    .settingsNavigationResponse()
             }
             .onAppear { remotes = RcloneRemoteStore.remotes }
         }

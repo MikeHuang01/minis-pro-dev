@@ -101,6 +101,7 @@ struct BackupDestinationDetailView: View {
                     edited = updated
                     onChanged()
                 }
+                .settingsNavigationResponse()
             }
         }
         .sheet(isPresented: $showFolderBrowser) {
@@ -109,6 +110,7 @@ struct BackupDestinationDetailView: View {
                     showFolderBrowser = false
                     applyPath(r, newPath)
                 }
+                .settingsNavigationResponse()
             }
         }
         .compatConfirmationDialog(AppLocalized("Remove this destination?"),
@@ -332,7 +334,7 @@ struct BackupDestinationDetailView: View {
                     }
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
 
             // Everything the user typed in, except the secret — and except
@@ -361,7 +363,7 @@ struct BackupDestinationDetailView: View {
                     BackupActionIcon(systemName: "pencil", tint: .blue)
                 }
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
         } header: {
             Text(AppLocalized("Configuration"))

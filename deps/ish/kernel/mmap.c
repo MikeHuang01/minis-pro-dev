@@ -11,6 +11,24 @@
 #include "util/verbosetrace.h"
 #include "kernel/mm.h"
 
+/* [R19.6] FileGuard: a writable MAP_SHARED mapping of a fakefs file writes
+ * memory directly once established, so it must be checked BEFORE the mapping
+ * exists (outside the mm write lock, because the hook may block on a prompt).
+ * MAP_PRIVATE copies on write and never changes the file, and anonymous
+ * mappings have no file behind them, so neither is intercepted. */
+bool fakefs_file_guard_shared_write_check(struct fd *fd);
+
+static int mmap_file_guard_precheck(dword_t prot, dword_t flags, fd_t fd_no) {
+    if (!(flags & MMAP_SHARED) || !(prot & P_WRITE) || (flags & MMAP_ANONYMOUS))
+        return 0;
+    struct fd *fd = f_get(fd_no);
+    if (fd == NULL)
+        return 0;   /* do_mmap reports EBADF for real */
+    if (!fakefs_file_guard_shared_write_check(fd))
+        return _EPERM;
+    return 0;
+}
+
 #if ANON_MMAP_LIMIT_PAGES > 0
 _Atomic long anon_page_count;
 
@@ -449,6 +467,13 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
             return _EBADF;
         if (fd->ops->mmap == NULL)
             return _ENODEV;
+        /* [R19.6] Race re-check immediately before the mapping is installed:
+         * another task may have linked the file into a protected folder (or
+         * recolored the fd) between the unlocked precheck and now. The fd's
+         * settled flag makes the second check cheap once it has passed. */
+        if ((flags & MMAP_SHARED) && (prot & P_WRITE) &&
+            !fakefs_file_guard_shared_write_check(fd))
+            return _EPERM;
         if ((err = fd->ops->mmap(fd, current->mem, page, pages, offset, prot, flags)) < 0)
             return err;
         mem_pt(current->mem, page)->data->fd = fd_retain(fd);
@@ -466,6 +491,9 @@ static addr_t mmap_common(addr_t addr, dword_t len, dword_t prot, dword_t flags,
     if ((flags & MMAP_PRIVATE) && (flags & MMAP_SHARED))
         return _EINVAL;
 
+    int gerr = mmap_file_guard_precheck(prot, flags, fd_no);
+    if (gerr < 0)
+        return gerr;
     write_wrlock(&current->mem->lock);
     addr_t res = do_mmap(addr, len, prot, flags, fd_no, offset);
     write_wrunlock(&current->mem->lock);
@@ -488,6 +516,9 @@ addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_
     if ((flags & MMAP_PRIVATE) && (flags & MMAP_SHARED))
         return _EINVAL;
 
+    int gerr = mmap_file_guard_precheck(prot, flags, fd_no);
+    if (gerr < 0)
+        return gerr;
     write_wrlock(&current->mem->lock);
     addr_t res = do_mmap(addr, len, prot, flags, fd_no, (dword_t)offset);
     write_wrunlock(&current->mem->lock);

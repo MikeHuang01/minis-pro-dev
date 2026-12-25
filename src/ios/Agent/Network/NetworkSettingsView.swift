@@ -93,12 +93,15 @@ struct NetworkSettingsView: View {
         }
         .sheet(item: $editingProxy) { proxy in
             CompatNavigationStack { ProxyEditorView(proxy: proxy) }
+                .settingsNavigationResponse()
         }
         .sheet(isPresented: $showAuthKey) {
             CompatNavigationStack { AuthKeyView() }
+                .settingsNavigationResponse()
         }
         .sheet(isPresented: $addingProviderRoutes) {
             CompatNavigationStack { AddProviderRoutesView() }
+                .settingsNavigationResponse()
         }
         .compatConfirmationDialog(
             AppLocalized("Sign out and remove this device from Tailscale?"),
@@ -213,7 +216,7 @@ struct NetworkSettingsView: View {
                     } label: {
                         NetworkRowLabel("Log In with Auth Key", symbol: "key.fill", color: .orange)
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 }
                 // [FEAT-261108-01] Optional self-hosted coordination server
@@ -372,7 +375,7 @@ struct NetworkSettingsView: View {
                         NetworkIcon(symbol: "arrow.triangle.branch", color: .orange)
                     }
                 }
-                .buttonStyle(SettingsRowButtonStyle())
+                .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             }
             .onDelete { idx in
@@ -383,7 +386,7 @@ struct NetworkSettingsView: View {
             } label: {
                 NetworkRowLabel("Add Proxy", symbol: "plus", color: .green)
             }
-            .buttonStyle(SettingsRowButtonStyle())
+            .buttonStyle(SettingsNavigationButtonStyle())
             .listRowInsets(EdgeInsets())
         } header: {
             Text("Proxies")
@@ -455,7 +458,7 @@ struct NetworkSettingsView: View {
                     } label: {
                         NetworkRowLabel("Add Providers", symbol: "plus", color: .green)
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
                 }
             } header: {

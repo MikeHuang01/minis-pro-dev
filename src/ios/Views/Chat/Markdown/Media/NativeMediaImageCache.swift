@@ -40,6 +40,13 @@ let nativeAudioExts: Set<String> = ["mp3", "m4a", "wav", "aac", "ogg", "flac"]
 final class NativeMediaImageCache {
     static let shared = NativeMediaImageCache()
     private let cache = NSCache<NSString, UIImage>()
+    /// [R19.6 P6] Content-addressed decoded bitmaps for byte-backed images
+    /// (data URIs, in-memory payloads, generated test images), sharing this
+    /// class's role as the app's unified image cache. Decodes are coalesced and
+    /// run under `ThumbnailCache`'s `.fileDecode` lease with cancellation and a
+    /// generation guard (memory warning / background / invalidate).
+    private let decodedCache = NSCache<NSString, UIImage>()
+    private let decodedCoordinator = ThumbnailRequestCoordinator<UIImage>()
     /// Persistent record of image pixel sizes, keyed by canonical source URL.
     /// Used by `ImageAttachment.attachmentBounds` to compute the correct
     /// attachment height *before* the bitmap is loaded, so the cell self-sizes
@@ -57,6 +64,7 @@ final class NativeMediaImageCache {
     private let sizesLock = NSLock()
     private init() {
         cache.countLimit = 50
+        decodedCache.countLimit = 64
         // Hydrate from UserDefaults. Stored as ["src": "wxh"] (string-encoded
         // so the dictionary serialises cleanly through plist encoding).
         var loaded: [String: CGSize] = [:]
@@ -71,10 +79,143 @@ final class NativeMediaImageCache {
             }
         }
         self.sizes = loaded
+
+        // A full clear (memory warning / background) or a cache invalidation
+        // must also drop byte-backed entries and stop in-flight decodes from
+        // refilling them.
+        NotificationCenter.default.addObserver(
+            forName: ThumbnailCache.didChangeNotification, object: nil, queue: nil
+        ) { [weak self] note in
+            let all = ((note.userInfo ?? [:])[ThumbnailCache.changedAllKey] as? Bool) ?? false
+            guard all else { return }
+            self?.invalidateSharedDecodedImages()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.invalidateSharedDecodedImages()
+        }
     }
 
     func image(for key: String) -> UIImage? { cache.object(forKey: key as NSString) }
     func set(_ image: UIImage, for key: String) { cache.setObject(image, forKey: key as NSString) }
+
+    // MARK: - [R19.6 P6] Shared byte-backed decode cache
+
+    /// A cancellable waiter on a shared byte-backed decode.
+    final class DataDecodeRequest {
+        fileprivate let key: String
+        fileprivate let ticket: ThumbnailRequestCoordinator<UIImage>.Ticket
+        private weak var owner: NativeMediaImageCache?
+        private let lock = NSLock()
+        private var finished = false
+
+        fileprivate init(key: String, ticket: ThumbnailRequestCoordinator<UIImage>.Ticket,
+                         owner: NativeMediaImageCache) {
+            self.key = key
+            self.ticket = ticket
+            self.owner = owner
+        }
+
+        /// Stop waiting; the decode is shared and keeps running for other waiters.
+        func cancel() {
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            owner?.cancelSharedDecode(ticket: ticket, key: key)
+        }
+
+        fileprivate func markFinished() { lock.lock(); finished = true; lock.unlock() }
+        var isFinished: Bool { lock.lock(); defer { lock.unlock() }; return finished }
+    }
+
+    func cachedSharedDecodedImage(for key: String) -> UIImage? {
+        decodedCache.object(forKey: key as NSString)
+    }
+
+    func storeSharedDecodedImage(_ image: UIImage, for key: String) {
+        let cost = ThumbnailCache.cost(of: image)
+        decodedCache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    /// Drop every byte-backed entry and invalidate in-flight decodes.
+    func invalidateSharedDecodedImages() {
+        decodedCache.removeAllObjects()
+        _ = decodedCoordinator.invalidate()
+    }
+
+    fileprivate func cancelSharedDecode(ticket: ThumbnailRequestCoordinator<UIImage>.Ticket, key: String) {
+        decodedCoordinator.cancel(ticket: ticket, key: key)
+    }
+
+    /// Load a decoded bitmap for in-memory bytes through the shared bounded
+    /// decode path: one decode per fingerprint + max pixel size, every waiter
+    /// called once, `.fileDecode` lease, cancellable, invalidation-safe.
+    @discardableResult
+    func loadSharedDecodedImage(
+        forData data: Data,
+        fingerprint: String,
+        maxPixelSize: CGFloat,
+        completion: @escaping (UIImage?) -> Void
+    ) -> DataDecodeRequest {
+        let key = "data:\(Int(maxPixelSize)):\(fingerprint)"
+        if let cached = decodedCache.object(forKey: key as NSString) {
+            let request = DataDecodeRequest(
+                key: key, ticket: ThumbnailRequestCoordinator<UIImage>.completedTicket(), owner: self)
+            request.markFinished()
+            completion(cached)
+            return request
+        }
+        let joined = decodedCoordinator.join(key)
+        let request = DataDecodeRequest(key: key, ticket: joined.ticket, owner: self)
+        guard joined.isLeader else {
+            decodedCoordinator.addWaiter(key, ticket: joined.ticket) { image in
+                request.markFinished()
+                completion(image)
+            }
+            return request
+        }
+        decodedCoordinator.attachLeaderDelivery(key, ticket: joined.ticket) { image in
+            request.markFinished()
+            completion(image)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let done = DispatchSemaphore(value: 0)
+            Task.detached(priority: .userInitiated) {
+                defer { done.signal() }
+                _ = try? await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                    let decoded = Self.downsampleForSharedDecode(data: data, maxPixelSize: maxPixelSize)
+                    self.finishSharedDecode(key: key, image: decoded)
+                }
+            }
+            done.wait()
+        }
+        return request
+    }
+
+    /// Decode already-coalesced bytes under the lease: callers hold `.fileDecode`.
+    private static func downsampleForSharedDecode(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return UIImage(cgImage: cgImage)
+        }
+        return UIImage(data: data)
+    }
+
+    private func finishSharedDecode(key: String, image: UIImage?) {
+        decodedCoordinator.finish(key, payload: image) { [weak self] payload in
+            self?.storeSharedDecodedImage(payload, for: key)
+        }
+    }
 
     // MARK: - [T-ios-failed-image-refetch-storm] Negative (failure) cache
     //
@@ -227,4 +368,146 @@ func loadSharedImage(source: String, maxSize: CGFloat = 2048) async -> UIImage? 
         return await loadSharedThumbnail(for: fileURL, maxSize: maxSize)
     }
     return await loadSharedThumbnail(for: url, maxSize: maxSize)
+}
+
+// MARK: - [R19.6 P6] Cache-only placeholder lookup + observable invalidation
+
+/// [R19.6 P6] Synchronous, cache-only lookup used to put an already-decoded
+/// bitmap on screen while the full-resolution load runs (ToolLiveSheet full
+/// screen, quick previews). Never stats, never decodes, never hits the network
+/// — safe to call from a SwiftUI `body` / `onAppear`.
+func cachedSharedThumbnail(for url: URL, maxSize: CGFloat? = nil) -> UIImage? {
+    if isRemoteMediaURL(url) {
+        return ThumbnailCache.shared.cachedRemoteThumbnail(for: url, sizing: .maxPixel(maxSize ?? 400))
+    }
+    return ThumbnailCache.shared.anyCachedThumbnail(forPath: url.path, maxSize: maxSize)
+}
+
+/// [R19.6 P6] Deterministic content fingerprint for byte-backed images (data
+/// URIs, in-memory payloads, generated test images). FNV-1a 64 over the bytes
+/// plus their length: the same bytes always get the same shared-cache key,
+/// independent of process lifetime (unlike `Data.hashValue`).
+func mediaContentFingerprint(_ data: Data) -> String {
+    var hash: UInt64 = 0xcbf29ce484222325
+    for byte in data {
+        hash ^= UInt64(byte)
+        hash = hash &* 0x100000001b3
+    }
+    return "\(data.count)-\(String(hash, radix: 16))"
+}
+
+/// [R19.6 P6] Observable bridge for `ThumbnailCache.didChangeNotification`.
+///
+/// A view that keeps a decoded bitmap in `@State` (Soul icon, gallery,
+/// full-screen tool image, ...) owns one of these and folds `generation` into
+/// its async load id. Every cache invalidation / supersede / foreground event
+/// bumps `generation` on the main actor, the view re-renders, its load task
+/// re-runs, and the new bitmap replaces the stale one — no "next render"
+/// dependency. `pathFilter` narrows the relay to one local path or remote URL
+/// string; nil listens to every change.
+final class MediaCacheInvalidationRelay: ObservableObject {
+    @Published private(set) var generation: UInt64 = 0
+    private var observer: NSObjectProtocol?
+
+    init(pathFilter: String? = nil) {
+        observer = NotificationCenter.default.addObserver(
+            forName: ThumbnailCache.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let info = note.userInfo ?? [:]
+            let all = (info[ThumbnailCache.changedAllKey] as? Bool) ?? false
+            var matches = all || info[ThumbnailCache.changedAllKey] != nil
+            if !matches, let filter = pathFilter {
+                let single = info[ThumbnailCache.changedPathKey] as? String
+                let many = info[ThumbnailCache.changedPathsKey] as? [String] ?? []
+                matches = single == filter || many.contains(filter)
+            } else if pathFilter == nil {
+                // Foreground (empty paths, all == false) still matters to
+                // remote views; any invalidation matters to unfiltered relays.
+                matches = true
+            }
+            guard matches else { return }
+            guard let self else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.generation &+= 1
+            }
+        }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+}
+
+/// [R19.6 P6] Shared, content-addressed decode of byte-backed images (data
+/// URIs, in-memory payloads, generated test images) through `ThumbnailCache`'s
+/// bounded decode queue and `.fileDecode` lease, coalesced per fingerprint.
+/// `synchronousFallback` is only reached on legacy synchronous call sites and
+/// is bounded to `maxPixelSize` so a malformed payload cannot force a
+/// full-resolution decode on the caller.
+@MainActor
+func loadSharedDecodedImage(data: Data, fingerprint: String, maxPixelSize: CGFloat) async -> UIImage? {
+    let key = "data:\(Int(maxPixelSize)):\(fingerprint)"
+    if let cached = NativeMediaImageCache.shared.cachedSharedDecodedImage(for: key) {
+        return cached
+    }
+    let box = SharedDecodeBox()
+    return await withTaskCancellationHandler {
+        await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+            box.arm(continuation)
+            if box.isCancelled { box.resume(nil); return }
+            let request = NativeMediaImageCache.shared.loadSharedDecodedImage(
+                forData: data, fingerprint: fingerprint, maxPixelSize: maxPixelSize
+            ) { image in
+                box.resume(image)
+            }
+            box.attach(request)
+            if box.isCancelled { request.cancel(); box.resume(nil) }
+        }
+    } onCancel: {
+        box.cancel()
+    }
+}
+
+/// [R19.6 P6] Cache-only shared lookup for an already-decoded byte-backed
+/// image. Safe from `body`.
+func cachedSharedDecodedImage(data: Data, fingerprint: String, maxPixelSize: CGFloat) -> UIImage? {
+    NativeMediaImageCache.shared.cachedSharedDecodedImage(for: "data:\(Int(maxPixelSize)):\(fingerprint)")
+}
+
+private final class SharedDecodeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<UIImage?, Never>?
+    private var request: NativeMediaImageCache.DataDecodeRequest?
+    private var resumed = false
+    private var cancelled = false
+
+    func arm(_ continuation: CheckedContinuation<UIImage?, Never>) {
+        lock.lock(); self.continuation = continuation; lock.unlock()
+    }
+    func attach(_ request: NativeMediaImageCache.DataDecodeRequest) {
+        lock.lock(); self.request = request; let c = cancelled; lock.unlock()
+        if c { request.cancel() }
+    }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let pending = continuation
+        let alreadyResumed = resumed
+        if !alreadyResumed { resumed = true; continuation = nil }
+        let req = request
+        lock.unlock()
+        req?.cancel()
+        if !alreadyResumed { pending?.resume(returning: nil) }
+    }
+    func resume(_ image: UIImage?) {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        resumed = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: image)
+    }
 }

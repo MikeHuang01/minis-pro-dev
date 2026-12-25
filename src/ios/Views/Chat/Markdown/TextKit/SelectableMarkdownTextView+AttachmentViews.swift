@@ -274,12 +274,18 @@ extension SelectableMarkdownTextView {
                         // reuse actually kept a placeholder view.
                         AppLogger(category: "AttachHotPath")
                             .info("[IMG][REUSE-LOADED] src=\(ImageAttachment.shortSrc(imageAttach.source)) ptr=\(attachId.hashValue & 0xFFFFFF) — image present, view NOT rebuilt")
-                        imageAttach.onLoad = nil
+                        // [R19.6 P6] Keep the refresh callback armed even while
+                        // loaded: a shared-cache invalidation drops the bitmap
+                        // and asks the view layer to rebuild + reload right away.
+                        imageAttach.onLoad = { [weak self] in
+                            DispatchQueue.main.async { self?.refreshAttachmentViews() }
+                        }
                     } else {
-                        // Clear any stale onLoad so a later invalidation path
-                        // doesn't surface a synchronous refresh from an earlier
-                        // incarnation of this attachment view.
-                        imageAttach.onLoad = nil
+                        // Re-arm the refresh callback for the same reason: a
+                        // cache invalidation after a rebuild reloads the bitmap.
+                        imageAttach.onLoad = { [weak self] in
+                            DispatchQueue.main.async { self?.refreshAttachmentViews() }
+                        }
                     }
                     if !stale && imageAttach.loadedImage != nil {
                         let hasImageView = existingView.subviews.contains(where: { $0 is UIImageView || ($0.subviews.contains(where: { $0 is UIImageView })) })

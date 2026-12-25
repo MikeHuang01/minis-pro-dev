@@ -850,9 +850,7 @@ extension AIChatViewModel {
             } else {
                 rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
             }
-            let prepared = await DisplayHistoryPreparer.prepareModelHistoryOffMain(
-                rawMessages: rawMessages, mediaBaseURL: mediaBaseURL
-            )
+            let prepared = await DisplayHistoryPreparer.prepareModelHistoryOffMain(rawMessages: rawMessages, mediaBaseURL: mediaBaseURL)
             let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: deviceId)
             guard self.sessionId == sessionId,
                   DisplayHistoryLoadTracker.shared.current(for: self) == generation,

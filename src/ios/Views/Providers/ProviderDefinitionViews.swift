@@ -461,7 +461,8 @@ private struct ProviderDefinitionBotView: View {
                     Text("未声明模型，使用服务商自身的模型目录。")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
-                    ForEach(models, id: \.id) { model in
+                    ForEach(Array(models.enumerated()), id: \.offset) { item in
+                        let model = item.element
                         VStack(alignment: .leading, spacing: 3) {
                             Text(model.name ?? model.id).font(.body)
                             if model.name != nil && model.name != model.id {
@@ -486,8 +487,8 @@ private struct ProviderDefinitionBotView: View {
                     Text("没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
-                        Text(ruleSummary(rule, index: index + 1))
+                    ForEach(Array(rules.enumerated()), id: \.offset) { item in
+                        Text(ruleSummary(item.element, index: item.offset + 1))
                             .font(.caption).textSelection(.enabled)
                     }
                 }
@@ -580,7 +581,7 @@ private struct ProviderDefinitionBotView: View {
         loaded = true
         let runtime = ProviderDefinitionRuntime.shared
         let loadedFields = runtime.botFields(for: definition)
-        let current = runtime.botConfig(for: definition, fields: loadedFields)
+        let current = ProviderDefinitionRuntime.botConfig(for: definition, fields: loadedFields)
         fields = loadedFields
         models = definition.botModels ?? runtime.botModels(for: definition)
         rules = runtime.botRules(for: definition)

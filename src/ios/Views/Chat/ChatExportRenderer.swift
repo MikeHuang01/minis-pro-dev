@@ -286,7 +286,9 @@ private struct ChatExportHeaderView: View {
     private var avatar: some View {
         let icon = SoulStore.cachedMetadata.icon
         let size = Self.avatarSize
-        let isImage = SoulIconImage.decode(icon) != nil
+        // [R19.6 P6] No synchronous decode in `body`: a data URI is an image
+        // (SoulIconView resolves it asynchronously through the shared cache).
+        let isImage = SoulIconImage.isDataURI(icon)
         ZStack {
             Circle().fill(Color(compat14UIColor: .secondarySystemBackground))
             SoulIconView(
@@ -633,7 +635,12 @@ final class ChatExportRenderer {
                 drawVector(laid.host.view, in: ctx.cgContext)
             }
             let url = dir.appendingPathComponent("\(parts.count).png")
-            guard let data = image.pngData() else { throw ChatExportError.writeFailed }
+            // [R19.6 P6] PNG encoding is a heavy image job: take the shared
+            // `.fileDecode` lease only for the synchronous encode itself.
+            let encoded: Data? = try await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+                image.pngData()
+            }
+            guard let data = encoded else { throw ChatExportError.writeFailed }
             try data.write(to: url)
             parts.append((url, laid.size))
         }
@@ -658,19 +665,17 @@ final class ChatExportRenderer {
             logger.warning("[ChatExport] image too large \(Int(size.width))x\(Int(size.height))pt")
             throw ChatExportError.imageTooLarge
         }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        format.opaque = true
         let url = try Self.fileURL(title: title, ext: "png")
-        let data = UIGraphicsImageRenderer(size: size, format: format).pngData { ctx in
-            pageColor.setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            for (part, y) in zip(parts, placement.ys) {
-                autoreleasepool {
-                    UIImage(contentsOfFile: part.url.path)?.draw(in: CGRect(x: m, y: y, width: part.size.width, height: part.size.height))
-                }
-            }
-        }
+        // [R19.6 P6] Long-image composition reads every part through
+        // ThumbnailCache (version-fingerprinted, coalesced, `.fileDecode`
+        // lease, shared budget) instead of a synchronous UIImage(contentsOfFile:)
+        // per part inside a main-thread renderer closure. The compose runs off
+        // the main actor, checks cancellation between parts, and encodes the
+        // final PNG under the shared `.fileDecode` lease.
+        let data = try await ChatExportImageComposer.compose(
+            parts: parts, ys: placement.ys, canvasSize: size, margin: m, scale: scale,
+            background: pageColor.cgColor, fingerprint: "export-\(UUID().uuidString)")
+        try Task.checkCancellation()
         try data.write(to: url)
         return Result(url: url, size: CGSize(width: size.width * scale, height: size.height * scale),
                       scale: scale, pageCount: 1, units: contents.count)
@@ -850,6 +855,60 @@ extension Notification.Name {
     /// [T-multi-select-share] Posted by debug.chatShare.openPicker; object is
     /// `(sessionId: String, messageId: UUID)`.
     static let chatShareDebugOpen = Notification.Name("chatShareDebugOpen")
+}
+
+/// [R19.6 P6] Off-main long-image composer for `ChatExportRenderer`.
+///
+/// Every temporary part PNG is read back through `ThumbnailCache.shared`
+/// (version-fingerprint keyed by this export's temp folder, coalesced, decoded
+/// on the shared load queue under the `.fileDecode` lease and bounded by the
+/// shared memory budget) — never a synchronous `UIImage(contentsOfFile:)` in a
+/// renderer closure on the main actor. Cancellation is checked between parts
+/// and before encoding; the final PNG encode takes the `.fileDecode` lease.
+private enum ChatExportImageComposer {
+    static func compose(
+        parts: [(url: URL, size: CGSize)],
+        ys: [CGFloat],
+        canvasSize: CGSize,
+        margin: CGFloat,
+        scale: CGFloat,
+        background: CGColor,
+        fingerprint: String
+    ) async throws -> Data {
+        let pixelWidth = max(1, Int((canvasSize.width * scale).rounded(.up)))
+        let pixelHeight = max(1, Int((canvasSize.height * scale).rounded(.up)))
+        guard let ctx = CGContext(
+            data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { throw ChatExportError.writeFailed }
+        // Draw in point coordinates; CGContext's origin is bottom-left.
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.setFillColor(background)
+        ctx.fill(CGRect(origin: .zero, size: canvasSize))
+        ctx.interpolationQuality = .high
+
+        for (part, y) in zip(parts, ys) {
+            try Task.checkCancellation()
+            // 3x part PNGs: native pixels = longest edge in points x 3.
+            let maxPixels = max(part.size.width, part.size.height) * 3
+            let image = await ThumbnailCache.shared.thumbnail(
+                for: part.url.path, fingerprint: fingerprint, maxSize: maxPixels)
+            guard let cgImage = image?.cgImage else { throw ChatExportError.writeFailed }
+            try Task.checkCancellation()
+            let drawRect = CGRect(
+                x: margin, y: canvasSize.height - y - part.size.height,
+                width: part.size.width, height: part.size.height)
+            ctx.draw(cgImage, in: drawRect)
+        }
+        guard let composite = ctx.makeImage() else { throw ChatExportError.writeFailed }
+        let encoded: Data? = try await HeavyResourceScheduler.shared.withLease(.fileDecode) {
+            autoreleasepool { UIImage(cgImage: composite).pngData() }
+        }
+        guard let encoded else { throw ChatExportError.writeFailed }
+        return encoded
+    }
 }
 
 #if DEBUG

@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
@@ -28,6 +29,17 @@ final class ShareViewModel {
     /// `ShareItemRules.reduce` decide what one share keeps.
     private var candidates: [ShareItemRules.Candidate] = []
     private var currentGroup = 0
+    /// [R19.6 P6] Generation of one `processExtensionItems` run. Image work
+    /// hops to a detached task; a result from an older run is never attached to
+    /// the new run's candidate list.
+    private var mediaPipelineGeneration: UInt64 = 0
+    /// Extension-local concurrency bound for JPEG re-encodes. The MinisShare
+    /// target does not link the app's HeavyResourceScheduler/ThumbnailCache
+    /// (it compiles only this file, ShareViewController, PendingShare and
+    /// SharedContainerStore), so this mirrors the shared bounded-decode rule
+    /// locally: off-main, at most 2 encoders, max 2560 px long edge.
+    private static let mediaGate = DispatchSemaphore(value: 2)
+    private static let maxSharedImageEdge: CGFloat = 2560
 
     /// How many items this share produced (after `processExtensionItems`).
     var itemCount: Int { pendingItems.count }
@@ -36,6 +48,7 @@ final class ShareViewModel {
     func processExtensionItems(_ extensionItems: [NSExtensionItem]) async {
         pendingItems.removeAll()
         candidates.removeAll()
+        mediaPipelineGeneration &+= 1
 
         // Create the transfer directory once, before any copy needs it.
         if let dir = SharedContainerStore.sharedFileDirectory {
@@ -67,6 +80,9 @@ final class ShareViewModel {
     /// Also called when processing is cut short by the extension's time limit,
     /// so whatever was loaded by then is still delivered.
     func finalizeItems() {
+        // Late detached image results from this run (or an earlier one) must
+        // not be appended after the candidate list is finalized.
+        mediaPipelineGeneration &+= 1
         let kept = ShareItemRules.reduce(candidates)
         if kept.count != candidates.count {
             NSLog("[ShareExt] rules kept %d of %d loaded values", kept.count, candidates.count)
@@ -151,6 +167,7 @@ final class ShareViewModel {
 
     private func processImage(_ provider: NSItemProvider) async {
         guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) else { return }
+        let generation = mediaPipelineGeneration
 
         // Reduce the provider's payload to a value the detached task may carry
         // BEFORE leaving the main actor. Decoding and re-encoding a full-size
@@ -174,17 +191,56 @@ final class ShareViewModel {
             case .image(let box):
                 image = box.image
             case .encodedData(let data):
-                image = UIImage(data: data)
+                image = Self.downsample(imageData: data, maxPixelSize: Self.maxSharedImageEdge)
             case .fileURL(let url):
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                image = (try? Data(contentsOf: url)).flatMap { UIImage(data: $0) }
+                image = Self.downsample(imageFileAt: url, maxPixelSize: Self.maxSharedImageEdge)
             }
-            guard let image, let jpeg = image.jpegData(compressionQuality: 0.85) else { return nil }
+            guard let image else { return nil }
+            Self.mediaGate.wait()
+            defer { Self.mediaGate.signal() }
+            guard let jpeg = autoreleasepool(invoking: { image.jpegData(compressionQuality: 0.85) }) else { return nil }
             return Self.writeJPEG(jpeg)
         }.value
 
+        guard generation == mediaPipelineGeneration else { return }
         if let fileName { add(.attachment, fileName) }
+    }
+
+    /// [R19.6 P6] ImageIO sampled decode straight to the shared long-edge cap
+    /// (never a full-resolution `UIImage(data:)` on a many-megapixel photo).
+    private static func downsample(imageData: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions) else {
+            return UIImage(data: imageData)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return UIImage(data: imageData)
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private static func downsample(imageFileAt url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        return (try? Data(contentsOf: url, options: .mappedIfSafe)).flatMap { UIImage(data: $0) }
     }
 
     /// What the provider handed us, narrowed to something a detached task may
@@ -257,9 +313,10 @@ final class ShareViewModel {
             let jpegName: String? = await Task.detached(priority: .userInitiated) {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                guard let data = try? Data(contentsOf: url),
-                      let image = UIImage(data: data),
-                      let jpegData = image.jpegData(compressionQuality: 0.85) else { return nil }
+                guard let image = Self.downsample(imageFileAt: url, maxPixelSize: Self.maxSharedImageEdge) else { return nil }
+                Self.mediaGate.wait()
+                defer { Self.mediaGate.signal() }
+                guard let jpegData = autoreleasepool(invoking: { image.jpegData(compressionQuality: 0.85) }) else { return nil }
                 return Self.writeJPEG(jpegData)
             }.value
             // A file the image pipeline could not read is still a valid

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVKit
 import Photos
 import QuickLook
@@ -650,6 +651,9 @@ private struct MinisImageView: View {
     @State private var loadAttempt = 0
     @State private var remoteImage: UIImage?
     @State private var remoteLoadFailed = false
+    /// [R19.6 P6] Bumped on shared-cache invalidation so the load tasks re-run
+    /// and an already-displayed bitmap refreshes without waiting for a render.
+    @State private var cacheTick = 0
     // [T-attachment-size-invalidate] Guard against re-posting on cell
     // reconfigure / view rebuild — only one invalidate per attachment per
     // view lifetime is needed (size grows once: placeholder → fit).
@@ -678,8 +682,11 @@ private struct MinisImageView: View {
                     // `@State loadedImage` never re-computes
                     // (T-image-cache-mtime-35133). The cache itself is
                     // already fingerprint-keyed via minisMediaCacheKey.
-                    .compatTask(id: minisMediaCacheKey(for: url)) {
+                    .compatTask(id: "\(minisMediaCacheKey(for: url))|\(cacheTick)") {
                         await loadWithRetry(url: url)
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: ThumbnailCache.didChangeNotification)) { _ in
+                        cacheTick &+= 1
                     }
             }
         } else if let url {
@@ -687,8 +694,11 @@ private struct MinisImageView: View {
             // (network + fileDecode leases, same-URL revalidation) instead of
             // an uncoordinated URLSession decode.
             remoteImageContent(url: url)
-                .compatTask(id: minisMediaCacheKey(for: url)) {
+                .compatTask(id: "\(minisMediaCacheKey(for: url))|\(cacheTick)") {
                     await loadRemoteImage(url: url)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: ThumbnailCache.didChangeNotification)) { _ in
+                    cacheTick &+= 1
                 }
         }
     }
@@ -823,6 +833,7 @@ struct MinisImageFilePreviewView: View {
     let fileURL: URL
     @Environment(\.presentationMode) private var presentationMode
     @State private var loadedImage: UIImage?
+    @State private var cacheTick = 0
 
     var body: some View {
         if let image = loadedImage {
@@ -848,8 +859,11 @@ struct MinisImageFilePreviewView: View {
             // [R19.5] Full-resolution decode through ThumbnailCache: coalesced,
             // version-fingerprinted and under the `.fileDecode` lease. The
             // fingerprint id re-runs the load when the file is rewritten.
-            .compatTask(id: filePreviewFingerprint(fileURL)) {
+            .compatTask(id: "\(filePreviewFingerprint(fileURL))|\(cacheTick)") {
                 await loadFullImage()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ThumbnailCache.didChangeNotification)) { _ in
+                cacheTick &+= 1
             }
         }
     }

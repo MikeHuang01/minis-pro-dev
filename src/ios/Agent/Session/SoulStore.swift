@@ -73,11 +73,52 @@ enum SoulIconImage {
 
     /// Decode a stored data URI back to an image. Returns nil for an emoji
     /// value or anything malformed, so callers can fall back to text.
+    ///
+    /// [R19.6 P6] Synchronous compatibility API for NON-UI consumers (contact
+    /// donation). Display surfaces use `cachedDecode` (cache-only, safe in
+    /// `body`) plus `loadShared` (async, shared bounded decode with the
+    /// `.fileDecode` lease). A sync decode mirrors its result into the shared
+    /// byte-backed cache so both paths agree.
     static func decode(_ value: String) -> UIImage? {
         guard isDataURI(value) else { return nil }
         let b64 = String(value.dropFirst(prefix.count))
         guard let data = Data(base64Encoded: b64) else { return nil }
-        return UIImage(data: data)
+        guard let image = UIImage(data: data) else { return nil }
+        NativeMediaImageCache.shared.storeSharedDecodedImage(image, for: sharedCacheKey(value))
+        return image
+    }
+
+    /// [R19.6 P6] Deterministic cache key for a stored icon data URI.
+    static func fingerprint(of value: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return "soulicon-\(value.utf8.count)-\(String(hash, radix: 16))"
+    }
+
+    static func sharedCacheKey(_ value: String) -> String {
+        "data:\(Int(storedPixels)):\(fingerprint(of: value))"
+    }
+
+    /// [R19.6 P6] Cache-only lookup (never decodes). Safe inside `body`.
+    static func cachedDecode(_ value: String) -> UIImage? {
+        guard isDataURI(value) else { return nil }
+        return NativeMediaImageCache.shared.cachedSharedDecodedImage(for: sharedCacheKey(value))
+    }
+
+    /// [R19.6 P6] Async shared decode: coalesced per icon content, bounded by
+    /// the shared decode queue and charged to the `.fileDecode` lease; a task
+    /// cancelled on disappear stops waiting without cancelling other waiters.
+    @MainActor
+    static func loadShared(_ value: String) async -> UIImage? {
+        guard isDataURI(value), let data = pngData(from: value) else { return nil }
+        if let cached = NativeMediaImageCache.shared.cachedSharedDecodedImage(for: sharedCacheKey(value)) {
+            return cached
+        }
+        return await loadSharedDecodedImage(
+            data: data, fingerprint: fingerprint(of: value), maxPixelSize: storedPixels)
     }
 
     /// [T-soul-icon-sidecar] The sidecar filename stored in `icon:` when the
@@ -244,7 +285,11 @@ enum SoulIconSource {
         guard data.count <= maxSourceBytes else {
             throw SourceError.tooLarge("the image is \(data.count / 1024) KB")
         }
-        guard let image = UIImage(data: data) else {
+        // [R19.6 P6] Import decode goes through the shared byte-backed decode
+        // cache (ImageIO downsample + `.fileDecode` lease + coalescing).
+        guard let image = await loadSharedDecodedImage(
+            data: data, fingerprint: "soulicon-import-\(mediaContentFingerprint(data))",
+            maxPixelSize: SoulIconImage.storedPixels * 5) else {
             throw SourceError.notAnImage("\(data.count) bytes that no image decoder accepted")
         }
 
@@ -471,6 +516,11 @@ struct SoulIconView: View {
     /// header pins its own value so the shape stays where it was tuned by eye
     /// rather than drifting whenever `size` is adjusted.
     var cornerRadius: CGFloat? = nil
+    /// [R19.6 P6] Decoded bitmap + shared-cache invalidation relay. The icon
+    /// never decodes synchronously in `body`: a cache hit is shown at once and
+    /// a miss loads asynchronously through the shared byte-backed decode cache.
+    @State private var loadedImage: UIImage?
+    @StateObject private var cacheRelay = MediaCacheInvalidationRelay(pathFilter: nil)
 
     /// ~22% of the edge: iOS's own app-icon "squircle" proportion, which
     /// reads as rounded at small sizes without rounding away image content.
@@ -481,25 +531,48 @@ struct SoulIconView: View {
     }
 
     var body: some View {
-        if let image = SoulIconImage.decode(icon) {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: resolvedCornerRadius,
-                                            style: .continuous))
-        } else if icon.isEmpty, let gradient = sparkleGradient {
-            // Default: keep the SF Symbol so the chat header's existing
-            // gradient treatment is untouched for users who never set one.
-            Image(systemName: CompatSymbol.resolve("sparkles"))
-                .font(.system(size: size, weight: .semibold))
-                .compatForegroundStyle(gradient)
-        } else {
-            // A user-chosen emoji, or the default sparkle where no gradient
-            // was requested.
-            Text(icon.isEmpty ? "✨" : icon)
-                .font(.system(size: size))
+        Group {
+            if let image = loadedImage ?? SoulIconImage.cachedDecode(icon) {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: resolvedCornerRadius,
+                                                style: .continuous))
+            } else if icon.isEmpty, let gradient = sparkleGradient {
+                // Default: keep the SF Symbol so the chat header's existing
+                // gradient treatment is untouched for users who never set one.
+                Image(systemName: CompatSymbol.resolve("sparkles"))
+                    .font(.system(size: size, weight: .semibold))
+                    .compatForegroundStyle(gradient)
+            } else if SoulIconImage.isDataURI(icon) {
+                // Image icon whose shared decode is still in flight: neutral
+                // placeholder (never render the raw data URI as text).
+                Color.clear
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: resolvedCornerRadius,
+                                                style: .continuous))
+            } else {
+                // A user-chosen emoji, or the default sparkle where no gradient
+                // was requested.
+                Text(icon.isEmpty ? "✨" : icon)
+                    .font(.system(size: size))
+            }
         }
+        .compatTask(id: "\(icon)|\(cacheRelay.generation)") {
+            await loadSharedIconIfNeeded()
+        }
+    }
+
+    @MainActor
+    private func loadSharedIconIfNeeded() async {
+        guard SoulIconImage.isDataURI(icon) else {
+            loadedImage = nil
+            return
+        }
+        let image = await SoulIconImage.loadShared(icon)
+        guard !Task.isCancelled else { return }
+        loadedImage = image
     }
 }
 

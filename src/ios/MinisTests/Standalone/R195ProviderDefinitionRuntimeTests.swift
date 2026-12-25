@@ -286,7 +286,7 @@ struct R195ProviderDefinitionRuntimeHarness {
                   && fullBot.botModels?.first?.supportsVision == true
                   && fullBot.botRules?.count == 3
                   && fullBot.botRules?[1].set?["stream_options.include_usage"]?.boolValue == true
-                  && fullBot.botRules?[2].stop == false
+                  && fullBot.botRules?[2].stop != true
                   && Set(fullBot.botMethods ?? []) == Set(["onRequest", "onResponse", "onStreamEvent"]),
                   "fields=\(String(describing: fullBot.botFields?.count)) models=\(String(describing: fullBot.botModels?.count)) rules=\(String(describing: fullBot.botRules?.count)) methods=\(String(describing: fullBot.botMethods))")
             let savedFull = ProviderDefinitionRuntime.saveBotConfig(

@@ -210,7 +210,7 @@ do {
           && !perform.contains("loadRemoteMessages(")
           && perform.contains("logLabel: deviceId != nil ? \"remote-lazy\" : \"local-lazy\""))
     check("perform: fingerprint gate + bounded retry when a writer lands mid-load",
-          perform.contains("let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)")
+          perform.contains("let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: deviceId)")
           && perform.contains("guard fingerprintAfter == loadedFingerprint else { continue }")
           && perform.contains("while attempts < 3 {"))
     check("perform: generation/session/idle guards before AND after the off-main awaits",
@@ -267,8 +267,8 @@ do {
     let projection = between(persistence, "private func compactProjectionForFirstScreen(", "/// Apply a resolved compact marker to the BOUNDED window")
     check("marker: first-screen projection uses the page in hand, else ONE indexed sortOrder lookup",
           projection.contains("rawPage.first(where: { $0.id == lcmId })")
-          && projection.contains("ChatStore.shared.messageOrderCursor(sessionId: sessionId, id: lcmId)")
-          && projection.contains("remoteMessageOrderCursor(")
+          && projection.contains("ChatStore.shared.messageOrderCursor(sessionId: sessionId, id: msgId)")
+          && projection.contains("ChatStore.shared.remoteMessageOrderCursor(")
           && !projection.contains("loadMessages(")
           && !projection.contains("agentHistory"))
     check("marker: v2 / compactAll place the divider after the anchor, legacy compactBefore before it",
@@ -398,8 +398,8 @@ do {
           offloadBridge.components(separatedBy: "await vm.ensureModelHistoryLoaded(reason: \"offloadBridge\")").count - 1 == 2)
     check("R19.6 consumer reload SKIP path: interrupted tail rechecked from persisted tail row",
           persistence.contains("await recheckCanResumeFromPersistedTail(sessionId: sessionId)")
-          && persistence.contains("func lastMessageRow(sessionId: String) -> RawMessage?")
-          && persistence.contains("lastRemoteMessageRow(")
+          && chatStoreMessages.contains("func lastMessageRow(sessionId: String) -> RawMessage?")
+          && chatStoreMessages.contains("lastRemoteMessageRow(")
           && chatStoreMessages.contains("ROW_NUMBER() OVER ("))
 }
 

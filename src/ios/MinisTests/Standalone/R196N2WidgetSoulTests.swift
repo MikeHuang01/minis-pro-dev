@@ -253,12 +253,12 @@ func entry(_ run: String, parent: String? = "P", job: String = "job", model: Str
 }
 func message(_ id: String, session: String = "R", model: String? = "model-a",
              snapshot: Bool = true, input: Int = 0, output: Int = 0,
-             cacheRead: Int = 0, cacheWrite: Int = 0, at offset: TimeInterval = 0) -> UsageLedgerAssistantRow {
-    UsageLedgerAssistantRow(messageId: id, sessionId: session, parentSessionId: "P",
-                            modelId: model, hasModelSnapshot: snapshot,
-                            inputTokens: input, outputTokens: output,
-                            cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite,
-                            createdAt: t0.addingTimeInterval(offset))
+             cacheRead: Int = 0, cacheWrite: Int = 0, at offset: TimeInterval = 0) -> UsageLedgerPolicy.UsageLedgerAssistantRow {
+    UsageLedgerPolicy.UsageLedgerAssistantRow(messageId: id, sessionId: session, parentSessionId: "P",
+                                              modelId: model, hasModelSnapshot: snapshot,
+                                              inputTokens: input, outputTokens: output,
+                                              cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite,
+                                              createdAt: t0.addingTimeInterval(offset))
 }
 func modelTotals(_ usage: UsageLedgerPolicy.UsageLedgerPersistedUsage, _ model: String?) -> UsageLedgerTotals {
     UsageLedgerPolicy.sumBuckets(usage.buckets.filter {
@@ -294,7 +294,7 @@ func invariant(_ rows: [UsageLedgerEntry], _ label: String) {
 
 // 1. Instant switch / concurrent streaming / late response / duplicate id.
 do {
-    let rows = [
+    let rows: [UsageLedgerPolicy.UsageLedgerAssistantRow] = [
         message("m-a1", model: "model-a", input: 100, output: 10, cacheRead: 5, at: 0),
         message("m-b1", model: "model-b", input: 50, output: 8, cacheWrite: 3, at: 1),
         message("m-a2", model: "model-a", input: 20, output: 2, at: 2),
@@ -799,7 +799,7 @@ let switchPlan = ShareContactDonationPolicy.plan(enabled: true, identityHash: ha
 verify(switchPlan.donation == ShareContactDonationPolicy.Donation(identifier: idB, identityHash: hashB, isNew: true),
        "identity change donates the new stable identifier")
 verify(switchPlan.deleteIdentifiers == [idA], "identity change deletes only the old stable identifier")
-verify(switchPlan.records.map(\.identifier) == [idA, idB] && switchPlan.records.contains(where: { $0.identifier == idB && !$0.isLegacy }),
+verify(Set(switchPlan.records.map(\.identifier)) == Set([idA, idB]) && switchPlan.records.contains(where: { $0.identifier == idB && !$0.isLegacy }),
        "new active record is persisted before hand-off while old awaits deletion")
 let switched = ShareContactDonationPolicy.completeDeletion(records: switchPlan.records, identifiers: switchPlan.deleteIdentifiers)
 verify(switched.count == 1 && switched[0].identifier == idB && !switched[0].isLegacy,

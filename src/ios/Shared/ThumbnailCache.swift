@@ -1173,6 +1173,10 @@ final class ThumbnailRequestCoordinator<Payload> {
         return (ticket, true)
     }
 
+    /// [R19.6 P6] A ticket for a cache-hit request that is already finished and
+    /// was never registered (byte-backed decode cache in NativeMediaImageCache).
+    static func completedTicket() -> Ticket { Ticket(raw: 0) }
+
     /// Register the leader's own callback.
     func attachLeaderDelivery(_ key: String, ticket: Ticket, _ delivery: @escaping (Payload?) -> Void) {
         lock.lock(); defer { lock.unlock() }

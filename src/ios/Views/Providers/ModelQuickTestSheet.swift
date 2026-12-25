@@ -433,14 +433,9 @@ private struct TestCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
         case .image(let data):
-            if let img = UIImage(data: data) {
-                Image(uiImage: img).resizable().scaledToFit()
-                    .frame(maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else {
-                Text("Received \(data.count) bytes (couldn't decode preview)")
-                    .font(.caption).foregroundColor(.secondary)
-            }
+            // [R19.6 P6] No synchronous `UIImage(data:)` in `body`: the preview
+            // decodes asynchronously through the shared byte-backed cache.
+            QuickTestImagePreview(data: data)
 
         case .audio(let data):
             Button {
@@ -464,6 +459,58 @@ private struct TestCard: View {
             Text(title).font(.caption2.weight(.medium)).foregroundColor(.secondary)
             Text(text).font(.subheadline).compatTextSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// [R19.6 P6] Async preview for a Quick Test image result (generated image
+/// bytes, possibly decoded from provider base64). Uses the shared byte-backed
+/// decode cache: content-fingerprint keyed, ImageIO-downsampled to the 220 pt
+/// preview size, coalesced and charged to the `.fileDecode` lease off-main.
+/// A failed decode falls back to the byte-count text instead of a blank frame.
+private struct QuickTestImagePreview: View {
+    let data: Data
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    private var fingerprint: String { "quicktest-\(mediaContentFingerprint(data))" }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else if failed {
+                Text("Received \(data.count) bytes (couldn't decode preview)")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            }
+        }
+        .compatTask(id: fingerprint) {
+            await loadPreviewIfNeeded()
+        }
+    }
+
+    @MainActor
+    private func loadPreviewIfNeeded() async {
+        let maxPixel: CGFloat = 660 // 220 pt preview at up to 3x
+        if let cached = cachedSharedDecodedImage(data: data, fingerprint: fingerprint, maxPixelSize: maxPixel) {
+            image = cached
+            failed = false
+            return
+        }
+        let decoded = await loadSharedDecodedImage(data: data, fingerprint: fingerprint, maxPixelSize: maxPixel)
+        guard !Task.isCancelled else { return }
+        if let decoded {
+            image = decoded
+            failed = false
+        } else {
+            failed = true
         }
     }
 }

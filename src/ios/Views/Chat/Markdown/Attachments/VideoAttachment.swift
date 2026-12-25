@@ -35,12 +35,59 @@ final class VideoAttachment: NSTextAttachment {
     private var resolvedURL: URL?
     private var loadGeneration: Int = 0
     var onLoad: (() -> Void)?
+    /// [R19.6 P6] Observes shared-cache invalidation so an already-displayed
+    /// poster rebuilds when its file/URL changes instead of waiting for render.
+    private var cacheObserver: NSObjectProtocol?
 
     init(source: String, theme: SelectableMarkdownTheme) {
         self.source = source
         self.theme = theme
         super.init(data: nil, ofType: nil)
         self.image = Self.transparentImage
+        self.cacheObserver = NotificationCenter.default.addObserver(
+            forName: ThumbnailCache.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            self?.handleCacheInvalidation(note)
+        }
+    }
+
+    deinit {
+        if let cacheObserver { NotificationCenter.default.removeObserver(cacheObserver) }
+    }
+
+    private func handleCacheInvalidation(_ note: Notification) {
+        guard thumbnail != nil else { return }
+        let info = note.userInfo ?? [:]
+        let all = (info[ThumbnailCache.changedAllKey] as? Bool) ?? false
+        if all { reloadFromCacheChange(); return }
+        var changed = Set(info[ThumbnailCache.changedPathsKey] as? [String] ?? [])
+        if let single = info[ThumbnailCache.changedPathKey] as? String { changed.insert(single) }
+        if changed.isEmpty {
+            let scheme = URL(string: source)?.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" else { return }
+            reloadFromCacheChange()
+            return
+        }
+        var candidates = Set<String>()
+        if let resolved = resolvedURL {
+            candidates.insert(resolved.path)
+            candidates.insert(resolved.absoluteString)
+        }
+        if let url = URL(string: source) {
+            candidates.insert(url.path)
+            candidates.insert(url.absoluteString)
+        }
+        guard !candidates.isDisjoint(with: changed) else { return }
+        reloadFromCacheChange()
+    }
+
+    private func reloadFromCacheChange() {
+        let reload: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.invalidateThumbnail()
+            self.onLoad?()
+        }
+        if Thread.isMainThread { reload() } else { DispatchQueue.main.async(execute: reload) }
     }
 
     @available(*, unavailable)

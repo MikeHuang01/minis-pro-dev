@@ -67,6 +67,10 @@ final class ImageAttachment: NSTextAttachment {
     private var retriesRemaining = 15
     /// Callback fired after image loads so the text view can refresh layout.
     var onLoad: (() -> Void)?
+    /// [R19.6 P6] Observes `ThumbnailCache.didChangeNotification` so an
+    /// already-displayed attachment drops its stale bitmap and reloads when the
+    /// shared cache is invalidated (file rewritten, remote 200, full clear).
+    private var cacheObserver: NSObjectProtocol?
 
     /// [AttachHotPath] Per-instance counters: prove or refute that streaming
     /// re-runs layout / decode for the same image attachment. If these grow
@@ -80,7 +84,55 @@ final class ImageAttachment: NSTextAttachment {
         self.messageId = messageId
         super.init(data: nil, ofType: nil)
         self.image = Self.transparentImage
+        self.cacheObserver = NotificationCenter.default.addObserver(
+            forName: ThumbnailCache.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            self?.handleCacheInvalidation(note)
+        }
         AppLogger(category: "AttachHotPath").info("[IMG][CTOR] src=\(Self.shortSrc(source)) ptr=\(ObjectIdentifier(self).hashValue & 0xFFFFFF)")
+    }
+
+    deinit {
+        if let cacheObserver { NotificationCenter.default.removeObserver(cacheObserver) }
+    }
+
+    /// [R19.6 P6] A shared-cache change touched this attachment's file/URL.
+    /// Drop the loaded bitmap and ask the view layer to refresh + reload now
+    /// instead of waiting for the next render.
+    private func handleCacheInvalidation(_ note: Notification) {
+        guard loadedImage != nil else { return }
+        let info = note.userInfo ?? [:]
+        let all = (info[ThumbnailCache.changedAllKey] as? Bool) ?? false
+        guard !all else { reloadFromCacheChange(); return }
+        var changed = Set(info[ThumbnailCache.changedPathsKey] as? [String] ?? [])
+        if let single = info[ThumbnailCache.changedPathKey] as? String { changed.insert(single) }
+        if changed.isEmpty {
+            // Foreground return: only remote images revalidate.
+            let scheme = URL(string: Self.canonicalizeMarkdownImageSource(source))?.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" else { return }
+            reloadFromCacheChange()
+            return
+        }
+        var candidates = Set<String>()
+        if let resolved = resolvedFileURL {
+            candidates.insert(resolved.path)
+            candidates.insert(resolved.absoluteString)
+        }
+        if let url = URL(string: Self.canonicalizeMarkdownImageSource(source)) {
+            candidates.insert(url.path)
+            candidates.insert(url.absoluteString)
+        }
+        guard !candidates.isDisjoint(with: changed) else { return }
+        reloadFromCacheChange()
+    }
+
+    private func reloadFromCacheChange() {
+        let reload: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.invalidateLoadedImage()
+            self.onLoad?()
+        }
+        if Thread.isMainThread { reload() } else { DispatchQueue.main.async(execute: reload) }
     }
 
     static func shortSrc(_ s: String) -> String {

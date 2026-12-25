@@ -72,6 +72,8 @@ let artifactsSource = source("Views/ContentView/ArtifactsGallery.swift")
 let markdownRendererSource = source("Views/Chat/Markdown/Rendering/MarkdownNSRenderer.swift")
 let attachmentViewsSource = source("Views/Chat/Markdown/TextKit/SelectableMarkdownTextView+AttachmentViews.swift")
 let markdownRenderSource = source("Views/Chat/MarkdownRenderView.swift")
+let chatExportSource = source("Views/Chat/ChatExportRenderer.swift")
+let quickTestSource = source("Views/Providers/ModelQuickTestSheet.swift")
 
 if policySource.isEmpty {
     print("❌ cannot read Shared/SessionCacheCostPolicy.swift"); exit(1)
@@ -612,6 +614,46 @@ check("the public API kept its shape",
       thumbnailSource.contains("func cachedThumbnail(for path: String, maxSize: CGFloat = 400) -> UIImage?")
       && thumbnailSource.contains("func thumbnail(for path: String, maxSize: CGFloat = 400) async -> UIImage?")
       && thumbnailSource.contains("func removeAll()"))
+
+print("\n5. R19.6 P6: shared decode/cache extensions")
+check("cache invalidation is observable and foreground bumps the revalidation epoch",
+      thumbnailSource.contains("static let didChangeNotification")
+      && thumbnailSource.contains("handleForeground()")
+      && thumbnailSource.contains("validatedEpoch == foregroundEpoch"))
+check("byte-backed images share one coalesced, leased, cancellable decode cache",
+      mediaHelperSource.contains("class NativeMediaImageCache")
+      && mediaHelperSource.contains("private let decodedCoordinator = ThumbnailRequestCoordinator<UIImage>()")
+      && mediaHelperSource.contains("loadSharedDecodedImage(")
+      && mediaHelperSource.contains("withLease(.fileDecode)")
+      && mediaHelperSource.contains("func cancel()")
+      && mediaHelperSource.contains("invalidateSharedDecodedImages()"))
+check("ToolLiveSheet shows a cached small bitmap before the full-screen decode lands",
+      toolSheetSource.contains("cachedSharedThumbnail(for: $0)")
+      && toolSheetSource.contains("toolPreviewImage")
+      && toolSheetSource.contains("outputPreviewImage")
+      && toolSheetSource.contains("ThumbnailCache.didChangeNotification"))
+check("long-image export reads parts through ThumbnailCache and cancels between parts",
+      chatExportSource.contains("ChatExportImageComposer.compose(")
+      && chatExportSource.contains("ThumbnailCache.shared.thumbnail(")
+      && chatExportSource.contains("try Task.checkCancellation()")
+      && !chatExportSource.contains("UIImage(contentsOfFile: part.url.path)"))
+check("Quick Test preview decodes asynchronously through the shared byte cache",
+      quickTestSource.contains("QuickTestImagePreview(data: data)")
+      && quickTestSource.contains("loadSharedDecodedImage(data: data")
+      && !quickTestSource.contains("UIImage(data: data)"))
+check("already-displayed attachments and media views reload on cache invalidation",
+      imageAttachmentSource.contains("ThumbnailCache.didChangeNotification")
+      && videoAttachmentSource.contains("ThumbnailCache.didChangeNotification")
+      && minisMediaSource.contains("ThumbnailCache.didChangeNotification"))
+check("Soul icon display uses the shared cache; donation keeps the sync API",
+      mediaHelperSource.contains("func loadSharedDecodedImage(data: Data")
+      && (source("Agent/Session/SoulStore.swift").contains("static func cachedDecode")
+          && source("Agent/Session/SoulStore.swift").contains("await loadSharedDecodedImage("))
+      && source("Agent/Session/ShareContactDonationCenter.swift").contains("SoulIconImage.decode(icon)"))
+check("ShareExtension bounds its own image re-encode pipeline (target does not link ThumbnailCache)",
+      source("ShareExtension/ShareViewModel.swift").contains("private static let mediaGate = DispatchSemaphore(value: 2)")
+      && source("ShareExtension/ShareViewModel.swift").contains("CGImageSourceCreateThumbnailAtIndex")
+      && source("ShareExtension/ShareViewModel.swift").contains("mediaPipelineGeneration"))
 
 print("\n\(failures == 0 ? "✅ ALL PASSED" : "❌ \(failures) FAILURE(S)")")
 exit(failures == 0 ? 0 : 1)

@@ -35,14 +35,20 @@ final class VADBackendSelectionTests: XCTestCase {
     }
 
     func testSileroModelShipsInTheAppBundle() {
+        // In a hosted XCTest run Bundle.main is MinisTestHost.app, while the
+        // SwiftPM resource bundle is copied beside the test code in
+        // MinisTests.xctest (confirmed in the build log), exactly as it is
+        // copied into Minis.app for the shipping app. Query the bundle that
+        // contains this test class, not the test runner host.
+        let testBundle = Bundle(for: VADBackendSelectionTests.self)
         XCTAssertTrue(
-            SileroVADModelLocator.isAvailable(),
-            "silero_vad_v5.onnx must be copied into \(SileroVADModelLocator.resourceBundleName) inside the app"
+            SileroVADModelLocator.isAvailable(in: testBundle),
+            "silero_vad_v5.onnx must be copied into \(SileroVADModelLocator.resourceBundleName) inside the product/test bundle"
         )
     }
 
     func testFactorySelectsRealSileroBackendWhenLinked() {
-        let backend = makeBackend()
+        let backend = makeBackend(bundle: Bundle(for: VADBackendSelectionTests.self))
         XCTAssertNotNil(backend)
         XCTAssertTrue(
             (backend as? SileroVADBackend) != nil,

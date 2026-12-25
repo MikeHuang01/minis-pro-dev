@@ -6,8 +6,8 @@
 >
 > **诚实声明**：本报告区分「代码已实现 / CI source gate 已验证（运行）」「仅本地静态核对」
 > 「真实设备尚未验收」三档，**不写入未经运行的结果，不写最终归档 SHA**（归档 SHA、XCTest
-> 最终结果、Release 归档由最终构建/最终报告记录）。当前 HEAD 为 `a2250c2`（最终代码审计修复后），代码提交区间
-> `0c74052..a2250c2` 共 **16 个提交、116 个文件、+18287/−1849 行**；基线 `0c74052` 为
+> 最终结果、Release 归档由最终构建/最终报告记录）。本报告主体记录到审计修复提交 `a2250c2`；最终冻结代码为 `66778b6`（§11/§12 及 FINAL 报告）。`0c74052..a2250c2` 区间
+> 共 **16 个提交、116 个文件、+18287/−1849 行**；基线 `0c74052` 为
 > R19.5 最终 docs 提交。CI 版本门槛已由 `1.10.3(17)` 抬到 **`1.10.4(18)`**。
 
 ## 0. 本轮改动地图（116 文件）
@@ -369,8 +369,7 @@ R19.5 只做了 Bot 的 `headers(headers,ctx)` + static 元数据 + flat hooks�
 
 ### 7.1 本地（Windows，无 Swift/Clang/Xcode）
 
-- 目录/文件核对、`git show`(16 提交)、`git diff`(116 文件)。**工作树状态如实**：`0c74052..a2250c2`
-  为已提交的完整代码改动；独立只读审计后由 lead 集成提交 `a2250c2`：`ISHKernel.m` 有界 TTY
+- 目录/文件核对、`git show`(16 提交)、`git diff`(116 文件)。**工作树状态如实**：截至 `a2250c2` 的已提交改动；独立只读审计后由 lead 集成提交 `a2250c2`（后续最终冻结见 §11/§12）：`ISHKernel.m` 有界 TTY
   写入返回实际接受的 `accepted` 字节并记录截断（E4 审计修复）；P2 的 deferred 唤醒不再使用
   固定 400 次超时越过仍在执行的 `loadSession`，改为等待绑定 session 的 Phase A 完成；
   search/history 对 live-only 行只按稳定 id 去重，不再用 role/content/block 数误吞合法重复
@@ -400,7 +399,7 @@ R19.5 只做了 Bot 的 `headers(headers,ctx)` + static 元数据 + flat hooks�
 - **已验证的真实 CI 里程碑**：run `51782718770` @ 代码提交 `c296bf8e` 的 standalone gate
   `SUMMARY.txt` 为 **PASS，95 个日志全通过**（含真实 Swift/JavaScriptCore、宿主 C 编译运行、
   Python/pbxproj 源契约）；同一 run 随后 Release `ARCHIVE SUCCEEDED`、打包/静态审计/上传成功。
-  这证明代码主干的 harness 与 Release 构建链路可运行；最终代码 `a2250c2` 又在独立审计后
+  这证明代码主干的 harness 与 Release 构建链路可运行；候选 `a2250c2` 又在独立审计后
   追加了少量修复并重跑（最终 SHA-256、归档与 XCTest 以 `R19_6_FINAL_BUILD_REPORT.md` 为准）。
   本实现报告不写最终 TIPA/unsigned 的 SHA-256；模拟器 XCTest（含 VADBackendSelectionTests）
   最终结果由最终构建报告记录。

@@ -292,9 +292,9 @@ let loadRemote = section(detailStruct,
                          from: "private func loadPackages(_ r: RcloneRemoteStore.Remote) async {",
                          to: "private func detail(for p: RcloneTransfer.RemotePackage) -> String {")
 check("the remote loader was found", !loadRemote.isEmpty)
-check("remote package listing awaits the off-main rclone sync and a detached listing",
+check("remote package listing awaits the off-main rclone sync and a leased off-pool listing",
       loadRemote.contains("await RcloneRemoteStore.syncToRcloneAndWait()")
-      && loadRemote.contains("await Task.detached(priority: .utility) {")
+      && loadRemote.contains("withLeaseOffloading(.network, background: true) {")
       && loadRemote.contains("try RcloneTransfer.listPackages(remote: r)")
       && loadRemote.contains("isLoadingPackages = true")
       && loadRemote.contains("defer { isLoadingPackages = false }"))

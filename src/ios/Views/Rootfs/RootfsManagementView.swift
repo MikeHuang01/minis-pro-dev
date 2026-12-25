@@ -1514,11 +1514,11 @@ class RootfsManagementViewModel: ObservableObject {
         let shellHandle = DeviceShellProcessHandle()
         minisDevShellHandle = shellHandle
         DispatchQueue.global(qos: .userInitiated).async {
+            // This deploy owns `archive` from here on.
+            defer { try? FileManager.default.removeItem(at: archive) }
             // [R19.6 E3] Generic environment unpack/install (batch tar work).
             let lease = Self.holdRootfsFileLease()
             defer { HeavyResourceScheduler.releaseBlocking(lease) }
-            // This deploy owns `archive` from here on.
-            defer { try? FileManager.default.removeItem(at: archive) }
             do {
                 _ = try RootfsManager.installGenericMinisDevEnvironment(
                     from: archive,

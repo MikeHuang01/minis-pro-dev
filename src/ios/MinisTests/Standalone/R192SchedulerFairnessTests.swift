@@ -135,7 +135,7 @@ check("backup upload/download/mounted-folder copy hold background network / file
       backupExporterSource.contains("withLease(.fileDecode, background: true)")
       && backupImporterSource.contains("withLease(.fileDecode, background: true)")
       && backupDestinationsSource.contains("withLease(.fileDecode, background: true)")
-      && backupDestinationsSource.contains("withLease(.network, background: true)")
+      && backupDestinationsSource.contains("withLeaseOffloading(.network, background: true)")
       && backupDestinationsSource.contains("RcloneTransfer.upload(")
       && backupRestoreViewSource.contains("HeavyResourceScheduler.shared.withLease(.network)")
       && backupRestoreViewSource.contains("RcloneTransfer.download("))

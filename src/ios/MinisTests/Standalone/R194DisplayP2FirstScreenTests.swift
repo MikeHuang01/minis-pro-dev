@@ -399,7 +399,7 @@ do {
     check("R19.6 consumer reload SKIP path: interrupted tail rechecked from persisted tail row",
           persistence.contains("await recheckCanResumeFromPersistedTail(sessionId: sessionId)")
           && chatStoreMessages.contains("func lastMessageRow(sessionId: String) -> RawMessage?")
-          && chatStoreMessages.contains("lastRemoteMessageRow(")
+          && readIOS("Agent/Chat/ChatStore+SyncRemoteSessions.swift").contains("func lastRemoteMessageRow(sessionId: String, deviceId: String) -> RawMessage?")
           && chatStoreMessages.contains("ROW_NUMBER() OVER ("))
 }
 

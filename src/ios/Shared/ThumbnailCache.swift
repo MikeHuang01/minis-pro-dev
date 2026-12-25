@@ -930,9 +930,10 @@ final class ThumbnailCache {
             writeGeneration: remoteGenerations[path] ?? 0)
     }
 
-    /// Download (or revalidate) and decode one remote image. The network lease
-    /// covers only URLSession; the fileDecode lease covers only the bitmap /
-    /// poster decode, so neither is held while waiting on the other.
+    /// Download (or revalidate) and decode one remote image. Remote video
+    /// posters are requested directly from AVURLAsset first; non-video bytes
+    /// keep the conditional URLSession path. The relevant lease covers each
+    /// operation without blocking the main thread.
     private func fetchRemote(url: URL, key: String, sizing: RemoteImageSizing) async -> RemoteFetchResult {
         lock.lock()
         let staleImage = entries[key]?.image
@@ -961,6 +962,39 @@ final class ThumbnailCache {
             }
         }
 
+        let ext = url.pathExtension.lowercased()
+        if Self.videoExtensions.contains(ext) {
+            // Validate cached posters without downloading the movie body.
+            // Origins that do not implement HEAD still get the direct AVAsset
+            // attempt, followed by the compatibility GET only on failure.
+            if let staleImage, let validators,
+               let head = await HeavyResourceScheduler.shared.withLease(.network, operation: {
+                   await Self.validateRemoteVideo(url: url, validators: validators)
+               }) {
+                if head.notModified {
+                    return RemoteFetchResult(image: staleImage, validators: head.validators, notModified: true)
+                }
+            }
+            do {
+                let poster = try await HeavyResourceScheduler.shared.withLease(.network) {
+                    await Self.remoteVideoPoster(url: url, maxSize: sizing.videoTargetPixelSize)
+                }
+                if let poster {
+                    let refreshed = await HeavyResourceScheduler.shared.withLease(.network, operation: {
+                        await Self.remoteVideoValidators(url: url)
+                    }) ?? validators
+                    return RemoteFetchResult(image: poster, validators: refreshed, notModified: false)
+                }
+                if Task.isCancelled {
+                    return RemoteFetchResult(image: staleImage, validators: nil, notModified: false)
+                }
+            } catch {
+                // A failed / timed-out remote AVAsset request falls through to
+                // the legacy full-download path below. This is compatibility
+                // fallback only, not the default poster-fetch strategy.
+            }
+        }
+
         do {
             let (data, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
                 try await URLSession.shared.data(for: request)
@@ -981,7 +1015,6 @@ final class ThumbnailCache {
                 etag: http.value(forHTTPHeaderField: "ETag"),
                 lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
             let target = sizing.targetPixelSize(for: data)
-            let ext = url.pathExtension.lowercased()
             let image: UIImage?
             if Self.videoExtensions.contains(ext) {
                 // AVFoundation needs a local file for a reliable poster frame:
@@ -1105,6 +1138,132 @@ final class ThumbnailCache {
         generator.maximumSize = CGSize(width: maxSize, height: maxSize)
         guard let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+
+    private static func validateRemoteVideo(
+        url: URL, validators: RemoteValidators
+    ) async -> (notModified: Bool, validators: RemoteValidators?)? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag = validators.etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        if let modified = validators.lastModified { request.setValue(modified, forHTTPHeaderField: "If-Modified-Since") }
+        do {
+            let (_, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+                try await URLSession.shared.data(for: request)
+            }
+            guard let http = response as? HTTPURLResponse else { return nil }
+            let refreshed = RemoteValidators(
+                etag: http.value(forHTTPHeaderField: "ETag") ?? validators.etag,
+                lastModified: http.value(forHTTPHeaderField: "Last-Modified") ?? validators.lastModified)
+            if http.statusCode == 304 { return (true, refreshed) }
+            guard (200...299).contains(http.statusCode) else { return nil }
+            return (false, refreshed)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func remoteVideoValidators(url: URL) async -> RemoteValidators? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (_, response) = try? await HeavyResourceScheduler.shared.withLease(.network, operation: {
+            try await URLSession.shared.data(for: request)
+        }),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return nil }
+        return RemoteValidators(
+            etag: http.value(forHTTPHeaderField: "ETag"),
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+    }
+
+    /// Fetch one remote poster without first downloading the movie into a
+    /// `Data`. AVAssetImageGenerator performs the necessary HTTP range reads.
+    /// The callback API is available on the app's iOS 15 deployment target;
+    /// cancellation and a 30-second watchdog both cancel outstanding reads.
+    private static func remoteVideoPoster(url: URL, maxSize: CGFloat) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxSize, height: maxSize)
+        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+        generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 20)
+
+        let relay = VideoPosterCancellationRelay()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let gate = VideoPosterContinuation(continuation, generator: generator)
+                relay.install(gate)
+                guard !gate.isFinished else { return }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) {
+                    gate.finish(nil)
+                }
+                generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) {
+                    _, cgImage, _, result, _ in
+                    if result == .succeeded, let cgImage {
+                        gate.finish(UIImage(cgImage: cgImage))
+                    } else {
+                        gate.finish(nil)
+                    }
+                }
+            }
+        } onCancel: {
+            relay.cancel()
+        }
+    }
+
+    /// Ensures timeout and AVFoundation callback can resume the continuation
+    /// at most once. `finish(nil)` cancels generator work when the watchdog wins.
+    private final class VideoPosterContinuation {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<UIImage?, Never>?
+        private weak var generator: AVAssetImageGenerator?
+
+        init(_ continuation: CheckedContinuation<UIImage?, Never>, generator: AVAssetImageGenerator) {
+            self.continuation = continuation
+            self.generator = generator
+        }
+
+        func finish(_ image: UIImage?) {
+            lock.lock()
+            guard let continuation else { lock.unlock(); return }
+            self.continuation = nil
+            lock.unlock()
+            if image == nil { generator?.cancelAllCGImageGeneration() }
+            continuation.resume(returning: image)
+        }
+
+        var isFinished: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return continuation == nil
+        }
+    }
+
+    /// Cancellation may race continuation installation; this relay remembers
+    /// early cancellation and completes the one-shot continuation immediately.
+    private final class VideoPosterCancellationRelay {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var gate: VideoPosterContinuation?
+
+        func install(_ gate: VideoPosterContinuation) {
+            lock.lock()
+            let wasCancelled = cancelled
+            self.gate = gate
+            lock.unlock()
+            if wasCancelled { gate.finish(nil) }
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let gate = self.gate
+            lock.unlock()
+            gate?.finish(nil)
+        }
     }
 
     /// Data-based downsample for the fallback path.

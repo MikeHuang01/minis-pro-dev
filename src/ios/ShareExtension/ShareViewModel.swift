@@ -3,6 +3,20 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
+/// [R19.6 P6] Extension-local concurrency bound for JPEG re-encodes. The
+/// MinisShare target does not link HeavyResourceScheduler/ThumbnailCache, so
+/// this mirrors the shared bounded-decode rule locally: off-main, at most two
+/// encoders, max 2560 px long edge. File-scope so detached nonisolated work
+/// can use it without hopping to ShareViewModel's main actor.
+private let shareImageMediaGate = DispatchSemaphore(value: 2)
+
+/// Synchronous critical section; called from detached image work only.
+private func withShareImageMediaSlot<T>(_ body: () -> T) -> T {
+    shareImageMediaGate.wait()
+    defer { shareImageMediaGate.signal() }
+    return body()
+}
+
 /// Processes NSExtensionItems from the share sheet, saves files to the shared
 /// container, and writes a PendingShare for the main app to consume.
 ///
@@ -33,12 +47,6 @@ final class ShareViewModel {
     /// hops to a detached task; a result from an older run is never attached to
     /// the new run's candidate list.
     private var mediaPipelineGeneration: UInt64 = 0
-    /// Extension-local concurrency bound for JPEG re-encodes. The MinisShare
-    /// target does not link the app's HeavyResourceScheduler/ThumbnailCache
-    /// (it compiles only this file, ShareViewController, PendingShare and
-    /// SharedContainerStore), so this mirrors the shared bounded-decode rule
-    /// locally: off-main, at most 2 encoders, max 2560 px long edge.
-    private static let mediaGate = DispatchSemaphore(value: 2)
     private static let maxSharedImageEdge: CGFloat = 2560
 
     /// How many items this share produced (after `processExtensionItems`).
@@ -198,9 +206,7 @@ final class ShareViewModel {
                 image = Self.downsample(imageFileAt: url, maxPixelSize: Self.maxSharedImageEdge)
             }
             guard let image else { return nil }
-            Self.mediaGate.wait()
-            defer { Self.mediaGate.signal() }
-            guard let jpeg = autoreleasepool(invoking: { image.jpegData(compressionQuality: 0.85) }) else { return nil }
+            guard let jpeg = withShareImageMediaSlot({ autoreleasepool(invoking: { image.jpegData(compressionQuality: 0.85) }) }) else { return nil }
             return Self.writeJPEG(jpeg)
         }.value
 
@@ -210,7 +216,7 @@ final class ShareViewModel {
 
     /// [R19.6 P6] ImageIO sampled decode straight to the shared long-edge cap
     /// (never a full-resolution `UIImage(data:)` on a many-megapixel photo).
-    private static func downsample(imageData: Data, maxPixelSize: CGFloat) -> UIImage? {
+    nonisolated private static func downsample(imageData: Data, maxPixelSize: CGFloat) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions) else {
             return UIImage(data: imageData)
@@ -227,7 +233,7 @@ final class ShareViewModel {
         return UIImage(cgImage: cgImage)
     }
 
-    private static func downsample(imageFileAt url: URL, maxPixelSize: CGFloat) -> UIImage? {
+    nonisolated private static func downsample(imageFileAt url: URL, maxPixelSize: CGFloat) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) {
             let options: [CFString: Any] = [
@@ -314,9 +320,7 @@ final class ShareViewModel {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 guard let image = Self.downsample(imageFileAt: url, maxPixelSize: Self.maxSharedImageEdge) else { return nil }
-                Self.mediaGate.wait()
-                defer { Self.mediaGate.signal() }
-                guard let jpegData = autoreleasepool(invoking: { image.jpegData(compressionQuality: 0.85) }) else { return nil }
+                guard let jpegData = withShareImageMediaSlot({ autoreleasepool(invoking: { image.jpegData(compressionQuality: 0.85) }) }) else { return nil }
                 return Self.writeJPEG(jpegData)
             }.value
             // A file the image pipeline could not read is still a valid

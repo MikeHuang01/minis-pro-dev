@@ -145,7 +145,7 @@ actor BackupImporter {
         // wait for the launch maintenance phase before taking the activity
         // lock. Returns immediately when no launch maintenance is pending.
         await LaunchRecoveryGate.shared.waitForLaunchMaintenance()
-        try await BackupActivityLock.shared.withLock(.restore) {
+        return try await BackupActivityLock.shared.withLock(.restore) {
             // [R19.2 E3] Restore unpacks, verifies, decrypts and writes file
             // trees — background-class fileDecode work. The passphrase and
             // permissions are already decided in `options` before import() is

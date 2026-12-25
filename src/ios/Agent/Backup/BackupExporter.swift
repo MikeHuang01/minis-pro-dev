@@ -123,7 +123,7 @@ actor BackupExporter {
         // [R19.6 E1] Do not overlap the budgeted launch maintenance phase
         // (restore reconcile / one-shot migrations); see LaunchRecoveryGate.
         await LaunchRecoveryGate.shared.waitForLaunchMaintenance()
-        try await BackupActivityLock.shared.withLock(.export) {
+        return try await BackupActivityLock.shared.withLock(.export) {
             // [R19.2 E3] A backup walks every session tree and hashes/copies
             // many files: background-class fileDecode work. Its default
             // background quota leaves one decode slot for foreground image

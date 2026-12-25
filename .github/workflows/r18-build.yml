@@ -104,7 +104,7 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-      grep -q 'CURRENT_PROJECT_VERSION = 18;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 18;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes

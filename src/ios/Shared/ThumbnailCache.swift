@@ -106,6 +106,17 @@ enum RemoteImageSizing: Sendable {
             return ThumbnailSizing.maxPixelSize(for: data) ?? 2048
         }
     }
+
+    /// [R19.6 P6] Target for a remote video poster. The bytes are not in hand
+    /// (AVFoundation pulls only the moov/frame ranges it needs), so `.display`
+    /// uses the sharp-width target directly instead of measuring a header.
+    fileprivate var videoTargetPixelSize: CGFloat {
+        switch self {
+        case .maxPixel(let pixels): return pixels
+        case .display(let scale, let width): return min(max(width * max(scale, 1), 400), 2048)
+        case .original: return 2048
+        }
+    }
 }
 
 /// Thread-safe thumbnail cache with async loading and downsampling.
@@ -151,6 +162,19 @@ enum RemoteImageSizing: Sendable {
 final class ThumbnailCache {
     static let shared = ThumbnailCache()
 
+    /// [R19.6 P6] Observable invalidation. Posted on the main queue whenever a
+    /// cached bitmap is dropped or superseded (`noteFileRewritten`,
+    /// `noteRemoteResourceChanged`, a remote 200, a foreground epoch bump, or
+    /// `removeAll`). Views that keep a decoded bitmap in `@State` listen here
+    /// and reload, so an already-displayed static view no longer waits for the
+    /// next render to show the new file/version.
+    static let didChangeNotification = Notification.Name("MinisThumbnailCacheDidChange")
+    /// `userInfo`: one changed path/URL (`changedPathKey`), several
+    /// (`changedPathsKey`), or `changedAllKey == true` for a full clear/foreground.
+    static let changedPathKey = "path"
+    static let changedPathsKey = "paths"
+    static let changedAllKey = "all"
+
     /// The knobs. One place, so they can be argued about.
     struct Limits {
         /// Entries kept before the LRU sweep.
@@ -181,6 +205,10 @@ final class ThumbnailCache {
         /// When a remote entry was last confirmed fresh (0 for local files).
         /// Remote entries are revalidated after `remoteFreshnessInterval`.
         let fetchedAt: CFAbsoluteTime
+        /// [R19.6 P6] Foreground epoch this remote bitmap was last confirmed
+        /// in. A newer foreground epoch makes the next appearance revalidate
+        /// with a conditional GET (the cached bitmap is still shown at once).
+        let validatedEpoch: UInt64
     }
 
     private struct RemoteValidators {
@@ -200,6 +228,13 @@ final class ThumbnailCache {
     /// updates cannot stay stale forever). `minisMediaCacheKey` folds a bucket
     /// of this window into HTTP keys so SwiftUI tasks revisit the image.
     static let remoteFreshnessInterval: CFAbsoluteTime = 60
+
+    /// [R19.6 P6] Appearance-driven conditional revalidation is event-driven:
+    /// every `loadRemoteThumbnail` hit on a cached bitmap starts ONE coalesced
+    /// background conditional GET, throttled to at most one attempt per URL +
+    /// sizing per this interval (foreground returns always revalidate). This
+    /// is an appearance hint, NOT a push notification.
+    static let remoteRevalidationMinInterval: CFAbsoluteTime = 2
 
     /// Identity of the file on disk. `writeGeneration` covers the case the
     /// filesystem cannot: the app itself replacing a file whose mtime has not
@@ -279,6 +314,17 @@ final class ThumbnailCache {
     /// HTTP validators (ETag / Last-Modified) from the last successful fetch
     /// of each remote URL. Keyed by `url.absoluteString`, under `lock`.
     private var remoteValidators: [String: RemoteValidators] = [:]
+    /// [R19.6 P6] Bumped when the app returns to the foreground; remote entries
+    /// validated in an older epoch revalidate on their next appearance.
+    private var foregroundEpoch: UInt64 = 0
+    /// [R19.6 P6] Monotonic observable invalidation counter (mirrored into the
+    /// change notification so a pull-based observer can detect missed posts).
+    private var changeEpoch: UInt64 = 0
+    /// Last time a background conditional revalidation was launched per key.
+    private var remoteLastValidationAttempt: [String: CFAbsoluteTime] = [:]
+    /// App-side invalidation counter for byte-backed (data URI / in-memory)
+    /// entries, the data analogue of `writeGenerations`.
+    private var dataGenerations: [String: UInt64] = [:]
 
     private let coordinator = ThumbnailRequestCoordinator<UIImage>()
 
@@ -311,6 +357,12 @@ final class ThumbnailCache {
         ) { [weak self] _ in
             self?.removeAll()
         }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.handleForeground()
+        }
     }
 
     /// Test seam: the shipping cache is a singleton, but the behaviour below is
@@ -342,6 +394,28 @@ final class ThumbnailCache {
         let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)
         lock.lock()
         guard let entry = entries[key] else { lock.unlock(); return nil }
+        if let known = knownVersions[path], known.isKnown, known != entry.version {
+            removeLocked(key: key, path: path)
+            lock.unlock()
+            return nil
+        }
+        touchLocked(key)
+        lock.unlock()
+        return entry.image
+    }
+
+    /// [R19.6 P6] Cache-only lookup under ANY fingerprint/size already stored
+    /// for `path` (local files). Used by full-screen surfaces to put the
+    /// already-cached small bitmap on screen immediately while the
+    /// full-resolution load runs. Never stats, never decodes, safe from `body`.
+    func anyCachedThumbnail(forPath path: String, maxSize: CGFloat? = nil) -> UIImage? {
+        let suffix = ":\(path)"
+        let prefix = maxSize.map { "thumb:\(Int($0)):" }
+        lock.lock()
+        guard let key = entries.keys.first(where: { candidate in
+            candidate.hasSuffix(suffix) && !candidate.hasPrefix("data:")
+                && (prefix == nil || candidate.hasPrefix(prefix!))
+        }), let entry = entries[key] else { lock.unlock(); return nil }
         if let known = knownVersions[path], known.isKnown, known != entry.version {
             removeLocked(key: key, path: path)
             lock.unlock()
@@ -454,10 +528,11 @@ final class ThumbnailCache {
 
     private func store(
         image: UIImage, key: String, path: String, version: FileVersion,
-        fetchedAt: CFAbsoluteTime = 0
+        fetchedAt: CFAbsoluteTime = 0, validatedEpoch: UInt64 = 0
     ) {
         let cost = Self.cost(of: image)
         lock.lock()
+        let hadEntry = entries[key] != nil
         // A freshly decoded version supersedes every older entry for the same
         // path, whatever its size/fingerprint key. Entries of the SAME version
         // (other thumbnail sizes for this file) stay cached.
@@ -466,16 +541,21 @@ final class ThumbnailCache {
                 && entries[oldKey].map { $0.version != version } == true
         }
         for oldKey in superseded { removeLocked(key: oldKey, path: path) }
+        if !superseded.isEmpty { changeEpoch &+= 1 }
         if let old = entries[key] {
             totalCost -= old.cost
         } else {
             lru.append(key)
         }
-        entries[key] = Entry(image: image, cost: cost, version: version, fetchedAt: fetchedAt)
+        entries[key] = Entry(image: image, cost: cost, version: version, fetchedAt: fetchedAt,
+                             validatedEpoch: validatedEpoch)
         knownVersions[path] = version
         totalCost += cost
         evictLockedIfNeeded()
         lock.unlock()
+        if hadEntry || !superseded.isEmpty {
+            postChange(paths: [path], all: false)
+        }
     }
 
     private func cancel(ticket: ThumbnailRequestCoordinator<UIImage>.Ticket, key: String) {
@@ -684,12 +764,15 @@ final class ThumbnailCache {
         let path = url.absoluteString
         lock.lock()
         remoteGenerations[path, default: 0] += 1
+        changeEpoch &+= 1
         remoteValidators.removeValue(forKey: path)
+        remoteLastValidationAttempt.removeValue(forKey: path)
         knownVersions.removeValue(forKey: path)
         let stale = entries.keys.filter { $0.hasSuffix(":\(path)") }
         for key in stale { removeLocked(key: key, path: path) }
         lock.unlock()
         _ = coordinator.invalidate()
+        postChange(paths: [path], all: false)
     }
 
     // MARK: - Opening the original
@@ -716,11 +799,14 @@ final class ThumbnailCache {
         lru.removeAll()
         knownVersions.removeAll()
         remoteValidators.removeAll()
+        remoteLastValidationAttempt.removeAll()
+        changeEpoch &+= 1
         totalCost = 0
         lock.unlock()
         let dropped = coordinator.invalidate()
         if count > 0 || dropped > 0 {
             ThumbnailCache.logger.info("🖼️ ThumbnailCache cleared \(count) entry(es), invalidated \(dropped) in-flight request(s)")
+            postChange(paths: [], all: true)
         }
     }
 
@@ -738,6 +824,31 @@ final class ThumbnailCache {
         // old) bytes afterwards. Waiters still get the result they asked for;
         // a fresh request decodes the new version under the new key.
         _ = coordinator.invalidate()
+        postChange(paths: [path], all: false)
+    }
+
+    /// [R19.6 P6] Called when the app returns to the foreground. Cached
+    /// remote bitmaps stay visible as stale fallback, but their next appearance
+    /// performs a conditional GET instead of waiting for the 60 s wall clock.
+    private func handleForeground() {
+        lock.lock()
+        foregroundEpoch &+= 1
+        changeEpoch &+= 1
+        lock.unlock()
+        postChange(paths: [], all: false)
+    }
+
+    /// Post invalidation on the main queue. `object` is nil so the notification
+    /// never keeps the cache alive; observers filter on changedPathKey /
+    /// changedPathsKey / changedAllKey.
+    private func postChange(paths: [String], all: Bool) {
+        let info: [String: Any] = all
+            ? [Self.changedAllKey: true]
+            : [Self.changedPathsKey: paths]
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: ThumbnailCache.didChangeNotification,
+                                            object: nil, userInfo: info)
+        }
     }
 
     /// [R19.4 P6/E3] App-side write counter for `path`. Folded into the loader's
@@ -802,7 +913,8 @@ final class ThumbnailCache {
         let key = remoteCacheKey(url: url, sizing: sizing)
         lock.lock()
         guard let entry = entries[key],
-              CFAbsoluteTimeGetCurrent() - entry.fetchedAt <= Self.remoteFreshnessInterval else {
+              CFAbsoluteTimeGetCurrent() - entry.fetchedAt <= Self.remoteFreshnessInterval,
+              entry.validatedEpoch == foregroundEpoch else {
             lock.unlock()
             return nil
         }
@@ -825,10 +937,13 @@ final class ThumbnailCache {
         lock.lock()
         let staleImage = entries[key]?.image
         let storedAt = entries[key]?.fetchedAt ?? 0
+        let staleEpoch = entries[key]?.validatedEpoch ?? 0
         let validators = remoteValidators[url.absoluteString]
+        let epoch = foregroundEpoch
         lock.unlock()
 
-        if let staleImage, CFAbsoluteTimeGetCurrent() - storedAt <= Self.remoteFreshnessInterval {
+        if let staleImage, CFAbsoluteTimeGetCurrent() - storedAt <= Self.remoteFreshnessInterval,
+           staleEpoch == epoch {
             return RemoteFetchResult(image: staleImage, validators: validators, notModified: true)
         }
 
@@ -898,11 +1013,14 @@ final class ThumbnailCache {
     private func finishRemoteDecode(url: URL, key: String, result: RemoteFetchResult) {
         let path = url.absoluteString
         let version = remoteVersion(for: path)
+        lock.lock()
+        let epoch = foregroundEpoch
+        lock.unlock()
         coordinator.finish(key, payload: result.image) { [weak self] payload in
             guard let self else { return }
             self.store(
                 image: payload, key: key, path: path, version: version,
-                fetchedAt: CFAbsoluteTimeGetCurrent())
+                fetchedAt: CFAbsoluteTimeGetCurrent(), validatedEpoch: epoch)
             if let validators = result.validators {
                 self.lock.lock()
                 self.remoteValidators[path] = validators

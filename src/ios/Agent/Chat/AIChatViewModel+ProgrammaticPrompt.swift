@@ -125,18 +125,20 @@ extension AIChatViewModel {
             logger.warning("\(tag) REJECTED — session is compacting")
             return .rejected(reason: "session_compacting")
         }
-        // R19.5 P2: the complete model history loads lazily. An IDLE prompt for
-        // an existing session is accepted (returns .sent, preserving this sync
-        // entry point's contract for jobs / shortcuts / helper starts) and
-        // replayed through this same method once ensure() has committed the
-        // history. Busy VMs already have the complete history (every turn start
-        // awaits it), so the queue path below needs no gate.
+        // R19.5 P2 / R19.6 P2: the complete model history loads lazily. An IDLE
+        // prompt for an existing session awaiting that load is NOT reported as
+        // `.sent` — no turn has started and the load may still fail. It is
+        // reported as `.queued` (accepted, waiting to start) and replayed
+        // through this same method once ensure() commits the history. A
+        // replay that starts the turn flips isProcessing synchronously; a
+        // failed load simply drops the pending replay (callers see queued →
+        // never started, and awaitProgrammaticTurn returns false).
         if !isProcessing, sessionId != nil,
            deferProgrammaticPromptUntilModelHistoryReady(
                text: text, origin: origin, silent: silent,
                presetToolCall: presetToolCall, bypassContextPrompt: bypassContextPrompt
            ) {
-            return .sent
+            return .queued
         }
 
         // [T-programmatic-prompt-no-composer] The prompt travels as an
@@ -326,6 +328,10 @@ extension AIChatViewModel {
     /// the main actor, before anything else can touch the queue.
     func lastQueuedProgrammaticPromptId(for outcome: ProgrammaticSubmitOutcome) -> UUID? {
         guard outcome == .queued else { return nil }
+        // R19.6 P2: a prompt deferred behind the lazy model-history load is
+        // not in promptQueue yet; nil tells awaitProgrammaticTurn to wait for
+        // the pending programmatic prompt instead.
+        if hasPendingProgrammaticPrompt() { return nil }
         return promptQueue.last?.id
     }
 

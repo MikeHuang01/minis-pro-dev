@@ -8,6 +8,12 @@ struct ChatsWidgetEntry: TimelineEntry {
 }
 
 struct ChatsWidgetProvider: TimelineProvider {
+    /// A real load goes through `WidgetSnapshotStore.load()`, which applies
+    /// the App Group privacy preference fail-closed. Never bypass it here.
+    private func currentEntry(at date: Date = Date()) -> ChatsWidgetEntry {
+        ChatsWidgetEntry(date: date, snapshot: WidgetSnapshotStore.load())
+    }
+
     func placeholder(in context: Context) -> ChatsWidgetEntry {
         ChatsWidgetEntry(date: Date(), snapshot: WidgetSnapshot(
             hideContent: true,
@@ -19,12 +25,27 @@ struct ChatsWidgetProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ChatsWidgetEntry) -> Void) {
-        completion(ChatsWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load()))
+        if context.isPreview {
+            // Widget gallery / gallery previews never read a real snapshot;
+            // the placeholder is already redacted and carries no user data.
+            completion(placeholder(in: context))
+            return
+        }
+        completion(currentEntry())
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ChatsWidgetEntry>) -> Void) {
-        let entry = ChatsWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load())
-        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
+        if context.isPreview {
+            completion(Timeline(entries: [placeholder(in: context)], policy: .never))
+            return
+        }
+        let now = Date()
+        let entry = currentEntry(at: now)
+        // The app reloads timelines explicitly whenever a snapshot is written;
+        // this 15-minute `.after` refresh is only a fallback for missed
+        // reloads. It is computed from the same `now` as the entry date.
+        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: now)
+            ?? now.addingTimeInterval(900)
         completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
     }
 }

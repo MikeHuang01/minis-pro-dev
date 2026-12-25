@@ -221,9 +221,10 @@ struct BackupDestinationDetailView: View {
         do {
             // [T-restore-list-sync-race] Awaited: see ServerPackageListView.reload().
             await RcloneRemoteStore.syncToRcloneAndWait()
-            try await Task.detached(priority: .utility) {
+            // [R19.6 E3] Blocking cgo RPC: off-pool + `.network` background lease.
+            try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                 try RcloneTransfer.deletePackage(pkg, from: r)
-            }.value
+            }
             await loadPackages(r)
         } catch {
             // Surfaced, not swallowed: a failed delete that silently drops the
@@ -578,11 +579,9 @@ struct BackupDestinationDetailView: View {
         // [T-restore-list-sync-race] Awaited: see ServerPackageListView.reload().
         await RcloneRemoteStore.syncToRcloneAndWait()
         do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/list",
-                                     ["fs": RcloneRemoteStore.fsSpec(for: r),
-                                      "remote": r.path])
-            }.value
+            _ = try await RcloneBridge.rpcLeased("operations/list",
+                                                 ["fs": RcloneRemoteStore.fsSpec(for: r),
+                                                  "remote": r.path])
             testOK = true
             testResult = AppLocalized("Connected.")
         } catch {
@@ -596,9 +595,9 @@ struct BackupDestinationDetailView: View {
         defer { isLoadingPackages = false }
         // [T-restore-list-sync-race] Awaited: see ServerPackageListView.reload().
         await RcloneRemoteStore.syncToRcloneAndWait()
-        packages = (try? await Task.detached(priority: .utility) {
+        packages = (try? await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
             try RcloneTransfer.listPackages(remote: r)
-        }.value) ?? []
+        }) ?? []
     }
 
     private func detail(for p: RcloneTransfer.RemotePackage) -> String {
@@ -771,10 +770,8 @@ struct RcloneFolderBrowser: View {
         defer { isListing = false }
         let r = remote
         do {
-            let out = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/list",
-                                     ["fs": RcloneRemoteStore.fsSpec(for: r), "remote": dir])
-            }.value
+            let out = try await RcloneBridge.rpcLeased("operations/list",
+                                                       ["fs": RcloneRemoteStore.fsSpec(for: r), "remote": dir])
             entries = ((out["list"] as? [[String: Any]]) ?? []).compactMap { e in
                 guard let name = e["Name"] as? String else { return nil }
                 return Entry(name: name,
@@ -807,11 +804,9 @@ struct RcloneFolderBrowser: View {
         let path = currentDir.isEmpty ? name : "\(currentDir)/\(name)"
         let r = remote
         do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/mkdir", [
-                    "fs": RcloneRemoteStore.fsSpec(for: r), "remote": path,
-                ])
-            }.value
+            _ = try await RcloneBridge.rpcLeased("operations/mkdir", [
+                "fs": RcloneRemoteStore.fsSpec(for: r), "remote": path,
+            ])
             await list(path)
         } catch {
             errorText = error.localizedDescription
@@ -942,12 +937,10 @@ struct RcloneConnectionEditor: View {
                 newSecret: clearSecret ? "" : (secret.isEmpty ? nil : secret))
             guard let updated else { presentationMode.wrappedValue.dismiss(); return }
 
-            _ = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/list", [
-                    "fs": RcloneRemoteStore.fsSpec(for: updated),
-                    "remote": updated.path,
-                ])
-            }.value
+            _ = try await RcloneBridge.rpcLeased("operations/list", [
+                "fs": RcloneRemoteStore.fsSpec(for: updated),
+                "remote": updated.path,
+            ])
             onSaved(updated)
             presentationMode.wrappedValue.dismiss()
         } catch {

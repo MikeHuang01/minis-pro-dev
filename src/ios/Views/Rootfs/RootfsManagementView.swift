@@ -802,6 +802,19 @@ class RootfsManagementViewModel: ObservableObject {
     /// 这次机会，安装失败后则保持已尝试状态，避免前后台切换形成无限重试。
     private var didAttemptAutomaticRootfsInstallation = false
 
+    /// [R19.6 E3] RootFS bulk file work (archive import/staging, MinisDev and
+    /// generic environment unpack/install/remove, reset, restore, size scan)
+    /// runs on GCD global queues — never on the main thread or the Swift
+    /// cooperative pool. It is background-class `fileDecode` work, so each
+    /// worker closure holds the shared background lease for its whole duration
+    /// via the blocking bridge (which only parks that GCD worker thread) and
+    /// releases it with `defer`. This keeps RootFS unpacking from competing
+    /// with foreground image/text decoding and makes the background quota
+    /// real instead of advisory. Never call this from the main thread.
+    private static func holdRootfsFileLease() -> HeavyResourceScheduler.Lease? {
+        HeavyResourceScheduler.acquireBlocking(.fileDecode, background: true)
+    }
+
     /// R19.5: seed the first paint from the last verified snapshot (in-memory,
     /// or the small persisted envelope on a cold launch) so entering this page
     /// shows "Deployed · <digest>" immediately instead of "Checking…" or a
@@ -1216,6 +1229,9 @@ class RootfsManagementViewModel: ObservableObject {
         }
 
         DispatchQueue.global(qos: .utility).async {
+            // [R19.6 E3] RootFS state/size scan = background fileDecode work.
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             // Re-read on the slow queue: a reset/install can complete between
             // the main-thread read and this point, and the values below must
             // agree with each other.
@@ -1293,6 +1309,9 @@ class RootfsManagementViewModel: ObservableObject {
         minisDevStatusMessage = AppLocalized("Copying selected archive from Files…")
         let suffix = url.pathExtension.lowercased()
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] Coordinated archive copy + ZIP/gzip staging.
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             // Keep the ORIGINAL suffix: a generic archive must reach the
@@ -1495,6 +1514,9 @@ class RootfsManagementViewModel: ObservableObject {
         let shellHandle = DeviceShellProcessHandle()
         minisDevShellHandle = shellHandle
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] Generic environment unpack/install (batch tar work).
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             // This deploy owns `archive` from here on.
             defer { try? FileManager.default.removeItem(at: archive) }
             do {
@@ -1553,55 +1575,85 @@ class RootfsManagementViewModel: ObservableObject {
         minisDevProgress = 0
         minisDevStatusMessage = AppLocalized("Downloading verified build environment…")
 
-        // URLSession writes to a temporary file; this delegate cancels as soon
-        // as the response exceeds the pinned size, preventing an arbitrary URL
-        // from filling the app container before the final SHA check.
-        let delegate = MinisDevArchiveDownloadDelegate { [weak self] written, expected in
-            DispatchQueue.main.async {
+        // [R19.6 E3] The delegate-driven URLSession download runs in the system
+        // daemon, so the shared `.network` background lease must span the whole
+        // task. Acquire it from an async task (never blocking main), then build
+        // and resume the session; release it exactly once from the completion
+        // closure (captured by value, so a deallocated view model cannot leak
+        // the slot). Cancellation while waiting for the slot is honoured.
+        Task { @MainActor [weak self] in
+            guard let lease = await HeavyResourceScheduler.shared.acquire(.network, background: true) else {
                 guard let self else { return }
-                self.minisDevProgress = expected > 0 ? min(1, Double(written) / Double(expected)) : nil
-            }
-        } completion: { [weak self] location, response, error in
-            guard let self else {
-                if let location { try? FileManager.default.removeItem(at: location) }
-                return
-            }
-            DispatchQueue.main.async {
-                self.minisDevDownloadTask = nil
-                self.minisDevDownloadSession?.invalidateAndCancel()
-                self.minisDevDownloadSession = nil
-                self.minisDevDownloadDelegate = nil
-                self.minisDevProgress = nil
-                guard error == nil,
-                      let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
-                      http.url?.scheme?.lowercased() == "https",
-                      let location else {
-                    if let location { try? FileManager.default.removeItem(at: location) }
-                    self.isProcessing = false
-                    self.isMinisDevOperation = false
-                    if let urlError = error as? URLError, urlError.code == .cancelled {
-                        self.showMinisDevError(AppLocalized("MinisDev download cancelled."))
-                    } else {
-                        self.showMinisDevError(error?.localizedDescription
-                            ?? AppLocalized("The HTTPS download did not return a successful archive response."))
-                    }
-                    return
-                }
                 self.isProcessing = false
                 self.isMinisDevOperation = false
-                self.beginMinisDevDeployment(localArchive: location, ownsArchive: true)
+                self.showMinisDevError(AppLocalized("MinisDev download cancelled."))
+                return
             }
+            guard let self else {
+                await HeavyResourceScheduler.shared.release(lease)
+                return
+            }
+            guard self.isProcessing, self.isMinisDevOperation, !self.minisDevImportCancelled else {
+                // Cancelled while waiting for a network slot (the cancel path
+                // saw no task yet): hand the lease back and report it.
+                self.minisDevImportCancelled = false
+                await HeavyResourceScheduler.shared.release(lease)
+                self.isProcessing = false
+                self.isMinisDevOperation = false
+                self.showMinisDevError(AppLocalized("MinisDev download cancelled."))
+                return
+            }
+            // URLSession writes to a temporary file; this delegate cancels as soon
+            // as the response exceeds the pinned size, preventing an arbitrary URL
+            // from filling the app container before the final SHA check.
+            let delegate = MinisDevArchiveDownloadDelegate { [weak self] written, expected in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.minisDevProgress = expected > 0 ? min(1, Double(written) / Double(expected)) : nil
+                }
+            } completion: { [weak self] location, response, error in
+                Task { await HeavyResourceScheduler.shared.release(lease) }
+                guard let self else {
+                    if let location { try? FileManager.default.removeItem(at: location) }
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.minisDevDownloadTask = nil
+                    self.minisDevDownloadSession?.invalidateAndCancel()
+                    self.minisDevDownloadSession = nil
+                    self.minisDevDownloadDelegate = nil
+                    self.minisDevProgress = nil
+                    guard error == nil,
+                          let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode),
+                          http.url?.scheme?.lowercased() == "https",
+                          let location else {
+                        if let location { try? FileManager.default.removeItem(at: location) }
+                        self.isProcessing = false
+                        self.isMinisDevOperation = false
+                        if let urlError = error as? URLError, urlError.code == .cancelled {
+                            self.showMinisDevError(AppLocalized("MinisDev download cancelled."))
+                        } else {
+                            self.showMinisDevError(error?.localizedDescription
+                                ?? AppLocalized("The HTTPS download did not return a successful archive response."))
+                        }
+                        return
+                    }
+                    self.isProcessing = false
+                    self.isMinisDevOperation = false
+                    self.beginMinisDevDeployment(localArchive: location, ownsArchive: true)
+                }
+            }
+            self.minisDevDownloadDelegate = delegate
+            let delegateQueue = OperationQueue()
+            delegateQueue.name = "com.openminis.minisdev-download"
+            delegateQueue.maxConcurrentOperationCount = 1
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: delegateQueue)
+            self.minisDevDownloadSession = session
+            let task = session.downloadTask(with: url)
+            self.minisDevDownloadTask = task
+            task.resume()
         }
-        minisDevDownloadDelegate = delegate
-        let delegateQueue = OperationQueue()
-        delegateQueue.name = "com.openminis.minisdev-download"
-        delegateQueue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: delegateQueue)
-        minisDevDownloadSession = session
-        let task = session.downloadTask(with: url)
-        minisDevDownloadTask = task
-        task.resume()
     }
 
     @MainActor
@@ -1664,6 +1716,9 @@ class RootfsManagementViewModel: ObservableObject {
         let shellHandle = DeviceShellProcessHandle()
         minisDevShellHandle = shellHandle
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] Pinned MinisDev unpack/install (batch tar work).
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             defer { if ownsArchive { try? FileManager.default.removeItem(at: archive) } }
             do {
                 try MinisDevEnvironmentInstaller.install(from: archive, replacingManaged: replace,
@@ -1704,6 +1759,9 @@ class RootfsManagementViewModel: ObservableObject {
         minisDevOperationSucceeded = false
         minisDevStatusMessage = AppLocalized("Removing managed environment…")
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] Bulk removal of the deployed environment tree.
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             do {
                 try MinisDevEnvironmentInstaller.remove()
                 DispatchQueue.main.async {
@@ -1735,6 +1793,9 @@ class RootfsManagementViewModel: ObservableObject {
         minisDevOperationSucceeded = false
         minisDevStatusMessage = AppLocalized("Removing the RootHide Documents copy…")
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] Bulk removal of the legacy RootHide copy.
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             do {
                 try MinisDevEnvironmentInstaller.removeRootHideMinisDev(plan)
                 DispatchQueue.main.async {
@@ -1865,6 +1926,9 @@ class RootfsManagementViewModel: ObservableObject {
         resultMessage = nil
 
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] RootFS install/unpack (batch tar work).
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             do {
                 try RootfsManager.shared.installIfNeeded()
 
@@ -1998,6 +2062,9 @@ class RootfsManagementViewModel: ObservableObject {
         resultMessage = nil
 
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] RootFS reset (+ optional /root backup copy).
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             do {
                 let backup = try RootfsManager.shared.reset(keepUserData: keepUserData)
                 MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot()
@@ -2069,6 +2136,9 @@ class RootfsManagementViewModel: ObservableObject {
         resultMessage = nil
 
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] /root restore (bulk file copy).
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             do {
                 let stagedRoot = backupURL
                 try RootfsManager.shared.restoreUserData(from: stagedRoot)
@@ -2157,6 +2227,9 @@ class RootfsManagementViewModel: ObservableObject {
         resultMessage = nil
         statusMessage = operation.localizedTitle
         DispatchQueue.global(qos: .userInitiated).async {
+            // [R19.6 E3] Cold-launch maintenance reset/install/restore.
+            let lease = Self.holdRootfsFileLease()
+            defer { HeavyResourceScheduler.releaseBlocking(lease) }
             let outcome: Result<String, Error>
             var quietInstall = false
             do {

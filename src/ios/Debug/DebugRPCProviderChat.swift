@@ -928,9 +928,12 @@ enum DebugRPCChat {
         // open in the app has an empty `messages`/`agentHistory`, and the
         // delete would be a silent no-op.
         let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
+        // R19.6 P2: wait for a running turn/compaction to settle, reload the
+        // bounded preview, then WAIT for the complete model history (throwing
+        // if it still cannot be loaded instead of reporting a partial state).
+        try await waitForDebugRPCIdle(vm)
         await vm.loadSession()
-        // R19.5 P2: debug RPCs report/act on the complete transcript.
-        _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
+        try await ensureCompleteHistoryForDebugRPC(vm)
         return await MainActor.run {
             let userIds = vm.messages.filter { $0.role == .user }.map(\.id)
             guard userIndex >= 0, userIndex < userIds.count else {
@@ -1135,9 +1138,19 @@ enum DebugRPCChat {
         if let sid = existingSessionId {
             let (cached, _) = ViewModelCache.shared.getOrCreate(for: sid)
             vm = cached
-            await vm.loadSession()
-            // R19.5 P2: debug RPCs report/act on the complete transcript.
-            _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
+            if vm.isProcessing || vm.isCompacting || vm.isTruncatingForRetry {
+                // R19.6 P2: a running turn ALREADY owns the complete model
+                // history; reloading under it would abandon the preview and
+                // ensure() refuses while busy. Keep the live transcript and
+                // let the prompt queue behind the turn.
+                if !vm.isModelHistoryLoaded {
+                    try await waitForDebugRPCIdle(vm, timeout: waitTimeout)
+                    try await ensureCompleteHistoryForDebugRPC(vm, timeout: waitTimeout)
+                }
+            } else {
+                await vm.loadSession()
+                try await ensureCompleteHistoryForDebugRPC(vm)
+            }
         } else {
             vm = ViewModelCache.shared.createDraft()
             vm.sessionSource = "debug"
@@ -1726,9 +1739,9 @@ enum DebugRPCChat {
         // reload so any in-session messages without sourceSortOrder get it
         // back-filled from DB before we try to map dbMsgId → ChatMessage.
         let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
+        try await waitForDebugRPCIdle(vm, timeout: waitTimeout)
         await vm.loadSession()
-        // R19.5 P2: debug RPCs report/act on the complete transcript.
-        _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
+        try await ensureCompleteHistoryForDebugRPC(vm, timeout: waitTimeout)
 
         // Map DB message id → sourceSortOrder → ChatMessage.id (UUID).
         // compactBefore expects a UI ChatMessage id.
@@ -2057,9 +2070,9 @@ enum DebugRPCChat {
         let sid = try require(params["sessionId"] as? String, "sessionId")
 
         let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
+        try await waitForDebugRPCIdle(vm)
         await vm.loadSession()
-        // R19.5 P2: debug RPCs report/act on the complete transcript.
-        _ = await vm.ensureModelHistoryLoaded(reason: "debugRPC")
+        try await ensureCompleteHistoryForDebugRPC(vm)
 
         let beforeMarkers = await ChatStore.shared.compactMarkers(sessionId: sid)
         let beforeLatestId = beforeMarkers.last?.id
@@ -2090,6 +2103,34 @@ enum DebugRPCChat {
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         return false
+    }
+
+    /// R19.6 P2: debug RPCs that read or mutate the complete transcript wait
+    /// for a running turn / compaction (and any in-flight load) to settle,
+    /// bounded by a timeout. They never operate on a half-loaded VM.
+    private static func waitForDebugRPCIdle(_ vm: AIChatViewModel, timeout: Int = 120) async throws {
+        let deadline = Date().addingTimeInterval(TimeInterval(max(1, timeout)))
+        while vm.isProcessing || vm.isCompacting || vm.isTruncatingForRetry || vm.isLoadingSession {
+            if Date() >= deadline {
+                throw DebugRPCErr(-32000, "session still busy after \(timeout)s — cannot read complete transcript")
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// R19.6 P2: wait until `ensureModelHistoryLoaded` actually commits the
+    /// COMPLETE persisted transcript; a busy/failed attempt is retried until
+    /// the deadline and then reported as a JSON-RPC error (never a silent
+    /// partial result).
+    private static func ensureCompleteHistoryForDebugRPC(_ vm: AIChatViewModel, timeout: Int = 120) async throws {
+        let deadline = Date().addingTimeInterval(TimeInterval(max(1, timeout)))
+        while true {
+            if await vm.ensureModelHistoryLoaded(reason: "debugRPC") { return }
+            if Date() >= deadline {
+                throw DebugRPCErr(-32000, "complete model history unavailable after \(timeout)s")
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 
     private static func lastAssistantText(vm: AIChatViewModel) -> String {

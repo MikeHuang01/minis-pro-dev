@@ -708,6 +708,14 @@ final class AgentJobRegistry: ObservableObject {
             // R19 E4: shell tasks issued by this run session inherit the agent
             // job id in their read-only snapshot, linking both registries.
             CommandTaskRegistry.shared.linkAgentJob(jobId: jobId, runSessionId: sid)
+            // R19.6: seed the live effective model if the child loop already
+            // reported one before the registry was told the run started. The
+            // usage ledger still attributes each persisted assistant row by
+            // its own modelId; this only keeps fallback/placeholder metadata
+            // and the recorded primary id current across a mid-run switch.
+            if let vm = ViewModelCache.shared.get(for: sid) {
+                job.modelIdentity?.merge(vm.lastEffectiveModel)
+            }
         }
         // [R19.5 N2] Explicit run-start hook: the placeholder row exists from
         // the moment the job is running, independent of observer timing,

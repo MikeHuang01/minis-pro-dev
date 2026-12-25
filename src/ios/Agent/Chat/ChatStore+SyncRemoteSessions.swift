@@ -741,7 +741,7 @@ extension ChatStore {
 
     func loadRemoteMessages(sessionId: String, deviceId: String) -> [RawMessage] {
         let sql = """
-            SELECT id, session_id, role, parts_json, created_at, token_usage, reasoning_content, stream_interrupt_count
+            SELECT id, session_id, role, parts_json, created_at, token_usage, reasoning_content, stream_interrupt_count, sort_order
             FROM remote_messages WHERE session_id = ? AND device_id = ? ORDER BY sort_order ASC, created_at ASC, id ASC
         """
         var stmt: OpaquePointer?
@@ -760,6 +760,7 @@ extension ChatStore {
                 let tokenUsageStr = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
                 let reasoningContent = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
                 let streamInterruptCount = Int(sqlite3_column_int(stmt, 7))
+                let sortOrder = Int(sqlite3_column_int64(stmt, 8))
 
                 let role = MessageRole(rawValue: roleStr) ?? .user
                 let parts = (try? JSONDecoder().decode([ContentPart].self, from: Data(partsJson.utf8))) ?? []
@@ -767,15 +768,269 @@ extension ChatStore {
                     try? JSONDecoder().decode(StoredTokenUsage.self, from: Data(str.utf8))
                 }
 
-                messages.append(RawMessage(
+                var msg = RawMessage(
                     id: id, sessionId: sessionId, role: role, parts: parts,
                     createdAt: createdAt, tokenUsage: tokenUsage,
                     reasoningContent: reasoningContent,
                     streamInterruptCount: streamInterruptCount
-                ))
+                )
+                msg.sortOrder = sortOrder
+                messages.append(msg)
             }
         }
         sqlite3_finalize(stmt)
         return messages
+    }
+
+    // MARK: - R19.6 P2: bounded remote page reads (remote_messages)
+
+    private static let remoteDisplayColumns = """
+        id, session_id, role, parts_json, created_at, token_usage, reasoning_content, stream_interrupt_count, sort_order
+        """
+
+    func remoteDisplayRowCount(sessionId: String, deviceId: String) -> Int {
+        let sql = "SELECT COUNT(*) FROM remote_messages WHERE session_id = ? AND device_id = ?"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              Self.bindTextChecked(stmt, at: 1, value: sessionId),
+              Self.bindTextChecked(stmt, at: 2, value: deviceId),
+              sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// TRAILING bounded page of a read-only remote transcript. Remote rows
+    /// have the SAME canonical `(sort_order, created_at, id)` keyset as local
+    /// rows, so the first screen no longer needs `loadRemoteMessages` (full).
+    func loadRemoteDisplayTailPage(
+        sessionId: String,
+        deviceId: String,
+        pageRowBudget: Int = DisplayHistoryPagePolicy.defaultPageRowBudget
+    ) -> DisplayHistoryStorePage {
+        var budget = max(1, pageRowBudget)
+        let hardLimit = max(budget, DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
+        let totalCount = remoteDisplayRowCount(sessionId: sessionId, deviceId: deviceId)
+        while true {
+            let rawPage = readRemoteRowsDescending(
+                sessionId: sessionId, deviceId: deviceId, before: nil, limit: budget
+            )
+            guard !rawPage.messages.isEmpty else {
+                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false,
+                                               totalRowCount: totalCount)
+            }
+            let descriptors = rawPage.descriptors
+            let reachedStart = !rawPage.hasEarlier
+            let hasBoundary = descriptors.last.map(DisplayHistoryPagePolicy.isTurnBoundary) ?? false
+            if hasBoundary || reachedStart || budget >= hardLimit {
+                let ascMessages = Array(rawPage.messages.reversed())
+                let ascDescriptors = Array(descriptors.reversed())
+                let end = DisplayHistoryPagePolicy.pageEnd(
+                    oldestRowIsBoundary: hasBoundary, reachedSessionStart: reachedStart,
+                    budget: budget, hardLimit: hardLimit
+                )
+                return DisplayHistoryStorePage(
+                    messages: ascMessages, descriptors: ascDescriptors,
+                    hasEarlier: rawPage.hasEarlier, totalRowCount: totalCount,
+                    boundaryCursor: ascDescriptors.first?.cursor,
+                    startsMidTurn: end.isMidTurnSlice
+                )
+            }
+            budget = min(hardLimit, budget * 2)
+        }
+    }
+
+    func loadRemoteDisplayPageBefore(
+        sessionId: String,
+        deviceId: String,
+        cursor: DisplayHistoryCursor,
+        pageRowBudget: Int = DisplayHistoryPagePolicy.defaultPageRowBudget
+    ) -> DisplayHistoryStorePage {
+        var budget = max(1, pageRowBudget)
+        let hardLimit = max(budget, DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
+        let totalCount = remoteDisplayRowCount(sessionId: sessionId, deviceId: deviceId)
+        while true {
+            let rawPage = readRemoteRowsDescending(
+                sessionId: sessionId, deviceId: deviceId, before: cursor, limit: budget
+            )
+            guard !rawPage.messages.isEmpty else {
+                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false,
+                                               totalRowCount: totalCount)
+            }
+            let descriptors = rawPage.descriptors
+            let reachedStart = !rawPage.hasEarlier
+            let hasBoundary = descriptors.last.map(DisplayHistoryPagePolicy.isTurnBoundary) ?? false
+            if hasBoundary || reachedStart || budget >= hardLimit {
+                let ascMessages = Array(rawPage.messages.reversed())
+                let ascDescriptors = Array(descriptors.reversed())
+                let end = DisplayHistoryPagePolicy.pageEnd(
+                    oldestRowIsBoundary: hasBoundary, reachedSessionStart: reachedStart,
+                    budget: budget, hardLimit: hardLimit
+                )
+                return DisplayHistoryStorePage(
+                    messages: ascMessages, descriptors: ascDescriptors,
+                    hasEarlier: rawPage.hasEarlier, totalRowCount: totalCount,
+                    boundaryCursor: ascDescriptors.first?.cursor,
+                    startsMidTurn: end.isMidTurnSlice
+                )
+            }
+            budget = min(hardLimit, budget * 2)
+        }
+    }
+
+    /// R19.6 P2: the whole remote transcript read in bounded keyset SEGMENTS
+    /// (injected segment budget). Only the on-demand ensure path calls this;
+    /// loadSession's first screen uses `loadRemoteDisplayTailPage`.
+    func loadAllRemoteMessagesSegmented(
+        sessionId: String,
+        deviceId: String,
+        segmentRowBudget: Int = DisplayHistoryPagePolicy.defaultRemoteSegmentRows
+    ) -> [RawMessage] {
+        let budget = max(1, min(segmentRowBudget, DisplayHistoryPagePolicy.maxRemoteSegmentRows))
+        var descending: [RawMessage] = []
+        var cursor: DisplayHistoryCursor?
+        while true {
+            let page = readRemoteRowsDescending(
+                sessionId: sessionId, deviceId: deviceId, before: cursor, limit: budget
+            )
+            guard !page.messages.isEmpty else { break }
+            descending.append(contentsOf: page.messages)
+            guard page.hasEarlier, let oldest = page.descriptors.last?.cursor else { break }
+            cursor = oldest
+        }
+        return Array(descending.reversed())
+    }
+
+    /// Stable cursor of one remote row by persisted id.
+    func remoteMessageOrderCursor(sessionId: String, deviceId: String, id: String) -> DisplayHistoryCursor? {
+        let sql = """
+            SELECT sort_order, created_at, id FROM remote_messages
+            WHERE session_id = ? AND device_id = ? AND id = ?
+            ORDER BY sort_order ASC, created_at ASC, id ASC LIMIT 1
+            """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        var ok = Self.bindTextChecked(stmt, at: 1, value: sessionId)
+        ok = Self.bindTextChecked(stmt, at: 2, value: deviceId) && ok
+        ok = Self.bindTextChecked(stmt, at: 3, value: id) && ok
+        guard ok, sqlite3_step(stmt) == SQLITE_ROW,
+              let idText = sqlite3_column_text(stmt, 2) else { return nil }
+        return DisplayHistoryCursor(
+            sortOrder: Int(sqlite3_column_int64(stmt, 0)),
+            createdAt: sqlite3_column_double(stmt, 1),
+            id: String(cString: idText)
+        )
+    }
+
+    /// Canonical last remote row for interrupted-tail detection.
+    func lastRemoteMessageRow(sessionId: String, deviceId: String) -> RawMessage? {
+        let sql = """
+            SELECT \(Self.remoteDisplayColumns) FROM remote_messages
+            WHERE session_id = ? AND device_id = ?
+            ORDER BY sort_order DESC, created_at DESC, id DESC LIMIT 1
+            """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        var ok = Self.bindTextChecked(stmt, at: 1, value: sessionId)
+        ok = Self.bindTextChecked(stmt, at: 2, value: deviceId) && ok
+        guard ok, sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.decodeRemoteDisplayPageRow(stmt)
+    }
+
+    private func readRemoteRowsDescending(
+        sessionId: String,
+        deviceId: String,
+        before: DisplayHistoryCursor?,
+        limit: Int
+    ) -> (messages: [RawMessage], descriptors: [DisplayHistoryRowDescriptor], hasEarlier: Bool) {
+        let sql: String
+        if before == nil {
+            sql = """
+                SELECT \(Self.remoteDisplayColumns) FROM remote_messages
+                WHERE session_id = ? AND device_id = ?
+                ORDER BY sort_order DESC, created_at DESC, id DESC LIMIT ?
+                """
+        } else {
+            sql = """
+                SELECT \(Self.remoteDisplayColumns) FROM remote_messages
+                WHERE session_id = ? AND device_id = ?
+                  AND (sort_order, created_at, id) < (?, ?, ?)
+                ORDER BY sort_order DESC, created_at DESC, id DESC LIMIT ?
+                """
+        }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            iCloudLogger.error("[RemoteDisplayPage] prepare failed sid=\(sessionId.prefix(8)) err=\(String(cString: sqlite3_errmsg(db)))")
+            return ([], [], false)
+        }
+        var ok = Self.bindTextChecked(stmt, at: 1, value: sessionId)
+        ok = Self.bindTextChecked(stmt, at: 2, value: deviceId) && ok
+        var index: Int32 = 3
+        if let before {
+            ok = Self.bindInt64Checked(stmt, at: index, value: Int64(before.sortOrder)) && ok
+            index += 1
+            ok = Self.bindDoubleChecked(stmt, at: index, value: before.createdAt) && ok
+            index += 1
+            ok = Self.bindTextChecked(stmt, at: index, value: before.id) && ok
+            index += 1
+        }
+        let probeLimit = max(1, limit)
+        ok = Self.bindInt64Checked(stmt, at: index, value: Int64(probeLimit + 1)) && ok
+        guard ok else { return ([], [], false) }
+        var decoded: [RawMessage] = []
+        var descriptors: [DisplayHistoryRowDescriptor] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let raw = Self.decodeRemoteDisplayPageRow(stmt) else { continue }
+            decoded.append(raw)
+            descriptors.append(DisplayHistoryRowDescriptor(
+                cursor: DisplayHistoryCursor(
+                    sortOrder: raw.sortOrder,
+                    createdAt: raw.createdAt.timeIntervalSince1970,
+                    id: raw.id
+                ),
+                role: raw.role.rawValue,
+                isInternalBridge: raw.isInternalBridge,
+                isInvisibleCarrier: raw.isToolResultOnly || raw.isInternalResultCarrier,
+                isInvisibleReminder: Self.isInvisibleUserReminderRow(raw)
+            ))
+        }
+        let hasEarlier = decoded.count > probeLimit
+        if hasEarlier {
+            decoded.removeLast(decoded.count - probeLimit)
+            descriptors.removeLast(descriptors.count - probeLimit)
+        }
+        return (decoded, descriptors, hasEarlier)
+    }
+
+    private static func decodeRemoteDisplayPageRow(_ stmt: OpaquePointer?) -> RawMessage? {
+        guard let stmt,
+              let idText = sqlite3_column_text(stmt, 0),
+              let sessText = sqlite3_column_text(stmt, 1),
+              let roleText = sqlite3_column_text(stmt, 2) else { return nil }
+        let id = String(cString: idText)
+        let sessId = String(cString: sessText)
+        guard let role = MessageRole(rawValue: String(cString: roleText)) else { return nil }
+        let partsStr = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? "[]"
+        let parts: [ContentPart]
+        if let data = partsStr.data(using: .utf8) {
+            parts = (try? JSONDecoder().decode([ContentPart].self, from: data)) ?? []
+        } else {
+            parts = []
+        }
+        let usageStr = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
+        let tokenUsage = usageStr.flatMap { str in
+            try? JSONDecoder().decode(StoredTokenUsage.self, from: Data(str.utf8))
+        }
+        var msg = RawMessage(
+            id: id, sessionId: sessId, role: role, parts: parts,
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+            tokenUsage: tokenUsage,
+            reasoningContent: sqlite3_column_text(stmt, 6).map { String(cString: $0) },
+            streamInterruptCount: Int(sqlite3_column_int64(stmt, 7))
+        )
+        msg.sortOrder = Int(sqlite3_column_int64(stmt, 8))
+        return msg
     }
 }

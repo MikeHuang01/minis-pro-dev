@@ -173,6 +173,72 @@ actor HeavyResourceScheduler {
         return try await operation()
     }
 
+    /// [R19.6 E3] Run BLOCKING work (blocking cgo RPC, `tar`/`unzip` style
+    /// unpack, file copies) on a background GCD queue while holding a lease.
+    ///
+    /// `withLease` alone runs `operation` on the caller's executor; if that is
+    /// a Swift-concurrency cooperative thread, a long blocking call occupies a
+    /// pool thread and starves unrelated async work. Here the blocking body is
+    /// dispatched to `DispatchQueue.global`, so the cooperative pool is free
+    /// while the lease is held and while the body runs. The lease is released
+    /// on every exit path (success, throw, cancellation of the calling task).
+    /// The blocking body itself cannot be interrupted mid-call; callers pass
+    /// their own cancellation predicate (`isCancelled`/handle) to the work.
+    func withLeaseOffloading<T>(
+        _ resource: Resource,
+        priority: Int = 0,
+        background: Bool = false,
+        operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withLease(resource, priority: priority, background: background) {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                DispatchQueue.global(qos: background ? .utility : .userInitiated).async {
+                    continuation.resume(with: Result { try operation() })
+                }
+            }
+        }
+    }
+
+    // MARK: - [R19.6 E3] Synchronous bridges for legacy blocking call sites
+
+    /// Synchronously acquire a lease for work that MUST run on the calling
+    /// thread (the dedicated iSH boot thread, GCD worker closures, synchronous
+    /// helpers). Blocks ONLY the calling thread until the actor grants (or
+    /// refuses) a lease; the actor runs on the cooperative pool and is never
+    /// blocked by this wait. NEVER call on the main thread — main-thread code
+    /// must use `acquire`/`withLease` from an async context.
+    static func acquireBlocking(_ resource: Resource, priority: Int = 0,
+                                background: Bool = false) -> Lease? {
+        precondition(!Thread.isMainThread,
+                     "HeavyResourceScheduler.acquireBlocking must not run on the main thread")
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = BlockingLeaseBox()
+        Task.detached(priority: .userInitiated) {
+            let lease = await HeavyResourceScheduler.shared.acquire(resource, priority: priority,
+                                                                   background: background)
+            box.set(lease)
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return box.get()
+    }
+
+    /// Release a lease obtained from `acquireBlocking` and wait until the actor
+    /// has processed the release, so a following acquisition observes the freed
+    /// slot deterministically. Safe with `nil` (no-op) and idempotent. NEVER
+    /// call on the main thread.
+    static func releaseBlocking(_ lease: Lease?) {
+        guard let lease else { return }
+        precondition(!Thread.isMainThread,
+                     "HeavyResourceScheduler.releaseBlocking must not run on the main thread")
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            await HeavyResourceScheduler.shared.release(lease)
+            semaphore.signal()
+        }
+        semaphore.wait()
+    }
+
     /// Release a lease. Safe to call with `nil`, twice with the same lease, or
     /// with a lease this scheduler never issued: unknown/repeated releases are
     /// ignored and can never drive `active` negative or free another holder's
@@ -289,6 +355,21 @@ actor HeavyResourceScheduler {
     }
 }
 
+/// Lock-protected hand-off for `HeavyResourceScheduler.acquireBlocking`.
+private final class BlockingLeaseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: HeavyResourceScheduler.Lease?
+
+    func set(_ lease: HeavyResourceScheduler.Lease?) {
+        lock.lock(); value = lease; lock.unlock()
+    }
+
+    func get() -> HeavyResourceScheduler.Lease? {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+}
+
 struct TerminalOutputBackpressure {
     let highWatermark: Int
     let lowWatermark: Int
@@ -332,8 +413,17 @@ struct TerminalOutputBackpressure {
 /// `didDropOutput` record the loss so the UI can log it. Off-main producers
 /// can use `appendWithBackpressure` to wait for space instead of overflowing.
 /// The main thread never waits (it also drains, so blocking there would
-/// deadlock); the current iSH TTY callback is delivered on the main queue, so
-/// the production producer uses the bounded drop-oldest path.
+/// deadlock).
+///
+/// [R19.6 E4] Producer backpressure now starts one layer earlier: the iSH TTY
+/// driver (`ish_tty_write` in ISHKernel.m) hands output to a bounded byte
+/// queue (`ISHTTYOutputQueue.h`, 2 MiB ring / 1 MiB high watermark) and guest
+/// writers on their own worker threads BLOCK there until the main-queue drain
+/// frees space (main-thread / echo / O_NONBLOCK writers never wait and use the
+/// driver's drop-oldest path). This staging buffer therefore normally sees
+/// only the short main-queue burst; its 64 MiB spool + drop-oldest + counters
+/// remain as the second, hard safety boundary and as the fallback for
+/// non-iSH producers that append directly.
 ///
 /// A spool I/O failure keeps the failed bytes in fallback memory in order
 /// after the already-spooled bytes (same safety-first contract as before).

@@ -41,8 +41,24 @@ extension AIChatViewModel {
         guard helperConfig == nil else { return }
         guard let sessionId, titleGenAttempts < 3, !isTitleGenerating else { return }
 
-        let userMessages = messages.filter { $0.role == .user }
-        let assistantMessages = messages.filter { $0.role == .assistant }
+        // R19.6 P2: summary inputs come from the COMPLETE persisted transcript
+        // (segmented keyset read + display-only conversion), not from the
+        // bounded first-screen window. The async task re-checks the guards.
+        Task { @MainActor [weak self] in
+            await self?.performSessionTitleGenerationIfNeeded(sessionId: sessionId, toolEntries: toolEntries)
+        }
+    }
+
+    private func performSessionTitleGenerationIfNeeded(
+        sessionId: String,
+        toolEntries: [(name: String, args: [String: Any])]
+    ) async {
+        guard self.sessionId == sessionId, helperConfig == nil,
+              titleGenAttempts < 3, !isTitleGenerating else { return }
+
+        let completeTranscript = await completePersistedSearchMessages()
+        let userMessages = completeTranscript.filter { $0.role == .user }
+        let assistantMessages = completeTranscript.filter { $0.role == .assistant }
         guard let firstUser = userMessages.first else { return }
         guard !assistantMessages.isEmpty else { return }
 

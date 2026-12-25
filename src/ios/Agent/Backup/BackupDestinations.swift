@@ -320,7 +320,12 @@ enum BackupDestinations {
                     // [R19.5 E3] A remote upload is background network work;
                     // it holds a background-class network lease (reserving a
                     // slot for foreground chat) for the transfer itself.
-                    try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    // [R19.6 E3] `RcloneTransfer.upload` is a long BLOCKING
+                    // cgo call: `withLeaseOffloading` keeps it on a GCD
+                    // background thread instead of occupying the Swift-
+                    // concurrency cooperative thread this Task.detached runs
+                    // on (the comment above already required that).
+                    try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                         try RcloneTransfer.upload(packageURL: packageURL,
                                                   remote: r, backupId: backupId,
                                                   // [T-backup-stop-during-upload]

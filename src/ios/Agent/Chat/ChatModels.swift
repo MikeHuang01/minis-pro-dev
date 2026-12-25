@@ -48,7 +48,10 @@ struct AttachmentMeta: Identifiable, Equatable {
 }
 
 final class ChatMessage: Identifiable, ObservableObject {
-    let id = UUID()
+    /// R19.6 P2: explicit id so the complete persisted search transcript can
+    /// reuse the stable persisted-row-derived id for rows outside the loaded
+    /// window (and the live id for rows already on screen).
+    let id: UUID
     let role: ChatMessageRole
     @Published var content: String
     /// For assistant turns: ordered list of content blocks (text + tool calls)
@@ -79,6 +82,10 @@ final class ChatMessage: Identifiable, ObservableObject {
     /// sort_order of the FIRST raw message that contributed to this UI message.
     /// Used by Phase 2.5 to locate the compact divider position on reload.
     var sourceSortOrder: Int?
+    /// R19.6 P2: persisted raw row id of the FIRST row that produced this UI
+    /// message. Stable across reloads; compact anchors and oldest-page cursors
+    /// resolve by this id before falling back to a sort-order range.
+    var sourceMessageId: String?
     /// sort_order of the LAST raw message folded into this UI message. For an
     /// assistant turn that was streamed across multiple raw rows (continuation
     /// blocks appended via the `continuation` path in Phase 2), this differs
@@ -119,7 +126,8 @@ final class ChatMessage: Identifiable, ObservableObject {
     /// change happens to repaint it.
     @Published var completedAt: Date?
 
-    init(role: ChatMessageRole, content: String, blocks: [AssistantBlock] = [], isQueued: Bool = false) {
+    init(id: UUID = UUID(), role: ChatMessageRole, content: String, blocks: [AssistantBlock] = [], isQueued: Bool = false) {
+        self.id = id
         self.role = role
         self.content = content
         self.blocks = blocks

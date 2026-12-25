@@ -705,7 +705,7 @@ extension AIChatViewModel {
             "elapsed_s": Int(elapsed),
             "child_session_id": childId,
             "job_id": job.id,
-            "summary": Self.runSummaryLine(child: child),
+            "summary": await Self.runSummaryLineEnsuringComplete(child: child),
         ]
         let retryableFailure = Self.isTransientHelperFailure(
             status: reportedStatus, error: childError,
@@ -902,7 +902,7 @@ extension AIChatViewModel {
                 self.syncHelperModel(job: job, child: child, toolUseId: toolUseId)
                 self.reattachHelperBlock(toolUseId: toolUseId, childId: childId, agentName: job.subAgentName)
                 let info = SessionActivityTracker.shared.sessionToolInfo[childId]
-                job.summaryLine = Self.runSummaryLine(child: child)
+                job.summaryLine = await Self.runSummaryLineEnsuringComplete(child: child)
                 self.writeParentBlock(toolUseId: toolUseId,
                                       content: Self.progressLine(title: title,
                                                                  tool: info?.toolName ?? "",
@@ -1123,13 +1123,15 @@ extension AIChatViewModel {
     // MARK: - Run summary (tools · turns · tokens)
 
     /// One line the parent model can read at a glance, built from the child
-    /// vm's in-memory transcript (tool blocks) and its token counters.
+    /// vm's COMPLETE model transcript (`agentHistory`, every persisted row)
+    /// and its complete token counters — never the bounded UI window.
     static func runSummaryLine(child: AIChatViewModel) -> String {
         var counts: [String: Int] = [:]
         var order: [String] = []
-        for msg in child.messages where msg.role == .assistant {
-            for block in msg.blocks where block.toolStatus != nil {
-                let name = toolWireName(block.kind)
+        for msg in child.agentHistory where msg.role == .assistant {
+            for part in msg.parts {
+                guard case .toolUse(let tu) = part else { continue }
+                let name = tu.name
                 if counts[name] == nil { order.append(name) }
                 counts[name, default: 0] += 1
             }
@@ -1140,6 +1142,16 @@ extension AIChatViewModel {
         var tokens = "in \(k(stats.input)) / out \(k(stats.output))"
         if stats.cacheRead > 0 { tokens += " (cache read \(k(stats.cacheRead)))" }
         return "Summary: tools \(tools) · turns \(stats.loopCount) · tokens \(tokens)"
+    }
+
+    /// R19.6 P2: ensure the complete persisted transcript is committed before
+    /// summarising. Call from async completion/progress paths; the synchronous
+    /// completion-hook path already guaranteed it before the child started.
+    static func runSummaryLineEnsuringComplete(child: AIChatViewModel) async -> String {
+        if !child.isModelHistoryLoaded {
+            _ = await child.ensureModelHistoryLoaded(reason: "helperRunSummary")
+        }
+        return runSummaryLine(child: child)
     }
 
     // MARK: - Progress reports (T-p2-progress-report)
@@ -1182,7 +1194,7 @@ extension AIChatViewModel {
                 let body = lastMessage.isEmpty || lastMessage == "No response."
                     ? "(no message from the agent yet)"
                     : String(lastMessage.prefix(Self.progressLastMessageMaxChars))
-                let summary = Self.runSummaryLine(child: child)
+                let summary = await Self.runSummaryLineEnsuringComplete(child: child)
                 job.summaryLine = summary
                 self.syncHelperModel(job: job, child: child, toolUseId: nil)
                 // [T-p3-agent-callback-cell] Same XML envelope as the completion

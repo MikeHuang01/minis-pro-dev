@@ -176,36 +176,33 @@ enum WidgetSnapshotStore {
             .appendingPathComponent(snapshotFileName, isDirectory: false)
     }
 
-    static func load() -> WidgetSnapshot {
-        guard let url = snapshotURL,
-              let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(WidgetSnapshot.self, from: data)
-        else {
-            return .empty
-        }
+    /// Decode a snapshot file without applying the privacy preference. Used by
+    /// the app's disk actor when scrubbing an existing file: the raw decode
+    /// is immediately replaced by `.redacted()` before anything is written.
+    static func rawSnapshot(from url: URL) -> WidgetSnapshot? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(WidgetSnapshot.self, from: data)
+    }
+
+    /// Read an existing snapshot for privacy scrubbing. Fail-closed: an
+    /// unreadable or corrupt file returns nil so the actor removes it instead
+    /// of leaving possibly unredacted bytes on disk behind a rewrite error.
+    static func redactedSnapshot(at url: URL) -> WidgetSnapshot? {
+        rawSnapshot(from: url)?.redacted()
+    }
+
+    /// Load a snapshot from an explicit file, applying the same fail-closed
+    /// privacy rule as `load()`. `hideContent` defaults to the shared App
+    /// Group setting; tests can pass it explicitly.
+    static func load(from url: URL, hideContent: Bool = WidgetSnapshotStore.hideContent) -> WidgetSnapshot {
+        guard let decoded = rawSnapshot(from: url) else { return .empty }
         // The defaults suite is an additional guard against a timeline that
         // was generated before the user enabled privacy mode.
         return hideContent ? decoded.redacted() : decoded
     }
 
-    /// Replace an existing shared snapshot with a version that contains no
-    /// previews. Called synchronously when privacy is enabled, before starting
-    /// any asynchronous ChatStore read, so a failed/locked store cannot leave
-    /// old message text in the App Group file.
-    @discardableResult
-    static func scrubExistingSnapshot() -> Bool {
-        guard hideContent, let url = snapshotURL else { return false }
-        let redacted = load().redacted()
-        do {
-            let data = try JSONEncoder().encode(redacted)
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            return true
-        } catch {
-            return false
-        }
+    static func load() -> WidgetSnapshot {
+        guard let url = snapshotURL else { return .empty }
+        return load(from: url)
     }
 }

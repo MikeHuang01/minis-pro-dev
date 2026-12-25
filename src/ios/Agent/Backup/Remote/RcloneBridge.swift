@@ -248,6 +248,27 @@ enum RcloneBridge {
         return obj
     }
 
+    /// [R19.6 E3] One blocking RPC call from async code: runs `rpc` on a
+    /// background GCD thread (never the main thread and never a Swift-
+    /// concurrency cooperative thread) while holding the shared `.network`
+    /// background lease, so rclone's blocking cgo work is subject to the same
+    /// quota as every other background network exchange and cannot starve the
+    /// UI or the cooperative pool.
+    ///
+    /// Use this for control RPCs that are NOT already inside an outer network
+    /// lease (`operations/list|mkdir|deletefile`, `job/status`, `core/stats`,
+    /// `config/*`, `options/*`, `core/version`, …). Never call it inside
+    /// `HeavyResourceScheduler.shared.withLease(.network)` — the scheduler is
+    /// not reentrant and nested background acquisitions can deadlock. The
+    /// blocking cgo call itself cannot be interrupted mid-flight; rclone's
+    /// own timeouts (`applyGlobalOptions`) bound it.
+    @discardableResult
+    static func rpcLeased(_ method: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
+        try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
+            try rpc(method, params)
+        }
+    }
+
     /// Stage 0 smoke test: prove the Go runtime starts and answers on-device.
     ///
     /// `core/version` needs no config, no network and no credentials, so a

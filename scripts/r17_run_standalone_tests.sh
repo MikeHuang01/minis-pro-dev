@@ -276,7 +276,7 @@ done
 # required gate; the behavior-bearing tests below are.
 # R19.6 adds VADBackendTests (shipping Compat14VAD.swift compiled with
 # -DIOS14_NO_VAD against a tiny AppLogger shim, plus selection/wiring guards).
-for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests ProviderQuotaTests VADBackendTests; do
+for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests R196N2WidgetSoulTests ProviderQuotaTests VADBackendTests; do
   if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
     run_swift "$name"
   fi
@@ -356,6 +356,27 @@ if [ -f src/ios/Providers/ProviderDefinitionRuntime.swift ] && [ -f src/ios/Mini
     failed=1
   fi
   rm -rf "$r195_pd_tmp"
+  echo "::endgroup::"
+fi
+
+# R19.6 E4: compile and execute the SHIPPING bounded TTY output queue (the
+# exact header included by ISHKernel.m) with the host C compiler. Covers FIFO
+# order, bounded drop-oldest accounting, producer blocking/wakeup at the high
+# watermark, interrupt/cancel/reopen/reset and UTF-8-safe pop.
+if [ -f src/ios/iSH/ISHTTYOutputQueue.h ] && [ -f src/ios/MinisTests/Standalone/R196TTYOutputQueueTests.c ]; then
+  echo "::group::R196TTYOutputQueueTests"
+  r196_ttyq_tmp="$(mktemp -d)"
+  if (
+    cc -std=c11 -pthread -Wall -Wextra -Werror -O1 \
+      src/ios/MinisTests/Standalone/R196TTYOutputQueueTests.c -o "$r196_ttyq_tmp/r196-ttyq"
+    "$r196_ttyq_tmp/r196-ttyq"
+  ) 2>&1 | tee test-logs/R196TTYOutputQueueTests.log; then
+    echo "PASS R196TTYOutputQueueTests"
+  else
+    echo "::error::R196TTYOutputQueueTests failed"
+    failed=1
+  fi
+  rm -rf "$r196_ttyq_tmp"
   echo "::endgroup::"
 fi
 

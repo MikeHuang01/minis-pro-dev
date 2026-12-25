@@ -186,27 +186,36 @@ final class ChatSearchController: ObservableObject {
         generation += 1
         let gen = generation
         let started = CFAbsoluteTimeGetCurrent()
-        // Strings are copied here, on the main thread; the models are
-        // observable objects the UI keeps mutating, so the background task
-        // must never read them.
-        let pending = ChatSearchUnitBuilder.snapshot(messages: vm.messages)
-        searchedSignature = contentSignature()
         let cache = textCache
-        let snapshotMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
-        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let resolved = ChatSearchUnitBuilder.resolve(pending, cache: cache,
-                                                               isCancelled: { Task.isCancelled }),
-                  let result = ChatSearchEngine.search(units: resolved.units, query: query,
-                                                       isCancelled: { Task.isCancelled }) else { return }
-            let unitCount = resolved.units.count
-            await MainActor.run { [weak self] in
-                guard let self, gen == self.generation, self.isActive else { return }
-                self.textCache = resolved.cache
-                self.searchTask = nil
-                let totalMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
-                self.logger.info("[ChatSearch] searched units=\(unitCount) matches=\(result.matches.count)\(result.truncated ? "+" : "") snapshot=\(String(format: "%.1f", snapshotMs))ms total=\(String(format: "%.1f", totalMs))ms landOnNewest=\(landOnNewest)")
-                self.apply(result: result, query: query, landOnNewest: landOnNewest)
+        // R19.6 P2: search the COMPLETE persisted transcript (read in bounded
+        // keyset segments, display-only conversion off-main, live objects
+        // reused for rows in the loaded window) instead of only the bounded
+        // `vm.messages` window. The view-model snapshot + snapshot() run on
+        // the main actor because ChatMessage/AssistantBlock are observable.
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let completeMessages = await vm.completePersistedSearchMessages()
+            guard !Task.isCancelled, gen == self.generation, self.isActive else { return }
+            let pending = ChatSearchUnitBuilder.snapshot(messages: completeMessages)
+            self.searchedSignature = self.contentSignature()
+            let snapshotMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
+            let detached = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let resolved = ChatSearchUnitBuilder.resolve(pending, cache: cache,
+                                                                   isCancelled: { Task.isCancelled }),
+                      let result = ChatSearchEngine.search(units: resolved.units, query: query,
+                                                           isCancelled: { Task.isCancelled }) else { return }
+                let unitCount = resolved.units.count
+                await MainActor.run { [weak self] in
+                    guard let self, gen == self.generation, self.isActive else { return }
+                    self.textCache = resolved.cache
+                    self.searchTask = nil
+                    let totalMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
+                    self.logger.info("[ChatSearch] searched units=\(unitCount) persistedComplete=true matches=\(result.matches.count)\(result.truncated ? "+" : "") snapshot=\(String(format: "%.1f", snapshotMs))ms total=\(String(format: "%.1f", totalMs))ms landOnNewest=\(landOnNewest)")
+                    self.apply(result: result, query: query, landOnNewest: landOnNewest)
+                }
             }
+            guard gen == self.generation, self.isActive else { detached.cancel(); return }
+            self.searchTask = detached
         }
     }
 

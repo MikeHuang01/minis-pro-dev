@@ -479,10 +479,10 @@ struct RcloneAddServerView: View {
             guard let r = RcloneRemoteStore.remote(named: name) else { return }
             // Listing the root is the cheapest honest proof that the address,
             // credentials and protocol are all right.
-            _ = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/list",
-                                     ["fs": RcloneRemoteStore.fsSpec(for: r), "remote": ""])
-            }.value
+            // [R19.6 E3] Blocking cgo RPC: off the cooperative pool + `.network`
+            // background lease.
+            _ = try await RcloneBridge.rpcLeased("operations/list",
+                                                 ["fs": RcloneRemoteStore.fsSpec(for: r), "remote": ""])
 
             // [T-connect-and-save] Restore mode: the remote is already stored
             // (the add above is what the connection test ran against), so a
@@ -514,10 +514,8 @@ struct RcloneAddServerView: View {
         errorText = nil
         defer { isListing = false }
         do {
-            let out = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/list",
-                                     ["fs": RcloneRemoteStore.fsSpec(for: r), "remote": dir])
-            }.value
+            let out = try await RcloneBridge.rpcLeased("operations/list",
+                                                       ["fs": RcloneRemoteStore.fsSpec(for: r), "remote": dir])
             let list = (out["list"] as? [[String: Any]]) ?? []
             entries = list.compactMap { e in
                 guard let name = e["Name"] as? String else { return nil }
@@ -563,11 +561,9 @@ struct RcloneAddServerView: View {
         }()
         errorText = nil
         do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try RcloneBridge.rpc("operations/mkdir", [
-                    "fs": RcloneRemoteStore.fsSpec(for: r), "remote": path,
-                ])
-            }.value
+            _ = try await RcloneBridge.rpcLeased("operations/mkdir", [
+                "fs": RcloneRemoteStore.fsSpec(for: r), "remote": path,
+            ])
             // Land inside the new folder: creating one is nearly always the
             // step before choosing it.
             await list(dir: path)

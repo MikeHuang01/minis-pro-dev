@@ -1288,9 +1288,10 @@ struct ServerPackageListView: View {
         // [T-restore-list-sync-race] Awaited, as in reload() below.
         await RcloneRemoteStore.syncToRcloneAndWait()
         do {
-            try await Task.detached(priority: .utility) {
+            // [R19.6 E3] Blocking cgo RPC: off-pool + `.network` background lease.
+            try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                 try RcloneTransfer.deletePackage(pkg, from: r)
-            }.value
+            }
         } catch {
             // Surfaced, not swallowed. reload() clears errorText, so it is
             // set again after the re-list below.
@@ -1618,10 +1619,12 @@ struct ServerPackageListView: View {
         // this was hit while browsing, not just on first open.
         await RcloneRemoteStore.syncToRcloneAndWait()
         do {
-            // rclone RPCs are blocking — keep them off the main actor.
-            let found = try await Task.detached(priority: .userInitiated) {
+            // rclone RPCs are blocking — keep them off the main actor AND off
+            // the cooperative pool, under the shared `.network` background
+            // lease ([R19.6 E3]).
+            let found = try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                 try RcloneTransfer.listDirectory(remote: r, path: p)
-            }.value
+            }
             entries = found
         } catch {
             errorText = error.localizedDescription

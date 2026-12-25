@@ -139,6 +139,12 @@ actor BackupImporter {
     func `import`(from packageURL: URL,
                   options: Options = Options(),
                   progress: (@Sendable (String) -> Void)? = nil) async throws -> Report {
+        // [R19.6 E1] Launch-time reconcile/migrations now run as budgeted
+        // background work and can be admitted after launch. A user-initiated
+        // restore must not overlap them (or overtake the rollback reconcile):
+        // wait for the launch maintenance phase before taking the activity
+        // lock. Returns immediately when no launch maintenance is pending.
+        await LaunchRecoveryGate.shared.waitForLaunchMaintenance()
         try await BackupActivityLock.shared.withLock(.restore) {
             // [R19.2 E3] Restore unpacks, verifies, decrypts and writes file
             // trees — background-class fileDecode work. The passphrase and

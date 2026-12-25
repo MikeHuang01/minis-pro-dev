@@ -11,6 +11,10 @@ private let logger = AppLogger(category: "AIChatVM")
 private struct CompactWindowProjection: Equatable {
     let anchorSortOrder: Int?
     let dividerAfterAnchor: Bool
+    /// R19.6 P2: persisted message id of the marker's anchor. Preferred over
+    /// a sort-order range when finding the UI row, so ties never misplace the
+    /// divider.
+    var anchorMessageId: String? = nil
 }
 
 /// R19.5 P2: the bounded first-screen page read by Phase A, kept in memory so
@@ -28,6 +32,11 @@ private struct BoundedDisplayWindowState {
     /// The bounded `ChatMessage` window Phase A committed, when the gate
     /// accepted it. The lazy full load reuses these objects (stable item ids).
     var committedUI: [ChatMessage]?
+    /// R19.6 P2: complete persisted row count and the page's mid-turn flag
+    /// (a single turn longer than the alignment ceiling). Never derived from
+    /// the loaded window size.
+    var totalPersistedRowCount: Int = 0
+    var pageStartsMidTurn: Bool = false
 
     init(
         rawMessages: [RawMessage],
@@ -36,7 +45,9 @@ private struct BoundedDisplayWindowState {
         firstSortOrder: Int,
         marker: CompactMarker?,
         markerProjection: CompactWindowProjection?,
-        committedUI: [ChatMessage]? = nil
+        committedUI: [ChatMessage]? = nil,
+        totalPersistedRowCount: Int = 0,
+        pageStartsMidTurn: Bool = false
     ) {
         self.rawMessages = rawMessages
         self.displayDrafts = displayDrafts
@@ -45,6 +56,8 @@ private struct BoundedDisplayWindowState {
         self.marker = marker
         self.markerProjection = markerProjection
         self.committedUI = committedUI
+        self.totalPersistedRowCount = totalPersistedRowCount
+        self.pageStartsMidTurn = pageStartsMidTurn
     }
 }
 
@@ -356,9 +369,9 @@ extension AIChatViewModel {
             // reconcile) set a .paused badge while this cached VM's canResume
             // is still false, the detail page shows no "Interrupted" banner
             // even though the list shows ⏸. Re-run the lightweight check here.
-            // R19.5 P2: only when the complete model history is in memory — the
-            // lazy background ensure() runs this same check when it commits.
-            if isModelHistoryLoaded { recheckCanResumeFromHistory() }
+            // R19.6 P2: read the canonical persisted tail row directly instead
+            // of depending on the loaded model-history window.
+            await recheckCanResumeFromPersistedTail(sessionId: sessionId)
         }
         _ = checkpoint
     }
@@ -512,19 +525,17 @@ extension AIChatViewModel {
         let mediaBaseURL = ChatStore.shared.minisBaseURL
         let resolver = await ChatStore.shared.mediaFileURLResolver()
 
-        if remoteDeviceId != nil {
-            // Read-only remote-device sessions have no local display pager:
-            // load the complete remote transcript synchronously inside this
-            // call (the pre-R19.5 behaviour for remote sessions only).
-            _ = await ensureModelHistoryLoaded(reason: "loadSessionRemote")
-            scheduleDisplayRichTextWarmup(loadedUIMessages: messages)
-            await finishSessionLoadPresentationLightweight(sessionId: sessionId, loadStart: loadStart)
-            return
-        }
+        // R19.6 P2: read-only remote-device sessions use the SAME bounded
+        // first-screen path: ONE keyset tail page of `remote_messages` (real
+        // SQL LIMIT), display-only drafts, gated preview commit. They NEVER
+        // call the full `loadRemoteMessages` synchronously here; the complete
+        // model transcript is an on-demand `ensureModelHistoryLoaded()` read
+        // in bounded segments (`loadAllRemoteMessagesSegmented`).
+        let remoteId = remoteDeviceId
 
         let previewStart = CFAbsoluteTimeGetCurrent()
         let previewFingerprint = await ChatStore.shared.sessionMessageFingerprint(
-            sessionId: sessionId, deviceId: nil
+            sessionId: sessionId, deviceId: remoteId
         )
         var boundedWindow: BoundedDisplayWindowState?
         if previewFingerprint != nil {
@@ -534,7 +545,8 @@ extension AIChatViewModel {
                 loadedFingerprint: previewFingerprint,
                 showThinking: showThinking,
                 mediaBaseURL: mediaBaseURL,
-                resolver: resolver
+                resolver: resolver,
+                deviceId: remoteId
             )
         }
         let previewElapsed = (CFAbsoluteTimeGetCurrent() - previewStart) * 1000
@@ -560,12 +572,18 @@ extension AIChatViewModel {
         LazyModelHistoryRegistry.shared.reset(
             for: self, sessionId: sessionId, generation: displayGeneration, window: boundedWindow
         )
-        startModelHistoryLoad()
+        // Local sessions warm the model history right after the first screen;
+        // remote read-only sessions stay truly on-demand (no automatic full
+        // remote read just because the conversation was opened).
+        if remoteId == nil { startModelHistoryLoad() }
+        // R19.6 P2: derive canResume from the canonical persisted tail row,
+        // independent of the bounded window / lazy model load.
+        await recheckCanResumeFromPersistedTail(sessionId: sessionId)
 
         if let committed = boundedWindow?.committedUI, !committed.isEmpty {
             scheduleDisplayRichTextWarmup(loadedUIMessages: committed)
         }
-        logger.info("[SessionLoad][P2] lazy loadSession sid=\(sessionId.prefix(8)) rawRows=\(boundedWindow?.rawMessages.count ?? 0) previewCommitted=\(boundedWindow?.committedUI != nil) marker=\(boundedWindow?.marker?.id.prefix(8) ?? "nil") gen=\(displayGeneration) elapsed=\(String(format: "%.1f", previewElapsed))ms")
+        logger.info("[SessionLoad][P2] lazy loadSession sid=\(sessionId.prefix(8)) remote=\(remoteId != nil) rawRows=\(boundedWindow?.rawMessages.count ?? 0) totalPersisted=\(boundedWindow?.totalPersistedRowCount ?? 0) midTurn=\(boundedWindow?.pageStartsMidTurn ?? false) previewCommitted=\(boundedWindow?.committedUI != nil) marker=\(boundedWindow?.marker?.id.prefix(8) ?? "nil") gen=\(displayGeneration) elapsed=\(String(format: "%.1f", previewElapsed))ms")
 
         await finishSessionLoadPresentationLightweight(sessionId: sessionId, loadStart: loadStart)
     }
@@ -810,16 +828,12 @@ extension AIChatViewModel {
         let resolver = await ChatStore.shared.mediaFileURLResolver()
         let start = CFAbsoluteTimeGetCurrent()
 
-        if remoteDeviceId != nil {
-            // Remote read-only session: complete remote read + full display
-            // array inside the awaited loadSession (unchanged path).
-            let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sessionId)?.thinkingLevel.isEnabled ?? false
-            return await performLegacyRemoteLoad(
-                sessionId: sessionId, generation: generation,
-                showThinking: showThinking, mediaBaseURL: mediaBaseURL,
-                resolver: resolver, reason: reason, start: start
-            )
-        }
+        // R19.6 P2: remote read-only sessions share the EXACT lazy path:
+        // on-demand complete read in bounded keyset segments, model-only
+        // conversion, gated atomic commit, bounded display window (never a
+        // full display array). `loadSession` never calls this synchronously
+        // for remote sessions.
+        let deviceId = remoteDeviceId
 
         var attempts = 0
         while attempts < 3 {
@@ -827,12 +841,19 @@ extension AIChatViewModel {
             guard self.sessionId == sessionId,
                   DisplayHistoryLoadTracker.shared.current(for: self) == generation,
                   !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
-            let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)
-            let rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
+            let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: deviceId)
+            let rawMessages: [RawMessage]
+            if let deviceId {
+                rawMessages = await ChatStore.shared.loadAllRemoteMessagesSegmented(
+                    sessionId: sessionId, deviceId: deviceId
+                )
+            } else {
+                rawMessages = await ChatStore.shared.loadMessages(sessionId: sessionId)
+            }
             let prepared = await DisplayHistoryPreparer.prepareModelHistoryOffMain(
                 rawMessages: rawMessages, mediaBaseURL: mediaBaseURL
             )
-            let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)
+            let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: deviceId)
             guard self.sessionId == sessionId,
                   DisplayHistoryLoadTracker.shared.current(for: self) == generation,
                   !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
@@ -921,71 +942,11 @@ extension AIChatViewModel {
                 rawMessages: rawMessages, agentMessages: prepared.agentMessages,
                 loadedUIMessages: loadedUIMessages, loadedFingerprint: loadedFingerprint,
                 marker: markerForCommit, resolver: resolver, reason: reason, start: start,
-                logLabel: "local-lazy"
+                logLabel: deviceId != nil ? "remote-lazy" : "local-lazy"
             )
         }
         logger.warning("[SessionLoad][P2] ensure model history gave up after fingerprint churn sid=\(sessionId.prefix(8)) reason=\(reason)")
         return false
-    }
-
-    /// Pre-R19.5 behaviour for read-only remote-device sessions only (no local
-    /// display pager / preview exists for `remote_messages`).
-    private func performLegacyRemoteLoad(
-        sessionId: String,
-        generation: UInt64,
-        showThinking: Bool,
-        mediaBaseURL: URL,
-        resolver: @escaping (MediaRef) -> URL,
-        reason: String,
-        start: CFAbsoluteTime
-    ) async -> Bool {
-        guard let remoteDeviceId else { return false }
-        guard self.sessionId == sessionId,
-              DisplayHistoryLoadTracker.shared.current(for: self) == generation,
-              !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
-        let loadedFingerprint = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: remoteDeviceId)
-        let rawMessages = await ChatStore.shared.loadRemoteMessages(sessionId: sessionId, deviceId: remoteDeviceId)
-        guard self.sessionId == sessionId,
-              DisplayHistoryLoadTracker.shared.current(for: self) == generation,
-              !isProcessing, !isCompacting, !isTruncatingForRetry else { return false }
-        if rawMessages.isEmpty {
-            return await commitFullModelHistory(
-                sessionId: sessionId, generation: generation,
-                rawMessages: [], agentMessages: [], loadedUIMessages: [],
-                loadedFingerprint: loadedFingerprint, marker: nil,
-                resolver: resolver, reason: reason, start: start, logLabel: "remote-legacy-empty"
-            )
-        }
-        // Reuse the proven full preparation + commit gate for the remote read.
-        guard let prepared = await preparedDisplayHistoryIfStillCurrent(
-            rawMessages: rawMessages,
-            showThinking: showThinking,
-            mediaBaseURL: mediaBaseURL,
-            generation: generation,
-            sessionId: sessionId,
-            loadedFingerprint: loadedFingerprint,
-            reason: reason
-        ) else { return false }
-        let anchors = prepared.agentMessages.map { $0.anchorId }
-        var ui = Self.buildDisplayMessages(
-            rawMessages: rawMessages,
-            displayDrafts: prepared.displayDrafts,
-            resolver: resolver,
-            anchorIdForRawIndex: { idx in
-                idx >= 0 && idx < anchors.count ? anchors[idx] : nil
-            }
-        )
-        Self.finalizeOrphanedToolBlocks(in: ui)
-        for msg in ui where msg.role == .assistant {
-            UserAskNotSentGrouping.annotate(msg.blocks)
-        }
-        return await commitFullModelHistory(
-            sessionId: sessionId, generation: generation,
-            rawMessages: rawMessages, agentMessages: prepared.agentMessages,
-            loadedUIMessages: ui, loadedFingerprint: loadedFingerprint,
-            marker: nil, resolver: resolver, reason: reason, start: start,
-            logLabel: "remote-legacy"
-        )
     }
 
     /// R19.5 P2: the ONE atomic commit of the complete model state. Re-checks
@@ -1116,7 +1077,7 @@ extension AIChatViewModel {
         if isLcmAnchored {
             if let lcmId = marker.lastCompactedMessageId,
                let raw = rawMessages.first(where: { $0.id == lcmId }) {
-                return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true))
+                return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true, anchorMessageId: raw.id))
             }
             // Orphaned anchor id (or a v2 marker without one): heal by createdAt
             // over the complete raw rows and rewrite the marker, as before.
@@ -1127,17 +1088,17 @@ extension AIChatViewModel {
                 let healed = Self.rewriteMarkerForHeal(marker, newAnchor: healAnchor, lastRaw: rawMessages.last)
                 await ChatStore.shared.updateCompactMarker(healed)
                 logger.info("[Compact][P2] healed marker id=\(marker.id.prefix(8)) → anchor=\(healAnchor.id.prefix(8)) sortOrder=\(healAnchor.sortOrder)")
-                return (healed, CompactWindowProjection(anchorSortOrder: healAnchor.sortOrder, dividerAfterAnchor: true))
+                return (healed, CompactWindowProjection(anchorSortOrder: healAnchor.sortOrder, dividerAfterAnchor: true, anchorMessageId: healAnchor.id))
             }
             return (marker, CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: true))
         }
         // Legacy compactBefore: boundary id first, then the sortOrder fallback.
         if let mid = marker.boundaryMessageId ?? marker.firstKeptMessageId,
            let raw = rawMessages.first(where: { $0.id == mid }) {
-            return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false))
+            return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false, anchorMessageId: raw.id))
         }
         if let raw = rawMessages.first(where: { $0.sortOrder >= marker.firstKeptSortOrder }) {
-            return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false))
+            return (marker, CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false, anchorMessageId: raw.id))
         }
         return (marker, CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: false))
     }
@@ -1149,17 +1110,26 @@ extension AIChatViewModel {
     private func compactProjectionForFirstScreen(
         _ marker: CompactMarker,
         rawPage: [RawMessage],
-        sessionId: String
+        sessionId: String,
+        deviceId: String? = nil
     ) async -> CompactWindowProjection {
+        func cursor(for msgId: String) async -> DisplayHistoryCursor? {
+            if let deviceId {
+                return await ChatStore.shared.remoteMessageOrderCursor(
+                    sessionId: sessionId, deviceId: deviceId, id: msgId
+                )
+            }
+            return await ChatStore.shared.messageOrderCursor(sessionId: sessionId, id: msgId)
+        }
         if marker.version >= 2 {
             guard let lcmId = marker.lastCompactedMessageId else {
                 return CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: true)
             }
             if let raw = rawPage.first(where: { $0.id == lcmId }) {
-                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true)
+                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true, anchorMessageId: raw.id)
             }
-            let so = await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: lcmId)
-            return CompactWindowProjection(anchorSortOrder: so, dividerAfterAnchor: true)
+            let anchor = await cursor(for: lcmId)
+            return CompactWindowProjection(anchorSortOrder: anchor?.sortOrder, dividerAfterAnchor: true, anchorMessageId: lcmId)
         }
         let isCompactAllShape = marker.firstKeptMessageId == nil
             && marker.boundaryMessageId == nil
@@ -1169,20 +1139,20 @@ extension AIChatViewModel {
                 return CompactWindowProjection(anchorSortOrder: nil, dividerAfterAnchor: true)
             }
             if let raw = rawPage.first(where: { $0.id == lcmId }) {
-                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true)
+                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: true, anchorMessageId: raw.id)
             }
-            let so = await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: lcmId)
-            return CompactWindowProjection(anchorSortOrder: so, dividerAfterAnchor: true)
+            let anchor = await cursor(for: lcmId)
+            return CompactWindowProjection(anchorSortOrder: anchor?.sortOrder, dividerAfterAnchor: true, anchorMessageId: lcmId)
         }
         if let mid = marker.boundaryMessageId ?? marker.firstKeptMessageId {
             if let raw = rawPage.first(where: { $0.id == mid }) {
-                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false)
+                return CompactWindowProjection(anchorSortOrder: raw.sortOrder, dividerAfterAnchor: false, anchorMessageId: raw.id)
             }
-            if let so = await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: mid) {
-                return CompactWindowProjection(anchorSortOrder: so, dividerAfterAnchor: false)
+            if let anchor = await cursor(for: mid) {
+                return CompactWindowProjection(anchorSortOrder: anchor.sortOrder, dividerAfterAnchor: false, anchorMessageId: mid)
             }
         }
-        return CompactWindowProjection(anchorSortOrder: marker.firstKeptSortOrder, dividerAfterAnchor: false)
+        return CompactWindowProjection(anchorSortOrder: marker.firstKeptSortOrder, dividerAfterAnchor: false, anchorMessageId: nil)
     }
 
     /// Apply a resolved compact marker to the BOUNDED window: insert the
@@ -1197,16 +1167,29 @@ extension AIChatViewModel {
         to uiMessages: [ChatMessage],
         windowFirstSortOrder: Int
     ) -> [ChatMessage] {
-        guard let anchorSort = projection.anchorSortOrder, anchorSort >= windowFirstSortOrder else { return uiMessages }
-        guard let uiIdx = uiMessages.firstIndex(where: { msg in
-            guard msg.role != .compactDivider, let first = msg.sourceSortOrder else { return false }
-            let last = msg.lastSourceSortOrder ?? first
-            return anchorSort >= first && anchorSort <= last
-        }) else { return uiMessages }
+        // R19.6 P2: prefer the STABLE persisted anchor message id. The
+        // sort-order range is only a compatibility fallback (it is ambiguous
+        // when two UI rows share a sort_order / timestamp).
+        var uiIdx: Int?
+        if let anchorId = projection.anchorMessageId,
+           let exact = uiMessages.firstIndex(where: { $0.role != .compactDivider && $0.sourceMessageId == anchorId }) {
+            uiIdx = exact
+        }
+        if uiIdx == nil, let anchorSort = projection.anchorSortOrder, anchorSort >= windowFirstSortOrder {
+            uiIdx = uiMessages.firstIndex(where: { msg in
+                guard msg.role != .compactDivider, let first = msg.sourceSortOrder else { return false }
+                let last = msg.lastSourceSortOrder ?? first
+                return anchorSort >= first && anchorSort <= last
+            })
+        }
+        guard let uiIdx else { return uiMessages }
         let insertIdx = projection.dividerAfterAnchor ? uiIdx + 1 : uiIdx
         guard insertIdx >= 0, insertIdx <= uiMessages.count else { return uiMessages }
         var result = uiMessages
-        let divider = ChatMessage(role: .compactDivider, content: "\(insertIdx) messages compacted")
+        // R19.6 P2: the persisted marker's compactedCount is the complete,
+        // stable count — never the number of rows before the divider in this
+        // bounded window.
+        let divider = ChatMessage(role: .compactDivider, content: "\(marker.compactedCount) messages compacted")
         divider.compactSummary = marker.summary
         result.insert(divider, at: insertIdx)
         for i in 0..<insertIdx where result[i].role != .systemInfo {
@@ -1250,13 +1233,22 @@ extension AIChatViewModel {
         loadedFingerprint: SessionMessageFingerprint?,
         showThinking: Bool,
         mediaBaseURL: URL,
-        resolver: @escaping (MediaRef) -> URL
+        resolver: @escaping (MediaRef) -> URL,
+        deviceId: String?
     ) async -> BoundedDisplayWindowState? {
         let prepStart = CFAbsoluteTimeGetCurrent()
-        let page = await ChatStore.shared.loadDisplayTailPage(
-            sessionId: sessionId,
-            pageRowBudget: DisplayHistoryPagePolicy.defaultPageRowBudget
-        )
+        let page: DisplayHistoryStorePage
+        if let deviceId {
+            page = await ChatStore.shared.loadRemoteDisplayTailPage(
+                sessionId: sessionId, deviceId: deviceId,
+                pageRowBudget: DisplayHistoryPagePolicy.defaultPageRowBudget
+            )
+        } else {
+            page = await ChatStore.shared.loadDisplayTailPage(
+                sessionId: sessionId,
+                pageRowBudget: DisplayHistoryPagePolicy.defaultPageRowBudget
+            )
+        }
         guard let firstRaw = page.messages.first else { return nil }
         let lastSortOrder = page.messages.last?.sortOrder ?? firstRaw.sortOrder
         let drafts = await DisplayHistoryPreparer.prepareDisplayDraftsOffMain(
@@ -1265,7 +1257,9 @@ extension AIChatViewModel {
         let marker = await ChatStore.shared.latestCompactMarker(sessionId: sessionId)
         var projection: CompactWindowProjection?
         if let marker {
-            projection = await compactProjectionForFirstScreen(marker, rawPage: page.messages, sessionId: sessionId)
+            projection = await compactProjectionForFirstScreen(
+                marker, rawPage: page.messages, sessionId: sessionId, deviceId: deviceId
+            )
         }
         let prepElapsed = (CFAbsoluteTimeGetCurrent() - prepStart) * 1000
         var state = BoundedDisplayWindowState(
@@ -1274,12 +1268,14 @@ extension AIChatViewModel {
             pageStartsAtSessionStart: !page.hasEarlier,
             firstSortOrder: firstRaw.sortOrder,
             marker: marker,
-            markerProjection: projection
+            markerProjection: projection,
+            totalPersistedRowCount: page.totalRowCount,
+            pageStartsMidTurn: page.startsMidTurn
         )
         // Re-read the body-free fingerprint after the off-main window: a write
         // that completed meanwhile must not be hidden behind the older page.
         let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(
-            sessionId: sessionId, deviceId: remoteDeviceId
+            sessionId: sessionId, deviceId: deviceId
         )
         let fingerprintUnchanged = fingerprintAfter == loadedFingerprint
         let generationNow = DisplayHistoryLoadTracker.shared.current(for: self)
@@ -1332,7 +1328,7 @@ extension AIChatViewModel {
         )
         messages = ui
         state.committedUI = ui
-        logger.info("[SessionLoad][P2] preview COMMIT sid=\(sessionId.prefix(8)) rawRows=\(state.rawMessages.count) ui=\(ui.count) snapshots=\(snapshots.count) firstSO=\(state.firstSortOrder) lastSO=\(lastSortOrder) marker=\(marker?.id.prefix(8) ?? "nil") divider=\(projection?.anchorSortOrder.map(String.init) ?? "nil") offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
+        logger.info("[SessionLoad][P2] preview COMMIT sid=\(sessionId.prefix(8)) remote=\(deviceId != nil) rawRows=\(state.rawMessages.count) totalPersisted=\(state.totalPersistedRowCount) midTurn=\(state.pageStartsMidTurn) ui=\(ui.count) snapshots=\(snapshots.count) firstSO=\(state.firstSortOrder) lastSO=\(lastSortOrder) marker=\(marker?.id.prefix(8) ?? "nil") divider=\(projection?.anchorSortOrder.map(String.init) ?? "nil") offMainMs=\(String(format: "%.1f", prepElapsed)) gen=\(generation)")
         return state
     }
 
@@ -1527,7 +1523,8 @@ extension AIChatViewModel {
         rawMessages: [RawMessage],
         displayDrafts: [ChatMessageDraft?],
         resolver: (MediaRef) -> URL,
-        anchorIdForRawIndex: ((Int) -> UUID?)? = nil
+        anchorIdForRawIndex: ((Int) -> UUID?)? = nil,
+        idForRawIndex: ((Int) -> UUID?)? = nil
     ) -> [ChatMessage] {
         var loadedUIMessages: [ChatMessage] = []
         var currentAssistant: ChatMessage? = nil
@@ -1570,9 +1567,10 @@ extension AIChatViewModel {
                 } else {
                     guard rawIndex < displayDrafts.count,
                           let firstDraft = displayDrafts[rawIndex] else { continue }
-                    let msg = firstDraft.materialize()
+                    let msg = firstDraft.materialize(id: idForRawIndex?(rawIndex) ?? UUID())
                     msg.sourceSortOrder = raw.sortOrder
                     msg.lastSourceSortOrder = raw.sortOrder
+                    msg.sourceMessageId = raw.id
                     currentAssistant = msg
                     loadedUIMessages.append(msg)
                 }
@@ -1584,7 +1582,7 @@ extension AIChatViewModel {
             // skip it BEFORE the chain break so one agent run does not reload as
             // two messages.
             guard rawIndex < displayDrafts.count, let userDraft = displayDrafts[rawIndex] else { continue }
-            let msg = userDraft.materialize()
+            let msg = userDraft.materialize(id: idForRawIndex?(rawIndex) ?? UUID())
             if msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                msg.attachments.isEmpty,
                msg.blocks.isEmpty {
@@ -1603,6 +1601,7 @@ extension AIChatViewModel {
             currentAssistant = nil
             msg.sourceSortOrder = raw.sortOrder
             msg.lastSourceSortOrder = raw.sortOrder
+            msg.sourceMessageId = raw.id
             // [T-edit-anchor-link] Bubble and entry come from the same row.
             if let anchorIdForRawIndex { msg.historyAnchorId = anchorIdForRawIndex(rawIndex) }
             loadedUIMessages.append(msg)
@@ -1709,6 +1708,71 @@ extension AIChatViewModel {
             // while the VM was cached) — clear canResume so the badge drops.
             canResume = false
             logger.info("[SessionLoad] \(sessionId.prefix(8)) — tail NOT interrupted, clearing stale canResume")
+        }
+    }
+
+    /// R19.6 P2: interrupted-marker verdict from the canonical LAST PERSISTED
+    /// remote row (tail query, one row).
+    private static func interruptedVerdict(for raw: RawMessage) -> Bool {
+        if raw.role == .user {
+            let allToolResults = !raw.parts.isEmpty && raw.parts.allSatisfy {
+                if case .toolResult = $0 { return true }; return false
+            }
+            let isContinueMessage = raw.parts.count == 1 && {
+                if case .text(let t) = raw.parts.first {
+                    return t.contains("The user stopped the previous response")
+                }
+                return false
+            }()
+            return InterruptedTailPolicy.isInterrupted(
+                role: raw.role.rawValue,
+                allToolResults: allToolResults,
+                isContinueMessage: isContinueMessage,
+                hasToolUse: false
+            )
+        }
+        if raw.role == .assistant {
+            let hasToolUse = raw.parts.contains {
+                if case .toolUse = $0 { return true }; return false
+            }
+            return InterruptedTailPolicy.isInterrupted(
+                role: raw.role.rawValue,
+                allToolResults: false, isContinueMessage: false, hasToolUse: hasToolUse
+            )
+        }
+        return false
+    }
+
+    /// R19.6 P2: derive canResume from the persisted tail row directly —
+    /// independent of the bounded UI window and without awaiting the lazy
+    /// full model history. Applies the SAME gates as the history-based path
+    /// (live activity tracker, pending user_ask, re-detection stamp).
+    private func recheckCanResumeFromPersistedTail(sessionId: String) async {
+        guard !isProcessing, !isCompacting, !isTruncatingForRetry else { return }
+        let tail: RawMessage?
+        if let deviceId = remoteDeviceId {
+            tail = await ChatStore.shared.lastRemoteMessageRow(sessionId: sessionId, deviceId: deviceId)
+        } else {
+            tail = await ChatStore.shared.lastMessageRow(sessionId: sessionId)
+        }
+        let isInterrupted = tail.map { Self.interruptedVerdict(for: $0) } ?? false
+        if isInterrupted {
+            if SessionActivityTracker.shared.isActive(sessionId) {
+                logger.info("[SessionLoad] \(sessionId.prefix(8)) — persisted tail looks interrupted but tracker says active, skipping canResume=true")
+            } else if UserAskCenter.shared.hasPendingAsk(inSession: sessionId) {
+                logger.info("[SessionLoad] \(sessionId.prefix(8)) — persisted tail is a pending user_ask, no Resume")
+            } else if !canResume {
+                isRedetectingInterruptedTail = true
+                defer { isRedetectingInterruptedTail = false }
+                canResume = true
+                if let lastAssistant = messages.last, lastAssistant.role == .assistant {
+                    self.committedBlockCount = lastAssistant.blocks.count
+                }
+                logger.info("[SessionLoad] \(sessionId.prefix(8)) — persisted tail interrupted, canResume=true, committedBlocks=\(self.committedBlockCount)")
+            }
+        } else if canResume {
+            canResume = false
+            logger.info("[SessionLoad] \(sessionId.prefix(8)) — persisted tail NOT interrupted, clearing stale canResume")
         }
     }
 

@@ -1446,7 +1446,10 @@ extension AIChatViewModel {
         // anchor row + everything before it become grayed history; everything
         // below stays active.
         let dividerInsertIdx: Int
-        if let lcmRaw = allRaw.first(where: { $0.id == lastCompactedMessageId }),
+        if let uiIdx = messages.firstIndex(where: { $0.sourceMessageId == lastCompactedMessageId }) {
+            // R19.6 P2: stable persisted message id first.
+            dividerInsertIdx = uiIdx + 1
+        } else if let lcmRaw = allRaw.first(where: { $0.id == lastCompactedMessageId }),
            let uiIdx = messages.firstIndex(where: { $0.sourceSortOrder == lcmRaw.sortOrder }) {
             dividerInsertIdx = uiIdx + 1
         } else if let bIdx = messages.firstIndex(where: { $0.id == chatMessageId }) {
@@ -1458,10 +1461,9 @@ extension AIChatViewModel {
             dividerInsertIdx = messages.count
         }
 
-        let compactedUICount = messages[0..<dividerInsertIdx].filter {
-            $0.role != .systemInfo && !$0.isCompactedHistory
-        }.count
-        let divider = ChatMessage(role: .compactDivider, content: "\(compactedUICount) messages compacted")
+        // R19.6 P2: label from the persisted marker's complete compacted
+        // count, never from the rows present in the current UI window.
+        let divider = ChatMessage(role: .compactDivider, content: "\(marker.compactedCount) messages compacted")
         divider.compactSummary = summary
         messages.insert(divider, at: dividerInsertIdx)
 

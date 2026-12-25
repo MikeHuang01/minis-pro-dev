@@ -22,8 +22,12 @@
 //      on every exit path (success, throw, cancellation).
 //
 //  Correctness-critical launch work (restore reconcile, migrations, the core
-//  chat path) must NOT go through this non-critical budget; callers keep them
-//  where they are and only route optional work here.
+//  chat path) is never cancelled or dropped by this budget. R19.5 left it
+//  running inline on the main thread; R19.6 E1 routes the launch-time
+//  recovery/migration phase through the budget's `.background` class so it
+//  yields to active foreground chat/tool work and runs off-main, while
+//  `LaunchRecoveryGate` (below) keeps it serialised with user-initiated
+//  restore/export so consistency is preserved.
 //
 
 import Foundation
@@ -333,5 +337,109 @@ actor LaunchTaskBudget {
         ) { _ in
             onChange(LaunchTaskBudget.systemThermalLevel())
         }
+    }
+}
+
+/// [R19.6 E1] Serialises launch-time recovery/migration with user-initiated
+/// backup/restore/export.
+///
+/// Why a gate on top of the budget
+/// -------------------------------
+/// `LaunchTaskBudget` makes background launch work yield to foreground work —
+/// it can therefore be ADMITTED LATER than launch. That is fine for optional
+/// warm-ups, but restore reconciliation and one-shot migrations touch the
+/// same live directories / stores that a user-initiated restore or export
+/// touches. If the user opens a backup immediately after launch, the two must
+/// not overlap (nor must the user's restore run before reconcile finished).
+///
+/// Protocol:
+///  1. At launch, BEFORE scheduling the maintenance task, call
+///     `registerLaunchMaintenance()` synchronously (one call per task).
+///  2. The maintenance task runs `runLaunchMaintenance { ... }`: the body is
+///     admitted through `LaunchTaskBudget.shared.run(.background)` (so it
+///     yields to active foreground chat/tool work and pauses behind nothing
+///     else) and the gate opens once every registered task has finished —
+///     whether it succeeded, failed or was refused admission.
+///  3. User-initiated entry points `await waitForLaunchMaintenance()` before
+///     taking their own activity lock. They therefore observe the
+///     post-reconcile state and never run concurrently with it.
+///
+/// The gate only uses an `NSLock` + continuations (no lock is held across an
+/// await), so `registerLaunchMaintenance()` is safe to call from synchronous
+/// launch code such as `MinisApp.init`.
+final class LaunchRecoveryGate: @unchecked Sendable {
+    static let shared = LaunchRecoveryGate()
+
+    private let lock = NSLock()
+    private var pendingMaintenance = 0
+    private var launchPhaseClosed = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init() {}
+
+    /// Register one launch-maintenance task before scheduling it. Must be
+    /// called synchronously at launch so a user operation that starts right
+    /// afterwards still waits for the registered task(s).
+    func registerLaunchMaintenance() {
+        lock.lock()
+        pendingMaintenance += 1
+        launchPhaseClosed = false
+        lock.unlock()
+    }
+
+    /// Run one registered launch-maintenance task under the shared budget's
+    /// `.background` class and open the gate when the last registered task
+    /// exits. The gate opens on failure/cancellation too: a failed reconcile
+    /// must never block a user restore forever (it already preserved its
+    /// rollback snapshots and logged the failure).
+    func runLaunchMaintenance<T>(
+        name: String = "",
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        do {
+            let value = try await LaunchTaskBudget.shared.run(.background, name: name, operation: operation)
+            completeLaunchMaintenance()
+            return value
+        } catch {
+            completeLaunchMaintenance()
+            throw error
+        }
+    }
+
+    /// Awaited by user-initiated backup/restore/export before they start.
+    /// Returns immediately when no launch maintenance is registered/running
+    /// (e.g. a later in-process call, or tests that never register any).
+    func waitForLaunchMaintenance() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if launchPhaseClosed || pendingMaintenance == 0 {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    /// Read-only diagnostic for tests/diagnostics.
+    var isLaunchMaintenanceComplete: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return launchPhaseClosed || pendingMaintenance == 0
+    }
+
+    private func completeLaunchMaintenance() {
+        lock.lock()
+        pendingMaintenance = max(0, pendingMaintenance - 1)
+        var pending: [CheckedContinuation<Void, Never>] = []
+        if pendingMaintenance == 0 {
+            launchPhaseClosed = true
+            pending = waiters
+            waiters.removeAll()
+        }
+        lock.unlock()
+        // Resume outside the lock: the awaiting task may immediately call back
+        // into the gate / scheduler.
+        for continuation in pending { continuation.resume() }
     }
 }

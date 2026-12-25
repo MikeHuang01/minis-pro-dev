@@ -37,7 +37,9 @@ final class WidgetSnapshotCoordinator {
         ProtectedDataGate.start()
         WidgetSnapshotStore.registerDefaults()
         if WidgetSnapshotStore.hideContent {
-            _ = WidgetSnapshotStore.scrubExistingSnapshot()
+            // Scrub the pre-existing file on the disk actor before the first
+            // publish. No snapshot bytes are encoded or written on main.
+            enqueuePrivacyScrubThenWrite(reason: "app-start")
         }
 
         let center = NotificationCenter.default
@@ -87,7 +89,9 @@ final class WidgetSnapshotCoordinator {
                 Task { @MainActor [weak self] in self?.scheduleWrite(reason: "activity-change") }
             })
 
-        scheduleWrite(reason: "app-start", urgent: true)
+        if !WidgetSnapshotStore.hideContent {
+            scheduleWrite(reason: "app-start", urgent: true)
+        }
     }
 
     func scheduleWrite(reason: String, urgent: Bool = false) {
@@ -112,21 +116,62 @@ final class WidgetSnapshotCoordinator {
     }
 
     func privacyDidChange(isHidden: Bool) {
+        // @AppStorage normally writes the shared suite before onChange, but a
+        // direct caller/observer ordering must not leave the disk actor
+        // reading the old preference while a privacy scrub is pending.
+        if let defaults = WidgetSnapshotStore.sharedDefaults,
+           (defaults.object(forKey: WidgetSnapshotStore.hideContentKey) as? Bool) != isHidden {
+            defaults.set(isHidden, forKey: WidgetSnapshotStore.hideContentKey)
+        }
         if isHidden {
             // Invalidate any snapshot already being encoded/written BEFORE the
-            // synchronous scrub. The gate lock also makes the scrub and an
-            // in-flight commit mutually exclusive: either the old write
-            // finished before (and the scrub overwrites it with redacted
-            // bytes), or it sees its stale generation and never commits.
-            _ = writeGate.advance()
-            let scrubbed = writeGate.withLock { WidgetSnapshotStore.scrubExistingSnapshot() }
-            if scrubbed {
-                Task { await WidgetSnapshotDiskWriter.shared.reloadTimelines() }
-            } else {
-                logger.warning("[Widget] snapshot skipped (privacy scrub failed)")
+            // privacy scrub. The gate lock makes the scrub and an in-flight
+            // commit mutually exclusive: either the old write finished before
+            // (and the scrub overwrites it with redacted bytes), or it sees
+            // its stale generation and never commits.
+            //
+            // R19.6: the scrub itself runs on the serial disk actor under the
+            // same write gate. All encoding/writes/reloads stay off main; the
+            // generation bump above already blocks any older publish.
+            let generation = writeGate.advance()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let outcome = await WidgetSnapshotDiskWriter.shared.scrub(
+                    generation: generation, gate: self.writeGate
+                )
+                self.logScrub(outcome, reason: "privacy-setting")
+                // Schedule a fresh redacted snapshot after the scrub so the
+                // widget also gets current titles/states once privacy is on.
+                self.scheduleWrite(reason: "privacy-setting", urgent: true)
             }
+        } else {
+            scheduleWrite(reason: "privacy-setting", urgent: true)
         }
-        scheduleWrite(reason: "privacy-setting", urgent: true)
+    }
+
+    private func enqueuePrivacyScrubThenWrite(reason: String) {
+        let generation = writeGate.advance()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await WidgetSnapshotDiskWriter.shared.scrub(
+                generation: generation, gate: self.writeGate
+            )
+            self.logScrub(outcome, reason: reason)
+            self.scheduleWrite(reason: reason, urgent: true)
+        }
+    }
+
+    private func logScrub(_ outcome: WidgetSnapshotScrubResult, reason: String) {
+        switch outcome {
+        case .scrubbed:
+            logger.info("[Widget] existing snapshot scrubbed (privacy redaction, reason=\(reason))")
+        case .removed:
+            logger.warning("[Widget] unreadable snapshot removed during privacy scrub reason=\(reason)")
+        case .missing, .stale:
+            break
+        case .failed(let message):
+            logger.error("[Widget] privacy scrub failed (\(message)) reason=\(reason)")
+        }
     }
 
     private func writeSnapshot(reason: String, generation: Int) async {
@@ -234,8 +279,16 @@ private enum WidgetSnapshotCommitResult: Sendable {
     case failed(String)
 }
 
+private enum WidgetSnapshotScrubResult: Sendable {
+    case scrubbed
+    case removed
+    case missing
+    case stale
+    case failed(String)
+}
+
 /// Lock-protected generation + published-snapshot state shared by the main
-/// actor scheduler/scrub and the background disk writer. Holding this lock
+/// actor scheduler and the background disk writer. Holding this lock
 /// across the atomic write is intentional: a newer generation either observes
 /// the commit completed (and writes/scrubs after it) or prevents the stale
 /// commit before any bytes are replaced. Encoding and all directory creation
@@ -244,6 +297,10 @@ private final class WidgetSnapshotWriteGate: @unchecked Sendable {
     private let lock = NSLock()
     private var generation = 0
     private var lastPublishedSnapshot: WidgetSnapshot?
+    /// Exact bytes of the last successful commit. The dedupe cache is only
+    /// trusted when both the snapshot content matches AND the file on disk
+    /// still holds those exact bytes (so a scrub/replacement invalidates it).
+    private var lastPublishedData: Data?
 
     func advance() -> Int {
         lock.lock()
@@ -258,20 +315,24 @@ private final class WidgetSnapshotWriteGate: @unchecked Sendable {
         return self.generation == generation
     }
 
-    func withLock<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
     /// Called from the disk-writer actor, never the main thread.
     func commit(data: Data, snapshot: WidgetSnapshot, generation: Int, to url: URL) -> WidgetSnapshotCommitResult {
         lock.lock()
         defer { lock.unlock() }
         guard self.generation == generation else { return .stale }
-        if let lastPublishedSnapshot,
-           lastPublishedSnapshot.hasSamePublishedContent(as: snapshot),
-           FileManager.default.fileExists(atPath: url.path) {
+        // A privacy switch may have been persisted before the main-actor
+        // observer advanced the generation. Never write unredacted bytes over
+        // a hidden setting; the scrub/publish scheduled next will redact.
+        if WidgetSnapshotStore.hideContent,
+           (!snapshot.hideContent
+            || snapshot.recent.contains(where: { !$0.preview.isEmpty || !$0.previewLines.isEmpty })) {
+            return .stale
+        }
+        if let cachedSnapshot = lastPublishedSnapshot,
+           cachedSnapshot.hasSamePublishedContent(as: snapshot),
+           let cachedData = lastPublishedData,
+           let existingData = try? Data(contentsOf: url),
+           existingData == cachedData {
             return .unchanged
         }
         do {
@@ -280,17 +341,71 @@ private final class WidgetSnapshotWriteGate: @unchecked Sendable {
             // a valid snapshot when the device is locked after first unlock.
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             lastPublishedSnapshot = snapshot
+            lastPublishedData = data
             return .written
         } catch {
+            // The previous file (if any) is still whatever it was; the cache
+            // still describes that file, or is cleared when unknown.
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Commit a privacy scrub. The generation and hidden preference are
+    /// re-checked under the same lock as the atomic write. If the redacted
+    /// bytes cannot be written, the stale file is removed (fail closed).
+    func commitScrub(data: Data, snapshot: WidgetSnapshot, generation: Int, to url: URL) -> WidgetSnapshotCommitResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.generation == generation else { return .stale }
+        guard WidgetSnapshotStore.hideContent else { return .stale }
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            lastPublishedSnapshot = snapshot
+            lastPublishedData = data
+            return .written
+        } catch {
+            let writeError = error.localizedDescription
+            lastPublishedSnapshot = nil
+            lastPublishedData = nil
+            do {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
+                return .failed("redacted write failed (\(writeError)); stale snapshot removed")
+            } catch {
+                return .failed("redacted write failed (\(writeError)); removal failed (\(error.localizedDescription))")
+            }
+        }
+    }
+
+    /// Remove an unreadable/corrupt existing snapshot during a privacy scrub,
+    /// serialized against publishes and generation-checked.
+    func removeUnreadableSnapshot(at url: URL, generation: Int) -> WidgetSnapshotScrubResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.generation == generation else { return .stale }
+        guard WidgetSnapshotStore.hideContent else { return .stale }
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            lastPublishedSnapshot = nil
+            lastPublishedData = nil
+            return .removed
+        } catch {
+            lastPublishedSnapshot = nil
+            lastPublishedData = nil
             return .failed(error.localizedDescription)
         }
     }
 }
 
-/// Serial background executor for snapshot encoding, atomic file writes and
-/// WidgetKit timeline reloads. Actor isolation keeps one write at a time; the
-/// gate re-checks that the request still owns the latest generation before
-/// and during commit, so a slow old encode can never overwrite a newer result.
+/// Serial background executor for snapshot encoding, privacy scrubbing,
+/// atomic file writes and WidgetKit timeline reloads. Actor isolation keeps
+/// one write at a time; the gate re-checks that the request still owns the
+/// latest generation before and during commit, so a slow old encode can never
+/// overwrite a newer or redacted result. The coordinator never encodes or
+/// writes snapshot bytes itself.
 private actor WidgetSnapshotDiskWriter {
     static let shared = WidgetSnapshotDiskWriter()
 
@@ -310,6 +425,51 @@ private actor WidgetSnapshotDiskWriter {
             WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
         }
         return result
+    }
+
+    /// Replace an existing snapshot with its redacted form, or remove it when
+    /// it cannot be decoded. Pure FileManager/JSON work stays on this actor;
+    /// only the generation/privacy decision and atomic commit take the gate
+    /// lock, which is also what serializes this against `publish`.
+    func scrub(generation: Int, gate: WidgetSnapshotWriteGate) -> WidgetSnapshotScrubResult {
+        guard gate.isCurrent(generation) else { return .stale }
+        guard WidgetSnapshotStore.hideContent else { return .stale }
+        guard let url = WidgetSnapshotStore.snapshotURL else { return .missing }
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        guard let redacted = WidgetSnapshotStore.redactedSnapshot(at: url) else {
+            let removed = gate.removeUnreadableSnapshot(at: url, generation: generation)
+            if case .removed = removed { reloadTimelines() }
+            return removed
+        }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(redacted)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+        } catch {
+            let message = error.localizedDescription
+            let removed = gate.removeUnreadableSnapshot(at: url, generation: generation)
+            if case .removed = removed { reloadTimelines() }
+            if case .failed(let removeMessage) = removed {
+                return .failed("redacted encode failed (\(message)); removal failed (\(removeMessage))")
+            }
+            return .failed("redacted encode failed (\(message)); stale snapshot removed")
+        }
+        let result = gate.commitScrub(data: data, snapshot: redacted, generation: generation, to: url)
+        switch result {
+        case .written:
+            reloadTimelines()
+            return .scrubbed
+        case .stale:
+            return .stale
+        case .unchanged:
+            return .scrubbed
+        case .failed(let message):
+            // commitScrub already tried to remove the file; refresh timelines
+            // so the extension cannot keep showing the stale preview.
+            reloadTimelines()
+            return .failed(message)
+        }
     }
 
     func reloadTimelines() {

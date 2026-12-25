@@ -202,6 +202,14 @@ struct MinisApp: App {
         // Cold start only (this init runs once per process) and at background
         // priority: it competes with nothing, and a zombie that survives one
         // extra launch costs nothing.
+        //
+        // [R19.6 E1] The one-shot data migrations are registered with
+        // LaunchRecoveryGate (synchronously, before anything can start a user
+        // restore) and admitted through LaunchTaskBudget's `.background`
+        // class, so they yield to active foreground chat/tool work instead of
+        // competing with it, while a user-initiated restore/export waits for
+        // the gate before touching the same stores.
+        LaunchRecoveryGate.shared.registerLaunchMaintenance()
         Task.detached(priority: .background) {
             // [T-ios27-scene-create-watchdog] Run the one-shot data migrations
             // that used to sit inside ChatStore's dispatch_once (the part_flags
@@ -213,8 +221,17 @@ struct MinisApp: App {
             //
             // Ordered before the zombie sweep so the schema is fully settled
             // before that query runs; both are idempotent and actor-serialised.
-            await ChatStore.shared.runDeferredMigrations()
-            await ChatStore.shared.sweepZombieChildSessions()
+            do {
+                try await LaunchRecoveryGate.shared.runLaunchMaintenance(name: "launch-chatstore-migrations") {
+                    await ChatStore.shared.runDeferredMigrations()
+                    await ChatStore.shared.sweepZombieChildSessions()
+                }
+            } catch {
+                // Admission was refused (only possible if this task is
+                // cancelled before it starts). The migrations are one-shot and
+                // idempotent; the next launch retries them.
+                NSLog("[Launch] chat-store maintenance not admitted: %@", error.localizedDescription)
+            }
         }
     }
 
@@ -388,50 +405,79 @@ struct MinisApp: App {
                     // itself is cheap (100ms poll on a background thread,
                     // observer write on each runloop hop).
                     StreamingHangLogger.shared.acquireProcessRootOnce(reason: "app-launch always-on")
-                    // [T-ios-backup-shared-leak] One-shot migration: an earlier
-                    // build delivered backup packages into shared/Backups/,
-                    // which is bind-mounted into the guest at /var/minis/shared
-                    // and is itself the Shared Files backup category. Move any
-                    // leftovers out of the agent-visible workspace.
-                    BackupDelivery.migrateLegacySharedBackups()
-                    // [T-ios-backup-rollback-persistence] If a restore was
-                    // killed mid-flight, put back whatever snapshot survived
-                    // and log it — previously nothing knew a restore had even
-                    // been interrupted.
-                    BackupRestoreJournal.reconcileAtLaunch()
-                    // [review I6] Remove staging trees no marker points at.
-                    // `defer` cleanup only runs when the process survives, so
-                    // an export killed mid-flight used to leave hundreds of MB
-                    // in tmp/ that nothing ever swept.
-                    BackupExportJournal.sweepAbandoned()
-                    // A run still marked .running means the app died mid
-                    // backup; without this the list shows a spinner forever
-                    // for something that will never finish.
-                    BackupHistory.shared.reconcileInterrupted()
-                    // NOTE: deliberately NOT releasing the backup keep-alive
-                    // here. It looks like useful belt-and-braces and is
-                    // actually all downside:
-                    //   - it cannot recover anything. `activated` is a static
-                    //     in memory, so a killed process zeroes it (and the
-                    //     audio session dies with the process anyway) — on the
-                    //     next launch the call is a no-op;
-                    //   - the ONLY state in which it would do something is when
-                    //     a backup is genuinely running, and .onAppear has no
-                    //     once-guard, so a root-view rebuild would cut the
-                    //     session of a live backup and leave it ~30s of
-                    //     beginBackgroundTask before iOS suspends it.
-                    // Ownership is enforced where it belongs, by the run token
-                    // in BackupRunController.finished(token:).
-                    // Migrate legacy provider config on first launch after upgrade
-                    ProviderMigration.migrateIfNeeded(store: ProviderConfigStore.shared)
-                    // Refresh model lists once per day to keep them current
-                    ProviderConfigStore.shared.refreshAllModelsIfNeeded()
-                    // [T-mimo-shadow-voice] One-time upgrade fix: force-refresh
-                    // mixed-modality providers (MiMo/DashScope) mis-classified by
-                    // the old voice-only whitelist, so their text models + shadow
-                    // voice rows recover promptly without waiting for a natural refresh.
-                    ProviderConfigStore.shared.migrateVoiceModalityIfNeeded()
-                    ProviderConfigStore.shared.repairMisdetectedEndpointFormats()
+                    // [R19.6 E1] Launch-time recovery + migrations are
+                    // correctness-critical, so they still run in this order and
+                    // user-initiated restore/export awaits LaunchRecoveryGate
+                    // before starting (see BackupImporter/BackupExporter). They
+                    // no longer run inline on the main thread inside this
+                    // `.onAppear` transaction: the task is registered
+                    // synchronously and admitted through LaunchTaskBudget's
+                    // `.background` class, yielding to foreground chat/tool
+                    // work instead of competing with the first frame. The
+                    // MainActor-owned stores hop to main only for the state
+                    // they own; the file-only steps stay on this task.
+                    LaunchRecoveryGate.shared.registerLaunchMaintenance()
+                    Task.detached(priority: .utility) {
+                        do {
+                            try await LaunchRecoveryGate.shared.runLaunchMaintenance(name: "launch-recovery-migrations") {
+                                // [T-ios-backup-shared-leak] One-shot migration: an earlier
+                                // build delivered backup packages into shared/Backups/,
+                                // which is bind-mounted into the guest at /var/minis/shared
+                                // and is itself the Shared Files backup category. Move any
+                                // leftovers out of the agent-visible workspace.
+                                BackupDelivery.migrateLegacySharedBackups()
+                                // [T-ios-backup-rollback-persistence] If a restore was
+                                // killed mid-flight, put back whatever snapshot survived
+                                // and log it — previously nothing knew a restore had even
+                                // been interrupted.
+                                BackupRestoreJournal.reconcileAtLaunch()
+                                // [review I6] Remove staging trees no marker points at.
+                                // `defer` cleanup only runs when the process survives, so
+                                // an export killed mid-flight used to leave hundreds of MB
+                                // in tmp/ that nothing ever swept.
+                                BackupExportJournal.sweepAbandoned()
+                                await MainActor.run {
+                                    // A run still marked .running means the app died mid
+                                    // backup; without this the list shows a spinner forever
+                                    // for something that will never finish.
+                                    BackupHistory.shared.reconcileInterrupted()
+                                    // NOTE: deliberately NOT releasing the backup keep-alive
+                                    // here. It looks like useful belt-and-braces and is
+                                    // actually all downside:
+                                    //   - it cannot recover anything. `activated` is a static
+                                    //     in memory, so a killed process zeroes it (and the
+                                    //     audio session dies with the process anyway) — on the
+                                    //     next launch the call is a no-op;
+                                    //   - the ONLY state in which it would do something is when
+                                    //     a backup is genuinely running, and .onAppear has no
+                                    //     once-guard, so a root-view rebuild would cut the
+                                    //     session of a live backup and leave it ~30s of
+                                    //     beginBackgroundTask before iOS suspends it.
+                                    // Ownership is enforced where it belongs, by the run token
+                                    // in BackupRunController.finished(token:).
+                                    // Migrate legacy provider config on first launch after upgrade
+                                    ProviderMigration.migrateIfNeeded(store: ProviderConfigStore.shared)
+                                    // Refresh model lists once per day to keep them current
+                                    ProviderConfigStore.shared.refreshAllModelsIfNeeded()
+                                    // [T-mimo-shadow-voice] One-time upgrade fix: force-refresh
+                                    // mixed-modality providers (MiMo/DashScope) mis-classified by
+                                    // the old voice-only whitelist, so their text models + shadow
+                                    // voice rows recover promptly without waiting for a natural refresh.
+                                    ProviderConfigStore.shared.migrateVoiceModalityIfNeeded()
+                                    ProviderConfigStore.shared.repairMisdetectedEndpointFormats()
+                                }
+                                // [T-tools-granular-switches] Carry the one-round master
+                                // Tools switch forward into the per-tool Agents switch.
+                                AgentToolSwitch.migrateLegacyIfNeeded()
+                            }
+                        } catch {
+                            NSLog("[Launch] recovery/migration maintenance not admitted: %@", error.localizedDescription)
+                        }
+                        await MainActor.run {
+                            // For existing users with no model groups, create a default group silently
+                            Task { await ProviderConfigStore.shared.createDefaultGroupIfNeeded() }
+                        }
+                    }
                     // [R19.4 perf] Warm the models.dev release index off the
                     // main thread, after a short delay so the first frame and
                     // launch burst settle first. The Providers list used to
@@ -450,11 +496,6 @@ struct MinisApp: App {
                             ModelsDevAPI.prewarmReleaseIndex()
                         }
                     }
-                    // [T-tools-granular-switches] Carry the one-round master
-                    // Tools switch forward into the per-tool Agents switch.
-                    AgentToolSwitch.migrateLegacyIfNeeded()
-                    // For existing users with no model groups, create a default group silently
-                    Task { await ProviderConfigStore.shared.createDefaultGroupIfNeeded() }
                     shareLog.info("[Share] onAppear — checking for pending share")
                     shareCoordinator.checkForPendingShare()
                     // Set up background keep-alive manager

@@ -253,14 +253,15 @@ struct BackupHistoryDetailView: View {
             do {
                 // [T-restore-list-sync-race] Awaited: see ServerPackageListView.reload().
                 await RcloneRemoteStore.syncToRcloneAndWait()
-                try await Task.detached(priority: .utility) {
+                // [R19.6 E3] Blocking cgo RPC: off-pool + `.network` background lease.
+                try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                     // Reconstruct the key the same way listPackages does, so a
                     // path-style remote (SFTP absolute paths, server-root
                     // WebDAV) resolves identically.
                     let pkg = RcloneTransfer.RemotePackage(
                         key: remote.join(name), displayName: name, size: 0, modified: nil)
                     try RcloneTransfer.deletePackage(pkg, from: remote)
-                }.value
+                }
             } catch {
                 Self.logger.error(
                     "[Backup] deleting '\(name)' from '\(outcome.name)' failed: \(error.localizedDescription)")

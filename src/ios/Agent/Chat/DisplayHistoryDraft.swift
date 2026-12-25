@@ -56,8 +56,8 @@ struct ChatMessageDraft: Sendable {
 
     /// Main-actor only. Allocates the observable objects from immutable data;
     /// no parsing, regex or JSON work happens here.
-    func materialize() -> ChatMessage {
-        let msg = ChatMessage(role: role, content: content)
+    func materialize(id: UUID = UUID()) -> ChatMessage {
+        let msg = ChatMessage(id: id, role: role, content: content)
         msg.blocks = blocks.map { $0.materialize() }
         msg.attachments = attachments
         msg.usage = usage

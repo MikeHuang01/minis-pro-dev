@@ -7,6 +7,7 @@
 
 #import "ISHKernel.h"
 #import "CurrentRoot.h"
+#import "ISHTTYOutputQueue.h"
 #import "../Diagnostics/CrashSignalHandler.h"   // minis_crash_signal_record
 #import "../Diagnostics/CrashSignalPolicy.h"    // minis_signal_finish
 #import "Minis-Swift.h"   // MinisContainerDns (ContainerDnsSettings, NetworkMonitor.swift)
@@ -1347,33 +1348,137 @@ static BOOL ish_ios_self_map_selftest(void) {
 
 #pragma mark - TTY Driver
 
-// TTY write callback - sends output to UI
+// [R19.6 E4] Bounded hand-off between iSH TTY writers and the main-queue
+// terminal consumer. See ISHTTYOutputQueue.h for the full contract.
+//
+// Capacity is deliberately small (2 MiB ring, 1 MiB high watermark) relative
+// to the staging buffer's 64 MiB spool: this is the *backpressure* boundary.
+// Once a guest writer has pushed 1 MiB ahead of the UI it blocks (on its own
+// worker thread, never on the main thread) until the main-queue drain below
+// frees space. Echo / O_NONBLOCK / main-thread writers never wait and use the
+// queue's bounded drop-oldest path instead.
+#define ISH_TTY_OUTPUT_QUEUE_CAPACITY (2u * 1024u * 1024u)
+#define ISH_TTY_OUTPUT_QUEUE_HIGH_WATERMARK (1u * 1024u * 1024u)
+#define ISH_TTY_OUTPUT_DRAIN_CHUNK (64u * 1024u)
+#define ISH_TTY_OUTPUT_DRAIN_TURN_BYTES (256u * 1024u)
+
+static ish_tty_output_queue_t g_tty_output_queue;
+static pthread_once_t g_tty_output_queue_once = PTHREAD_ONCE_INIT;
+static _Atomic bool g_tty_output_drain_scheduled = false;
+
+static void ish_tty_output_queue_init_once(void) {
+    if (!ish_tty_output_queue_init(&g_tty_output_queue,
+                                   ISH_TTY_OUTPUT_QUEUE_CAPACITY,
+                                   ISH_TTY_OUTPUT_QUEUE_HIGH_WATERMARK)) {
+        NSLog(@"ISHKernel: failed to allocate the bounded TTY output queue");
+    }
+}
+
+static inline void ish_tty_output_queue_ensure(void) {
+    pthread_once(&g_tty_output_queue_once, ish_tty_output_queue_init_once);
+}
+
+static void ish_tty_drain_on_main(void);
+
+/// Arm exactly one main-queue drain block. Producers call this after a
+/// successful push; the consumer re-arms itself while bytes remain.
+static void ish_tty_schedule_drain(void) {
+    ish_tty_output_queue_ensure();
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_tty_output_drain_scheduled, &expected, true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ish_tty_drain_on_main();
+    });
+}
+
+/// Deliver one chunk on the main queue exactly like the old per-write block
+/// did: command-completion capture, the terminal output callback, then the
+/// notification. `data` is only valid for the duration of this call.
+static void ish_tty_deliver_chunk(NSData *data) {
+    ISHKernel *kernel = g_sharedKernel;
+    if (kernel) {
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        [kernel handleCommandOutputInternal:text];
+    }
+    ISHOutputCallback callback = kernel.outputCallback;
+    if (callback) {
+        callback(data);
+    } else {
+        NSLog(@"ISHKernel: Warning - no output callback set");
+    }
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:ISHTerminalOutputNotification
+        object:nil
+        userInfo:@{@"data": data}];
+}
+
+/// Main-queue consumer. Drains at most ISH_TTY_OUTPUT_DRAIN_TURN_BYTES per
+/// turn (yielding to touch/keyboard input between turns) and never touches
+/// the disk: the terminal callback only appends to the staging buffer, whose
+/// own serial I/O queue does the spilling. Popping frees queue space and
+/// wakes any guest writer blocked on the high watermark.
+static void ish_tty_drain_on_main(void) {
+    ish_tty_output_queue_ensure();
+    uint8_t *scratch = (uint8_t *)malloc(ISH_TTY_OUTPUT_DRAIN_CHUNK);
+    if (scratch == NULL) {
+        atomic_store(&g_tty_output_drain_scheduled, false);
+        return;
+    }
+    size_t drainedThisTurn = 0;
+    while (drainedThisTurn < ISH_TTY_OUTPUT_DRAIN_TURN_BYTES) {
+        size_t n = ish_tty_output_queue_pop_utf8(&g_tty_output_queue, scratch, ISH_TTY_OUTPUT_DRAIN_CHUNK);
+        if (n == 0) break;
+        @autoreleasepool {
+            // Copy: notification observers may retain `data` past this turn,
+            // while `scratch` is reused for the next chunk and then freed.
+            NSData *data = [NSData dataWithBytes:scratch length:n];
+            ish_tty_deliver_chunk(data);
+        }
+        drainedThisTurn += n;
+    }
+    free(scratch);
+    if (ish_tty_output_queue_count(&g_tty_output_queue) > 0) {
+        // More bytes are queued: keep the scheduled flag set and yield one
+        // main-queue turn so UI input interleaves with the output.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ish_tty_drain_on_main();
+        });
+        return;
+    }
+    atomic_store(&g_tty_output_drain_scheduled, false);
+    // A producer may have pushed after the count() above but before the store
+    // observed drain_scheduled == true and skipped scheduling. Re-check and
+    // re-arm so no byte is ever stranded in the queue.
+    if (ish_tty_output_queue_count(&g_tty_output_queue) > 0) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&g_tty_output_drain_scheduled, &expected, true)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ish_tty_drain_on_main();
+            });
+        }
+    }
+}
+
+// TTY write callback - hands output to the bounded queue and (optionally)
+// blocks the calling guest thread until the main-queue consumer has room.
 static int ish_tty_write(struct tty *tty, const void *buf, size_t len, bool blocking) {
     if (len == 0) return 0;
-
-    NSData *data = [NSData dataWithBytes:buf length:len];
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // If we're waiting for command completion, buffer the output
-        if (g_sharedKernel) {
-            [g_sharedKernel handleCommandOutputInternal:text];
-        }
-
-        // Call output callback if set
-        if (g_sharedKernel.outputCallback) {
-            g_sharedKernel.outputCallback(data);
-        } else {
-            NSLog(@"ISHKernel: Warning - no output callback set");
-        }
-
-        // Also post notification
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:ISHTerminalOutputNotification
-            object:nil
-            userInfo:@{@"data": data}];
-    });
-
+    ish_tty_output_queue_ensure();
+    // Never wait on the main thread: main IS the consumer here, so waiting
+    // would deadlock. Echo (tty_echo) and O_NONBLOCK writers arrive with
+    // `blocking == false` and must not stall the kernel path either; they use
+    // the queue's bounded drop-oldest path. Guest writers on their own worker
+    // threads (tty_write unlocked tty->lock before calling us) wait on the
+    // condition until the drain frees space, the queue is cancelled/reset
+    // (boot/dealloc), or the callback owner changes (interrupt).
+    bool mayBlock = blocking && pthread_main_np() == 0;
+    ssize_t accepted = ish_tty_output_queue_push(&g_tty_output_queue, buf, len, mayBlock);
+    if (accepted < 0) {
+        // Closed, cancelled or interrupted by a teardown: report EINTR so the
+        // guest retries instead of believing the bytes were delivered.
+        return _EINTR;
+    }
+    ish_tty_schedule_drain();
     return (int)len;
 }
 
@@ -1485,8 +1590,28 @@ static void handle_process_exit(struct task *task, int code) {
         _consoleTTY = NULL;
         _commandOutputBuffer = [NSMutableString new];
         _commandQueue = dispatch_queue_create("com.minisapp.ish.command", DISPATCH_QUEUE_SERIAL);
+        ish_tty_output_queue_ensure();
     }
     return self;
+}
+
+- (void)dealloc {
+    // [R19.6 E4] Wake any guest writer still parked on the bounded output
+    // queue so it cannot wait on a condition nobody will consume again.
+    ish_tty_output_queue_cancel(&g_tty_output_queue);
+}
+
+// [R19.6 E4] Custom setter (the getter/ivar stay synthesized). Installing or
+// clearing the terminal callback changes the consumer owner: wake producers
+// blocked on a full queue so they re-check instead of sleeping across a
+// terminal teardown/replacement. `interrupt` does not close the queue, so a
+// later callback (or command capture without any terminal VM) still works.
+- (void)setOutputCallback:(ISHOutputCallback)outputCallback {
+    @synchronized(self) {
+        _outputCallback = [outputCallback copy];
+    }
+    ish_tty_output_queue_ensure();
+    ish_tty_output_queue_interrupt(&g_tty_output_queue);
 }
 
 - (BOOL)isBooted {
@@ -1498,6 +1623,11 @@ static void handle_process_exit(struct task *task, int code) {
         NSLog(@"ISHKernel: Already booted");
         return 0;
     }
+
+    // [R19.6 E4] A fresh boot starts from an empty bounded queue and wakes any
+    // producer parked on a previous generation (which returns EINTR).
+    ish_tty_output_queue_ensure();
+    ish_tty_output_queue_reset(&g_tty_output_queue);
 
     int err;
 

@@ -86,6 +86,31 @@ struct DisplayHistoryStorePage: @unchecked Sendable {
     /// True when at least one row exists strictly before the oldest returned
     /// row (the caller can ask for another page).
     let hasEarlier: Bool
+    /// R19.6 P2: COMPLETE persisted row count of the session (not the page /
+    /// window size). Consumers that label a compact divider or a fold boundary
+    /// use this / the persisted marker count instead of counting loaded rows.
+    let totalRowCount: Int
+    /// R19.6 P2: stable keyset anchor of the oldest returned row. Present even
+    /// when a single turn exceeds the lookback ceiling and the page had to be
+    /// cut mid-turn; the next page keys off this cursor, never a row index.
+    let boundaryCursor: DisplayHistoryCursor?
+    /// True only when the lookback ceiling cut a single oversized turn before
+    /// any visible turn boundary was reached.
+    let startsMidTurn: Bool
+
+    init(messages: [RawMessage],
+         descriptors: [DisplayHistoryRowDescriptor],
+         hasEarlier: Bool,
+         totalRowCount: Int = 0,
+         boundaryCursor: DisplayHistoryCursor? = nil,
+         startsMidTurn: Bool = false) {
+        self.messages = messages
+        self.descriptors = descriptors
+        self.hasEarlier = hasEarlier
+        self.totalRowCount = totalRowCount
+        self.boundaryCursor = boundaryCursor
+        self.startsMidTurn = startsMidTurn
+    }
 }
 
 /// R19.2 D1: why an in-place `updateMessageParts` did not commit. The Bool
@@ -679,6 +704,47 @@ extension ChatStore {
 
     // MARK: - R19.2 P2: bounded display-history page reads
 
+    /// R19.6 P2: read the COMPLETE local transcript in bounded keyset
+    /// segments (fixed SQL LIMIT per query). Same canonical row order and
+    /// decode as `loadMessages`, without one unbounded full-table read.
+    func loadAllMessagesSegmented(
+        sessionId: String,
+        segmentRowBudget: Int = DisplayHistoryPagePolicy.defaultRemoteSegmentRows
+    ) -> [RawMessage] {
+        let budget = max(1, min(segmentRowBudget, DisplayHistoryPagePolicy.maxRemoteSegmentRows))
+        var descending: [RawMessage] = []
+        var cursor: DisplayHistoryCursor?
+        while true {
+            let page = readDisplayRowsDescending(sessionId: sessionId, before: cursor, limit: budget)
+            guard !page.messages.isEmpty else { break }
+            descending.append(contentsOf: page.messages)
+            guard page.hasEarlier, let oldest = page.descriptors.last?.cursor else { break }
+            cursor = oldest
+        }
+        return Array(descending.reversed())
+    }
+
+    /// R19.6 P2: the canonical LAST persisted row of a session (tail order is
+    /// `sort_order, created_at, id`). Used for interrupted-marker detection
+    /// without loading or decoding the whole transcript.
+    func lastMessageRow(sessionId: String) -> RawMessage? {
+        let sql = """
+            SELECT \(Self.displayPageColumns)
+            FROM messages WHERE session_id = ?
+            ORDER BY sort_order DESC, created_at DESC, id DESC
+            LIMIT 1
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard Self.bindTextChecked(stmt, at: 1, value: sessionId),
+              sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.decodeDisplayPageRow(stmt)
+    }
+
     /// R19.2 P2: per-process "did we already ensure the paging index" flag.
     ///
     /// A reference box rather than a mutable `static var`: a mutable static on
@@ -738,10 +804,15 @@ extension ChatStore {
     ) -> DisplayHistoryStorePage {
         var budget = max(1, pageRowBudget)
         let hardLimit = max(budget, DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
+        // R19.6 P2: complete persisted total, independent of the page/window
+        // size (used by divider / fold labels instead of counting loaded rows).
+        let totalCount = displayRowCount(sessionId: sessionId)
         while true {
             let rawPage = readDisplayRowsDescending(sessionId: sessionId, before: nil, limit: budget)
             guard !rawPage.messages.isEmpty else {
-                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false)
+                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false,
+                                               totalRowCount: totalCount, boundaryCursor: nil,
+                                               startsMidTurn: false)
             }
             let descriptors = rawPage.descriptors
             // Oldest row = last element of the DESC read.
@@ -750,10 +821,19 @@ extension ChatStore {
             if hasBoundary || reachedStart || budget >= hardLimit {
                 let ascMessages = Array(rawPage.messages.reversed())
                 let ascDescriptors = Array(descriptors.reversed())
+                let end = DisplayHistoryPagePolicy.pageEnd(
+                    oldestRowIsBoundary: hasBoundary,
+                    reachedSessionStart: reachedStart,
+                    budget: budget,
+                    hardLimit: hardLimit
+                )
                 return DisplayHistoryStorePage(
                     messages: ascMessages,
                     descriptors: ascDescriptors,
-                    hasEarlier: rawPage.hasEarlier
+                    hasEarlier: rawPage.hasEarlier,
+                    totalRowCount: totalCount,
+                    boundaryCursor: ascDescriptors.first?.cursor,
+                    startsMidTurn: end.isMidTurnSlice
                 )
             }
             budget = min(hardLimit, budget * 2)
@@ -774,19 +854,33 @@ extension ChatStore {
     ) -> DisplayHistoryStorePage {
         var budget = max(1, pageRowBudget)
         let hardLimit = max(budget, DisplayHistoryPagePolicy.maxAlignmentLookbackRows)
+        let totalCount = displayRowCount(sessionId: sessionId)
         while true {
             let rawPage = readDisplayRowsDescending(sessionId: sessionId, before: cursor, limit: budget)
             guard !rawPage.messages.isEmpty else {
-                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false)
+                return DisplayHistoryStorePage(messages: [], descriptors: [], hasEarlier: false,
+                                               totalRowCount: totalCount, boundaryCursor: nil,
+                                               startsMidTurn: false)
             }
             let descriptors = rawPage.descriptors
             let reachedStart = !rawPage.hasEarlier
             let hasBoundary = descriptors.last.map(DisplayHistoryPagePolicy.isTurnBoundary) ?? false
             if hasBoundary || reachedStart || budget >= hardLimit {
+                let ascMessages = Array(rawPage.messages.reversed())
+                let ascDescriptors = Array(descriptors.reversed())
+                let end = DisplayHistoryPagePolicy.pageEnd(
+                    oldestRowIsBoundary: hasBoundary,
+                    reachedSessionStart: reachedStart,
+                    budget: budget,
+                    hardLimit: hardLimit
+                )
                 return DisplayHistoryStorePage(
-                    messages: Array(rawPage.messages.reversed()),
-                    descriptors: Array(descriptors.reversed()),
-                    hasEarlier: rawPage.hasEarlier
+                    messages: ascMessages,
+                    descriptors: ascDescriptors,
+                    hasEarlier: rawPage.hasEarlier,
+                    totalRowCount: totalCount,
+                    boundaryCursor: ascDescriptors.first?.cursor,
+                    startsMidTurn: end.isMidTurnSlice
                 )
             }
             budget = min(hardLimit, budget * 2)
@@ -797,8 +891,16 @@ extension ChatStore {
     /// a single indexed scalar read used to project a compact marker's anchor
     /// onto the bounded first screen WITHOUT decoding the session's parts.
     /// Returns nil when the row is gone (orphaned marker anchor).
-    func messageSortOrder(sessionId: String, id: String) -> Int? {
-        let sql = "SELECT sort_order FROM messages WHERE session_id = ? AND id = ? LIMIT 1"
+    /// R19.6 P2: stable `(sort_order, created_at, id)` cursor of ONE persisted
+    /// row. Same sort_order AND same timestamp still resolve by the persisted
+    /// row id; never assume a single row per timestamp or that the window's
+    /// first matching sortOrder is the anchor.
+    func messageOrderCursor(sessionId: String, id: String) -> DisplayHistoryCursor? {
+        let sql = """
+            SELECT sort_order, created_at, id FROM messages
+            WHERE session_id = ? AND id = ?
+            ORDER BY sort_order ASC, created_at ASC, id ASC LIMIT 1
+            """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             sqlite3_finalize(stmt)
@@ -808,7 +910,17 @@ extension ChatStore {
         var ok = Self.bindTextChecked(stmt, at: 1, value: sessionId)
         ok = Self.bindTextChecked(stmt, at: 2, value: id) && ok
         guard ok, sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return Int(sqlite3_column_int64(stmt, 0))
+        guard let idText = sqlite3_column_text(stmt, 2) else { return nil }
+        return DisplayHistoryCursor(
+            sortOrder: Int(sqlite3_column_int64(stmt, 0)),
+            createdAt: sqlite3_column_double(stmt, 1),
+            id: String(cString: idText)
+        )
+    }
+
+    /// Sort order of one persisted row (stable id + created_at tie-break).
+    func messageSortOrder(sessionId: String, id: String) -> Int? {
+        messageOrderCursor(sessionId: sessionId, id: id)?.sortOrder
     }
 
     /// Number of display-visible rows in a session (the same filter the UI
@@ -830,6 +942,16 @@ extension ChatStore {
     /// `(created_at, id)` tie-breakers — the same row `ORDER BY` would put first,
     /// which is what a display window's `sourceSortOrder` refers to.
     func displayCursor(sessionId: String, sortOrder: Int) -> DisplayHistoryCursor? {
+        displayCursor(sessionId: sessionId, sortOrder: sortOrder, id: nil)
+    }
+
+    /// R19.6 P2: resolve the cursor of a display row by its STABLE persisted
+    /// id when known, so two rows sharing a sort_order never select each
+    /// other's position. Falls back to the canonical first row at sortOrder.
+    func displayCursor(sessionId: String, sortOrder: Int, id: String?) -> DisplayHistoryCursor? {
+        if let id, !id.isEmpty {
+            return messageOrderCursor(sessionId: sessionId, id: id)
+        }
         let sql = """
             SELECT sort_order, created_at, id FROM messages
             WHERE session_id = ? AND sort_order = ?
@@ -950,7 +1072,8 @@ extension ChatStore {
                 ),
                 role: raw.role.rawValue,
                 isInternalBridge: raw.isInternalBridge,
-                isInvisibleCarrier: raw.isToolResultOnly || raw.isInternalResultCarrier
+                isInvisibleCarrier: raw.isToolResultOnly || raw.isInternalResultCarrier,
+                isInvisibleReminder: Self.isInvisibleUserReminderRow(raw)
             ))
         }
         let hasEarlier = decoded.count > probeLimit
@@ -959,6 +1082,21 @@ extension ChatStore {
             descriptors.removeLast(descriptors.count - probeLimit)
         }
         return (decoded, descriptors, hasEarlier)
+    }
+
+    /// R19.6 P2: user row that renders NO bubble because its whole text is
+    /// the app's own `<system-reminder>` note (or it is whitespace-only).
+    /// Must not be used as a visible page / turn boundary.
+    static func isInvisibleUserReminderRow(_ raw: RawMessage) -> Bool {
+        guard raw.role == .user, !raw.isToolResultOnly, !raw.isInternalResultCarrier else { return false }
+        var text = ""
+        for part in raw.parts {
+            if case .text(let s) = part { text += s } else { return false }
+        }
+        guard !raw.parts.isEmpty else { return false }
+        let visible = SystemReminderStripper.userBubbleText(text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return visible.isEmpty
     }
 
     /// Decode one `displayPageColumns` row into `RawMessage`. Mirrors the
@@ -1040,11 +1178,14 @@ extension ChatStore {
         // sort_order is enough in practice; ties are vanishingly rare and a
         // mis-pick there only changes a transient badge, never data.
         let sql = """
-            SELECT m.session_id, m.role, m.parts_json, m.created_at
-            FROM messages m
-            WHERE m.sort_order = (
-                SELECT MAX(m2.sort_order) FROM messages m2 WHERE m2.session_id = m.session_id
-            )
+            SELECT session_id, role, parts_json, created_at FROM (
+                SELECT m.session_id, m.role, m.parts_json, m.created_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY m.session_id
+                           ORDER BY m.sort_order DESC, m.created_at DESC, m.id DESC
+                       ) AS rn
+                FROM messages m
+            ) WHERE rn = 1
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }

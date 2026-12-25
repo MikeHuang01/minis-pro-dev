@@ -146,7 +146,8 @@ check("recent rows carry running/unread and unfinished list is populated", write
 let privacyKept = writerSource.contains("let preview = hideContent")
     && writerSource.contains("? \"\"")
     && writerSource.contains("WidgetSnapshot(hideContent: hideContent, recent: Array(recent), unfinished: unfinished)")
-    && writerSource.contains("WidgetSnapshotStore.scrubExistingSnapshot()")
+    && writerSource.contains("WidgetSnapshotStore.redactedSnapshot(at: url)")
+    && !writerSource.contains("scrubExistingSnapshot")
     && !writerSource.contains("unfinished=0")
 check("hideContent redacts preview before encoding; scrub and truthful log kept", privacyKept)
 let coordinatorBody = slice(writerSource, from: "final class WidgetSnapshotCoordinator",
@@ -157,20 +158,25 @@ let gateBody = slice(writerSource, from: "private final class WidgetSnapshotWrit
                      to: "private actor WidgetSnapshotDiskWriter") ?? ""
 let offMainSerial = !coordinatorBody.isEmpty && !diskWriterBody.isEmpty && !gateBody.isEmpty
     && coordinatorBody.contains("await WidgetSnapshotDiskWriter.shared.publish(")
-    && coordinatorBody.contains("writeGate.withLock { WidgetSnapshotStore.scrubExistingSnapshot() }")
+    && coordinatorBody.contains("await WidgetSnapshotDiskWriter.shared.scrub(")
+    && !coordinatorBody.contains("scrubExistingSnapshot")
     && !coordinatorBody.contains("JSONEncoder().encode")
     && !coordinatorBody.contains("data.write(")
     && !coordinatorBody.contains("WidgetCenter.shared.reloadTimelines")
     && diskWriterBody.contains("JSONEncoder().encode(snapshot)")
+    && diskWriterBody.contains("WidgetSnapshotStore.redactedSnapshot(at: url)")
+    && diskWriterBody.contains("gate.commitScrub(data: data")
     && diskWriterBody.contains("gate.commit(data: data")
     && diskWriterBody.contains("WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)")
     && gateBody.contains("data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])")
 check("encode/atomic write/reload run on background actor; main only gathers/scrubs", offMainSerial)
 let serializedDedupe = gateBody.contains("guard self.generation == generation else { return .stale }")
-    && gateBody.contains("lastPublishedSnapshot.hasSamePublishedContent(as: snapshot)")
-    && gateBody.contains("FileManager.default.fileExists(atPath: url.path)")
+    && gateBody.contains("cachedSnapshot.hasSamePublishedContent(as: snapshot)")
+    && gateBody.contains("existingData == cachedData")
+    && gateBody.contains("func commitScrub(")
+    && gateBody.contains("func removeUnreadableSnapshot(")
     && gateBody.contains("lastPublishedSnapshot = snapshot")
-    && coordinatorBody.contains("_ = writeGate.advance()")
+    && coordinatorBody.contains("let generation = writeGate.advance()")
     && coordinatorBody.contains("SessionBadgeStore.shared.$badgeStates")
     && coordinatorBody.contains("SessionActivityTracker.shared.$busySessions")
 check("generation gate guards commit/privacy scrub and dedupes existing snapshots", serializedDedupe)
@@ -191,31 +197,35 @@ let modelContract = snapshotSource.contains("struct WidgetSnapshot: Codable, Equ
     && snapshotSource.contains("unfinished: unfinished")
 check("snapshot value types stay Equatable/Sendable and redact previews only", modelContract)
 
-print("\n[3] Soul — delete only recorded donation identifiers")
-let tracksIdentifier = soulSource.contains("interaction.identifier = Self.interactionIdentifierPrefix + UUID().uuidString")
-    && soulSource.contains("let tracked = previousIdentifiers + [newIdentifier]")
-    && soulSource.contains("defaults.set(tracked, forKey: Self.identifiersKey)")
-    && soulSource.contains("defaults.stringArray(forKey: identifiersKey)")
-check("each donation assigns and persists its own interaction identifier", tracksIdentifier)
-if let setRange = soulSource.range(of: "defaults.set(tracked, forKey: Self.identifiersKey)"),
+print("\n[3] Soul — opaque hash ledger, exact owned identifiers only")
+let tracksIdentifier = soulSource.contains("interaction.identifier = donation.identifier")
+    && soulSource.contains("ShareContactDonationPolicy.identityHash(signature: signature)")
+    && soulSource.contains("identifier(forIdentityHash hash: String)")
+    && soulSource.contains("saveLedgerLocked(migrated, defaults: defaults)")
+    && soulSource.contains("ShareContactDonationPolicy.legacySignatureKey")
+    && soulSource.contains("ShareContactDonationPolicy.legacyIdentifiersKey")
+check("each donation uses a stable hashed identifier and migrates legacy bookkeeping", tracksIdentifier)
+if let setRange = soulSource.range(of: "Self.persistPlan(enabled: enabled"),
    let donateRange = soulSource.range(of: "interaction.donate {") {
-    check("identifier is recorded before donate hand-off", setRange.lowerBound < donateRange.lowerBound)
+    check("ledger is persisted before donate hand-off", setRange.lowerBound < donateRange.lowerBound)
 } else {
-    check("identifier is recorded before donate hand-off", false)
+    check("ledger is persisted before donate hand-off", false)
 }
-let usesScopedDelete = soulSource.contains("INInteraction.delete(with: identifiers)")
+let usesScopedDelete = soulSource.contains("INInteraction.delete(with: owned)")
     && !soulSource.contains("INInteraction.delete(withIdentifiers:")
-let revokeBody = slice(soulSource, from: "private static func revokeOwnDonations",
-                       to: "@MainActor\n    private func heroImage") ?? ""
-let ensureBody = slice(soulSource, from: "private func performDonationIfEnabled",
-                       to: "private static let signatureKey") ?? ""
-check("tracked donations are deleted by exact identifiers only",
-      usesScopedDelete && ensureBody.contains("Self.delete(identifiers: previousIdentifiers"))
-check("Soul never calls deleteAll; legacy untracked install only drops stale bookkeeping",
+    && soulSource.contains("ShareContactDonationPolicy.ownedIdentifiers(identifiers)")
+let applyBody = slice(soulSource, from: "private func applyPlan(",
+                      to: "@MainActor\n    private func heroImage") ?? ""
+check("tracked donations are deleted by exact owned identifiers only",
+      usesScopedDelete
+      && applyBody.contains("Self.delete(identifiers: plan.deleteIdentifiers")
+      && applyBody.contains("ShareContactDonationPolicy.donationFailed("))
+check("Soul never calls a blanket delete; legacy untracked install only has a revocable hash record",
       !soulSource.contains("deleteAll")
-      && revokeBody.contains("if !tracked.isEmpty")
-      && revokeBody.contains("defaults.removeObject(forKey: signatureKey)")
-      && !revokeBody.contains("INInteraction.delete("))
+      && soulSource.contains("guard isOwnedIdentifier(id), seen.insert(id).inserted")
+      && soulSource.contains("static func migrate(records: [Record], legacySignature: String?")
+      && soulSource.contains("defaults.removeObject(forKey: ShareContactDonationPolicy.legacySignatureKey)")
+      && !soulSource.contains("INInteraction.deleteAll"))
 let soulVisualsPreserved = soulSource.contains("SoulIconImage.decode(icon)")
     && soulSource.contains("image.pngData()")
     && soulSource.contains("INImage(imageData: data)")

@@ -245,12 +245,19 @@ class ISHTerminalViewModel: ObservableObject {
         // feed the whole pending buffer in one main-queue turn: large output
         // must yield to touch/keyboard events while preserving byte order.
         //
-        // [R19.5 E4] The staging buffer now copies bytes into its front
-        // memory window on append and spills/prefetches on a private serial
-        // I/O queue; this callback and the drain below never touch the disk.
-        // The spool is hard-capped per terminal (diskLimit) and drops+counts
-        // the oldest spooled bytes if a flood outruns the main-thread drain
-        // (blocking here would deadlock, because the drain also runs on main).
+        // [R19.5 E4] The staging buffer copies bytes into its front memory
+        // window on append and spills/prefetches on a private serial I/O queue;
+        // this callback and the drain below never touch the disk. The spool is
+        // hard-capped per terminal (diskLimit) and drops+counts the oldest
+        // spooled bytes if a flood outruns the main-thread drain (blocking here
+        // would deadlock, because the drain also runs on main).
+        //
+        // [R19.6 E4] Producer backpressure now lives one layer below, in the
+        // iSH TTY driver: `ish_tty_write` hands bytes to a bounded queue
+        // (ISHTTYOutputQueue.h) and guest writers on their own worker threads
+        // block there until the main-queue drain frees space. This callback is
+        // still delivered on the main queue (never blocks) and remains the
+        // second, hard 64 MiB safety boundary + drop marker.
         let pendingLock = NSLock()
         var drainScheduled = false
         // Capture the logger, not `self`: the global callback must stay valid
@@ -369,6 +376,16 @@ class ISHTerminalViewModel: ObservableObject {
             // only needs it is cleaner without capturing `self` at all.
             let bootLog = logger
             KernelBootThread.perform(work: {
+                // [R19.6 E3] RootFS install/unpack + kernel boot is heavy
+                // fileDecode work on this dedicated host thread (never the main
+                // thread and never a Swift-concurrency cooperative thread).
+                // Hold the foreground fileDecode lease across the lifecycle
+                // lock (lease -> lock order matches the RootFS view-model
+                // unpack closures, which take a background lease then the same
+                // lock), so boot unpacking cannot overlap a background unpack
+                // and cannot compete with foreground decoding.
+                let lease = HeavyResourceScheduler.acquireBlocking(.fileDecode, priority: 5)
+                defer { HeavyResourceScheduler.releaseBlocking(lease) }
                 return RootfsManager.shared.withLifecycleLock {
                     guard !RootfsMaintenanceState.shared.isActive else {
                         return .retryable("maintenance")

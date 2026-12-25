@@ -125,10 +125,13 @@ do {
           && load.contains("sessionMessageFingerprint("))
     check("loadSession: installs the lazy state and starts the background full load",
           load.contains("LazyModelHistoryRegistry.shared.reset(")
-          && load.contains("startModelHistoryLoad()"))
-    check("loadSession: remote read-only sessions keep the complete load (awaited inside loadSession)",
-          load.contains("if remoteDeviceId != nil {")
-          && load.contains("_ = await ensureModelHistoryLoaded(reason: \"loadSessionRemote\")"))
+          && load.contains("if remoteId == nil { startModelHistoryLoad() }"))
+    check("R19.6: remote read-only sessions use the SAME bounded Phase A, never a sync full load",
+          load.contains("let remoteId = remoteDeviceId")
+          && load.contains("deviceId: remoteId")
+          && !load.contains("ensureModelHistoryLoaded(reason: \"loadSessionRemote\")")
+          && !persistence.contains("loadRemoteMessages(")
+          && !persistence.contains("prepareOffMain("))
     check("loadSession: light tail does not read agentHistory",
           !between(persistence, "private func finishSessionLoadPresentationLightweight(", "// MARK: - R19.5 P2: lazy full model history")
               .contains("agentHistory"))
@@ -136,9 +139,13 @@ do {
     check("phaseA: nested loadMessages/prepareOffMain/agentHistory are absent",
           !phaseA.isEmpty && !phaseA.contains("loadMessages(") && !phaseA.contains("prepareOffMain(") && !phaseA.contains("agentHistory"))
     check("phaseA: reads ONE tail page via loadDisplayTailPage and converts ONLY its rows off-main",
-          phaseA.contains("await ChatStore.shared.loadDisplayTailPage(")
+          (phaseA.contains("await ChatStore.shared.loadDisplayTailPage(")
+            && phaseA.contains("await ChatStore.shared.loadRemoteDisplayTailPage("))
           && phaseA.contains("DisplayHistoryPreparer.prepareDisplayDraftsOffMain(")
           && phaseA.contains("rawMessages: page.messages"))
+    check("R19.6: phaseA carries the complete persisted total and mid-turn slice flag",
+          phaseA.contains("totalPersistedRowCount: page.totalRowCount")
+          && phaseA.contains("pageStartsMidTurn: page.startsMidTurn"))
     check("phaseA: commit is behind the shared generation/session/fingerprint/idle gate",
           phaseA.contains("DisplayHistoryCommitPolicy.accepts(")
           && phaseA.contains("fingerprintAfter == loadedFingerprint")
@@ -192,12 +199,16 @@ do {
 // --- performFullModelHistoryLoad: complete load + model-only conversion + retry ---
 do {
     let performStart = persistence.range(of: "private func performFullModelHistoryLoad(sessionId: String, generation: UInt64, reason: String) async -> Bool {")
-    let performEnd = persistence.range(of: "    /// Pre-R19.5 behaviour for read-only remote-device sessions only", range: performStart!.upperBound..<persistence.endIndex)
+    let performEnd = persistence.range(of: "    /// R19.5 P2: the ONE atomic commit of the complete model state.", range: performStart!.upperBound..<persistence.endIndex)
     let perform = String(persistence[performStart!.lowerBound..<performEnd!.lowerBound])
     check("perform: reads the COMPLETE local transcript and converts model-only off-main",
           perform.contains("await ChatStore.shared.loadMessages(sessionId: sessionId)")
           && perform.contains("DisplayHistoryPreparer.prepareModelHistoryOffMain(")
           && perform.contains("rawMessages: rawMessages, mediaBaseURL: mediaBaseURL"))
+    check("R19.6: remote on-demand ensure reads bounded segments, no full loadRemoteMessages",
+          perform.contains("loadAllRemoteMessagesSegmented(")
+          && !perform.contains("loadRemoteMessages(")
+          && perform.contains("logLabel: deviceId != nil ? \"remote-lazy\" : \"local-lazy\""))
     check("perform: fingerprint gate + bounded retry when a writer lands mid-load",
           perform.contains("let fingerprintAfter = await ChatStore.shared.sessionMessageFingerprint(sessionId: sessionId, deviceId: nil)")
           && perform.contains("guard fingerprintAfter == loadedFingerprint else { continue }")
@@ -256,7 +267,8 @@ do {
     let projection = between(persistence, "private func compactProjectionForFirstScreen(", "/// Apply a resolved compact marker to the BOUNDED window")
     check("marker: first-screen projection uses the page in hand, else ONE indexed sortOrder lookup",
           projection.contains("rawPage.first(where: { $0.id == lcmId })")
-          && projection.contains("await ChatStore.shared.messageSortOrder(sessionId: sessionId, id: lcmId)")
+          && projection.contains("ChatStore.shared.messageOrderCursor(sessionId: sessionId, id: lcmId)")
+          && projection.contains("remoteMessageOrderCursor(")
           && !projection.contains("loadMessages(")
           && !projection.contains("agentHistory"))
     check("marker: v2 / compactAll place the divider after the anchor, legacy compactBefore before it",
@@ -270,7 +282,12 @@ do {
     check("marker: projection inserts the divider in the window and grays only rows before it",
           apply.contains("let insertIdx = projection.dividerAfterAnchor ? uiIdx + 1 : uiIdx")
           && apply.contains("result.insert(divider, at: insertIdx)")
-          && apply.contains("for i in 0..<insertIdx where result[i].role != .systemInfo {"))
+          && apply.contains("for i in 0..<insertIdx where result[i].role != .systemInfo {")
+          && apply.contains("content: \"\\(marker.compactedCount) messages compacted\""))
+    check("R19.6 marker: stable persisted id resolves the UI anchor before the sort range",
+          apply.contains("$0.sourceMessageId == anchorId")
+          && apply.contains("projection.anchorMessageId")
+          && !apply.contains("content: \"\\(insertIdx) messages compacted\""))
     check("marker: phaseA resolves marker + projection and applies it before finalize/commit",
           between(persistence, "private func prepareBoundedDisplayPreviewIfStillCurrent(", "/// R19.5 P2: build the bounded window's display messages from its OWN raw")
               .contains("await ChatStore.shared.latestCompactMarker(sessionId: sessionId)")
@@ -278,21 +295,22 @@ do {
               .contains("Self.applyingCompactProjection("))
     check("marker: ChatStore carries the single-row sortOrder lookup",
           chatStoreMessages.contains("func messageSortOrder(sessionId: String, id: String) -> Int?")
-          && chatStoreMessages.contains("SELECT sort_order FROM messages WHERE session_id = ? AND id = ? LIMIT 1"))
+          && chatStoreMessages.contains("func messageOrderCursor(sessionId: String, id: String) -> DisplayHistoryCursor?")
+          && chatStoreMessages.contains("ORDER BY sort_order ASC, created_at ASC, id ASC LIMIT 1"))
 }
 
 // --- Phase B/full path does not force a full display build for compacted sessions ---
 do {
     let entries = [
-        between(persistence, "private func performFullModelHistoryLoad(", "    /// Pre-R19.5 behaviour for read-only remote-device sessions only"),
+        between(persistence, "private func performFullModelHistoryLoad(", "    /// R19.5 P2: the ONE atomic commit of the complete model state."),
     ].joined(separator: "\n")
     check("full load: local compacted sessions reuse/re-project the bounded window (no full display array)",
           entries.contains("if let committedUI = window.committedUI, !projectionChanged {")
           && entries.contains("Self.buildBoundedDisplayWindow(")
           && entries.contains("Self.applyingCompactProjection(")
           && !entries.contains("DisplayHistoryPreparer.prepareOffMain("))
-    check("full load: remote legacy path is the only caller of the full display preparation",
-          persistence.components(separatedBy: "preparedDisplayHistoryIfStillCurrent(").count - 1 == 1) // remote legacy call only
+    check("R19.6 full load: no caller of the full display preparation remains in Persistence",
+          persistence.components(separatedBy: "preparedDisplayHistoryIfStillCurrent(").count - 1 == 0)
 }
 
 // --- model-only preparation (DisplayHistoryPreparation.swift) ---
@@ -353,10 +371,12 @@ do {
     check("consumer user_ask: retryNotSentUserAsk awaits ensure before appending the nudge",
           between(userAsk, "func retryNotSentUserAsk(leadToolUseId: String) async -> Bool {", "let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskRetryNudgeText)])")
               .contains("guard await ensureModelHistoryLoaded(reason: \"retryNotSentUserAsk\") else { return false }"))
-    check("consumer programmatic prompt: idle prompt deferred BEFORE preset registration; busy path needs no gate",
+    check("R19.6 consumer programmatic prompt: deferred prompt returns .queued, never an early .sent",
           between(programmatic, "if isCompacting {", "// Registered before the hand-off: once send()/enqueuePrompt() accept")
               .contains("deferProgrammaticPromptUntilModelHistoryReady(")
           && between(programmatic, "if isCompacting {", "// Registered before the hand-off: once send()/enqueuePrompt() accept")
+              .contains("return .queued")
+          && !between(programmatic, "if isCompacting {", "// Registered before the hand-off: once send()/enqueuePrompt() accept")
               .contains("return .sent"))
     check("consumer programmatic turn wait: waits for the deferred prompt's acceptance flip before the completion rule",
           between(programmatic, "func awaitProgrammaticTurn(queuedPromptId: UUID?) async -> Bool {", "let states = Publishers.CombineLatest($isProcessing, $promptQueue)")
@@ -369,12 +389,18 @@ do {
     check("consumer debug dumps: pairing dump refuses to print a partial transcript",
           between(debugDumps, "func dumpHistoryPairing(_ tag: String) {", "var tuIds = Set<String>()")
               .contains("guard isModelHistoryLoaded else {"))
-    check("consumer debug RPC: every loadSession is followed by ensure so RPC output stays complete",
-          debugRPC.components(separatedBy: "await vm.ensureModelHistoryLoaded(reason: \"debugRPC\")").count - 1 == 4)
+    check("R19.6 consumer debug RPC: waits for idle + complete history; throws instead of partial",
+          debugRPC.contains("waitForDebugRPCIdle(")
+          && debugRPC.contains("ensureCompleteHistoryForDebugRPC(")
+          && debugRPC.contains("throw DebugRPCErr(-32000, \"complete model history unavailable")
+          && debugRPC.contains("if vm.isProcessing || vm.isCompacting || vm.isTruncatingForRetry {"))
     check("consumer CLI offload bridge: fresh load awaits ensure before send/retry",
           offloadBridge.components(separatedBy: "await vm.ensureModelHistoryLoaded(reason: \"offloadBridge\")").count - 1 == 2)
-    check("consumer reload SKIP path: interrupted-tail recheck only when model history is loaded",
-          persistence.contains("if isModelHistoryLoaded { recheckCanResumeFromHistory() }"))
+    check("R19.6 consumer reload SKIP path: interrupted tail rechecked from persisted tail row",
+          persistence.contains("await recheckCanResumeFromPersistedTail(sessionId: sessionId)")
+          && persistence.contains("func lastMessageRow(sessionId: String) -> RawMessage?")
+          && persistence.contains("lastRemoteMessageRow(")
+          && chatStoreMessages.contains("ROW_NUMBER() OVER ("))
 }
 
 // --- preview tracker / coordinator from R19.4 still scoped ---

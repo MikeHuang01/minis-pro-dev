@@ -297,7 +297,12 @@ enum RcloneRemoteStore {
     static func syncToRclone() {
         let prepared = prepareForSync()
         Task.detached(priority: .utility) {
-            applySyncToRclone(prepared)
+            // [R19.6 E3] Every call inside is a blocking cgo RPC; run them on a
+            // GCD background thread under the shared `.network` background
+            // lease (the cooperative pool is never blocked by them).
+            _ = try? await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
+                applySyncToRclone(prepared)
+            }
         }
     }
 
@@ -307,9 +312,12 @@ enum RcloneRemoteStore {
     /// a half-written config (the backup upload path).
     static func syncToRcloneAndWait() async {
         let prepared = prepareForSync()
-        await Task.detached(priority: .utility) {
+        // [R19.6 E3] Same off-pool + leased execution as `syncToRclone`, but
+        // the caller waits for the config to be fully applied before the next
+        // rclone RPC (see BackupDestinations.deliverToRemotes).
+        _ = try? await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
             applySyncToRclone(prepared)
-        }.value
+        }
     }
 
     /// Main-actor half: snapshot the remotes and their secrets.

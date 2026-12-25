@@ -387,8 +387,13 @@ enum DebugRPCBackup {
     /// Also lists the backends really compiled in, which verifies the trim in
     /// deps/rclone-mobile/backends/backends.go rather than trusting it.
     static func rcloneInfo(params: [String: Any]) async throws -> [String: Any] {
-        let smoke = RcloneBridge.smokeTest()
-        let backends = RcloneBridge.supportedBackends()
+        // [R19.6 E3] Both calls are blocking cgo RPCs: off-pool + `.network`
+        // background lease.
+        let info: (smoke: String, backends: [String]) = try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
+            (RcloneBridge.smokeTest(), RcloneBridge.supportedBackends())
+        }
+        let smoke = info.smoke
+        let backends = info.backends
         return [
             "smokeTest": smoke,
             "ok": !smoke.hasPrefix("FAILED"),
@@ -437,13 +442,13 @@ enum DebugRPCBackup {
             guard let method = params["method"] as? String else {
                 throw DebugRPCErr(-32602, "raw needs: method")
             }
-            let out = try RcloneBridge.rpc(method, (params["params"] as? [String: Any]) ?? [:])
+            let out = try await RcloneBridge.rpcLeased(method, (params["params"] as? [String: Any]) ?? [:])
             return ["ok": true, "out": out]
 
         case "options":
             // Read rclone's live global options — the only honest way to
             // confirm a timeout/TLS setting actually landed.
-            let out = try RcloneBridge.rpc("options/get")
+            let out = try await RcloneBridge.rpcLeased("options/get")
             let main = (out["main"] as? [String: Any]) ?? [:]
             return ["ok": true, "main": [
                 "Timeout": main["Timeout"] ?? "?",
@@ -484,7 +489,7 @@ enum DebugRPCBackup {
                 throw DebugRPCErr(-32602, "no such remote")
             }
             let dir = (params["dir"] as? String) ?? r.path
-            let out = try RcloneBridge.rpc("operations/list", [
+            let out = try await RcloneBridge.rpcLeased("operations/list", [
                 "fs": RcloneRemoteStore.fsSpec(for: r), "remote": dir,
             ])
             return ["ok": true, "list": out["list"] ?? []]
@@ -494,9 +499,9 @@ enum DebugRPCBackup {
                   let r = RcloneRemoteStore.remote(named: name) else {
                 throw DebugRPCErr(-32602, "no such remote")
             }
-            let pkgs = try await Task.detached(priority: .userInitiated) {
+            let pkgs = try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                 try RcloneTransfer.listPackages(remote: r)
-            }.value
+            }
             return ["ok": true, "packages": pkgs.map {
                 ["name": $0.displayName, "key": $0.key, "size": $0.size]
             }]
@@ -507,17 +512,17 @@ enum DebugRPCBackup {
                   let key = params["key"] as? String else {
                 throw DebugRPCErr(-32602, "download needs: name, key")
             }
-            let all = try await Task.detached(priority: .userInitiated) {
+            let all = try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                 try RcloneTransfer.listPackages(remote: r)
-            }.value
+            }
             guard let pkg = all.first(where: { $0.key == key }) else {
                 throw DebugRPCErr(-32602, "no such package")
             }
             let dest = FileManager.default.temporaryDirectory
                 .appendingPathComponent("dl-\(UUID().uuidString).\(BackupFormat.fileExtension)")
-            try await Task.detached(priority: .userInitiated) {
+            try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
                 try RcloneTransfer.download(pkg, from: r, to: dest)
-            }.value
+            }
             let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
             return ["ok": true, "path": dest.path, "bytes": size ?? 0]
 
@@ -535,14 +540,14 @@ enum DebugRPCBackup {
             // checked for here.
             var samples: [Double] = []
             // Off the main actor: the upload does blocking file + network I/O.
-            try await Task.detached(priority: .utility) {
+            try await HeavyResourceScheduler.shared.withLeaseOffloading(.network, background: true) {
                 try RcloneTransfer.upload(
                     packageURL: url, remote: r, backupId: backupId,
                     progress: { p in
                         lastFraction = p.fraction
                         if samples.last != p.fraction { samples.append(p.fraction) }
                     })
-            }.value
+            }
             return ["ok": true, "fraction": lastFraction,
                     "progressReports": samples.count,
                     "samples": samples.prefix(12).map { ($0 * 100).rounded() / 100 }]

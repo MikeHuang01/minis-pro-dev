@@ -152,6 +152,11 @@ struct DisplayHistoryRowDescriptor: Equatable, Sendable {
     let isInternalBridge: Bool
     /// `RawMessage.isToolResultOnly || isInternalResultCarrier` equivalent.
     let isInvisibleCarrier: Bool
+    /// R19.6 P2: a user-role row whose whole text is the app's own
+    /// `<system-reminder>` note. It renders NO bubble (the merge pass skips
+    /// it), so it must never be chosen as a visible page/turn boundary just
+    /// because its role is "user".
+    var isInvisibleReminder: Bool = false
 }
 
 /// Pure paging maths for the real DB read. Every decision that could silently
@@ -181,7 +186,7 @@ enum DisplayHistoryPagePolicy {
     /// Assistant rows and tool-result carriers belong to the turn opened by the
     /// closest preceding user row, so they are NEVER a valid page start.
     static func isTurnBoundary(_ row: DisplayHistoryRowDescriptor) -> Bool {
-        if row.isInternalBridge || row.isInvisibleCarrier { return false }
+        if row.isInternalBridge || row.isInvisibleCarrier || row.isInvisibleReminder { return false }
         return visibleTurnRoles.contains(row.role) || separatorRoles.contains(row.role)
     }
 
@@ -216,7 +221,8 @@ enum DisplayHistoryPagePolicy {
         while index < rows.count {
             if rows[index].role == "user"
                 && !rows[index].isInternalBridge
-                && !rows[index].isInvisibleCarrier {
+                && !rows[index].isInvisibleCarrier
+                && !rows[index].isInvisibleReminder {
                 return index
             }
             index += 1
@@ -313,5 +319,65 @@ enum DisplayHistoryPagePolicy {
         // The older page is ascending; its newest row must sit strictly above
         // the current window's first row, otherwise it overlaps and must be cut.
         return last.cursor.sortOrder < firstKeptSortOrder
+    }
+
+    /// R19.6 P2: how a bounded read ended. When a single turn is longer than
+    /// `maxAlignmentLookbackRows` the page cannot reach a visible turn
+    /// boundary without becoming unbounded; it is then cut at the OLDEST row
+    /// read, anchored by that row's stable cursor id (never by a window row
+    /// count). The next page continues strictly before that cursor.
+    struct PageEnd: Equatable, Sendable {
+        let startsAtBoundary: Bool
+        let reachedSessionStart: Bool
+        let hitLookbackCeiling: Bool
+        var isMidTurnSlice: Bool { !startsAtBoundary && !reachedSessionStart && hitLookbackCeiling }
+    }
+
+    static func pageEnd(
+        oldestRowIsBoundary: Bool,
+        reachedSessionStart: Bool,
+        budget: Int,
+        hardLimit: Int = maxAlignmentLookbackRows
+    ) -> PageEnd {
+        PageEnd(
+            startsAtBoundary: oldestRowIsBoundary,
+            reachedSessionStart: reachedSessionStart,
+            hitLookbackCeiling: !oldestRowIsBoundary && !reachedSessionStart && budget >= hardLimit
+        )
+    }
+
+    /// R19.6 P2: segment size used when a reader can only return the whole
+    /// transcript. Callers read fixed-size keyset slices and concatenate in
+    /// memory instead of issuing one unbounded full-table query.
+    static let defaultRemoteSegmentRows = 120
+    static let maxRemoteSegmentRows = 400
+    static func remoteSegmentBudget(_ requested: Int? = nil) -> Int {
+        let raw = requested ?? defaultRemoteSegmentRows
+        return min(max(1, raw), max(240, maxRemoteSegmentRows))
+    }
+}
+
+// MARK: - R19.6 P2: interrupted-tail policy
+
+/// Pure predicate behind the "Interrupted" resume banner / paused badge.
+/// Fed from the LAST PERSISTED row of a session (paged tail query), never from
+/// the bounded UI window or from a partially loaded `agentHistory`.
+enum InterruptedTailPolicy {
+    static func isInterrupted(role: String,
+                              allToolResults: Bool,
+                              isContinueMessage: Bool,
+                              hasToolUse: Bool) -> Bool {
+        if role == MessageRoleName.user {
+            // Stopped mid-tool round, an explicit continue nudge, or an
+            // unanswered user turn left without any assistant row.
+            return allToolResults || isContinueMessage || (!allToolResults && !isContinueMessage)
+        }
+        if role == MessageRoleName.assistant { return hasToolUse }
+        return false
+    }
+
+    enum MessageRoleName {
+        static let user = "user"
+        static let assistant = "assistant"
     }
 }

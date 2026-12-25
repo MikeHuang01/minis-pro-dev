@@ -199,10 +199,19 @@ extension AIChatViewModel {
         before cursor: DisplayHistoryCursor,
         pageRowBudget: Int = DisplayHistoryPagePolicy.defaultPageRowBudget
     ) async -> (messages: [ChatMessage], hasEarlier: Bool, oldestCursor: DisplayHistoryCursor?)? {
-        guard let sid = sessionId, remoteDeviceId == nil else { return nil }
-        let page = await ChatStore.shared.loadDisplayPageBefore(
-            sessionId: sid, cursor: cursor, pageRowBudget: pageRowBudget
-        )
+        guard let sid = sessionId else { return nil }
+        // R19.6 P2: remote read-only sessions page `remote_messages` with the
+        // SAME canonical keyset instead of refusing to up-scroll.
+        let page: DisplayHistoryStorePage
+        if let deviceId = remoteDeviceId {
+            page = await ChatStore.shared.loadRemoteDisplayPageBefore(
+                sessionId: sid, deviceId: deviceId, cursor: cursor, pageRowBudget: pageRowBudget
+            )
+        } else {
+            page = await ChatStore.shared.loadDisplayPageBefore(
+                sessionId: sid, cursor: cursor, pageRowBudget: pageRowBudget
+            )
+        }
         guard !page.messages.isEmpty else { return nil }
         let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sid)?.thinkingLevel.isEnabled ?? false
         let prepared = await DisplayHistoryPreparer.prepareOffMain(
@@ -226,7 +235,7 @@ extension AIChatViewModel {
         for msg in ui where msg.role == .assistant {
             UserAskNotSentGrouping.annotate(msg.blocks)
         }
-        return (ui, page.hasEarlier, page.descriptors.first?.cursor)
+        return (ui, page.hasEarlier, page.boundaryCursor ?? page.descriptors.first?.cursor)
     }
 
     /// Resolve the DB cursor of the row that produced the OLDEST currently
@@ -234,6 +243,98 @@ extension AIChatViewModel {
     /// cannot be resolved, in which case the caller keeps the in-memory plan.
     func oldestDisplayCursorForCurrentWindow() async -> DisplayHistoryCursor? {
         guard let sid = sessionId, let firstSortOrder = messages.first?.sourceSortOrder else { return nil }
-        return await ChatStore.shared.displayCursor(sessionId: sid, sortOrder: firstSortOrder)
+        // R19.6 P2: resolve by the oldest row's STABLE persisted id first —
+        // ties on sort_order/timestamp never select a different row.
+        if let deviceId = remoteDeviceId,
+           let firstId = messages.first?.sourceMessageId {
+            return await ChatStore.shared.remoteMessageOrderCursor(
+                sessionId: sid, deviceId: deviceId, id: firstId
+            )
+        }
+        return await ChatStore.shared.displayCursor(
+            sessionId: sid, sortOrder: firstSortOrder, id: messages.first?.sourceMessageId
+        )
+    }
+
+    /// R19.6 P2: the COMPLETE persisted transcript as display objects for
+    /// in-chat search. Reads all rows in bounded keyset segments, converts
+    /// display-only off main, then reuses the exact live `ChatMessage`
+    /// objects for rows already in the bounded window (so highlight keys match
+    /// what is on screen). Rows outside the window get deterministic ids from
+    /// their persisted row id, so match identity is stable across refreshes.
+    func completePersistedSearchMessages() async -> [ChatMessage] {
+        guard let sid = sessionId else { return messages }
+        let raw: [RawMessage]
+        if let deviceId = remoteDeviceId {
+            raw = await ChatStore.shared.loadAllRemoteMessagesSegmented(sessionId: sid, deviceId: deviceId)
+        } else {
+            raw = await ChatStore.shared.loadAllMessagesSegmented(sessionId: sid)
+        }
+        guard !raw.isEmpty else { return messages }
+        let showThinking = ProviderConfigStore.shared.inferenceConfig(for: sid)?.thinkingLevel.isEnabled ?? false
+        let drafts = await DisplayHistoryPreparer.prepareDisplayDraftsOffMain(
+            rawMessages: raw, showThinking: showThinking, mediaBaseURL: ChatStore.shared.minisBaseURL
+        )
+        let resolver: (MediaRef) -> URL = { ref in
+            ChatStore.shared.minisBaseURL.appendingPathComponent(ref.relativePath)
+        }
+        var liveIdByRawId: [String: UUID] = [:]
+        var liveByMessageId: [UUID: ChatMessage] = [:]
+        for msg in messages {
+            liveByMessageId[msg.id] = msg
+            if let rawId = msg.sourceMessageId { liveIdByRawId[rawId] = msg.id }
+        }
+        let built = Self.buildDisplayMessages(
+            rawMessages: raw,
+            displayDrafts: drafts,
+            resolver: resolver,
+            anchorIdForRawIndex: nil,
+            idForRawIndex: { idx in
+                guard idx >= 0, idx < raw.count else { return nil }
+                let rawId = raw[idx].id
+                if let live = liveIdByRawId[rawId] { return live }
+                return Self.stableSearchMessageId(forRawId: rawId)
+            }
+        )
+        var result = built.map { liveByMessageId[$0.id] ?? $0 }
+        // Include live-only tail rows that are not persisted yet (e.g. the
+        // assistant text still streaming when title generation runs), without
+        // duplicating a just-persisted live copy of a row already built.
+        let rawIds = Set(raw.map(\.id))
+        for msg in messages {
+            if let sourceId = msg.sourceMessageId, rawIds.contains(sourceId) { continue }
+            if let sourceId = msg.sourceMessageId, result.contains(where: { $0.sourceMessageId == sourceId }) { continue }
+            if msg.role == .compactDivider || msg.role == .systemInfo { continue }
+            let duplicate = result.contains { existing in
+                existing.id == msg.id || (existing.role == msg.role
+                    && existing.content == msg.content
+                    && (msg.role != .assistant || existing.blocks.count == msg.blocks.count))
+            }
+            if !duplicate { result.append(msg) }
+        }
+        return result
+    }
+
+    /// Deterministic UUID for a persisted row outside the loaded window:
+    /// UUID-shaped DB ids are reused verbatim; anything else gets a stable
+    /// FNV-1a-derived UUID (never a random UUID that breaks match relocation).
+    nonisolated static func stableSearchMessageId(forRawId rawId: String) -> UUID {
+        if let uuid = UUID(uuidString: rawId) { return uuid }
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for byte in rawId.utf8 {
+            h1 = (h1 ^ UInt64(byte)) &* 0x100000001b3
+            h2 = (h2 ^ UInt64(byte &+ 0x5a)) &* 0x100000001b3
+        }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            bytes[i] = UInt8(truncatingIfNeeded: h1 >> UInt64(56 - i * 8))
+            bytes[8 + i] = UInt8(truncatingIfNeeded: h2 >> UInt64(56 - i * 8))
+        }
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                           bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+                           bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 }

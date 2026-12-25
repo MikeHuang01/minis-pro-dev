@@ -157,6 +157,20 @@ import ImageIO
 import CryptoKit
 import SwiftAnthropic
 
+final class NativeMediaImageCache {
+    static let shared = NativeMediaImageCache()
+    func loadSharedDecodedImageSync(forData data: Data, fingerprint: String, maxPixelSize: CGFloat) -> UIImage? { UIImage(data: data) }
+}
+enum ThumbnailSizing {
+    static func maxPixelSize(for data: Data) -> CGFloat? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? CGFloat,
+              let h = p[kCGImagePropertyPixelHeight] as? CGFloat else { return nil }
+        return max(w, h)
+    }
+}
+
 struct AppLogger {
     init(category: String) {}
     func info(_ m: @autoclosure () -> String) {}
@@ -267,8 +281,7 @@ for a in ["    private func convertMessages(_ messages: [AgentMessage]) -> [Mess
           "    static func anthropicItems(",
           "    private func messagesWithCacheBreakpoints(",
           "    private func tryInjectCacheControl(",
-          "    private static let downscaleCache",
-          "    private static func downscaleForAnthropic(",
+           "    private static func downscaleForAnthropic(",
           "    private static func computeDownscaleForAnthropic("] { emit(decl(ANT, a)) }
 emit("""
     /// Harness-only: the same downscale convertMessages applies, for P-i6.

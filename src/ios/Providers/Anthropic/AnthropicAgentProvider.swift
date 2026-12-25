@@ -821,28 +821,15 @@ final class AnthropicAgentProvider: AgentProvider {
 
     /// Anthropic supports up to 8000×8000 / 5MB; we standardize at 2000 long edge
     /// across attachments / browser / read_image. Returns nil if already within bounds.
-    /// [T-ios-listsessions-perf] Cache of downscale results, keyed by a hash of
-    /// the source bytes.
+    /// [R19.6 P6] Content-addressed decoded inputs share the bounded native
+    /// media cache. Keep this synchronous adapter because message conversion
+    /// is synchronous; its decode is still protected by the shared lease.
     ///
     /// convertMessages runs over the WHOLE history on every turn, so an image
     /// sent in turn 1 was decoded, redrawn through CoreGraphics and re-JPEG'd
     /// again on turns 2, 3, 4 … — 2.7 G cycles in the profiled trace, growing
     /// with conversation length for a result that is byte-identical each time.
     ///
-    /// NSCache so the entries are evicted under memory pressure rather than
-    /// pinned: these are multi-megabyte values, and this process already has a
-    /// history of allocation-failure aborts.
-    ///
-    /// `NSNull` is the memo for "measured, needs no downscale" — the function
-    /// returns nil for that case, and without a distinct marker every
-    /// already-small image would miss the cache forever and pay a full
-    /// UIImage decode per turn, which is most of the cost being removed.
-    private static let downscaleCache: NSCache<NSNumber, AnyObject> = {
-        let c = NSCache<NSNumber, AnyObject>()
-        c.countLimit = 32
-        return c
-    }()
-
     private static func downscaleForAnthropic(_ data: Data, maxLongEdge: CGFloat = 2000) -> Data? {
         // Hash the bytes rather than the whole Data as a key: identical image
         // payloads recur across turns, and Data's own hashing already digests
@@ -850,15 +837,12 @@ final class AnthropicAgentProvider: AgentProvider {
         var hasher = Hasher()
         hasher.combine(data)
         hasher.combine(maxLongEdge)
-        let key = NSNumber(value: hasher.finalize())
-
-        if let hit = downscaleCache.object(forKey: key) {
-            return (hit as? NSData) as Data?
-        }
-
-        let result = computeDownscaleForAnthropic(data, maxLongEdge: maxLongEdge)
-        downscaleCache.setObject((result as NSData?) ?? NSNull(), forKey: key)
-        return result
+        let fingerprint = "anthropic:\(hasher.finalize())"
+        guard let sourceMax = ThumbnailSizing.maxPixelSize(for: data), sourceMax > maxLongEdge else { return nil }
+        guard let image = NativeMediaImageCache.shared.loadSharedDecodedImageSync(
+            forData: data, fingerprint: fingerprint, maxPixelSize: maxLongEdge
+        ) else { return nil }
+        return image.jpegData(compressionQuality: 0.85)
     }
 
     private static func computeDownscaleForAnthropic(_ data: Data, maxLongEdge: CGFloat) -> Data? {

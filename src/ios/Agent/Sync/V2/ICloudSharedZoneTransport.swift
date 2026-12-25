@@ -539,6 +539,10 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
         let engine = CKSyncEngine(config)
         self.syncEngine = engine
         logger.info("[SyncTransport] start STEP=engineCreated")
+        // App-initiated send/fetch/database awaits below acquire scheduler
+        // leases. CKSyncEngine's own later/background scheduling is system-owned
+        // and cannot be cancelled or measured by our cooperative scheduler;
+        // synchronous delegate callbacks are deliberately never leased.
         // Ensure the three zones exist. Idempotent on the engine side.
         engine.state.add(pendingDatabaseChanges: [
             .saveZone(CKRecordZone(zoneID: CKRecordZone.ID(zoneName: Self.sharedZoneName))),
@@ -560,7 +564,9 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
         // this so engine.state knows the saves are done.
         logger.info("[SyncTransport] start STEP=initialSendChanges begin")
         do {
-            try await engine.sendChanges()
+            try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                try await engine.sendChanges()
+            }
             logger.info("[SyncTransport] start STEP=initialSendChanges done")
         } catch {
             let nse = error as NSError
@@ -797,12 +803,14 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
             outcome = await Task.detached(priority: .utility) { [self] () -> Result<(rows: [(CKRecord, PortableRecord?)], truncated: Bool), Error> in
                 do {
                     var rows: [(CKRecord, PortableRecord?)] = []
-                    var result = try await db.records(
-                        matching: query,
-                        inZoneWith: zoneID,
-                        desiredKeys: nil,
-                        resultsLimit: 200
-                    )
+                    var result = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                        try await db.records(
+                            matching: query,
+                            inZoneWith: zoneID,
+                            desiredKeys: nil,
+                            resultsLimit: 200
+                        )
+                    }
                     var pages = 1
                     while true {
                         for (_, recResult) in result.matchResults {
@@ -815,7 +823,9 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
                         }
                         guard let cursor = result.queryCursor else { break }
                         guard pages < pageCap else { return .success((rows: rows, truncated: true)) }
-                        result = try await db.records(continuingMatchFrom: cursor, desiredKeys: nil, resultsLimit: 200)
+                        result = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                            try await db.records(continuingMatchFrom: cursor, desiredKeys: nil, resultsLimit: 200)
+                        }
                         pages += 1
                     }
                     return .success((rows: rows, truncated: false))
@@ -998,7 +1008,9 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
             pollTailEngineFetchInFlight = true
             defer { pollTailEngineFetchInFlight = false }
             do {
-                try await engine.fetchChanges()
+                try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await engine.fetchChanges()
+                }
                 logger.info("[iCloudTrace] fetchRecentV2 token-fetch ok")
             } catch {
                 let nse = error as NSError
@@ -1066,13 +1078,16 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
         for (type, predicate) in typesAndPredicate {
             logger.info("[iCloudTrace] fetchSessionPortables querying type=\(type) sid=\(sessionId.prefix(8))")
             let query = CKQuery(recordType: type, predicate: predicate)
+            let db = container.privateCloudDatabase
             do {
-                let result = try await container.privateCloudDatabase.records(
-                    matching: query,
-                    inZoneWith: zoneID,
-                    desiredKeys: nil,
-                    resultsLimit: CKQueryOperation.maximumResults
-                )
+                let result = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await db.records(
+                        matching: query,
+                        inZoneWith: zoneID,
+                        desiredKeys: nil,
+                        resultsLimit: CKQueryOperation.maximumResults
+                    )
+                }
                 for (_, recResult) in result.matchResults {
                     if case .success(let rec) = recResult {
                         byType[type, default: 0] += 1
@@ -1101,11 +1116,14 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
         logger.info("[SyncTransport] ensureZonesExist: starting modifyRecordZones")
         let zones = [Self.sharedZoneName, Self.devicesZoneName, Self.secretsZoneName]
             .map { CKRecordZone(zoneID: CKRecordZone.ID(zoneName: $0)) }
+        let db = container.privateCloudDatabase
         do {
-            let result = try await container.privateCloudDatabase.modifyRecordZones(
-                saving: zones,
-                deleting: []
-            )
+            let result = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                try await db.modifyRecordZones(
+                    saving: zones,
+                    deleting: []
+                )
+            }
             logger.info("[SyncTransport] ensureZonesExist: modifyRecordZones returned, parsing results")
             var saved: [String] = []
             var failed: [(String, Error)] = []
@@ -1247,7 +1265,9 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
             self.sendCompletion = cont
             Task.detached { [weak self] in
                 do {
-                    try await engine.sendChanges()
+                    try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                        try await engine.sendChanges()
+                    }
                     await self?.completeSend()
                 } catch {
                     let nse = error as NSError
@@ -1378,7 +1398,9 @@ final class ICloudSharedZoneTransport: NSObject, SyncTransport {
             self.fetchCompletion = cont
             Task.detached {
                 do {
-                    try await engine.fetchChanges()
+                    try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                        try await engine.fetchChanges()
+                    }
                 } catch {
                     await self.completeFetchWithError(error)
                     return
@@ -2062,9 +2084,26 @@ extension ICloudSharedZoneTransport: CKSyncEngineDelegate {
         pendingV1Deletions.removeFirst(batch.count)
         v1DeleteInFlight = true
         Self.republishV1DeletePending(pendingV1Deletions.count)
+        Task { @MainActor [weak self] in
+            await self?.submitV1Deletion(batch)
+        }
+    }
+
+    @MainActor
+    private func submitV1Deletion(_ batch: [CKRecord.ID]) async {
         let db = CKContainer.default().privateCloudDatabase
         let op = CKModifyRecordsOperation(recordsToSave: nil, recordIDsToDelete: batch)
         op.savePolicy = .changedKeys
+        // CKModifyRecordsOperation is callback-driven, so its lease spans the
+        // operation's lifetime (not just db.add). Delegate/callback processing
+        // itself remains outside leased sync-engine calls.
+        let lease = await HeavyResourceScheduler.shared.acquire(.network, background: true)
+        guard let lease else {
+            pendingV1Deletions.insert(contentsOf: batch, at: 0)
+            v1DeleteInFlight = false
+            Self.republishV1DeletePending(pendingV1Deletions.count)
+            return
+        }
         // Per-record completion lets us classify .unknownItem (already
         // deleted server-side) as success and drop them from the queue.
         var successCount = 0
@@ -2089,6 +2128,7 @@ extension ICloudSharedZoneTransport: CKSyncEngineDelegate {
             }
         }
         op.modifyRecordsResultBlock = { [weak self] result in
+            Task { await HeavyResourceScheduler.shared.release(lease) }
             Task { @MainActor in
                 guard let self else { return }
                 self.v1DeleteInFlight = false
@@ -2136,6 +2176,8 @@ extension ICloudSharedZoneTransport: CKSyncEngineDelegate {
                 }
             }
         }
+        // The scheduler cannot cancel an operation once handed to CloudKit;
+        // the lease only meters this app-issued operation through completion.
         db.add(op)
     }
 

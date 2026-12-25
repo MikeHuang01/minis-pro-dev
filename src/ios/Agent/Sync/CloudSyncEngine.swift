@@ -742,11 +742,17 @@ final class CloudSyncEngine: ObservableObject {
     func triggerFetch() async {
         guard let engine = syncEngine else { return }
         syncStatus = .syncing
+        // The lease covers this app-initiated fetchChanges await only. CKSyncEngine
+        // may schedule/internalize later CloudKit work; that system-owned traffic
+        // is not cancellable or measurable by HeavyResourceScheduler. Delegate
+        // callbacks are intentionally not run under a scheduler lease.
         // Call engine.fetchChanges() in a detached task to avoid re-entering
         // CKSyncEngine from @MainActor context that may overlap with delegate callbacks.
         do {
             try await Task.detached { [engine] in
-                try await engine.fetchChanges()
+                try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await engine.fetchChanges()
+                }
             }.value
             syncStatus = .idle
             lastSyncDate = Date()
@@ -771,7 +777,9 @@ final class CloudSyncEngine: ObservableObject {
         syncStatus = .syncing
         do {
             try await Task.detached { [engine] in
-                try await engine.sendChanges()
+                try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await engine.sendChanges()
+                }
             }.value
             syncStatus = .idle
             lastSyncDate = Date()
@@ -957,12 +965,18 @@ final class CloudSyncEngine: ObservableObject {
         var deletedZones = 0
         var failedZones: [String] = []
         do {
-            let zones = try await Task.detached { try await db.allRecordZones() }.value
+            let zones = try await Task.detached {
+                try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await db.allRecordZones()
+                }
+            }.value
             logger.warning("[CloudSync] Delete iCloud Data: found \(zones.count) zones to delete")
             for zone in zones {
                 do {
                     _ = try await Task.detached {
-                        try await db.deleteRecordZone(withID: zone.zoneID)
+                        try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                            try await db.deleteRecordZone(withID: zone.zoneID)
+                        }
                     }.value
                     deletedZones += 1
                     logger.warning("[CloudSync] Delete iCloud Data: deleted zone \(zone.zoneID.zoneName)")
@@ -1701,7 +1715,9 @@ final class CloudSyncEngine: ObservableObject {
             let ownZoneName = DeviceIdentity.zoneName
             let db = container.privateCloudDatabase
             let newZoneIDs: [CKRecordZone.ID] = try await Task.detached {
-                let zones = try await db.allRecordZones()
+                let zones = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await db.allRecordZones()
+                }
                 return zones.compactMap { zone -> CKRecordZone.ID? in
                     let name = zone.zoneID.zoneName
                     guard name.hasPrefix("device-"), name != ownZoneName else { return nil }

@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import CryptoKit
 
 private let logger = AppLogger(category: "AIChatVM")
 
@@ -272,18 +273,13 @@ extension AIChatViewModel {
     /// Resize image so its longest edge is at most `maxLongEdge` pixels.
     /// Returns nil if the image is already within bounds.
     static func resizedImageData(_ data: Data, maxLongEdge: CGFloat = 2000) -> Data? {
-        guard let image = UIImage(data: data), image.cgImage != nil else { return nil }
-        let pixelW = image.size.width * image.scale
-        let pixelH = image.size.height * image.scale
-        let longest = max(pixelW, pixelH)
-        guard longest > maxLongEdge else { return nil }
-        let scale = maxLongEdge / longest
-        let newSize = CGSize(width: pixelW * scale, height: pixelH * scale)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
-        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
-        return resized.jpegData(compressionQuality: 0.85)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard let sourceMax = ThumbnailSizing.maxPixelSize(for: data), sourceMax > maxLongEdge,
+              let image = NativeMediaImageCache.shared.loadSharedDecodedImageSync(
+                forData: data, fingerprint: "agent-resize:\(digest)",
+                maxPixelSize: maxLongEdge
+              ) else { return nil }
+        return image.jpegData(compressionQuality: 0.85)
     }
 
     /// Encode an image into a JPEG that fits under `targetMaxBytes`, falling

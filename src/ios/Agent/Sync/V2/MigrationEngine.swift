@@ -903,9 +903,11 @@ final class MigrationEngine {
         let zoneID = CKRecordZone.ID(zoneName: ICloudSharedZoneTransport.sharedZoneName)
         let query = CKQuery(recordType: "SessionV2", predicate: NSPredicate(value: true))
         do {
-            let (matches, _) = try await container.privateCloudDatabase.records(
-                matching: query, inZoneWith: zoneID, desiredKeys: ["sessionId"], resultsLimit: 10_000
-            )
+            let (matches, _) = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                try await container.privateCloudDatabase.records(
+                    matching: query, inZoneWith: zoneID, desiredKeys: ["sessionId"], resultsLimit: 10_000
+                )
+            }
             return matches.count
         } catch let error as CKError where error.code == .zoneNotFound || error.code == .unknownItem {
             // Zone/type genuinely absent → a real zero, not a transient
@@ -1220,14 +1222,18 @@ enum V1FetcherShim {
             let resp: (matchResults: [(CKRecord.ID, Swift.Result<CKRecord, Error>)],
                        queryCursor: CKQueryOperation.Cursor?)
             if let cur = cursor {
-                resp = try await db.records(continuingMatchFrom: cur,
-                                            desiredKeys: [],
-                                            resultsLimit: CKQueryOperation.maximumResults)
+                resp = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await db.records(continuingMatchFrom: cur,
+                                         desiredKeys: [],
+                                         resultsLimit: CKQueryOperation.maximumResults)
+                }
             } else {
-                resp = try await db.records(matching: query,
-                                            inZoneWith: zoneID,
-                                            desiredKeys: [],
-                                            resultsLimit: CKQueryOperation.maximumResults)
+                resp = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await db.records(matching: query,
+                                         inZoneWith: zoneID,
+                                         desiredKeys: [],
+                                         resultsLimit: CKQueryOperation.maximumResults)
+                }
             }
             count += resp.matchResults.count
             if let next = resp.queryCursor {
@@ -1287,7 +1293,9 @@ enum V1FetcherShim {
             // Read back. `allRecordZones` is the same call the inventory uses,
             // so "gone here" means "gone in the list the user is looking at".
             let container = CKContainer(identifier: ICloudSharedZoneTransport.containerIdentifier)
-            let remaining = try await container.privateCloudDatabase.allRecordZones()
+            let remaining = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                try await container.privateCloudDatabase.allRecordZones()
+            }
             if remaining.contains(where: { $0.zoneID.zoneName == zoneName }) {
                 logger.error("[SyncMigration] zone \(zoneName) reappeared after delete — engine re-created it")
                 throw MigrationError.zoneResurrected(zone: zoneName)
@@ -1372,7 +1380,9 @@ enum V1FetcherShim {
             let container = CKContainer(identifier: ICloudSharedZoneTransport.containerIdentifier)
             let zoneID = CKRecordZone.ID(zoneName: zoneName)
             do {
-                _ = try await container.privateCloudDatabase.deleteRecordZone(withID: zoneID)
+                _ = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+                    try await container.privateCloudDatabase.deleteRecordZone(withID: zoneID)
+                }
                 logger.info("[SyncMigration] deleted v1 zone: \(zoneName)")
             } catch let error as CKError where error.code == .zoneNotFound {
                 logger.info("[SyncMigration] v1 zone already gone: \(zoneName)")
@@ -1397,7 +1407,9 @@ enum V1FetcherShim {
     @available(iOS 17.0, *)
     static func listAllZones() async throws -> [ZoneInfo] {
         let container = CKContainer(identifier: ICloudSharedZoneTransport.containerIdentifier)
-        let zones = try await container.privateCloudDatabase.allRecordZones()
+        let zones = try await HeavyResourceScheduler.shared.withLease(.network, background: true) {
+            try await container.privateCloudDatabase.allRecordZones()
+        }
         let myDeviceId = DeviceIdentity.deviceId
         let myZoneName = "device-\(myDeviceId)"
         return zones.map { zone in

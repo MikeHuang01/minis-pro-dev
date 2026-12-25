@@ -68,6 +68,10 @@ let backupRestoreViewSource = source("Views/Settings/BackupRestoreView.swift")
 let marketplaceViewSource = source("Views/ContentView/Sheets/MarketplaceView.swift")
 let mirrorSpeedTestSource = source("Views/Rootfs/MirrorSpeedTestView.swift")
 let networkFactorySource = source("Agent/Network/NetworkSessionFactory.swift")
+let cloudSyncSource = source("Agent/Sync/CloudSyncEngine.swift")
+let iCloudTransportSource = source("Agent/Sync/V2/ICloudSharedZoneTransport.swift")
+let syncMigrationSource = source("Agent/Sync/V2/MigrationEngine.swift")
+let fileGuardCSource = source("../../deps/ish/fs/fake.c")
 
 check("HeavyResourceScheduler.swift readable", !schedulerSource.isEmpty)
 check("WebSearchService.swift readable", !webSearchSource.isEmpty)
@@ -141,6 +145,30 @@ check("backup upload/download/mounted-folder copy hold background network / file
       && backupRestoreViewSource.contains("RcloneTransfer.download("))
 check("NetworkSessionFactory documents the outer-lease obligation",
       networkFactorySource.contains("[R19.5 E3]") && networkFactorySource.contains("must be issued inside"))
+print("\n[1c] R19.6 — CloudKit app-initiated network work and FileGuard alias lock contract")
+check("legacy CKSyncEngine fetch/send and destructive direct database calls use background network leases",
+      cloudSyncSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network, background: true)").count - 1 >= 4
+      && cloudSyncSource.contains("try await engine.fetchChanges()")
+      && cloudSyncSource.contains("try await engine.sendChanges()")
+      && cloudSyncSource.contains("try await db.allRecordZones()")
+      && cloudSyncSource.contains("try await db.deleteRecordZone(withID: zone.zoneID)"))
+check("v2 CloudKit engine, periodic queries, force-pull, and zone create use per-call leases",
+      iCloudTransportSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network, background: true)").count - 1 >= 8
+      && iCloudTransportSource.contains("try await db.records(continuingMatchFrom: cursor")
+      && iCloudTransportSource.contains("try await engine.fetchChanges()")
+      && iCloudTransportSource.contains("try await engine.sendChanges()")
+      && iCloudTransportSource.contains("CKSyncEngine's own later/background scheduling is system-owned"))
+check("migration CloudKit query/page/zone list/delete calls use background network leases",
+      syncMigrationSource.components(separatedBy: "HeavyResourceScheduler.shared.withLease(.network, background: true)").count - 1 >= 6
+      && syncMigrationSource.contains("db.records(continuingMatchFrom: cur")
+      && syncMigrationSource.contains("privateCloudDatabase.deleteRecordZone(withID: zoneID)"))
+check("FileGuard builds aliases off-lock, generation-checks swap, and guards reverse-hook re-entry",
+      fileGuardCSource.contains("fakefs_guard_rebuild_aliases(void)")
+      && fileGuardCSource.contains("generation == g_guard_roots_generation")
+      && fileGuardCSource.contains("g_guard_alias_rebuild_lock")
+      && fileGuardCSource.contains("!g_guard_alias_rebuild_active")
+      && fileGuardCSource.contains("static bool fakefs_guard_alias_add(struct fakefs_guard_alias **aliases")
+      && fileGuardCSource.contains("fakefs_guard_alias_add(&aliases, &alias_count"))
 
 print("\n[2] Shipping scheduler compiles and passes executable checks")
 let temporary = FileManager.default.temporaryDirectory

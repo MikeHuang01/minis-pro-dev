@@ -195,6 +195,30 @@ final class NativeMediaImageCache {
         return request
     }
 
+    /// Synchronous compatibility API for legacy non-async model conversion.
+    /// New callers should use `loadSharedDecodedImage`; this adapter still
+    /// performs the decode on the shared worker under `.fileDecode`, with the
+    /// same coalescing, cancellation generation and bounded cache.
+    func loadSharedDecodedImageSync(
+        forData data: Data, fingerprint: String, maxPixelSize: CGFloat
+    ) -> UIImage? {
+        let key = "data:\(Int(maxPixelSize)):\(fingerprint)"
+        if let cached = cachedSharedDecodedImage(for: key) { return cached }
+        let semaphore = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
+        var result: UIImage?
+        _ = loadSharedDecodedImage(forData: data, fingerprint: fingerprint, maxPixelSize: maxPixelSize) { image in
+            resultLock.lock()
+            result = image
+            resultLock.unlock()
+            semaphore.signal()
+        }
+        semaphore.wait()
+        resultLock.lock()
+        defer { resultLock.unlock() }
+        return result
+    }
+
     /// Decode already-coalesced bytes under the lease: callers hold `.fileDecode`.
     private static func downsampleForSharedDecode(data: Data, maxPixelSize: CGFloat) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary

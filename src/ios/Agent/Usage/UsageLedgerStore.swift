@@ -668,12 +668,24 @@ enum UsageLedgerPolicy {
         var cacheReadTokens: Int
         var cacheWriteTokens: Int
         var createdAt: Date
+        /// [T-usage-per-request] The model recorded INSIDE `token_usage` by the
+        /// request that produced this row (`StoredTokenUsage.modelId`). It comes
+        /// from the served entry at request time, so it survives a later model
+        /// switch and is the strongest per-request attribution available. nil on
+        /// legacy rows written before the field existed.
+        var requestModelId: String? = nil
+        /// [T-usage-per-request] True only when the row measured exactly one
+        /// model request. nil/false on legacy aggregate rows, which may cover
+        /// several requests. Optional so this type stays decode-tolerant for
+        /// ledgers/tests that predate the key.
+        var requestScoped: Bool? = nil
 
         init(messageId: String, sessionId: String, parentSessionId: String? = nil,
              modelId: String? = nil, hasModelSnapshot: Bool,
              inputTokens: Int = 0, outputTokens: Int = 0,
              cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0,
-             createdAt: Date = Date(timeIntervalSince1970: 0)) {
+             createdAt: Date = Date(timeIntervalSince1970: 0),
+             requestModelId: String? = nil, requestScoped: Bool? = nil) {
             self.messageId = messageId
             self.sessionId = sessionId
             self.parentSessionId = parentSessionId
@@ -684,6 +696,8 @@ enum UsageLedgerPolicy {
             self.cacheReadTokens = cacheReadTokens
             self.cacheWriteTokens = cacheWriteTokens
             self.createdAt = createdAt
+            self.requestModelId = requestModelId
+            self.requestScoped = requestScoped
         }
     }
 
@@ -698,9 +712,19 @@ enum UsageLedgerPolicy {
     }
 
     /// Group one run's persisted assistant rows by the model that actually
-    /// produced each row. A row without a model snapshot is attributed only
-    /// when the whole run knows exactly one model; otherwise it stays in the
-    /// unattributed (nil) bucket instead of being charged to a newer model.
+    /// produced each row.
+    ///
+    /// Attribution order, strongest first:
+    ///  1. `requestModelId` — written INSIDE `token_usage` by the request that
+    ///     produced the row ([T-usage-per-request]). It names the served entry
+    ///     at request time, so it is unaffected by a later model switch and is
+    ///     the only honest key when one turn spans several models.
+    ///  2. `messages.model_id` (`hasModelSnapshot`) — the row-level snapshot for
+    ///     rows written before the in-blob id existed. Still per-row, so a turn
+    ///     whose every iteration carried this snapshot already splits correctly.
+    ///  3. A whole-run single known model, ONLY when every row lacks a per-request
+    ///     id and the run knows exactly one model; otherwise the row stays in the
+    ///     unattributed (nil) bucket instead of being charged to a newer model.
     /// A missing/zero/negative counter never invents positive usage.
     static func persistedUsage(from rows: [UsageLedgerAssistantRow],
                                knownModels: [String] = []) -> UsageLedgerPersistedUsage {
@@ -713,17 +737,29 @@ enum UsageLedgerPolicy {
         }
         guard !unique.isEmpty else { return UsageLedgerPersistedUsage() }
 
-        let snapshotModels = normalizedModelIds(unique.compactMap { row -> String? in
+        /// Best available model key for one row: the in-blob per-request id
+        /// wins, then the row-level `messages.model_id` snapshot.
+        func rowModel(_ row: UsageLedgerAssistantRow) -> String? {
+            if let scoped = normalizedModelId(row.requestModelId) { return scoped }
             guard row.hasModelSnapshot else { return nil }
             return normalizedModelId(row.modelId)
-        })
+        }
+
+        let snapshotModels = normalizedModelIds(unique.compactMap { rowModel($0) })
         let known = normalizedModelIds(snapshotModels + normalizedModelIds(knownModels))
+        // Only rows with NO per-request/per-row model may borrow the run's single
+        // known model; with several models the split stays unknowable.
         let legacyFallback: String? = known.count == 1 ? known.first : nil
         var buckets: [UsageLedgerModelBucket] = []
         var attributedModels: [String] = []
         for row in unique {
-            let snapModel = row.hasModelSnapshot ? normalizedModelId(row.modelId) : nil
-            let key: String? = snapModel ?? legacyFallback
+            // A row explicitly marked request-scoped but carrying no model id
+            // measured a real request whose model we cannot name. Guessing the
+            // run's single known model here would re-introduce the very bug this
+            // fix removes (a later model absorbing an earlier request), so such a
+            // row stays unattributed.
+            let key: String? = rowModel(row)
+                ?? (row.requestScoped == true ? nil : legacyFallback)
             if let key { attributedModels.append(key) }
             let totals = UsageLedgerTotals(
                 input: max(0, row.inputTokens),
@@ -1398,7 +1434,13 @@ extension ChatStore {
                 outputTokens: usage.outputTokens,
                 cacheReadTokens: usage.cacheReadTokens,
                 cacheWriteTokens: usage.cacheCreationTokens,
-                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+                // [T-usage-per-request] The served model id stored inside the
+                // usage blob by the request that produced this row, and whether
+                // that row measured a single request. Both nil/false on legacy
+                // rows, which fall back to the message-level snapshot.
+                requestModelId: usage.modelId,
+                requestScoped: usage.requestScoped
             ))
         }
         return rows

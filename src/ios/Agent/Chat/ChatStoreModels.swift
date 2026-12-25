@@ -407,6 +407,24 @@ struct StoredTokenUsage: Codable, Hashable {
     /// JSON string (messages.token_usage, SyncedMessage.tokenUsageJson, backup),
     /// so it needs no column, no sync field and no backup change.
     var estimatorVersion: Int? = nil
+    /// [T-usage-per-request] The model that ACTUALLY served THIS request,
+    /// stored INSIDE the usage blob. A single agent turn can switch models
+    /// between tool-loop iterations; each iteration writes its own assistant row
+    /// with its own `token_usage`, and this id attributes that row's tokens to
+    /// the model that produced them. It names the served model entry's
+    /// `model.id` (same namespace `totals(forModel:)` buckets by), not the raw
+    /// provider response name.
+    ///
+    /// Optional so rows written before it decode as nil; the ledger then falls
+    /// back to `messages.model_id`, exactly as before. It travels inside the
+    /// existing `token_usage` JSON (messages.token_usage / SyncedMessage.
+    /// tokenUsageJson / backup), so there is no DB column, sync field or backup
+    /// change and an older build simply ignores the unknown key.
+    var modelId: String? = nil
+    /// [T-usage-per-request] True only when this row measured exactly one model
+    /// request (the per-iteration path). nil on legacy aggregate rows, whose
+    /// whole-turn total cannot be split per request and must not be guessed.
+    var requestScoped: Bool? = nil
 }
 
 /// A single message in the conversation (one "turn").

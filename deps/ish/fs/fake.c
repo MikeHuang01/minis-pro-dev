@@ -384,8 +384,13 @@ struct fakefs_guard_alias {
 };
 
 static pthread_mutex_t g_guard_alias_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Serializes slow rebuilds without holding g_guard_alias_lock across host
+ * filesystem traversal or the reverse-path hook. */
+static pthread_mutex_t g_guard_alias_rebuild_lock = PTHREAD_MUTEX_INITIALIZER;
 static char (*g_guard_host_roots)[PATH_MAX] = NULL;
 static int g_guard_host_root_count = 0;
+static uint64_t g_guard_roots_generation = 0;
+static _Thread_local bool g_guard_alias_rebuild_active = false;
 static _Atomic int g_guard_roots_active = 0;
 static struct fakefs_guard_alias *g_guard_aliases = NULL;
 static size_t g_guard_alias_count = 0;
@@ -416,32 +421,36 @@ static int fakefs_guard_join_path(char *out, size_t out_size, const char *base,
     return snprintf(out, out_size, "%s/%s", base, name);
 }
 
-static bool fakefs_guard_alias_add(const struct stat *st, const char *guest_path) {
+static bool fakefs_guard_alias_add(struct fakefs_guard_alias **aliases,
+                                   size_t *alias_count, size_t *alias_cap,
+                                   const struct stat *st, const char *guest_path) {
     if (st == NULL || guest_path == NULL || !S_ISREG(st->st_mode) || st->st_nlink <= 1)
         return true;
     if (guest_path[0] != '/' || strlen(guest_path) >= MAX_PATH)
         return true;
-    for (size_t i = 0; i < g_guard_alias_count; i++) {
-        if (g_guard_aliases[i].dev == st->st_dev && g_guard_aliases[i].ino == st->st_ino)
+    for (size_t i = 0; i < *alias_count; i++) {
+        if ((*aliases)[i].dev == st->st_dev && (*aliases)[i].ino == st->st_ino)
             return true;
     }
-    if (g_guard_alias_count == g_guard_alias_cap) {
-        size_t new_cap = g_guard_alias_cap == 0 ? 64 : g_guard_alias_cap * 2;
+    if (*alias_count == *alias_cap) {
+        size_t new_cap = *alias_cap == 0 ? 64 : *alias_cap * 2;
         struct fakefs_guard_alias *grown =
-            realloc(g_guard_aliases, new_cap * sizeof(*grown));
+            realloc(*aliases, new_cap * sizeof(*grown));
         if (grown == NULL)
             return false;
-        g_guard_aliases = grown;
-        g_guard_alias_cap = new_cap;
+        *aliases = grown;
+        *alias_cap = new_cap;
     }
-    struct fakefs_guard_alias *entry = &g_guard_aliases[g_guard_alias_count++];
+    struct fakefs_guard_alias *entry = &(*aliases)[(*alias_count)++];
     entry->dev = st->st_dev;
     entry->ino = st->st_ino;
     strlcpy(entry->guest, guest_path, sizeof(entry->guest));
     return true;
 }
 
-static bool fakefs_guard_scan_dir(const char *host_dir, const char *guest_dir, int depth) {
+static bool fakefs_guard_scan_dir(struct fakefs_guard_alias **aliases,
+                                  size_t *alias_count, size_t *alias_cap,
+                                  const char *host_dir, const char *guest_dir, int depth) {
     if (depth > FAKEFS_GUARD_MAX_SCAN_DEPTH) {
         fprintf(stderr, "fakefs: file-guard alias scan: depth limit at \"%s\"\n", host_dir);
         return false;
@@ -472,10 +481,11 @@ static bool fakefs_guard_scan_dir(const char *host_dir, const char *guest_dir, i
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (!fakefs_guard_scan_dir(host_child, guest_child, depth + 1))
+            if (!fakefs_guard_scan_dir(aliases, alias_count, alias_cap,
+                                       host_child, guest_child, depth + 1))
                 ok = false;
         } else if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
-            if (!fakefs_guard_alias_add(&st, guest_child))
+            if (!fakefs_guard_alias_add(aliases, alias_count, alias_cap, &st, guest_child))
                 ok = false;
         }
     }
@@ -532,11 +542,28 @@ static bool fakefs_guard_guest_root_for_host(const char *host_root,
     return false;
 }
 
-static void fakefs_guard_rebuild_aliases_locked(void) {
-    g_guard_alias_count = 0;
+static void fakefs_guard_rebuild_aliases(void) {
+    char (*roots)[PATH_MAX] = NULL;
+    int root_count = 0;
+    uint64_t generation = 0;
+    pthread_mutex_lock(&g_guard_alias_lock);
+    if (g_guard_aliases_ready || g_guard_host_root_count == 0) {
+        pthread_mutex_unlock(&g_guard_alias_lock);
+        return;
+    }
+    root_count = g_guard_host_root_count;
+    generation = g_guard_roots_generation;
+    roots = calloc((size_t)root_count, sizeof(*roots));
+    if (roots != NULL)
+        memcpy(roots, g_guard_host_roots, (size_t)root_count * sizeof(*roots));
+    pthread_mutex_unlock(&g_guard_alias_lock);
+    if (roots == NULL) return;
+
+    struct fakefs_guard_alias *aliases = NULL;
+    size_t alias_count = 0, alias_cap = 0;
     bool complete = true;
-    for (int i = 0; i < g_guard_host_root_count; i++) {
-        const char *host_root = g_guard_host_roots[i];
+    for (int i = 0; i < root_count; i++) {
+        const char *host_root = roots[i];
         char guest_root[MAX_PATH];
         guest_root[0] = '\0';
         if (!fakefs_guard_guest_root_for_host(host_root, guest_root, sizeof(guest_root))) {
@@ -552,18 +579,29 @@ static void fakefs_guard_rebuild_aliases_locked(void) {
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (!fakefs_guard_scan_dir(host_root, guest_root, 0))
+            if (!fakefs_guard_scan_dir(&aliases, &alias_count, &alias_cap,
+                                       host_root, guest_root, 0))
                 complete = false;
         } else if (S_ISREG(st.st_mode) && st.st_nlink > 1) {
-            if (!fakefs_guard_alias_add(&st, guest_root))
+            if (!fakefs_guard_alias_add(&aliases, &alias_count, &alias_cap, &st, guest_root))
                 complete = false;
         }
     }
-    g_guard_aliases_ready = complete;
+    pthread_mutex_lock(&g_guard_alias_lock);
+    if (complete && generation == g_guard_roots_generation && !g_guard_aliases_ready) {
+        struct fakefs_guard_alias *old_aliases = g_guard_aliases;
+        g_guard_aliases = aliases;
+        g_guard_alias_count = alias_count;
+        g_guard_alias_cap = alias_cap;
+        g_guard_aliases_ready = true;
+        aliases = old_aliases;
+    }
+    pthread_mutex_unlock(&g_guard_alias_lock);
+    free(aliases);
+    free(roots);
     if (!complete)
         fprintf(stderr,
-                "fakefs: file-guard alias scan incomplete (%zu hard-linked file(s)); will retry\n",
-                g_guard_alias_count);
+                "fakefs: file-guard alias scan incomplete; will retry\n");
 }
 
 /* Returns true when (st_dev, st_ino) is a hard-linked file inside a protected
@@ -578,8 +616,16 @@ static bool fakefs_guard_alias_lookup(const struct stat *st,
         return false;
     bool found = false;
     pthread_mutex_lock(&g_guard_alias_lock);
-    if (!g_guard_aliases_ready && g_guard_host_root_count > 0)
-        fakefs_guard_rebuild_aliases_locked();
+    bool needs_rebuild = !g_guard_aliases_ready && g_guard_host_root_count > 0;
+    pthread_mutex_unlock(&g_guard_alias_lock);
+    if (needs_rebuild && !g_guard_alias_rebuild_active) {
+        pthread_mutex_lock(&g_guard_alias_rebuild_lock);
+        g_guard_alias_rebuild_active = true;
+        fakefs_guard_rebuild_aliases();
+        g_guard_alias_rebuild_active = false;
+        pthread_mutex_unlock(&g_guard_alias_rebuild_lock);
+    }
+    pthread_mutex_lock(&g_guard_alias_lock);
     for (size_t i = 0; i < g_guard_alias_count; i++) {
         if (g_guard_aliases[i].dev == st->st_dev && g_guard_aliases[i].ino == st->st_ino) {
             strlcpy(guest_out, g_guard_aliases[i].guest, guest_size);
@@ -597,8 +643,12 @@ void fakefs_file_guard_set_protected_roots(const char *const *host_roots, int co
     free(g_guard_host_roots);
     g_guard_host_roots = NULL;
     g_guard_host_root_count = 0;
+    free(g_guard_aliases);
+    g_guard_aliases = NULL;
     g_guard_alias_count = 0;
+    g_guard_alias_cap = 0;
     g_guard_aliases_ready = false;
+    g_guard_roots_generation++;
     atomic_store_explicit(&g_guard_roots_active, 0, memory_order_release);
     if (host_roots != NULL && count > 0) {
         if (count > FAKEFS_GUARD_MAX_PROTECTED_ROOTS)
@@ -625,7 +675,11 @@ void fakefs_file_guard_invalidate_aliases(void) {
     if (!fakefs_file_guard_aliases_active())
         return;
     pthread_mutex_lock(&g_guard_alias_lock);
+    /* Keep the last complete table available while rebuilding. Lookups stay
+     * memory-safe under this mutex and can still protect already-known inode
+     * aliases if the fresh scan is temporarily incomplete. */
     g_guard_aliases_ready = false;
+    g_guard_roots_generation++;
     pthread_mutex_unlock(&g_guard_alias_lock);
 }
 

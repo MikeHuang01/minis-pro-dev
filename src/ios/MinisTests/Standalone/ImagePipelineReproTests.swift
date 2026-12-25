@@ -214,6 +214,22 @@ import ImageIO
 import CryptoKit
 import SwiftAnthropic
 
+final class NativeMediaImageCache {
+    static let shared = NativeMediaImageCache()
+    func loadSharedDecodedImageSync(forData data: Data, fingerprint: String, maxPixelSize: CGFloat) -> UIImage? {
+        UIImage(data: data)
+    }
+}
+enum ThumbnailSizing {
+    static func maxPixelSize(for data: Data) -> CGFloat? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
+              let height = properties[kCGImagePropertyPixelHeight] as? CGFloat else { return nil }
+        return max(width, height)
+    }
+}
+
 """
 func emit(_ s: String) { out += s + "\n" }
 
@@ -425,7 +441,6 @@ for a in ["    private func convertMessages(_ messages: [AgentMessage]) -> [Mess
           "    private static func reorderAssistantContent(",
           "    private static func concatContent(",
           "    private func convertToInput(",
-          "    private static let downscaleCache",
           "    private static func downscaleForAnthropic(",
           "    private static func computeDownscaleForAnthropic("] { emit(decl(ANT, a)) }
 emit("}")

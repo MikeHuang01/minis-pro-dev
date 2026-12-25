@@ -91,6 +91,22 @@ let schema2 = ledgerSource.contains("var attributionVersion: Int = 1")
     && ledgerSource.contains("struct UsageLedgerAssistantRow: Codable, Equatable, Sendable")
     && ledgerSource.contains("static func persistedUsage(from rows: [UsageLedgerAssistantRow],")
 check("schema-2 entry + persisted row attribution types exist", schema2)
+// [T-usage-per-request] The row carries the model recorded inside token_usage
+// by the request that produced it, and the policy prefers it over the row-level
+// messages.model_id. This is what makes one agent turn that switched models
+// across tool-loop iterations split into the true per-model buckets.
+let perRequestAttribution = ledgerSource.contains("var requestModelId: String? = nil")
+    && ledgerSource.contains("var requestScoped: Bool? = nil")
+    && ledgerSource.contains("if let scoped = normalizedModelId(row.requestModelId) { return scoped }")
+    && ledgerSource.contains("requestModelId: usage.modelId")
+    && ledgerSource.contains("requestScoped: usage.requestScoped")
+    && ledgerSource.contains("(row.requestScoped == true ? nil : legacyFallback)")
+check("per-request in-blob model id is stored, read and preferred over row snapshot", perRequestAttribution)
+let perRequestWrite = source("Agent/Chat/AIChatViewModel+AgentLoop.swift").contains("Self.applyRequestUsage(streamResult.turnUsage, to: &deferredAssistantRaw)")
+    && source("Agent/Chat/AIChatViewModel+AgentLoop.swift").contains("static func applyRequestUsage(_ requestUsage: TokenUsage, to raw: inout RawMessage?)")
+    && source("Agent/Chat/ChatStoreModels.swift").contains("var modelId: String? = nil")
+    && source("Agent/Chat/ChatStoreModels.swift").contains("var requestScoped: Bool? = nil")
+check("every tool-loop iteration persists ITS OWN request usage with a request-scoped model", perRequestWrite)
 let authoritativeReplace = ledgerSource.contains("let incomingAuthoritative = incoming.attributionVersion >= 2 && incoming.hasUsageSample")
     && ledgerSource.contains("let oldAuthoritative = old.attributionVersion >= 2 && old.hasUsageSample")
     && ledgerSource.contains("buckets = sanitizedBuckets(incoming.modelBuckets)")
@@ -575,6 +591,87 @@ do {
            "deletion tree reaches great-grandchildren")
     UsageLedgerPolicy.removeSession("P", from: &rows)
     verify(Set(rows.map(\.runSessionId)) == Set(["d1"]), "deleting parent leaves unrelated trees untouched")
+}
+
+// 9. [T-usage-per-request] ONE agent turn that switched models mid-loop.
+// Each tool-loop iteration persists its own assistant row; before this change
+// only the final row carried token_usage, so everything collapsed onto the last
+// messages.model_id. Now each row carries the model recorded INSIDE its own
+// token_usage (`requestModelId`), and the split is exact.
+do {
+    func requestRow(_ id: String, model: String, input: Int, output: Int,
+                    cacheRead: Int = 0, cacheWrite: Int = 0,
+                    inBlobModel: String? = nil) -> UsageLedgerPolicy.UsageLedgerAssistantRow {
+        UsageLedgerPolicy.UsageLedgerAssistantRow(
+            messageId: id, sessionId: "run-switch", parentSessionId: "P",
+            modelId: model, hasModelSnapshot: true,
+            inputTokens: input, outputTokens: output,
+            cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite,
+            createdAt: t0,
+            requestModelId: inBlobModel ?? model, requestScoped: true
+        )
+    }
+    // Iteration 1 ran on model-a (tool call), the final reply ran on model-b.
+    let switched = UsageLedgerPolicy.persistedUsage(from: [
+        requestRow("msg-a", model: "model-a", input: 100, output: 10, cacheRead: 5),
+        requestRow("msg-b", model: "model-b", input: 50, output: 8, cacheWrite: 3)
+    ])
+    verify(switched.hasRows, "single turn spanning two models is sampled")
+    verify(modelTotals(switched, "model-a") == UsageLedgerTotals(input: 100, output: 10, cacheRead: 5),
+           "early tool-iteration request stays on the model that served it")
+    verify(modelTotals(switched, "model-b") == UsageLedgerTotals(input: 50, output: 8, cacheWrite: 3),
+           "final reply request lands on its own model")
+    verify(switched.totals == UsageLedgerTotals(input: 150, output: 18, cacheRead: 5, cacheWrite: 3),
+           "mixed-model turn totals equal each request exactly once")
+    verify(switched.modelIds == ["model-a", "model-b"], "both served models are recorded")
+
+    // Same stable request id replayed with a different current model: count once.
+    let replay = UsageLedgerPolicy.persistedUsage(from: [
+        requestRow("msg-a", model: "model-a", input: 100, output: 10, cacheRead: 5),
+        requestRow("msg-b", model: "model-b", input: 50, output: 8, cacheWrite: 3),
+        requestRow("msg-a", model: "model-c", input: 999, output: 999)
+    ])
+    verify(modelTotals(replay, "model-c").isEmpty
+           && replay.totals == switched.totals,
+           "duplicate request id is counted once and cannot claim a new model")
+
+    // The in-blob per-request id wins over a stale row-level messages.model_id.
+    let authoritative = UsageLedgerPolicy.persistedUsage(from: [
+        UsageLedgerPolicy.UsageLedgerAssistantRow(
+            messageId: "msg-stale", sessionId: "run-switch", parentSessionId: "P",
+            modelId: "model-latest", hasModelSnapshot: true,
+            inputTokens: 70, outputTokens: 7, createdAt: t0,
+            requestModelId: "model-real", requestScoped: true)
+    ])
+    verify(modelTotals(authoritative, "model-real") == UsageLedgerTotals(input: 70, output: 7)
+           && modelTotals(authoritative, "model-latest").isEmpty,
+           "in-blob request model beats a later row-level model snapshot")
+
+    // A request-scoped row with no model id is measured but unattributable:
+    // never charged to the run's single known model.
+    let scopeNoModel = UsageLedgerPolicy.persistedUsage(from: [
+        UsageLedgerPolicy.UsageLedgerAssistantRow(
+            messageId: "msg-unknown", sessionId: "run-switch", parentSessionId: "P",
+            modelId: nil, hasModelSnapshot: false,
+            inputTokens: 7, outputTokens: 1, createdAt: t0,
+            requestModelId: nil, requestScoped: true)
+    ], knownModels: ["model-only"])
+    verify(scopeNoModel.buckets.count == 1 && scopeNoModel.buckets[0].model == nil
+           && scopeNoModel.buckets[0].inputTokens == 7,
+           "request-scoped row without a model id stays unattributed instead of guessing")
+
+    // Legacy rows (no in-blob id, no request flag) keep the previous behaviour.
+    let legacySingle = UsageLedgerPolicy.persistedUsage(from: [
+        UsageLedgerPolicy.UsageLedgerAssistantRow(
+            messageId: "legacy-1", sessionId: "run-switch", parentSessionId: "P",
+            modelId: "current", hasModelSnapshot: false,
+            inputTokens: 40, outputTokens: 4, createdAt: t0)
+    ], knownModels: ["model-only"])
+    verify(modelTotals(legacySingle, "model-only") == UsageLedgerTotals(input: 40, output: 4)
+           && modelTotals(legacySingle, "current").isEmpty,
+           "legacy row without a snapshot still uses the one known model, not the session string")
+
+    invariant([v2Entry("run-switch", usage: switched)], "mixed-model single turn")
 }
 
 if failed > 0 { exit(1) }

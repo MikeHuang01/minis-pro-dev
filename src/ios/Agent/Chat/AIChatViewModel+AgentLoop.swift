@@ -2065,8 +2065,26 @@ extension AIChatViewModel {
             // [T-user-ask-observe] With the model that wrote it, like the final
             // reply row: a tool-call row used to get model_id NULL, so per-model
             // counts of tool use (user_ask included) were impossible.
-            let deferredAssistantRaw = await buildRawMessage(assistantMessage, thoughtSignatures: sigMap,
+            var deferredAssistantRaw = await buildRawMessage(assistantMessage, thoughtSignatures: sigMap,
                                                              modelEntryId: activeEntryId)
+            // [T-usage-per-request] This tool-call iteration consumed tokens on
+            // ITS OWN model request. Persist that request's usage on this row so
+            // the rows together carry the full turn's per-model token split.
+            // Before this, only the final reply row got `token_usage`, so a turn
+            // that switched models mid-loop (tool iterations on model A, final
+            // reply on model B) left A's tokens out of the persisted ledger
+            // entirely — the only usage row named just the last model.
+            //
+            // This is per-request, not cumulative: `streamResult.turnUsage` holds
+            // exactly one request's usage, and `messages[msgIdx].usage` keeps
+            // assigning the same value for the UI capsule. Each request lands on
+            // its own assistant row (whose stable message id is the request key),
+            // so `UsageLedgerPolicy.persistedUsage` counts it once per id and a
+            // replay/cancel/late response stays bound to the request that
+            // produced it. `messages.model_id` on that row is already the model
+            // that served this iteration (buildRawMessage was given
+            // `activeEntryId`), so the ledger buckets it to the true model.
+            Self.applyRequestUsage(streamResult.turnUsage, to: &deferredAssistantRaw)
             // Phase B: write the DB id back into agentHistory immediately — even though
             // we defer the actual appendMessages to batch with the tool results below,
             // the id is deterministic and compact lookups rely on it.
@@ -2554,5 +2572,44 @@ extension AIChatViewModel {
             }
         }
 
+    }
+
+    /// [T-usage-per-request] Stamp ONE model request's usage onto the assistant
+    /// row that request produced, so the persisted ledger can attribute tokens
+    /// per request/model instead of per turn.
+    ///
+    /// `requestUsage` is the `streamResult.turnUsage` of a single
+    /// `processStreamEvents` call — already one request, never the running turn
+    /// total (the turn total is `messages[msgIdx].usage`, which the terminal
+    /// paths keep assigning for the UI capsule). `raw` is the row for that same
+    /// request; its `messages.model_id` was resolved from the `activeEntryId`
+    /// that served it, including a silent group fallback. Writing the usage blob
+    /// here therefore pairs the numbers with the model in one persisted row,
+    /// keyed by the row's stable message id, which is what makes replay
+    /// idempotent and keeps a cancelled / timed-out / late response bound to its
+    /// own request.
+    ///
+    /// A provider that reported no usage leaves the row's usage nil, exactly as
+    /// before — an absent sample is never fabricated as measured zero.
+    static func applyRequestUsage(_ requestUsage: TokenUsage, to raw: inout RawMessage?) {
+        guard var target = raw else { return }
+        let measured = requestUsage.inputTokens > 0 || requestUsage.outputTokens > 0
+            || requestUsage.cacheReadTokens > 0 || requestUsage.cacheCreationTokens > 0
+            || requestUsage.latestContextTokens > 0
+        guard measured else { return }
+        target.tokenUsage = StoredTokenUsage(
+            inputTokens: requestUsage.inputTokens,
+            outputTokens: requestUsage.outputTokens,
+            cacheCreationTokens: requestUsage.cacheCreationTokens,
+            cacheReadTokens: requestUsage.cacheReadTokens,
+            latestContextTokens: requestUsage.latestContextTokens,
+            estimatedRequestTokens: requestUsage.estimatedRequestTokens > 0 ? requestUsage.estimatedRequestTokens : nil,
+            estimatedFixedTokens: requestUsage.estimatedFixedTokens > 0 ? requestUsage.estimatedFixedTokens : nil,
+            calibrationModelId: requestUsage.estimatedRequestTokens > 0 ? requestUsage.calibrationModelId : nil,
+            estimatorVersion: requestUsage.estimatedRequestTokens > 0 && requestUsage.estimatorVersion > 0 ? requestUsage.estimatorVersion : nil,
+            modelId: target.modelId,
+            requestScoped: true
+        )
+        raw = target
     }
 }

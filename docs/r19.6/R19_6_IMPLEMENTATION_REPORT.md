@@ -432,23 +432,30 @@ R19.5 只做了 Bot 的 `headers(headers,ctx)` + static 元数据 + flat hooks�
 - 版本 **1.10.4 (18)**，bundle `com.openminis.app`；可用 R19.5 1.10.3(17) 及更早 TIPA 覆盖
   （同 bundle，数据自行备份）；不要用其它 bundle/未签名包覆盖。
 - 代码回退点：R19.5 `r19.5-rc1`/`ee4af29`；R19.4 `r19.4-rc1`=535bf21；R19.3=7122277。
-  R19.6 起点 `0c74052`，最终代码 HEAD `a2250c2`（后续 docs/最终构建提交不参与编译）。
+  R19.6 起点 `0c74052`，最终代码 HEAD `66778b6`（remote a732c78f；后续 docs/最终构建提交不参与编译）。
 - 未发布 GitHub Release，无线上用户影响。
 
 
-## 10. R19.7 内续作：最终残余整合（在 R19.6 交付基础上）
+## 10. 中间候选记录（已被 §11 最终重建取代；以下保留为过程证据）
 
 - 逐请求用量：AgentLoop 每个工具迭代把该次 `streamResult.turnUsage` 写到自己的 assistant raw（真实 activeEntryId 模型）；`StoredTokenUsage` 新增可选 `modelId`/`requestScoped`，`UsageLedgerAssistantRow` 读取并优先 in-blob 归因；N196 harness 增加单 turn 跨模型精确分桶/幂等/legacy 场景，source gate 真跑 PASS。旧式单行 aggregate 历史仍不可回溯拆。
-- Anthropic `downscaleForAnthropic` 与 Agent `resizedImageData` 迁共享 NativeMediaImageCache bounded decode+lease（同步兼容入口），ImagePipelineRepro/ImageRealIosD harness 适配 gate PASS；远程视频 Range 未证明，仍整段下载取帧。
+- Anthropic `downscaleForAnthropic` 与 Agent `resizedImageData` 迁共享 NativeMediaImageCache bounded decode+lease（同步兼容入口），ImagePipelineRepro/ImageRealIosD harness 适配 gate PASS；远程视频当时 Range 未证明；后续最终代码已改 AVURLAsset/AVAssetImageGenerator 优先按需 range，见 §12。
 - CloudKit App 发起手动/周期 send/fetch、zone CRUD、transport operations、MigrationEngine 查询/分页/fetcher 包 background network lease；CKSyncEngine 内部系统调度明确不可取消/计量。
 - FileGuard hard-link alias：锁内 roots snapshot，host scan/reverse hook 在 alias 锁外用临时表，独立 rebuild mutex+TLS 防重入，generation 校验锁内 swap；失败保留旧表。
 - P2 最终审计修复：deferred wakeup 不超时越过 Phase A，捕获 session 取消；搜索/历史只按稳定 id 去重不按内容误吞重复。
-- 最终重建 run51829726296 SUCCESS：gate95 PASS/ARCHIVE SUCCEEDED，TIPA124,809,818 B SHA256 a8d94aaf…d8c840；模拟器 XCTest run51833655358 SUCCESS 83 tests 1 device-only skipped 0 failures。真机仍待验收。
+- **中间候选（非最终包）** run51829726296 SUCCESS：TIPA124,809,818 B SHA256 a8d94aaf…d8c840；随后又被设置闪退修复与远程视频最终代码取代，最终指标以 §11/§12/FINAL 为准。
 
 
 ## 11. 最终真机反馈：iOS16.0.2 左上角设置闪退（最终修复取代 §1 的根 closure 实现）
 
 - 真机 `.ips`（1.10.4(18)/iPhone15,3/iOS16.0.2）主线程 EXC_BAD_ACCESS SIGSEGV，Swift libswiftCore `_gatherGenericParameterCounts`/`decodeGenericArgs` 递归至栈保护失败，触发在 SwiftUI AttributeGraph 更新。
 - 根因：R19.6 的 `settingsNavigationRow` 用 `NavigationLink { settingsDestination(destination) }`，每行 Destination 泛型是整个嵌套设置 switch 巨型视图；iOS16 runtime 解构元数据递归溢出。早先"closure NavigationLink 持续高亮"实现不能用此方式。
-- 最终修复 `66778b6`：根完全回归 R19.5 已证实结构 `@State var navPath: [SettingsDestination]` + `Compat14PathStack(path:) { List ... } destination: { settingsDestination($0) }`；根行 `NavigationLink(value: destination)`，原生整行按压/高亮持续到 push；定义管理器已并入同一 `SettingsDestination.providerDefinitions` 枚举，无需第二 value 类型。
+- 最终修复 `66778b6`：根完全回归 R19.4 同一台 iPhone15,3/iOS16.0.2 已实际打开使用过的同形结构（非仅 R19.5 验收） `@State var navPath: [SettingsDestination]` + `Compat14PathStack(path:) { List ... } destination: { settingsDestination($0) }`；根行 `NavigationLink(value: destination)`，原生整行按压/高亮持续到 push；定义管理器已并入同一 `SettingsDestination.providerDefinitions` 枚举，无需第二 value 类型。
 - 最终验证：run51853880910 Release SUCCESS（95 gate PASS，ARCHIVE SUCCEEDED errors0 warnings1417，audit exit0）；模拟器 run51852130377 SUCCESS 83 tests/1 device-only skipped/0 failures；TIPA124,810,445B SHA256 e6857f26…683e82。真机需最终复测。
+
+## 12. 最终冻结版补充（R201 独立只读审计）
+
+- 最终代码 `66778b6`（remote `a732c78f`）：设置根 `[SettingsDestination]` + `Compat14PathStack` 单例 destination 闭包，根行 `NavigationLink(value:)`；无 `NavigationPath()`/AnyHashable 运行路径，巨型 switch 不再逐行实例化。R19.6 内续作的逐请求用量、共享图片缩放、CloudKit App 调用租约、FileGuard alias 锁全部保留。
+- 远程视频默认 `AVURLAsset`/`AVAssetImageGenerator` 在 `.network` lease 内按需 range；HEAD 条件验证也持租约，30s watchdog/取消 `cancelAllCGImageGeneration`；失败才兼容回退旧 URLSession 完整读取与临时本地取帧。
+- R201 独立审计：全 Views closure NavigationLink 目标均为具体有限类型，无其它巨型/递归条件 switch 风险；按压样式/定义页 push/Background 行未见高置信回归；代码冻结，唯一未决为机主 iOS16.0.2 真机复测。
+- 最终有效包：TIPA124,810,445 B SHA256 `e6857f26d611a4e732e9c75cd6efefdce558699e71bdea427f0eb0c72a683e82`；run51853880910 Release SUCCESS（95 gate PASS/errors0 warnings1417/audit exit0）；run51852130377 XCTest SUCCESS 83 tests/1 skipped(device-only)/0 failures。

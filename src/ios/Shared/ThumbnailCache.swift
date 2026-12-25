@@ -968,7 +968,7 @@ final class ThumbnailCache {
             // Origins that do not implement HEAD still get the direct AVAsset
             // attempt, followed by the compatibility GET only on failure.
             if let staleImage, let validators,
-               let head = await HeavyResourceScheduler.shared.withLease(.network, operation: {
+               let head = try? await HeavyResourceScheduler.shared.withLease(.network, operation: {
                    await Self.validateRemoteVideo(url: url, validators: validators)
                }) {
                 if head.notModified {
@@ -980,9 +980,9 @@ final class ThumbnailCache {
                     await Self.remoteVideoPoster(url: url, maxSize: sizing.videoTargetPixelSize)
                 }
                 if let poster {
-                    let refreshed = await HeavyResourceScheduler.shared.withLease(.network, operation: {
+                    let refreshed = (try? await HeavyResourceScheduler.shared.withLease(.network, operation: {
                         await Self.remoteVideoValidators(url: url)
-                    }) ?? validators
+                    })) ?? validators
                     return RemoteFetchResult(image: poster, validators: refreshed, notModified: false)
                 }
                 if Task.isCancelled {

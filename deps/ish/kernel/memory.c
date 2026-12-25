@@ -27,6 +27,11 @@ static struct mmu_ops mem_mmu_ops;
 #include "kernel/mm.h"
 #include "emu/tlb.h"
 
+/* [R19.6 FileGuard] Defined in fs/fake.c. Returns false to refuse a writable
+ * MAP_SHARED update of a fakefs file (DENY). The hook may prompt the user,
+ * exactly like the mmap pre-check; it never runs for anonymous/private pages. */
+bool fakefs_file_guard_shared_write_check(struct fd *fd);
+
 
 #ifdef GUEST_ARM64
 // ============================================================
@@ -872,6 +877,21 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
             if (mem_find_reservation(mem, page) != NULL)
                 continue;
             return _ENOMEM;
+        }
+    }
+    /* [R19.6 FileGuard] mprotect can upgrade a read-only MAP_SHARED mapping
+     * of a protected file to writable after the initial mmap check. Validate
+     * every page that gains P_WRITE BEFORE changing any entry, so a refusal
+     * leaves the whole range untouched. */
+    if (flags & P_WRITE) {
+        for (page_t page = start; page < start + pages; page++) {
+            struct pt_entry *entry = mem_pt(mem, page);
+            if (entry == NULL || entry->data == NULL || entry->data->fd == NULL)
+                continue;
+            if ((entry->flags & P_SHARED) && !(entry->flags & P_WRITE)
+                    && !(entry->flags & P_ANONYMOUS)
+                    && !fakefs_file_guard_shared_write_check(entry->data->fd))
+                return _EPERM;
         }
     }
     for (page_t page = start; page < start + pages; page++) {

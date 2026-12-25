@@ -651,7 +651,8 @@ check("Soul icon display uses the shared cache; donation keeps the sync API",
           && source("Agent/Session/SoulStore.swift").contains("await loadSharedDecodedImage("))
       && source("Agent/Session/ShareContactDonationCenter.swift").contains("SoulIconImage.decode(icon)"))
 check("ShareExtension bounds its own image re-encode pipeline (target does not link ThumbnailCache)",
-      source("ShareExtension/ShareViewModel.swift").contains("private static let mediaGate = DispatchSemaphore(value: 2)")
+      source("ShareExtension/ShareViewModel.swift").contains("private let shareImageMediaGate = DispatchSemaphore(value: 2)")
+      && source("ShareExtension/ShareViewModel.swift").contains("withShareImageMediaSlot({")
       && source("ShareExtension/ShareViewModel.swift").contains("CGImageSourceCreateThumbnailAtIndex")
       && source("ShareExtension/ShareViewModel.swift").contains("mediaPipelineGeneration"))
 

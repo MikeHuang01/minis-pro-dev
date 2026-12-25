@@ -22,7 +22,7 @@
 
 ## 3. 真实模拟器 XCTest
 
-- 与最终构建并行：run **`51852130377`**（macos-26，runner 1000000896，测试代码 a7815ec5 同最终代码）**SUCCESS**。
+- 与最终构建并行：run **`51852130377`**（macos-26，runner 1000000896，测试代码 a732c78f 同最终代码）**SUCCESS**。
 - 日志实测：`Executed 83 tests, with 1 test skipped and 0 failures (0 unexpected)`；`** TEST SUCCEEDED **`。
 - 原有 7 套 **80 tests 全通过**；`VADBackendSelectionTests`：资源在测试 bundle 定位通过、缺资源回退 Energy 通过；`testFactorySelectsRealSileroBackendWhenLinked` 在模拟器 **明确 XCTSkip**（RealTimeCutVADLibrary 静态产物同时链入 Minis host 模块和 XCTest 以解析模块；重复 ObjC/C++ 类实例化仅在模拟器会 abort，真机保留运行分支）。真 VAD 模型推理质量仍待真机。
 - 此前最终验证 run `51818222582` 在旧二进制 a2250c2 也 **SUCCESS 83 tests / 1 skipped / 0 failures**；重建后的 run `51833655358` 再次全通过。
@@ -45,7 +45,7 @@
 
 - artifact digests（下载校验一致）：packages `sha256:78adcee40dd837bab1ab0b47ee4cd0d062bc76407926d8858dee02305ad4f817`（244,693,802 B）；dSYMs `sha256:13bdfcdf5dfcf6f107b2ce296c4e67fe65d136eb279488b8b1c0beb11e53d261`（46,851,535 B）；xcode log `sha256:412a162cb6e51db7fea8b75add69374bb42e47620cba81ee1dbe1a7816c6aa45`（176,241 B）；standalone logs `sha256:7e7165ee0f34c62e913b1072a17a6851695bf86a94ef791a3261674d2e678946`（99,274 B）。
 - 目录 `deliverables/R19.6/`：TIPA/unsigned、package/、dSYMs(.zip+解压)、xcodebuild-log、final-standalone-test-logs(95)、independent-audit.json/.stdout.txt、github-packages.zip、全/轻量源码 zip（最终 docs 后生成）、README.txt。
-- 回退：同 bundle 可用 R19.5 1.10.3(17) 或更早 TIPA 覆盖；代码回退 R19.5 tag `r19.5-rc1`/`ee4af29`；最终代码 `66778b6`（a7815ec5 remote）。
+- 回退：同 bundle 可用 R19.5 1.10.3(17) 或更早 TIPA 覆盖；代码回退 R19.5 tag `r19.5-rc1`/`ee4af29`；最终代码 `66778b6`（a732c78f remote）。
 
 
 ## 7. 真机新反馈修复：左上角设置闪退（最终包已并入）

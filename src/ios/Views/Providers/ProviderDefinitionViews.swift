@@ -503,7 +503,7 @@ private struct ProviderDefinitionBotView: View {
         }
         .onAppear(perform: load)
         .alert("已保存", isPresented: $saved) {
-            CompatAlertAction(AppLocalized("OK"), role: .cancel) {}
+            Button(AppLocalized("OK"), role: .cancel) {}
         } message: {
             Text("新的字段值将在下一次请求中生效。")
         }

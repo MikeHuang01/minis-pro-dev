@@ -51,7 +51,7 @@ jobs:
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot
 
-      - name: Restore native dependency cache (same exact key as build)
+      - name: Restore native dependency cache (exact build key, or newest compatible prefix)
         id: cache-deps
         uses: actions/cache@v4
         with:
@@ -63,11 +63,17 @@ jobs:
             deps/lame-build
             deps/build
           key: minis-r17-deps-v1-${{ runner.os }}-${{ hashFiles('deps/build_*.sh', 'deps/prepare_alpine_rootfs.sh', 'deps/ish/**', 'deps/proot/**', 'deps/aot/tools/**', 'deps/rclone-mobile/**', 'deps/lame-3.100/configure') }}-aot2d81ceb7-god67d4c65
+          # R19.6 changes deps/ish/fs/fake.* and the FileGuard hooks, so the
+          # exact key is new. Restore the newest previous cache as a seed;
+          # the simulator iSH libraries are always rebuilt below from HEAD,
+          # and the simulator LAME/FFmpeg builds have their own cache guards.
+          restore-keys: |
+            minis-r17-deps-v1-${{ runner.os }}-
 
-      - name: Require restored native dependencies
+      - name: Verify restored native dependencies (seed or exact)
         run: |
           set -e
-          test "${{ steps.cache-deps.outputs.cache-hit }}" = "true"
+          echo "cache-hit=${{ steps.cache-deps.outputs.cache-hit }}"
           test -f deps/resources/alpine-rootfs.zip
           test -d deps/frameworks/FFmpeg.xcframework
           test -d deps/frameworks/Rclone.xcframework
@@ -125,7 +131,7 @@ jobs:
           # wrong, non-iOS runtime).
           xcrun simctl bootstatus "$UDID" -b
 
-      - name: Run R17 SQLite behavior suites on iOS Simulator
+      - name: Run R17–R19.6 behavior suites on iOS Simulator
         run: |
           set -o pipefail
           mkdir -p test-results
@@ -144,6 +150,7 @@ jobs:
             -only-testing:MinisTests/CommandTaskRegistryTests \
             -only-testing:MinisTests/HeavyResourceSchedulerTests \
             -only-testing:MinisTests/R19DisplayHistoryPagingTests \
+            -only-testing:MinisTests/VADBackendSelectionTests \
             CODE_SIGNING_ALLOWED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.2 \
             test 2>&1 | tee xcodebuild-unit-tests.log

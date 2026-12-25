@@ -432,6 +432,15 @@ final class ProviderDefinitionRuntime {
         return result
     }
 
+    /// Models declared by one installed definition (all records, regardless
+    /// of association). Used by the Bot configuration inspector; old records
+    /// without structured metadata fall back to the installed script text.
+    func botModels(for definition: Definition) -> [BotModel] {
+        if let models = definition.botModels { return models }
+        guard let source = sourceText(for: definition) else { return [] }
+        return Self.extractBotMetadata(from: source)?.models ?? []
+    }
+
     /// Reads the installed script text for a definition (nil when the record is
     /// missing or the file name is not a plain file name). Never executes code.
     private func sourceText(for definition: Definition) -> String? {

@@ -74,9 +74,32 @@ enum SileroVADModelLocator {
     static let modelResourceExtension = "onnx"
 
     static func bundledModelURL(in mainBundle: Bundle = .main) -> URL? {
-        guard let bundleURL = mainBundle.resourceURL?.appendingPathComponent(resourceBundleName),
-              let resources = Bundle(url: bundleURL) else { return nil }
-        return resources.url(forResource: modelResourceName, withExtension: modelResourceExtension)
+        // The App Store / TrollStore layout keeps the SwiftPM resource bundle
+        // next to the main executable (mainBundle.bundleURL). On macOS the
+        // resourceURL property can point at Contents/Resources, and a synthetic
+        // test bundle has no macOS Contents layout at all, so check both roots
+        // and the nested bundle directly before consulting Bundle(url:).
+        let fm = FileManager.default
+        let fileName = "\(modelResourceName).\(modelResourceExtension)"
+        var directories: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL?) {
+            guard let url, seen.insert(url.standardizedFileURL.path).inserted else { return }
+            directories.append(url)
+        }
+        add(mainBundle.bundleURL.appendingPathComponent(resourceBundleName, isDirectory: true))
+        add(mainBundle.resourceURL?.appendingPathComponent(resourceBundleName, isDirectory: true))
+        add(mainBundle.url(forResource: "RealTimeCutVADLibrary_RealTimeCutVADLibrary", withExtension: "bundle"))
+        for directory in directories {
+            let direct = directory.appendingPathComponent(fileName)
+            if fm.fileExists(atPath: direct.path) { return direct }
+            if let resources = Bundle(url: directory),
+               let nested = resources.url(forResource: modelResourceName, withExtension: modelResourceExtension),
+               fm.fileExists(atPath: nested.path) {
+                return nested
+            }
+        }
+        return nil
     }
 
     /// True when the model file exists and is non-empty. The library has no
@@ -84,9 +107,9 @@ enum SileroVADModelLocator {
     /// the factory's only safe initialization check before creating the wrapper.
     static func isAvailable(in mainBundle: Bundle = .main) -> Bool {
         guard let url = bundledModelURL(in: mainBundle),
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              let size = values.fileSize, size > 0 else { return false }
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attributes[.type] as? FileAttributeType) == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else { return false }
         return true
     }
 }

@@ -242,6 +242,105 @@ struct R195ProviderDefinitionRuntimeHarness {
             UserDefaults.standard.removeObject(forKey: botConfigKey)
             botConfigKeyToClean = nil
 
+            // 8c. R19.6 Bot engine: structured fields/models/rules, persisted
+            // config, typed ctx.config, rules, instance hooks and response/stream.
+            let fullBotSource = """
+            class FullProvider extends OpenAIProvider {
+              static id = 'com.example.full';
+              static name = 'Full Bot';
+              static version = '2.0.0';
+              static api = 1;
+              static fields = [
+                { key: 'region', type: 'text', label: 'Region', default: 'us' },
+                { key: 'timeout', type: 'number', label: 'Timeout', default: 30 },
+                { key: 'vision', type: 'boolean', label: 'Vision', default: true }
+              ];
+              static models = [{ id: 'full-model', name: 'Full Model', contextWindow: 128000, maxOutputTokens: 8192, supportsVision: true, supportsReasoning: true }];
+              rules = [
+                { when: { model: 'full-*' }, default: { temperature: 0.2 }, headers: { 'X-Rule': 'default' } },
+                { when: { model: 'full-*', stream: true }, set: { 'stream_options.include_usage': true }, headers: { 'X-Stream-Rule': '1' }, stop: true },
+                { when: { url: '*never*' }, set: { temperature: 1 } }
+              ];
+              onRequest(request, ctx) {
+                request.headers['X-Bot-Region'] = String(ctx.config.region);
+                request.headers['X-Bot-Timeout'] = String(ctx.config.timeout);
+                return request;
+              }
+              onResponse(response, ctx) {
+                response.headers['X-Bot-Response'] = 'yes';
+                return response;
+              }
+              onStreamEvent(event, ctx) {
+                if (event.line.indexOf('OLD') >= 0) return 'data: NEW-FROM-BOT';
+                return null;
+              }
+            }
+            registerProvider(FullProvider);
+            """
+            let fullBot = try runtime.install(source: fullBotSource, name: "full-bot")
+            check("Bot metadata extracts structured fields/models/rules and instance hooks",
+                  fullBot.botFields?.count == 3 && fullBot.botFields?.first?.defaultValue == "us"
+                  && fullBot.botFields?.last?.isBoolean == true
+                  && fullBot.botModels?.first?.id == "full-model"
+                  && fullBot.botModels?.first?.contextWindow == 128000
+                  && fullBot.botModels?.first?.supportsVision == true
+                  && fullBot.botRules?.count == 3
+                  && fullBot.botRules?[1].set?["stream_options.include_usage"]?.boolValue == true
+                  && fullBot.botRules?[2].stop == false
+                  && Set(fullBot.botMethods ?? []) == Set(["onRequest", "onResponse", "onStreamEvent"]),
+                  "fields=\(String(describing: fullBot.botFields?.count)) models=\(String(describing: fullBot.botModels?.count)) rules=\(String(describing: fullBot.botRules?.count)) methods=\(String(describing: fullBot.botMethods))")
+            let savedFull = ProviderDefinitionRuntime.saveBotConfig(
+                ["region": "eu-west", "apiKey": "must-be-dropped"],
+                for: fullBot, fields: fullBot.botFields ?? [])
+            let fullConfigKey = "modelProviderDefinition.config.\(fullBot.id)"
+            let fullConfigMirror = "modelProviderDefinition.config.com.example.full"
+            UserDefaults.standard.removeObject(forKey: fullConfigMirror)
+            check("Bot field save persists only declared keys and mirrors provider id",
+                  savedFull["region"] == "eu-west" && savedFull["apiKey"] == nil
+                  && savedFull["timeout"] == nil
+                  && UserDefaults.standard.data(forKey: fullConfigKey) != nil,
+                  "saved=\(savedFull)")
+            let effective = ProviderDefinitionRuntime.botConfig(for: fullBot, fields: fullBot.botFields ?? [])
+            check("Bot effective config overlays defaults with typed saved values",
+                  (effective["region"] as? String) == "eu-west"
+                  && (effective["timeout"] as? Double) == 30
+                  && (effective["vision"] as? Bool) == true,
+                  "effective=\(effective)")
+            runtime.setAssociated(fullBot.id, providerId: "full", associated: true)
+            let providedModels = runtime.botModels(for: "full")
+            check("Associated enabled Bot definition exposes its declared models",
+                  providedModels.map(\.id) == ["full-model"], "models=\(providedModels.map(\.id))")
+            var fullRequest = URLRequest(url: URL(string: "https://api.example.test/v1/chat")!)
+            fullRequest.httpMethod = "POST"
+            fullRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            fullRequest.httpBody = Data("{\"model\":\"full-model\",\"stream\":true,\"messages\":[]}".utf8)
+            let preparedBot = try runtime.prepare(fullRequest, providerId: "full")
+            let preparedObject = (try? JSONSerialization.jsonObject(with: preparedBot.httpBody ?? Data())) as? [String: Any]
+            let streamOptions = preparedObject?["stream_options"] as? [String: Any]
+            check("Bot rules + instance onRequest + typed ctx.config run in chain",
+                  (preparedObject?["temperature"] as? NSNumber)?.doubleValue == 0.2
+                  && (streamOptions?["include_usage"] as? NSNumber)?.boolValue == true
+                  && preparedBot.value(forHTTPHeaderField: "X-Rule") == "default"
+                  && preparedBot.value(forHTTPHeaderField: "X-Stream-Rule") == "1"
+                  && preparedBot.value(forHTTPHeaderField: "X-Bot-Region") == "eu-west"
+                  && preparedBot.value(forHTTPHeaderField: "X-Bot-Timeout") == "30",
+                  "body=\(preparedBot.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? "nil") headers=\(preparedBot.allHTTPHeaderFields ?? [:])")
+            let fullResponse = try runtime.transformResponse(
+                providerId: "full", request: fullRequest,
+                url: URL(string: "https://api.example.test/v1/chat")!, statusCode: 200,
+                headers: ["Content-Type": "application/json"], body: Data("{\"ok\":true}".utf8))
+            check("Bot instance onResponse rewrites response headers",
+                  fullResponse.headers["X-Bot-Response"] == "yes" && fullResponse.statusCode == 200,
+                  "headers=\(fullResponse.headers)")
+            let fullSession = try runtime.makeStreamSession(
+                providerId: "full", request: fullRequest, statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"])
+            let fullStreamLine = try fullSession?.transform(line: "data: OLD")
+            check("Bot instance onStreamEvent rewrites live stream lines",
+                  fullStreamLine == "data: NEW-FROM-BOT", "line=\(fullStreamLine ?? "nil")")
+            UserDefaults.standard.removeObject(forKey: fullConfigKey)
+            UserDefaults.standard.removeObject(forKey: fullConfigMirror)
+
             // 9. Log/trace redaction covers headers + URL query values.
             let redactSource = "function onRequest(request){ console.log(request.headers['Authorization']); console.log(request.url); return request; }"
             let redactDef = try runtime.install(source: redactSource, name: "redaction")

@@ -42,6 +42,10 @@ struct ProviderDefinitionViews: View {
     /// never turns one body pass into an unbounded number of cells.
     @State private var visibleDefinitionLimit = 10
     @State private var visibleEntryLimit = 20
+    /// R19.6: Bot-style definitions expose editable `fields`, declared
+    /// `models` and request `rules`. The editor is presented lazily from a
+    /// sheet so a page with many definitions never constructs every form.
+    @State private var botTarget: ProviderDefinitionRuntime.Definition?
     @AppStorage("modelProviderDefinitions.enabled") private var enabled = true
 
     private let definitionPageSize = 10
@@ -91,6 +95,14 @@ struct ProviderDefinitionViews: View {
                                     Text("Bot 定义 · \(botId)")
                                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
+                                if let models = definition.botModelsSummary, !models.isEmpty {
+                                    Text("模型：\(models)")
+                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                if let count = definition.botRulesCount, count > 0 {
+                                    Text("请求规则：\(count) 条")
+                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
                                 Text(definition.providerIds.isEmpty ? "未关联服务商" : "已关联 \(definition.providerIds.count) 个服务商")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
@@ -100,13 +112,27 @@ struct ProviderDefinitionViews: View {
                                 .accessibilityLabel(Text("启用 \(definition.name)"))
                         }
                         .padding(.vertical, 2)
+                        if definition.botProviderId != nil || definition.botClassName != nil
+                            || !(definition.botFieldsSummary ?? "").isEmpty || !(definition.botModelsSummary ?? "").isEmpty {
+                            Button {
+                                botTarget = definition
+                            } label: {
+                                Label("配置 Bot 定义、字段、模型与规则", systemImage: "slider.horizontal.3")
+                            }
+                            .buttonStyle(SettingsNavigationButtonStyle())
+                            .listRowInsets(EdgeInsets())
+                        }
                         NavigationLink {
-                            ProviderDefinitionAssociationsView(definitionId: definition.id) { _ = reload() }
+                            ProviderDefinitionAssociationsView(definitionId: definition.id) {
+                                _ = reload()
+                                ProviderConfigStore.shared.syncDefinitionModels()
+                            }
                         } label: {
                             Label("关联服务商", systemImage: "link")
                         }
                         Button(role: .destructive) {
                             ProviderDefinitionRuntime.shared.remove(definition.id)
+                            ProviderConfigStore.shared.syncDefinitionModels()
                             reload()
                         } label: {
                             Label("删除定义文件", systemImage: "trash")
@@ -153,7 +179,13 @@ struct ProviderDefinitionViews: View {
             switch result {
             case .success(let url):
                 let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-                do { let text = try String(contentsOf: url, encoding: .utf8); _ = try ProviderDefinitionRuntime.shared.install(source: text, name: url.deletingPathExtension().lastPathComponent); status = "已安装"; reload() }
+                do {
+                    let text = try String(contentsOf: url, encoding: .utf8)
+                    _ = try ProviderDefinitionRuntime.shared.install(source: text, name: url.deletingPathExtension().lastPathComponent)
+                    status = "已安装"
+                    reload()
+                    ProviderConfigStore.shared.syncDefinitionModels()
+                }
                 catch { status = "导入失败：\(error.localizedDescription)" }
             case .failure(let error): status = error.localizedDescription
             }
@@ -162,6 +194,16 @@ struct ProviderDefinitionViews: View {
             let counts = reload()
             ProviderDefinitionDiagnostics.log("definition.appear",
                 "definitions=\(counts.definitions) entries=\(counts.entries) providers=\(ProviderConfigStore.shared.instances.count)")
+            ProviderConfigStore.shared.syncDefinitionModels()
+        }
+        .sheet(item: $botTarget) { definition in
+            CompatNavigationStack {
+                ProviderDefinitionBotView(definition: definition) {
+                    _ = reload()
+                    ProviderConfigStore.shared.syncDefinitionModels()
+                }
+                .settingsNavigationResponse()
+            }
         }
     }
 
@@ -193,6 +235,7 @@ struct ProviderDefinitionViews: View {
             get: { definition.enabled },
             set: { isOn in
                 ProviderDefinitionRuntime.shared.setDefinitionEnabled(definition.id, enabled: isOn)
+                ProviderConfigStore.shared.syncDefinitionModels()
                 reload()
             }
         )
@@ -200,7 +243,12 @@ struct ProviderDefinitionViews: View {
 
     private func importClipboard() {
         guard let text = UIPasteboard.general.string, !text.isEmpty else { status = "剪贴板没有文本"; return }
-        do { _ = try ProviderDefinitionRuntime.shared.install(source: text, sourceLabel: "clipboard"); status = "已从剪贴板安装"; reload() }
+        do {
+            _ = try ProviderDefinitionRuntime.shared.install(source: text, sourceLabel: "clipboard")
+            status = "已从剪贴板安装"
+            reload()
+            ProviderConfigStore.shared.syncDefinitionModels()
+        }
         catch { status = "安装失败：\(error.localizedDescription)" }
     }
     private func importURL() {
@@ -212,13 +260,20 @@ struct ProviderDefinitionViews: View {
                 guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
                       data.count <= 1_000_000, let text = String(data: data, encoding: .utf8) else { throw NSError(domain: "ProviderDefinition", code: 6, userInfo: [NSLocalizedDescriptionKey: "下载失败或文件过大（上限 1 MB）"]) }
                 _ = try ProviderDefinitionRuntime.shared.install(source: text, name: url.lastPathComponent, sourceLabel: url.host ?? "https")
-                status = "已从网址安装"; reload()
+                status = "已从网址安装"
+                reload()
+                ProviderConfigStore.shared.syncDefinitionModels()
             } catch { status = "网址导入失败：\(error.localizedDescription)" }
         }
     }
     private func installTemplate() {
         let source = "// Minis 服务商定义模板：在请求发送前改写请求。\n// 可访问完整请求（含凭据）；只安装你信任的代码。\nfunction onRequest(request) {\n  console.log('处理 ' + request.method + ' ' + request.url);\n  var headers = request.headers || {};\n  headers['X-Provider-Definition'] = 'minis-template-v1';\n  return { headers: headers };\n}\n"
-        do { _ = try ProviderDefinitionRuntime.shared.install(source: source, name: "Minis 请求改写示例", sourceLabel: "template"); status = "示例模板已安装。请在服务商页面关联后使用。"; reload() }
+        do {
+            _ = try ProviderDefinitionRuntime.shared.install(source: source, name: "Minis 请求改写示例", sourceLabel: "template")
+            status = "示例模板已安装。请在服务商页面关联后使用。"
+            reload()
+            ProviderConfigStore.shared.syncDefinitionModels()
+        }
         catch { status = "模板安装失败：\(error.localizedDescription)" }
     }
 }
@@ -328,5 +383,253 @@ private struct ProviderDefinitionAssociationsView: View {
                 onChanged()
             }
         )
+    }
+}
+
+
+// MARK: - R19.6 Bot definition inspector / configuration
+
+/// Read/edit the values a Bot provider's `fields` declare, and inspect the
+/// `models` / `rules` / instance hooks extracted from its class. Presented as
+/// a sheet from the definitions manager; values are persisted under the same
+/// `modelProviderDefinition.config.*` keys the runtime reads for `ctx.config`.
+private struct ProviderDefinitionBotView: View {
+    typealias Definition = ProviderDefinitionRuntime.Definition
+    typealias BotField = ProviderDefinitionRuntime.BotField
+    typealias BotModel = ProviderDefinitionRuntime.BotModel
+    typealias BotRule = ProviderDefinitionRuntime.BotRule
+
+    let definition: Definition
+    let onChanged: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var fields: [BotField] = []
+    @State private var values: [String: String] = [:]
+    @State private var models: [BotModel] = []
+    @State private var rules: [BotRule] = []
+    @State private var loaded = false
+    @State private var saved = false
+
+    var body: some View {
+        List {
+            Section("Bot 定义") {
+                Text(definition.name).font(.body.weight(.medium))
+                if let cls = definition.botClassName {
+                    Text("类：\(cls)\(definition.botBaseClass.map { " · 基类：\($0)" } ?? "")")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let providerId = definition.botProviderId {
+                    Text("Provider ID：\(providerId)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !(definition.botMethods ?? []).isEmpty {
+                    Text("实例方法：\((definition.botMethods ?? []).joined(separator: ", "))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("字段值会传给定义中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有声明过的字段会保存。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            Section("字段配置") {
+                if fields.isEmpty {
+                    Text("该定义没有声明可配置字段。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(fields, id: \.key) { field in
+                        fieldRow(field)
+                    }
+                    Button {
+                        save()
+                    } label: {
+                        Label(saved ? "已保存字段配置" : "保存字段配置", systemImage: saved ? "checkmark.circle.fill" : "square.and.arrow.down")
+                    }
+                    .buttonStyle(SettingsRowButtonStyle())
+                    .listRowInsets(EdgeInsets())
+                }
+            }
+
+            Section("模型") {
+                if models.isEmpty {
+                    Text("未声明模型，使用服务商自身的模型目录。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(models, id: \.id) { model in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(model.name ?? model.id).font(.body)
+                            if model.name != nil && model.name != model.id {
+                                Text(model.id).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            var tokens: [String] = []
+                            if let context = model.contextWindow { tokens.append("上下文 \(context)") }
+                            if let output = model.maxOutputTokens { tokens.append("输出 \(output)") }
+                            if model.supportsVision == true { tokens.append("视觉") }
+                            if model.supportsReasoning == true { tokens.append("推理") }
+                            if !tokens.isEmpty {
+                                Text(tokens.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("请求规则") {
+                if rules.isEmpty {
+                    Text("没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
+                        Text(ruleSummary(rule, index: index + 1))
+                            .font(.caption).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .compatInsetGroupedList()
+        .navigationTitle("配置 Bot 定义")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .compatTopBarTrailing) {
+                Button(AppLocalized("Done")) { dismiss() }
+            }
+        }
+        .onAppear(perform: load)
+        .alert("已保存", isPresented: $saved) {
+            CompatAlertAction(AppLocalized("OK"), role: .cancel) {}
+        } message: {
+            Text("新的字段值将在下一次请求中生效。")
+        }
+    }
+
+    @ViewBuilder
+    private func fieldRow(_ field: BotField) -> some View {
+        if field.isBoolean {
+            Toggle(isOn: boolBinding(field.key)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(field.displayLabel + (field.required ? " *" : ""))
+                    if let help = field.help, !help.isEmpty {
+                        Text(help).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else if field.isSelect {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.displayLabel + (field.required ? " *" : "")).font(.subheadline)
+                Picker(field.displayLabel, selection: textBinding(field.key)) {
+                    if field.defaultValue == nil {
+                        Text("未选择").tag("")
+                    }
+                    ForEach(field.options, id: \.value) { option in
+                        Text(option.label ?? option.value).tag(option.value)
+                    }
+                }
+                .labelsHidden()
+                if let help = field.help, !help.isEmpty {
+                    Text(help).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.displayLabel + (field.required ? " *" : "")).font(.subheadline)
+                if field.isSecret {
+                    SecureField(field.placeholder ?? field.displayLabel, text: textBinding(field.key))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } else {
+                    TextField(field.placeholder ?? field.displayLabel, text: textBinding(field.key))
+                        .keyboardType(field.isNumber ? .decimalPad : (field.type == "url" ? .URL : .default))
+                        .textInputAutocapitalization(field.type == "url" ? .never : .sentences)
+                        .autocorrectionDisabled(field.type == "url")
+                }
+                if let help = field.help, !help.isEmpty {
+                    Text(help).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func textBinding(_ key: String) -> Binding<String> {
+        Binding(get: { values[key] ?? "" }, set: { values[key] = $0; saved = false })
+    }
+
+    private func boolBinding(_ key: String) -> Binding<Bool> {
+        Binding(
+            get: {
+                let raw = (values[key] ?? "").lowercased()
+                return raw == "true" || raw == "1" || raw == "yes" || raw == "on"
+            },
+            set: {
+                values[key] = $0 ? "true" : "false"
+                saved = false
+            }
+        )
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        let runtime = ProviderDefinitionRuntime.shared
+        let loadedFields = runtime.botFields(for: definition)
+        let current = runtime.botConfig(for: definition, fields: loadedFields)
+        fields = loadedFields
+        models = definition.botModels ?? runtime.botModels(for: definition)
+        rules = runtime.botRules(for: definition)
+        var initial: [String: String] = [:]
+        for field in loadedFields {
+            var value = ""
+            if let raw = current[field.key] {
+                value = stringValue(raw)
+            } else if let fallback = field.defaultValue {
+                value = fallback
+            }
+            if field.isBoolean {
+                value = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes" || value.lowercased() == "on") ? "true" : "false"
+            }
+            if field.isSelect && (value.isEmpty || !field.options.contains(where: { $0.value == value })) {
+                if let fallback = field.defaultValue, field.options.contains(where: { $0.value == fallback }) {
+                    value = fallback
+                } else if let first = field.options.first {
+                    value = first.value
+                }
+            }
+            initial[field.key] = value
+        }
+        values = initial
+    }
+
+    private func stringValue(_ raw: Any) -> String {
+        if let string = raw as? String { return string }
+        if let bool = raw as? Bool { return bool ? "true" : "false" }
+        if let number = raw as? NSNumber { return number.stringValue }
+        return String(describing: raw)
+    }
+
+    private func save() {
+        values = ProviderDefinitionRuntime.saveBotConfig(values, for: definition, fields: fields)
+        saved = true
+        onChanged()
+    }
+
+    private func ruleSummary(_ rule: BotRule, index: Int) -> String {
+        var parts: [String] = []
+        if let condition = rule.when?.objectValue, !condition.isEmpty {
+            parts.append("条件 " + condition.keys.sorted().joined(separator: ", "))
+        }
+        if let defaults = rule.defaults, !defaults.isEmpty {
+            parts.append("默认 " + defaults.keys.sorted().joined(separator: ", "))
+        }
+        if let set = rule.set, !set.isEmpty {
+            parts.append("设置 " + set.keys.sorted().joined(separator: ", "))
+        }
+        if let remove = rule.remove, !remove.isEmpty {
+            parts.append("移除 " + remove.joined(separator: ", "))
+        }
+        if let headers = rule.headers, !headers.isEmpty {
+            parts.append("请求头 " + headers.keys.sorted().joined(separator: ", "))
+        }
+        if rule.stop == true { parts.append("停止后续规则") }
+        return "规则 \(index)：" + (parts.isEmpty ? "无动作" : parts.joined(separator: "；"))
     }
 }

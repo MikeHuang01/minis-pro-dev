@@ -434,3 +434,13 @@ R19.5 只做了 Bot 的 `headers(headers,ctx)` + static 元数据 + flat hooks�
 - 代码回退点：R19.5 `r19.5-rc1`/`ee4af29`；R19.4 `r19.4-rc1`=535bf21；R19.3=7122277。
   R19.6 起点 `0c74052`，最终代码 HEAD `a2250c2`（后续 docs/最终构建提交不参与编译）。
 - 未发布 GitHub Release，无线上用户影响。
+
+
+## 10. R19.7 内续作：最终残余整合（在 R19.6 交付基础上）
+
+- 逐请求用量：AgentLoop 每个工具迭代把该次 `streamResult.turnUsage` 写到自己的 assistant raw（真实 activeEntryId 模型）；`StoredTokenUsage` 新增可选 `modelId`/`requestScoped`，`UsageLedgerAssistantRow` 读取并优先 in-blob 归因；N196 harness 增加单 turn 跨模型精确分桶/幂等/legacy 场景，source gate 真跑 PASS。旧式单行 aggregate 历史仍不可回溯拆。
+- Anthropic `downscaleForAnthropic` 与 Agent `resizedImageData` 迁共享 NativeMediaImageCache bounded decode+lease（同步兼容入口），ImagePipelineRepro/ImageRealIosD harness 适配 gate PASS；远程视频 Range 未证明，仍整段下载取帧。
+- CloudKit App 发起手动/周期 send/fetch、zone CRUD、transport operations、MigrationEngine 查询/分页/fetcher 包 background network lease；CKSyncEngine 内部系统调度明确不可取消/计量。
+- FileGuard hard-link alias：锁内 roots snapshot，host scan/reverse hook 在 alias 锁外用临时表，独立 rebuild mutex+TLS 防重入，generation 校验锁内 swap；失败保留旧表。
+- P2 最终审计修复：deferred wakeup 不超时越过 Phase A，捕获 session 取消；搜索/历史只按稳定 id 去重不按内容误吞重复。
+- 最终重建 run51829726296 SUCCESS：gate95 PASS/ARCHIVE SUCCEEDED，TIPA124,809,818 B SHA256 a8d94aaf…d8c840；模拟器 XCTest run51833655358 SUCCESS 83 tests 1 device-only skipped 0 failures。真机仍待验收。

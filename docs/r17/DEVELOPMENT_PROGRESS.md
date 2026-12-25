@@ -183,3 +183,9 @@
 - 独立只读审计后集成修复：TTY 返回实际accepted；P2 deferred不超时抢跑、搜索不按内容误吞重复；MinisTests链接VAD并修正测试bundle定位；VAD Wrapper实例化因模拟器重复静态链接改为仅真机分支，模拟器XCTSkip。
 - 最终 Release CI run 51800659486 SUCCESS（remote code 353a3666，本地代码 a2250c2）：standalone gate 95日志 PASS → ARCHIVE SUCCEEDED（xcodebuild 2,829,285 B errors0 warnings1412）→ TIPA打包/审计/上传。独立 audit exit0。TIPA 124,799,500 B SHA256 546a0558…a3661c；unsigned 121,387,321 B SHA256 2ce23e8a…cd84ce。
 - 模拟器真实 XCTest：run 51806537721 已执行80个原测试全通过 + VAD资源定位/缺模型回退通过；VAD真实Wrapper实例化在模拟器重复静态链接崩溃，已改设备专属；最终仅测试改动的重跑见 run 51813058702/51813143454（排队/最终日志以交付 final report 为准）。未真机验收，不进入R20。
+
+### R19.7 内续作（仍 R19.6 候选）：最终残余重建
+- run 51829726296 SUCCESS：95日志 PASS、ARCHIVE SUCCEEDED errors0 warnings1412、独立 audit exit0；TIPA 124,809,818 B SHA256 a8d94aaf…d8c840（remote code a7815ec5/本地544fa24）。
+- 模拟器 模拟器 XCTest run 51833655358 SUCCESS：83 tests 1 skipped(device-only Silero wrapper due duplicate static product) 0 failures。
+- 追加：TTY accepted、P2竞态/去重、FileGuard alias锁、CloudKit App调用租约、逐请求逐模型用量持久化、Anthropic/Agent缩放共享缓存。真机未验收；CKSync系统内部调度/远程视频整段下载/Bot字面量/旧aggregate行/FileGuard预检边界/Android未改，未发布Release。
+

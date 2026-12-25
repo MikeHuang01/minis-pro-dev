@@ -120,6 +120,7 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 		E52000004 /* AnthropicProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = E52000014 /* AnthropicProvider.swift */; };
 		E52000005 /* SwiftAnthropic in Frameworks */ = {isa = PBXBuildFile; productRef = E52000021 /* SwiftAnthropic */; };
 		E5AD000000000000000000A1 /* RealTimeCutVADLibrary in Frameworks */ = {isa = PBXBuildFile; productRef = E5AD000000000000000000A2 /* RealTimeCutVADLibrary */; };
+		E5AD000000000000000000B1 /* RealTimeCutVADLibrary in Frameworks */ = {isa = PBXBuildFile; productRef = E5AD000000000000000000B2 /* RealTimeCutVADLibrary */; };
 		E52000006 /* OAuthHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = E52000015 /* OAuthHTTPClient.swift */; };
 		E52000007 /* ClaudeOAuthManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E52000016 /* ClaudeOAuthManager.swift */; };
 		E52000009 /* AnthropicModelsAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = E52000018 /* AnthropicModelsAPI.swift */; };
@@ -1670,6 +1671,7 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E5AD000000000000000000B1 /* RealTimeCutVADLibrary in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3063,6 +3065,9 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				BB1000012F700000000000AA /* MinisTests */,
 			);
 			name = MinisTests;
+			packageProductDependencies = (
+				E5AD000000000000000000B2 /* RealTimeCutVADLibrary */,
+			);
 			productName = MinisTests;
 			productReference = BB1000010F700000000000AA /* MinisTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -4898,6 +4903,11 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 			productName = SwiftMath;
 		};
 		E5AD000000000000000000A2 /* RealTimeCutVADLibrary */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E5AD000000000000000000A3 /* XCLocalSwiftPackageReference "RealTimeCutVADLibrary" */;
+			productName = RealTimeCutVADLibrary;
+		};
+		E5AD000000000000000000B2 /* RealTimeCutVADLibrary */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = E5AD000000000000000000A3 /* XCLocalSwiftPackageReference "RealTimeCutVADLibrary" */;
 			productName = RealTimeCutVADLibrary;

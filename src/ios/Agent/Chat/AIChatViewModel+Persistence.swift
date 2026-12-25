@@ -799,16 +799,21 @@ extension AIChatViewModel {
 
     /// R19.5 P2: deferred replays must not start ensuring while loadSession is
     /// still in its bounded Phase A (it installs the lazy state right before
-    /// returning). Polls the existing isLoadingSession flag briefly, then joins
-    /// the single-flight ensure.
+    /// returning). Wait for that phase to finish, then join the single-flight
+    /// ensure. R19.6 audit fix: never give up waiting on a fixed timeout and
+    /// start a second full load in parallel with a still-running loadSession —
+    /// that could let Phase A overwrite an already committed full history.
+    /// Binding the wait to the captured session id also makes a session switch
+    /// cancel this deferred wake-up instead of loading the wrong transcript.
     private func waitForSessionLoadThenEnsure() {
+        let expectedSessionId = sessionId
+        guard expectedSessionId != nil else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var waited = 0
-            while self.isLoadingSession, waited < 400 {
+            while self.isLoadingSession, self.sessionId == expectedSessionId {
                 try? await Task.sleep(nanoseconds: 25_000_000)
-                waited += 1
             }
+            guard self.sessionId == expectedSessionId, !self.isLoadingSession else { return }
             _ = await self.ensureModelHistoryLoaded(reason: "deferred")
         }
     }

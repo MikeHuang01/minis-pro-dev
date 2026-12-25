@@ -1479,7 +1479,19 @@ static int ish_tty_write(struct tty *tty, const void *buf, size_t len, bool bloc
         return _EINTR;
     }
     ish_tty_schedule_drain();
-    return (int)len;
+    // Report what the bounded ring actually accepted. A single write larger
+    // than the 2 MiB ring keeps only its newest `capacity` bytes (the rest is
+    // counted in droppedBytes); claiming the full len would tell the guest
+    // the truncated prefix was delivered and break retry/offset accounting.
+    // Normal writes are <= a few KiB and accepted == len. The lossy
+    // non-blocking/echo path deliberately drops the OLDEST queued bytes to
+    // make room for the new ones, so its accepted count for those new bytes
+    // is still len (and is documented as lossy in ISHTTYOutputQueue.h).
+    if (accepted != (ssize_t)len) {
+        NSLog(@"ISHKernel: TTY ring truncated a %zu-byte write to %zd bytes (%llu total dropped)",
+              len, accepted, ish_tty_output_queue_dropped(&g_tty_output_queue));
+    }
+    return (int)accepted;
 }
 
 static int ish_tty_init(struct tty *tty) {

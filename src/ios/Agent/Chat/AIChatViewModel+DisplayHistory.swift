@@ -305,11 +305,13 @@ extension AIChatViewModel {
             if let sourceId = msg.sourceMessageId, rawIds.contains(sourceId) { continue }
             if let sourceId = msg.sourceMessageId, result.contains(where: { $0.sourceMessageId == sourceId }) { continue }
             if msg.role == .compactDivider || msg.role == .systemInfo { continue }
-            let duplicate = result.contains { existing in
-                existing.id == msg.id || (existing.role == msg.role
-                    && existing.content == msg.content
-                    && (msg.role != .assistant || existing.blocks.count == msg.blocks.count))
-            }
+            // R19.6 audit fix: dedupe ONLY by stable identity. Content/role
+            // equality used to collapse a live-only message that merely had
+            // the same text as an earlier persisted message — legitimate
+            // duplicate sends (e.g. the user sending "继续" twice) vanished
+            // from search/title context. A persisted row that corresponds to
+            // this live row is already matched by id/sourceMessageId above.
+            let duplicate = result.contains { existing in existing.id == msg.id }
             if !duplicate { result.append(msg) }
         }
         return result

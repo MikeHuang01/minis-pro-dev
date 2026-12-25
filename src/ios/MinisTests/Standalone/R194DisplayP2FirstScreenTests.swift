@@ -190,7 +190,12 @@ do {
           persistence.contains("func deferUntilModelHistoryReady(")
           && persistence.contains("func deferSendUntilModelHistoryReady(")
           && persistence.contains("func deferProgrammaticPromptUntilModelHistoryReady(")
-          && persistence.contains("while self.isLoadingSession, waited < 400 {"))
+          && persistence.contains("while self.isLoadingSession, self.sessionId == expectedSessionId {")
+          && persistence.contains("guard self.sessionId == expectedSessionId, !self.isLoadingSession else { return }")
+          && !persistence.contains("waited < 400"))
+    check("R19.6 audit: search/history dedupe never collapses legitimate identical messages by content",
+          vmDisplay.contains("existing.id == msg.id")
+          && !vmDisplay.contains("existing.content == msg.content"))
     check("ensure: clearChat path resets to loaded-empty with a new generation",
           persistence.contains("func resetLazyModelHistoryAfterClear()")
           && persistence.contains("LazyModelHistoryRegistry.shared.resetCleared(for: self, sessionId: sessionId, generation: newGeneration)"))

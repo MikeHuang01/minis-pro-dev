@@ -78,14 +78,12 @@ struct SettingsSheet: View {
     /// being laid out. Reads go through the singleton; the one event we actually
     /// care about is subscribed below.
     private var deepLink: DeepLinkCoordinator { DeepLinkCoordinator.shared }
-    /// R19.6: type-erased `NavigationPath`, exactly like the official Minis
-    /// Bot settings stack. The previous `[SettingsDestination]` array could
-    /// only represent one route type; it also made value-driven rows behave
-    /// differently from Bot's closure `NavigationLink` rows (transient
-    /// highlight instead of a highlight that stays until the pushed page
-    /// appears). With `NavigationPath` both row forms coexist, and the
-    /// typed deep-link appends still append a `SettingsDestination` value.
-    @State private var navPath = NavigationPath()
+    /// R19.6 crash fix (device iOS 16.0.2 `.ips`): back to the proven R19.5
+    /// typed `[SettingsDestination]` + `Compat14PathStack`. The definitions
+    /// manager is now a case of this same enum, so no second value type is
+    /// needed. Root rows are value links too — no giant closure Destination
+    /// generic for Swift's runtime to demangle recursively on iOS 16.
+    @State private var navPath: [SettingsDestination] = []
     @State private var showFeedbackDialog = false
     /// [T-ios26-settings-hang] Present-time probe: `init` runs when the sheet
     /// is created, `onAppear` once its body has been built and laid out, so the
@@ -159,7 +157,7 @@ struct SettingsSheet: View {
 
     var body: some View {
         let bodyStartedAt = CFAbsoluteTimeGetCurrent()
-        let root = NavigationStack(path: $navPath) {
+        let root = Compat14PathStack(path: $navPath) {
             List {
                 providersSection
                 appearanceSection
@@ -171,9 +169,6 @@ struct SettingsSheet: View {
                 aboutSection
             }
             .compatInsetGroupedList()
-            .navigationDestination(for: SettingsDestination.self) { dest in
-                settingsDestination(dest)
-            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -362,7 +357,7 @@ struct SettingsSheet: View {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            navPath = NavigationPath()
+            navPath = []
         }
     }
 

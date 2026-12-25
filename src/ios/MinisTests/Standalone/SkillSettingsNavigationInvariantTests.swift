@@ -87,17 +87,17 @@ check("the new Background row follows Skills, preserving existing row positions"
 print("\n[2] Path append, highlight and disclosure invariants")
 let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: some View {") ?? ""
 let appendAction = section(settings, from: "private func appendSettingsDestination(", to: "private func resetSettingsPath()") ?? ""
-check("shared row is Bot's closure NavigationLink with a full-width target and stable accessibility id",
-      sharedRow.contains("NavigationLink {")
-      && sharedRow.contains("settingsDestination(destination)")
+check("R19.6 iOS16 crash fix: shared row is a value-driven NavigationLink with a full-width target and stable accessibility id",
+      sharedRow.contains("NavigationLink(value: destination)")
+      && !sharedRow.contains("settingsDestination(destination)")
       && sharedRow.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && sharedRow.contains(".contentShape(Rectangle())")
       && sharedRow.contains(".accessibilityIdentifier(id)"))
-check("settings navigation is the Bot-shaped NavigationPath stack with a root typed destination",
-      settings.contains("@State private var navPath = NavigationPath()")
-      && settings.contains("NavigationStack(path: $navPath) {")
-      && settings.contains(".navigationDestination(for: SettingsDestination.self) { dest in")
-      && !settings.contains("Compat14PathStack(path: $navPath)"))
+check("R19.6 iOS16 crash fix: settings navigation is the proven R19.5 typed Compat14PathStack, no erased path or closure-generic root destination",
+      settings.contains("@State private var navPath: [SettingsDestination] = []")
+      && settings.contains("Compat14PathStack(path: $navPath) {")
+      && !settings.contains("NavigationPath()")
+      && !settings.contains("NavigationLink {\n            settingsDestination(destination)"))
 check("R19.6 the definitions manager is a SettingsDestination value route and every pushed page reports its response",
       settings.contains("case providerDefinitions")
       && destinationSwitch.contains("case .providerDefinitions:\n                ProviderDefinitionViews()")

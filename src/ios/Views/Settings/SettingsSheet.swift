@@ -366,13 +366,17 @@ struct SettingsSheet: View {
         }
     }
 
-    /// A native disclosure row, built like Bot's settings rows: a closure
-    /// `NavigationLink` in a native `List`. UIKit keeps the row's selection
-    /// fill from touch-down until the pushed page covers it (verified frame by
-    /// frame against the Bot recording: ~2 frames of highlight on Pro vs the
-    /// whole push transition on Bot). The closure only builds the lightweight
-    /// destination value; destination bodies run on push. The heavy
-    /// ProviderDefinitionViews stays a value route (`providerDefinitions`).
+    /// A native value-driven disclosure row in the list. This is deliberately
+    /// `NavigationLink(value:)`, NOT `NavigationLink { settingsDestination(...) }`:
+    /// the closure form gives every root row a generic Destination equal to the
+    /// entire nested conditional settings-switch view. On iOS 16.0.2 opening
+    /// Settings made Swift's runtime demangle that recursive generic metadata
+    /// on the main thread until stack exhaustion (EXC_BAD_ACCESS/SIGSEGV in
+    /// `_gatherGenericParameterCounts` / `decodeGenericArgs`). The root already
+    /// registers `navigationDestination(for: SettingsDestination.self)`; value
+    /// links share that single route enum (including `.providerDefinitions`),
+    /// keep the destination lazy, and retain UIKit's full-row selection fill
+    /// from touch-down through the whole push transition.
     /// No `.listRowBackground`/custom pressed state is involved, so the
     /// inset-grouped white cards stay intact.
     private func settingsNavigationRow<Label: View>(
@@ -380,9 +384,7 @@ struct SettingsSheet: View {
         id: String,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        NavigationLink {
-            settingsDestination(destination)
-        } label: {
+        NavigationLink(value: destination) {
             label()
                 .font(.body)
                 .frame(maxWidth: .infinity, alignment: .leading)

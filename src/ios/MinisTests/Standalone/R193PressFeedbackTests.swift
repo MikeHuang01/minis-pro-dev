@@ -32,8 +32,9 @@ check("composer/thinking capsules use the Bot-tinted palette and fade only on re
       && shared.contains("PressFeedback.overlayTint(colorScheme)")
       && shared.contains("Color(red: 202.0 / 255.0, green: 201.0 / 255.0, blue: 208.0 / 255.0)")
       && shared.contains(".allowsHitTesting(false)"))
-check("settings root rows are Bot-style closure NavigationLinks with complete row hit targets",
-      settings.contains("NavigationLink {\n            settingsDestination(destination)\n        } label: {")
+check("settings root rows are value-driven NavigationLinks (no giant closure Destination metadata on iOS16) with complete row hit targets",
+      settings.contains("NavigationLink(value: destination) {\n            label()")
+      && !settings.contains("NavigationLink {\n            settingsDestination(destination)\n        } label: {")
       && settings.contains("private func settingsNavigationRow<Label: View>(")
       && settings.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && settings.contains(".contentShape(Rectangle())"))

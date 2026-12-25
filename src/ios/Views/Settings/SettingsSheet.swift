@@ -222,6 +222,8 @@ struct SettingsSheet: View {
                 // next genuine open through.
                 Self.presentationInFlight = false
             }
+        } destination: { dest in
+            settingsDestination(dest)
         }
         let decoratedRoot = root
         .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)

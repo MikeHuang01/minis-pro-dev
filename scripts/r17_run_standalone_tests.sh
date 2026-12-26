@@ -57,6 +57,7 @@ for name in \
   R16UIFixesTests \
   R16SkillsStabilityTests \
   R16DiagnosticsExportTests \
+  BackupRestoreLocalizationTests \
   PendingMessageSaveRetryTests
 do
   run_swift "$name"

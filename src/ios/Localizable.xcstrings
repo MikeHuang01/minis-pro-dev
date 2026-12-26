@@ -1,6 +1,312 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Automatic compaction unavailable for this window": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic compaction unavailable for this window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此窗口不支持自动压缩"
+          }
+        }
+      }
+    },
+    "Automatic uses about 85% of each model's effective window. Lower limits trigger earlier; model safety margins and group caps still apply.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic uses about 85% of each model's effective window. Lower limits trigger earlier; model safety margins and group caps still apply."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“自动”约为各模型实际上下文窗口的 85%。设置较低的值可提前压缩，仍受模型安全余量和模型组上限约束。"
+          }
+        }
+      }
+    },
+    "Automatic (85%)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic (85%)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动（85%）"
+          }
+        }
+      }
+    },
+    "Compaction Trigger": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compaction Trigger"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "压缩触发点"
+          }
+        }
+      }
+    },
+    "Ask before sending to a nearly full conversation. Running tasks still compact automatically.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask before sending to a nearly full conversation. Running tasks still compact automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "给快满的对话发消息时，先询问你。任务执行中仍会自动压缩。"
+          }
+        }
+      }
+    },
+    "Ask Each Time": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask Each Time"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次先询问"
+          }
+        }
+      }
+    },
+    "Automatically summarize earlier messages near capacity. The conversation waits for the summary.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically summarize earlier messages near capacity. The conversation waits for the summary."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话快满时自动压缩。总结较早的消息期间，对话会等待。"
+          }
+        }
+      }
+    },
+    "Compaction Method": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compaction Method"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "压缩方式"
+          }
+        }
+      }
+    },
+    "Context Management": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context Management"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上下文管理"
+          }
+        }
+      }
+    },
+    "How the agent reads skills": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How the agent reads skills"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 如何读取技能"
+          }
+        }
+      }
+    },
+    "Fixed Token Count": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fixed Token Count"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定 Token 数"
+          }
+        }
+      }
+    },
+    "The agent first sees enabled skill names and descriptions (up to 20 skills, with each description capped at 200 characters). It reads a skill's SKILL.md after that skill is triggered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The agent first sees enabled skill names and descriptions (up to 20 skills, with each description capped at 200 characters). It reads a skill's SKILL.md after that skill is triggered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 会先查看已启用技能的名称和简介（最多 20 条，每条简介最多 200 个字符）；技能触发后，再读取对应的 SKILL.md。"
+          }
+        }
+      }
+    },
+    "No default model available": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No default model available"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无可用的默认模型"
+          }
+        }
+      }
+    },
+    "Percentage": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Percentage"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "百分比"
+          }
+        }
+      }
+    },
+    "No method chosen yet. You will be asked when you first send to a nearly full conversation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No method chosen yet. You will be asked when you first send to a nearly full conversation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你还没有选择。第一次给快满的对话发送消息时，会询问你。"
+          }
+        }
+      }
+    },
+    "Standard Compaction": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard Compaction"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准压缩"
+          }
+        }
+      }
+    },
+    "Summarize earlier messages in the background after a reply, before the conversation fills up. This may incur model charges.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Summarize earlier messages in the background after a reply, before the conversation fills up. This may incur model charges."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在对话快满之前，利用回复后的空闲时间在后台总结较早的消息。可能产生模型调用费用。"
+          }
+        }
+      }
+    },
+    "Seamless Compaction": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seamless Compaction"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无感压缩"
+          }
+        }
+      }
+    },
     "Download failed or file is too large (1 MB limit)" : {
       "extractionState": "manual",
       "localizations": {

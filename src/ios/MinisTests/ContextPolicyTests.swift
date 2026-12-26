@@ -3,6 +3,40 @@ import XCTest
 
 final class ContextPolicyTests: XCTestCase {
 
+    func testManagedContextUsesSameTriggerForPreviewAndRequests() {
+        let p = ContextPolicy.managed(contextWindow: 1_050_000, isUserCap: false, trigger: .percent(0))
+        XCTAssertEqual(p.compactThreshold, 892_500)
+        XCTAssertEqual(p.check(estimatedTokens: 892_499, contextWindow: 1_050_000), .ok)
+        XCTAssertEqual(p.check(estimatedTokens: 892_500, contextWindow: 1_050_000), .needsCompact)
+        XCTAssertEqual(ContextPolicy.managed(contextWindow: 128_000, isUserCap: false, trigger: .percent(0)).compactThreshold, 108_000)
+        XCTAssertEqual(ContextPolicy.managed(contextWindow: 32_000, isUserCap: false, trigger: .tokens(16_000)).compactThreshold, 0)
+        XCTAssertEqual(ContextPolicy.managed(contextWindow: 32_000, isUserCap: true, trigger: .tokens(64_000)).compactThreshold, 27_200)
+        XCTAssertEqual(ContextPolicy.managed(contextWindow: 200_000, isUserCap: false, trigger: .tokens(42_000)).compactThreshold, 42_000)
+        XCTAssertEqual(AutoCompactSetting.Trigger.percent(Int.max).line(window: 200_000), 170_000)
+        XCTAssertEqual(AutoCompactSetting.Trigger.tokens(-1).line(window: 200_000), 170_000)
+    }
+
+    func testContextPreferencesMigrateWithoutEnablingBackgroundRequests() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(AutoCompactSetting.mode(defaults), .ask)
+        defaults.set(true, forKey: AutoCompactSetting.legacyKey)
+        XCTAssertEqual(AutoCompactSetting.mode(defaults), .standard)
+        defaults.set(90, forKey: AutoCompactSetting.key)
+        XCTAssertEqual(AutoCompactSetting.Trigger.current(defaults).line(window: 1_000_000), 900_000)
+        AutoCompactSetting.select(.seamless, in: defaults)
+        XCTAssertEqual(AutoCompactSetting.mode(defaults), .seamless)
+        defaults.set(true, forKey: AutoCompactSetting.fixedKey)
+        defaults.set(72_000, forKey: AutoCompactSetting.tokenKey)
+        XCTAssertEqual(AutoCompactSetting.Trigger.current(defaults), .tokens(72_000))
+        defaults.set(false, forKey: AutoCompactSetting.fixedKey)
+        XCTAssertEqual(AutoCompactSetting.Trigger.current(defaults), .percent(90))
+        AutoCompactSetting.select(.ask, in: defaults)
+        XCTAssertFalse(defaults.bool(forKey: AutoCompactSetting.legacyKey))
+        XCTAssertEqual(AutoCompactSetting.mode(defaults), .ask)
+    }
+
     // MARK: - Tier Classification
 
     func testTier_below32K() {

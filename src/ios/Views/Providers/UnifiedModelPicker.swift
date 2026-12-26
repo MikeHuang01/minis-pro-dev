@@ -930,16 +930,35 @@ struct UnifiedModelPicker: View {
     // A zero-distance drag for highlight can win over the tap on iOS 16.
     // Use native button press/cancellation instead. Explicit styles also keep
     // List from forwarding a single tap to all buttons in the row.
-    private struct SelectionStyle: ButtonStyle {
+    // The native button reports pressure; the surrounding HStack paints it.
+    // This includes arbitrary quota/quick-test widths without changing their
+    // hit targets or nesting those controls inside the selection button.
+    private struct SelectionPressed: PreferenceKey {
+        static var defaultValue: Bool { false }
+        static func reduce(value: inout Bool, nextValue: () -> Bool) {
+            value = value || nextValue()
+        }
+    }
+
+    private struct SelectionRowFill: ViewModifier {
         @Environment(\.colorScheme) private var scheme
 
+        func body(content: Content) -> some View {
+            content.backgroundPreferenceValue(SelectionPressed.self) { pressed in
+                (pressed ? PressFeedback.rowFill(scheme) : Color.clear)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private struct SelectionStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 16)
                 .padding(.vertical, 10)
                 .contentShape(Rectangle())
-                .background(configuration.isPressed ? PressFeedback.rowFill(scheme) : Color.clear)
+                .preference(key: SelectionPressed.self, value: configuration.isPressed)
         }
     }
 
@@ -987,6 +1006,7 @@ struct UnifiedModelPicker: View {
             .accessibilityIdentifier("picker.expand.\(group.id)")
             .padding(.trailing, 8)
         }
+        .modifier(SelectionRowFill())
         .listRowInsets(EdgeInsets())
     }
 
@@ -1187,13 +1207,11 @@ struct UnifiedModelPicker: View {
                 // chat model.
                 if VoiceProviderResolver.isSystemEntry(entryId), config.effectivePreferModality != nil {
                     expandedEntryRow(systemVirtualEntry(forMemberId: entryId), parentGroup: group)
-                        .padding(.leading, 30)
                 } else if let reason = memberUnavailableReason(entryId) {
                     unavailableMemberRow(entryId: entryId, reason: reason, group: group)
                         .padding(.leading, 30)
                 } else if let entry = store.entry(for: entryId) {
                     expandedEntryRow(entry, parentGroup: group)
-                        .padding(.leading, 30)
                 }
             }
         }
@@ -1210,12 +1228,14 @@ struct UnifiedModelPicker: View {
             selectionButton(entry, group: parentGroup, selected: isActive, disabled: disabled) {
                 memberLabel(entry, isActive: isActive, disabled: disabled)
             }
+            .padding(.leading, 30)
             // The quota pill is itself a Button. Keep it outside the selection
             // label so checking quota never also changes the active model.
             if !isSystem { memberQuota(entry) }
             quickTestButton(entry)
                 .padding(.trailing, 10)
         }
+        .modifier(SelectionRowFill())
         .listRowInsets(EdgeInsets())
     }
 
@@ -1525,6 +1545,7 @@ struct UnifiedModelPicker: View {
             quickTestButton(entry)
                 .padding(.trailing, 10)
         }
+        .modifier(SelectionRowFill())
         .opacity(disabled ? 0.6 : 1)
         .listRowInsets(EdgeInsets())
     }

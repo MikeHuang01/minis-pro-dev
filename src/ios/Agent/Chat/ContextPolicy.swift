@@ -157,7 +157,6 @@ struct ContextPolicy {
             compactThreshold = Int(Double(contextWindow) * 0.85)
             exhaustedOnly = false
             manualCompactAllowed = true
-            applyAutoCompactPercent(contextWindow: contextWindow)
             return
         }
         if contextWindow < 32_000 {
@@ -189,17 +188,16 @@ struct ContextPolicy {
             exhaustedOnly = false
             manualCompactAllowed = true
         }
-        applyAutoCompactPercent(contextWindow: contextWindow)
     }
 
-    /// [T-auto-compact-percent] Settings → Tools → Auto-Compact Context: when
-    /// the user picked a percentage, compact once the context reaches it
-    /// (earlier than the tier's near-full line, never later). Tiers without
-    /// auto-compact keep none.
-    private mutating func applyAutoCompactPercent(contextWindow: Int) {
-        let percent = AutoCompactSetting.percent
-        guard percent > 0, compactThreshold > 0, !exhaustedOnly else { return }
-        compactThreshold = min(compactThreshold, contextWindow * percent / 100)
+    /// Keep the hardware/model tier independent of preferences. The live
+    /// request and Settings preview both go through this additional soft cap.
+    static func managed(contextWindow: Int, isUserCap: Bool,
+                        trigger: AutoCompactSetting.Trigger = .current()) -> Self {
+        var policy = Self(contextWindow: contextWindow, isUserCap: isUserCap)
+        guard !policy.exhaustedOnly, policy.compactThreshold > 0 else { return policy }
+        policy.compactThreshold = min(policy.compactThreshold, trigger.line(window: contextWindow))
+        return policy
     }
 
     // MARK: - Pre-send Check
@@ -1314,8 +1312,51 @@ enum ContextTrimPlanner {
     }
 }
 
-/// [T-auto-compact-percent] 0 = the original near-full threshold.
 enum AutoCompactSetting {
+    enum Mode: String, CaseIterable { case seamless, standard, ask }
     static let key = "agent.autoCompactPercent"
-    static var percent: Int { UserDefaults.standard.integer(forKey: key) }
+    static let legacyKey = "autoCompactOnThreshold"
+    static let modeKey = "agent.context.mode"
+    static let fixedKey = "agent.context.fixed"
+    static let tokenKey = "agent.context.tokens"
+    static let defaultTokens = 64_000
+    static let minimumTokens = 16_000
+    static let maximumTokens = 100_000_000
+
+    static func mode(_ defaults: UserDefaults = .standard) -> Mode {
+        if let value = defaults.string(forKey: modeKey) { return Mode(rawValue: value) ?? .ask }
+        return defaults.bool(forKey: legacyKey) ? .standard : .ask
+    }
+
+    static func select(_ mode: Mode, in defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: modeKey)
+        defaults.set(mode != .ask, forKey: legacyKey)
+    }
+
+    enum Trigger: Equatable {
+        case percent(Int), tokens(Int)
+
+        static func current(_ defaults: UserDefaults = .standard) -> Self {
+            if defaults.bool(forKey: fixedKey) {
+                let n = defaults.integer(forKey: tokenKey)
+                return .tokens((minimumTokens...maximumTokens).contains(n) ? n : defaultTokens)
+            }
+            return .percent(defaults.integer(forKey: key))
+        }
+
+        func line(window: Int) -> Int {
+            guard window > 0 else { return 0 }
+            // Divide first to avoid overflow even on a malformed huge window.
+            func fraction(_ n: Int) -> Int { window / 100 * n + window % 100 * n / 100 }
+            let automatic = fraction(85)
+            switch self {
+            case .percent(let p):
+                // Preserve the old explicit 90% setting. Newly selected
+                // percentages can only bring the automatic line forward.
+                return (20...85).contains(p) || p == 90 ? fraction(p) : automatic
+            case .tokens(let n):
+                return (minimumTokens...maximumTokens).contains(n) ? min(n, automatic) : automatic
+            }
+        }
+    }
 }

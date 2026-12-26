@@ -45,22 +45,25 @@ extension NSAttributedString.Key {
 
 // MARK: - SelectableMarkdownTheme
 
-/// [T-inline-code-dark-bg-ios] Inline-code span background, shared by the
-/// theme and the layout manager's fillBackgroundRectArray (the actual paint
-/// site) so the two can never drift. Light stays EXACTLY .systemGray6
-/// (#F2F2F7); dark lifts to #3A3A3C (systemGray4's dark value) — systemGray6
-/// resolves to #1C1C1E in dark, indistinguishable from the near-black chat
-/// background, which made inline code read as bare orange text.
+/// Body text and table cells share dynamic ink and fill. Resolve both at draw
+/// time so a cached message follows appearance and contrast changes.
 let minisInlineCodeBackgroundColor = UIColor { traits in
     traits.userInterfaceStyle == .dark
-        ? UIColor(red: 0x3A / 255.0, green: 0x3A / 255.0, blue: 0x3C / 255.0, alpha: 1)
-        : .systemGray6
+        ? UIColor(red: 0.20, green: 0.18, blue: 0.26, alpha: 1)
+        : UIColor(red: 0.94, green: 0.93, blue: 0.98, alpha: 1)
+}
+
+private let minisInlineCodeInk = UIColor { traits in
+    if traits.accessibilityContrast == .high { return .label }
+    return traits.userInterfaceStyle == .dark
+        ? UIColor(red: 0.82, green: 0.75, blue: 1, alpha: 1)
+        : UIColor(red: 0.36, green: 0.26, blue: 0.59, alpha: 1)
 }
 
 /// Mirrors the `.minisChat` MarkdownUI theme using UIKit types.
 struct SelectableMarkdownTheme {
     let baseFontSize: CGFloat
-    let codeBlockCornerRadius: CGFloat = 8
+    let codeBlockCornerRadius: CGFloat = 10
     let inlineCodeCornerRadius: CGFloat = 5
 
     init(baseFontSize: CGFloat? = nil) {
@@ -72,14 +75,10 @@ struct SelectableMarkdownTheme {
     var secondaryLabelColor: UIColor { .secondaryLabel }
     var accentColor: UIColor { .systemOrange }
     var linkColor: UIColor { .systemBlue }
-    var codeBlockBackground: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.15, alpha: 1) : .black }
-    }
-    var codeBlockTextColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.55, green: 0.95, blue: 0.55, alpha: 1) : .systemGreen }
-    }
+    var codeBlockBackground: UIColor { UIColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1) }
+    var codeBlockTextColor: UIColor { UIColor(red: 0.50, green: 0.89, blue: 0.83, alpha: 1) }
     var inlineCodeBackground: UIColor { minisInlineCodeBackgroundColor }
-    var inlineCodeColor: UIColor { .systemOrange }
+    var inlineCodeColor: UIColor { minisInlineCodeInk }
     var blockquoteBarColor: UIColor { UIColor.systemOrange.withAlphaComponent(0.5) }
     var tableBorderColor: UIColor { UIColor.label.withAlphaComponent(0.25) }
 

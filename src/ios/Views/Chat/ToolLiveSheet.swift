@@ -813,22 +813,23 @@ extension FloatingToolBar {
     }
 
     private func collapsedBarContent(block: AssistantBlock, idx: Int) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            ToolStatusBar(
-                block: block,
-                toolBlocks: toolBlocks,
-                displayedIdx: idx,
-                expanded: $expanded,
-                selectedIdx: $selectedIdx,
-                selectedAt: $selectedAt,
-                leadingInset: toolPreviewEnabled ? Self.thumbnailWidth + 18 : 0
-            )
-            .zIndex(0)
-
-            if toolPreviewEnabled {
+        // Resolve once here, not on every streamed output update that redraws
+        // the observed ToolStatusBar. A disabled preview skips the lookup.
+        let snapshot = toolPreviewEnabled ? toolSnapshots.first(where: { $0.id == block.toolUseId }) : nil
+        return ToolStatusBar(
+            block: block,
+            toolBlocks: toolBlocks,
+            displayedIdx: idx,
+            expanded: $expanded,
+            selectedIdx: $selectedIdx,
+            selectedAt: $selectedAt,
+            previewEnabled: toolPreviewEnabled,
+            previewInset: Self.thumbnailWidth + 18
+        ) {
+            AnyView(
                 ToolPreviewThumbnail(
                     block: block,
-                    snapshot: toolSnapshots.first(where: { $0.id == block.toolUseId }),
+                    snapshot: snapshot,
                     browserPool: browserPool,
                     onTap: { openTool(block) }
                 )
@@ -845,12 +846,7 @@ extension FloatingToolBar {
                     }
                 }
                 .offset(x: 10)
-                // Always above the bar. Without an explicit zIndex a ZStack
-                // child re-inserted during the idx animation (a new command or
-                // tool) is drawn in insertion order, so the tile slipped behind
-                // the bar for the length of the animation and then popped back.
-                .zIndex(1)
-            }
+            )
         }
         .animation(.easeInOut(duration: 0.15), value: idx)
     }
@@ -3696,8 +3692,8 @@ private struct ToolPreviewThumbnail: View {
 /// The hairline stroke and the hand-rolled shadow are both dropped on the glass
 /// path: the material renders its own edge and shadow, and stacking the old ones
 /// on top reads as a dark halo plus a doubled border (same finding as the FAB and
-/// composer conversions). Sub-26 keeps the original fill + stroke + shadow
-/// byte-for-byte.
+/// composer conversions). Earlier systems use the composer surface with a
+/// fine keyline and a single soft shadow behind the shape, not each glyph.
 ///
 /// The bar's content (status icon, title, pager) is *inside* the modified view,
 /// not `.overlay`-ed on it — `.glassEffect` composites the material above the
@@ -3706,7 +3702,7 @@ private struct ToolPreviewThumbnail: View {
 /// is what avoids it here.
 private struct ToolStatusBarSurface: ViewModifier {
     private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
     }
 
     func body(content: Content) -> some View {
@@ -3714,13 +3710,10 @@ private struct ToolStatusBarSurface: ViewModifier {
             content.glassEffect(.regular, in: shape)
         } else {
             content
-                .background(Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.15, alpha: 1) : UIColor.systemBackground }))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color(UIColor.separator).opacity(0.3), lineWidth: 0.5)
-                )
-                .shadow(color: Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.08, alpha: 0.75) : UIColor(white: 0, alpha: 0.12) }), radius: 8, x: 0, y: 4)
+                .background(shape.fill(ChatColors.inputBg)
+                    .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2))
+                .overlay(shape.strokeBorder(ChatColors.inputBorder.opacity(0.35), lineWidth: 0.5)
+                    .allowsHitTesting(false))
         }
     }
 }
@@ -3734,12 +3727,37 @@ private struct ToolStatusBar: View {
     /// [T-agent-manual-hold] Stamped when the user picks with the arrows, so
     /// the owner can expire the manual choice after a minute.
     @Binding var selectedAt: Date
-    var leadingInset: CGFloat = 0
+    let previewEnabled: Bool
+    let previewInset: CGFloat
+    let thumbnail: () -> AnyView
+    @State private var previewedID: UUID? = nil
 
     var body: some View {
+        // Observe only the displayed block. A status change is not a change
+        // to the history list, and must not force a second history scan.
+        let live: Bool
+        switch block.toolStatus {
+        case .streaming, .running: live = true
+        default: live = false
+        }
+        let visible = previewEnabled && (live || previewedID == block.id)
+        return ZStack(alignment: .bottomLeading) {
+            statusRow(live: live, visible: visible)
+                .zIndex(0)
+            // Keep the tile in front even during an animated pager change.
+            if visible { thumbnail().zIndex(1) }
+        }
+        .onChange(of: block.id) { _ in previewedID = nil }
+        .onChange(of: live) { _ in previewedID = nil }
+        .onChange(of: previewEnabled) { enabled in
+            previewedID = enabled && !live ? block.id : nil
+        }
+    }
+
+    private func statusRow(live: Bool, visible: Bool) -> some View {
         let title = displayTitle
-        HStack(spacing: 2) {
-            HStack(spacing: 2) {
+        return HStack(spacing: 2) {
+            HStack(spacing: 6) {
                 statusIcon
 
                 // [T-step-timestamp v2 aa8b1128] Inline HH:mm:ss prefix removed
@@ -3748,12 +3766,10 @@ private struct ToolStatusBar: View {
                 // detail sheet so the always-visible status bar stays clean.
 
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.footnote)
                     .foregroundColor(ChatColors.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .contentShape(Rectangle())
-                    .onTapGesture { withAnimation { expanded = true } }
 
                 Spacer(minLength: 1)
             }
@@ -3764,6 +3780,9 @@ private struct ToolStatusBar: View {
             // them would fire on the same hold. The preview is an opaque card
             // because the bar's glass does not survive the lift snapshot.
             .contentShape(Rectangle())
+            .onTapGesture { withAnimation { expanded = true } }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
             .compatContextMenu {
                 Toggle(isOn: FloatingToolBar.toolPreviewBinding) {
                     Label(LKey("Tool Preview Window"), systemImage: CompatSymbol.resolve("rectangle.inset.topleft.filled"))
@@ -3776,6 +3795,20 @@ private struct ToolStatusBar: View {
                 }
             } preview: {
                 MessageContextMenuPreview(text: title)
+            }
+
+            if previewEnabled && !live {
+                Button {
+                    previewedID = visible ? nil : block.id
+                } label: {
+                    Image(systemName: CompatSymbol.resolve(visible ? "eye.slash" : "eye"))
+                        .font(.footnote)
+                        .foregroundColor(ChatColors.secondaryText)
+                        .frame(width: 30, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(visible ? AppLocalized("Close Preview Window") : AppLocalized("Tool Preview Window")))
             }
 
             if toolBlocks.count > 1 {
@@ -3811,7 +3844,7 @@ private struct ToolStatusBar: View {
                 }
             }
         }
-        .padding(.leading, leadingInset > 0 ? leadingInset : 12)
+        .padding(.leading, visible ? previewInset : 12)
         .padding(.trailing, 12)
         .padding(.vertical, 5)
         .frame(minHeight: 38)

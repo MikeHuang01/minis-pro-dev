@@ -21,6 +21,7 @@ let settings = read("Views/Settings/SettingsSheet.swift")
 let rows = read("Views/ContentView/Sidebar/SessionListRows.swift")
 let tools = read("Views/Settings/ToolsSettingsView.swift")
 let permissions = read("Views/Settings/OffloadPermissionSettingsView.swift")
+let picker = read("Views/Providers/UnifiedModelPicker.swift")
 func between(_ text: String, _ start: String, _ end: String) -> String {
     guard let a = text.range(of: start),
           let b = text.range(of: end, range: a.upperBound..<text.endIndex) else { return "" }
@@ -42,25 +43,40 @@ check("settings root rows are type-erased value-driven NavigationLinks with comp
       && settings.contains(".contentShape(Rectangle())")
       && settings.contains("private var aboutFeedbackRow: AnyView"))
 let transitionFill = between(settings, "struct SettingsTransitionFill: ViewModifier {", "struct SettingsSheet: View {")
-check("R19.8 only committed pushes get an opaque row fill; nil restores the system card",
-      settings.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination))")
+check("one native press drives a single whole-row fill until push or cancellation; nil restores the system card",
+      settings.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination, isLink: true))")
       && settings.components(separatedBy: ".listRowBackground(").count == 2
-      && transitionFill.contains(".listRowBackground(showing && selected && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
+      && transitionFill.contains(".listRowBackground(phase != .idle && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
+      && settings.contains("configuration.label.onChange(of: configuration.isPressed, perform: pressChanged)")
+      && transitionFill.contains("content.buttonStyle(SettingsLinkStyle { pressed in")
       && !transitionFill.contains(".overlay") && !transitionFill.contains(".opacity(")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("settingsRowPress")
       && !settings.contains("heldSettingsRowID")
       && !settings.contains("SettingsNavigationRowButtonStyle"))
-check("R19.8 transition is local, bounded, cancellable and cannot consume a swipe or activate a destination",
-      transitionFill.contains("@State private var showing = false")
+check("the press bridges the release gap; a late value change alone never starts a second pulse",
+      transitionFill.contains("@State private var phase: Phase = .idle")
+      && transitionFill.contains("if pressed { setPhase(.pressing) }")
+      && transitionFill.contains("else if phase == .pressing { setPhase(.bridging) }")
       && transitionFill.contains(".onChange(of: selected)")
-      && transitionFill.contains("setShowing(active && isEnabled)")
-      && transitionFill.contains(".onDisappear { setShowing(false) }")
-      && transitionFill.contains(".task(id: showing)")
-      && transitionFill.contains("reduceMotion ? 120_000_000 : 320_000_000")
-      && transitionFill.contains("guard !Task.isCancelled else { return }")
+      && transitionFill.contains("else if !isLink || phase != .idle { setPhase(.pushing) }")
+      && transitionFill.contains("if !active || !isEnabled { setPhase(.idle) }")
+      && transitionFill.contains(".onDisappear { setPhase(.idle) }")
+      && transitionFill.contains(".task(id: phase)")
+      && transitionFill.contains("current == .bridging || reduceMotion ? 120_000_000 : 320_000_000")
+      && transitionFill.contains("guard !Task.isCancelled, phase == current else { return }")
       && !transitionFill.contains("Gesture") && !transitionFill.contains(".gesture(")
       && !transitionFill.contains(".onAppear") && !transitionFill.contains("navPath"))
+let pickerStyle = between(picker, "private struct SelectionStyle: ButtonStyle", "private func groupRow(")
+let pickerRow = between(picker, "private struct SelectionRowFill: ViewModifier", "private struct SelectionStyle: ButtonStyle")
+check("picker group, member and direct rows paint behind their siblings without enlarging the hit region",
+      pickerStyle.contains(".preference(key: SelectionPressed.self, value: configuration.isPressed)")
+      && !pickerStyle.contains(".background(")
+      && pickerRow.contains("content.backgroundPreferenceValue(SelectionPressed.self)")
+      && pickerRow.contains("pressed ? PressFeedback.rowFill(scheme) : Color.clear")
+      && pickerRow.contains(".allowsHitTesting(false)")
+      && picker.components(separatedBy: ".modifier(SelectionRowFill())").count - 1 == 3
+      && picker.components(separatedBy: "quickTestButton(entry)\n                .padding(.trailing, 10)\n        }\n        .modifier(SelectionRowFill())").count - 1 == 2)
 check("session rows use the same Bot palette and asymmetric timing",
       rows.contains("PressFeedback.overlayTint(colorScheme)")
       && rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))

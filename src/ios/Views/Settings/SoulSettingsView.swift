@@ -316,6 +316,7 @@ struct SoulSettingsView: View {
                             .foregroundColor(Color(.tertiaryLabel))
                     }
                 }
+                .padding(.horizontal, 4)
             }
             .buttonStyle(SettingsRowButtonStyle())
             .listRowInsets(EdgeInsets())

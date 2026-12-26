@@ -289,8 +289,20 @@ let compactionSource = source("Agent/Chat/AIChatViewModel+Compaction.swift")
 let compactStore = source("Agent/Chat/ChatStore+CompactMarkers.swift")
 check("loadSession restores marker count from session-scoped SQL count",
       source("Agent/Chat/AIChatViewModel+Persistence.swift").contains("compactMarkerCount(sessionId: sessionId)"))
-check("successful compaction refreshes count after marker insert verification",
-      compactionSource.contains("self.cachedLatestMarker = marker\n        self.sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)"))
+check("successful compaction verifies the marker and session again before publishing the SQL count",
+      compactionSource.contains("guard self.sessionId == sessionId else { return }\n        self.cachedLatestMarker = marker\n        let savedCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)\n        guard self.sessionId == sessionId, cachedLatestMarker?.id == marker.id else { return }\n        self.sessionCompactionCount = savedCount"))
+check("idle compaction requires explicit opt-in, preserves three real turns and guards against stale commits",
+      compactionSource.contains("AutoCompactSetting.mode() == .seamless")
+      && compactionSource.contains("let anchor = agentHistory.last?.dbMessageId")
+      && compactionSource.contains("firstKept > start else { return }")
+      && compactionSource.contains("static let compactKeepRecentUserTurns: Int = 3")
+      && source("Agent/Chat/AIChatViewModel+Persistence.swift").contains("maxUserTextTurns: Self.compactKeepRecentUserTurns")
+      && compactionSource.contains("buildConversationTextForSummary(Array(agentHistory[start..<endExclusive]))")
+      && compactionSource.contains("acceptsIdleSummary(idle), messages.last?.id == chatMessageId")
+      && compactionSource.contains("sessionId == plan.session && cachedLatestMarker?.id == plan.marker")
+      && compactionSource.contains("resolveCurrentEntry()?.id == plan.entry")
+      && source("Agent/Chat/AIChatViewModel.swift").contains("didSet { idleSummaryTask?.cancel() }")
+      && source("Agent/Chat/AIChatViewModel+Send.swift").contains("self.scheduleIdleSummary()"))
 check("revert refreshes count from remaining persisted markers",
       compactionSource.contains("self.cachedLatestMarker = next\n        self.sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)"))
 check("store counts compact markers by session using COUNT(*)",

@@ -543,8 +543,10 @@ extension AIChatViewModel {
             guard let slotLease = await self.acquireSessionSlot(sid) else { return }
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
+            var replyCompleted = false
             do {
                 try await self.runAgentLoop()
+                replyCompleted = true
             } catch is CancellationError {
                 logger.info("Agent loop cancelled")
                 self.finishStoppedTurn()
@@ -616,6 +618,9 @@ extension AIChatViewModel {
             self.playCompletionHaptic()
             self.isProcessing = false
             self.endBackgroundProcessing()
+            if replyCompleted && overrideText == nil && !Task.isCancelled && self.sessionId == sid {
+                self.scheduleIdleSummary()
+            }
         }
     }
 

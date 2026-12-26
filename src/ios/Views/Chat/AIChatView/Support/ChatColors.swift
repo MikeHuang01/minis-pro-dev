@@ -25,7 +25,12 @@ enum ChatColors {
     static let background = Color(UIColor.systemBackground)
     static let secondaryBg = Color(UIColor.secondarySystemBackground)
     static let inputIconBg = Color(UIColor.secondarySystemBackground)
-    static let inputIconBorder = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.35, alpha: 1) : UIColor(white: 0, alpha: 0) })
+    static let inputIconBorder = Color(UIColor { traits in
+        if traits.accessibilityContrast == .high { return .secondaryLabel }
+        return traits.userInterfaceStyle == .dark
+            ? UIColor(white: 0.35, alpha: 1)
+            : UIColor(red: 0.22, green: 0.20, blue: 0.32, alpha: 0.22)
+    })
     static let inputBg = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.12, alpha: 1) : .white })
     static let inputBorder = Color(UIColor.separator)
     static let primaryText = Color(UIColor.label)

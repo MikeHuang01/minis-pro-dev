@@ -72,6 +72,24 @@ struct SkillsManagementView: View {
 
     var body: some View {
         List {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 9) {
+                        Image(systemName: CompatSymbol.resolve("info.circle"))
+                            .font(.system(size: 16))
+                            .foregroundColor(.secondary)
+                        Text(AppLocalized("How the agent reads skills"))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    Divider()
+                    Text(AppLocalized("The agent first sees enabled skill names and descriptions (up to 20 skills, with each description capped at 200 characters). It reads a skill's SKILL.md after that skill is triggered."))
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if store.skills.isEmpty {
                 Section {
                     Text(AppLocalized("No skills installed. Tap + to import a SKILL.md from GitHub or paste one manually."))
@@ -86,60 +104,61 @@ struct SkillsManagementView: View {
                 }
             }
 
-            ForEach(filteredSkills) { skill in
-                HStack(spacing: 6) {
-                    // [T-skill-detail-freeze] The Button covers only the label
-                    // area (name, badge, description + trailing space). The
-                    // Toggle is a sibling, not part of the Button label, so
-                    // flipping it never also opens the detail.
-                    Button {
-                        if let onOpenSkill { onOpenSkill(skill.id) }
-                        // [R16-skills-breadcrumbs] id hash only — no name/path.
-                        CrashBreadcrumbs.record("skills.row.tap",
-                                                detail: "id=\(CrashBreadcrumbs.hash8(skill.id))")
-                    } label: {
-                        HStack(spacing: 0) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 4) {
-                                    Text(skill.name).font(.body)
-                                    importSourceBadge(skill.importSource)
+            Section {
+                ForEach(filteredSkills) { skill in
+                    HStack(spacing: 6) {
+                        // Toggle stays outside the detail Button, so changing
+                        // its state never also opens the skill detail.
+                        Button {
+                            if let onOpenSkill { onOpenSkill(skill.id) }
+                            // [R16-skills-breadcrumbs] id hash only — no name/path.
+                            CrashBreadcrumbs.record("skills.row.tap",
+                                                    detail: "id=\(CrashBreadcrumbs.hash8(skill.id))")
+                        } label: {
+                            HStack(spacing: 0) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        Text(skill.name).font(.body)
+                                        importSourceBadge(skill.importSource)
+                                    }
+                                    if !skill.description.isEmpty {
+                                        Text(skill.description)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(2)
+                                    }
                                 }
-                                if !skill.description.isEmpty {
-                                    Text(skill.description)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(2)
-                                }
+                                Spacer(minLength: 8)
                             }
-                            Spacer(minLength: 8)
                         }
+                        .buttonStyle(SkillRowSelectionStyle())
+                        Toggle(AppLocalized(""), isOn: Binding(
+                            get: { skill.isEnabled },
+                            set: { store.setEnabled(skill.id, enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        // Keep the disclosure chevron visible while allowing
+                        // it to open details independently of the Toggle.
+                        Image(systemName: CompatSymbol.resolve("chevron.right"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 16, height: 28)
+                            .contentShape(Rectangle())
+                            .onTapGesture { onOpenSkill?(skill.id) }
+                            .accessibilityHidden(true)
                     }
-                    .buttonStyle(SettingsNavigationButtonStyle())
+                    .padding(.trailing, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .modifier(SkillRowFill())
                     .listRowInsets(EdgeInsets())
-                    Toggle(AppLocalized(""), isOn: Binding(
-                        get: { skill.isEnabled },
-                        set: { store.setEnabled(skill.id, enabled: $0) }
-                    ))
-                    .labelsHidden()
-                    // Keep the disclosure chevron the NavigationLink row had,
-                    // and let it open the detail as part of the same tap
-                    // target while staying out of VoiceOver's duplicate speech.
-                    Image(systemName: CompatSymbol.resolve("chevron.right"))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .frame(width: 16, height: 28)
-                        .contentShape(Rectangle())
-                        .onTapGesture { onOpenSkill?(skill.id) }
-                        .accessibilityHidden(true)
+                    .modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {
+                        showToast(AppLocalized("Source URL copied"))
+                    })
                 }
-                .padding(.trailing, 16)
-                .modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {
-                    showToast(AppLocalized("Source URL copied"))
-                })
-            }
-            .onDelete { offsets in
-                let ids = offsets.map { filteredSkills[$0].id }
-                for id in ids { store.deleteSkill(id) }
+                .onDelete { offsets in
+                    let ids = offsets.map { filteredSkills[$0].id }
+                    for id in ids { store.deleteSkill(id) }
+                }
             }
         }
         .compatInsetGroupedList()
@@ -275,6 +294,38 @@ struct SkillsManagementView: View {
                 .font(.caption2)
                 .foregroundColor(.purple)
         }
+    }
+}
+
+/// Passes a native Button's pressed state to the complete skill row without
+/// adding a competing gesture recognizer or coloring the button separately.
+private struct SkillRowPressed: PreferenceKey {
+    static var defaultValue: Bool { false }
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
+private struct SkillRowFill: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content.backgroundPreferenceValue(SkillRowPressed.self) { pressed in
+            (pressed ? PressFeedback.rowFill(colorScheme) : Color.clear)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct SkillRowSelectionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+            .preference(key: SkillRowPressed.self, value: configuration.isPressed)
     }
 }
 

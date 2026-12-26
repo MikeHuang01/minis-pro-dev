@@ -197,7 +197,7 @@ final class CodeBlockAttachment: NSTextAttachment {
             let langLabel = UILabel()
             langLabel.text = language.lowercased()
             langLabel.font = .systemFont(ofSize: 11, weight: .medium)
-            langLabel.textColor = .white.withAlphaComponent(0.4)
+            langLabel.textColor = .white.withAlphaComponent(0.65)
             langLabel.frame = CGRect(x: 12, y: 8, width: contentWidth - 60, height: 16)
             container.addSubview(langLabel)
             topOffset = 28

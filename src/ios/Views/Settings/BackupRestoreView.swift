@@ -121,13 +121,13 @@ struct BackupRestoreView: View {
         // floated as a speech bubble over the middle of the category list,
         // pointing at an unrelated row. A centred alert is the right shape for
         // a single yes/no about the whole operation.
-        .compatAlert("Restore this backup?", isPresented: $showConfirm,
+        .compatAlert(AppLocalized("Restore this backup?"), isPresented: $showConfirm,
             message: AppLocalized("Items from the backup are merged into your existing data. Nothing is deleted, and anything you've changed more recently is kept.")) {
 
-            CompatAlertAction("Restore") {
+            CompatAlertAction(AppLocalized("Restore")) {
                 Task { await runImport() } 
             }
-            CompatAlertAction("Cancel", role: .cancel) {
+            CompatAlertAction(AppLocalized("Cancel"), role: .cancel) {
 
             }
         }
@@ -321,32 +321,34 @@ struct BackupRestoreView: View {
                 }
             }
 
-            CompatLabeledContent("Created",
+            CompatLabeledContent(AppLocalized("Created"),
                            value: m.createdAt.compat14Formatted(date: .abbreviated, time: .shortened))
             // The data cut-off, when the package records one. Distinct from
             // "Created": anything changed after this instant is deliberately
             // not in the package, and the user should see that before
             // deciding this is the backup they want.
             if let snapshotAt = m.snapshotAt, snapshotAt != m.createdAt {
-                CompatLabeledContent("Data as of",
+                CompatLabeledContent(AppLocalized("Data as of"),
                                value: snapshotAt.compat14Formatted(date: .abbreviated, time: .shortened))
             }
-            CompatLabeledContent("From", value: "\(m.deviceName) · \(m.app.platform) \(m.app.version)")
+            CompatLabeledContent(AppLocalized("From"), value: "\(m.deviceName) · \(m.app.platform) \(m.app.version)")
             if m.encryption != nil {
-                CompatLabeledContent("Encrypted", value: AppLocalized("Yes"))
+                CompatLabeledContent(AppLocalized("Encrypted"), value: AppLocalized("Yes"))
             }
             if let limits = m.limits.maxFileBytes, limits == 0 {
                 // The package was made with file contents switched off, so it
                 // can restore conversations but none of their attachments.
                 // Saying "size limit" here would be misleading — nothing was
                 // too big, the user chose to leave files out.
-                CompatLabeledContent("File contents",
-                               value: "Not included (\(m.limits.skippedFiles) file(s) listed)")
+                CompatLabeledContent(AppLocalized("File contents"),
+                               value: String(format: AppLocalized("Not included (%lld file(s) listed)"),
+                                             Int64(m.limits.skippedFiles)))
             } else if let limits = m.limits.maxFileBytes, limits > 0 {
                 // §3.4 — the package is known-incomplete, and the user should
                 // learn that here rather than after restoring.
-                CompatLabeledContent("Excluded (size limit)",
-                               value: "\(m.limits.skippedFiles) file(s)")
+                CompatLabeledContent(AppLocalized("Excluded (size limit)"),
+                               value: String(format: AppLocalized("%lld files"),
+                                             Int64(m.limits.skippedFiles)))
             }
 
             // Escape hatch, kept with the thing it replaces rather than in the
@@ -485,7 +487,7 @@ struct BackupRestoreView: View {
             // [T-restore-lock-passphrase] Locked while the restore runs: the
             // passphrase is already in use, and a focused field kept raising
             // the keyboard over the progress line.
-            SecureField("Passphrase", text: $passphrase)
+            SecureField(AppLocalized("Passphrase"), text: $passphrase)
                 .textContentType(.password)
                 .compat14Focused($passphraseFocused)
                 .disabled(isWorking)
@@ -546,17 +548,17 @@ struct BackupRestoreView: View {
 
     private func reportSection(_ r: BackupImporter.Report) -> some View {
         Section {
-            CompatLabeledContent("Restored", value: "\(r.totalImported)")
-            if r.totalUpdated > 0 { CompatLabeledContent("Updated", value: "\(r.totalUpdated)") }
+            CompatLabeledContent(AppLocalized("Restored"), value: "\(r.totalImported)")
+            if r.totalUpdated > 0 { CompatLabeledContent(AppLocalized("Updated"), value: "\(r.totalUpdated)") }
             // "Skipped" is the expected outcome for anything already present,
             // so it is labelled as such rather than looking like a failure.
-            CompatLabeledContent("Already up to date", value: "\(r.totalSkipped)")
+            CompatLabeledContent(AppLocalized("Already up to date"), value: "\(r.totalSkipped)")
             if r.totalUnreadable > 0 {
-                CompatLabeledContent("Unreadable", value: "\(r.totalUnreadable)")
+                CompatLabeledContent(AppLocalized("Unreadable"), value: "\(r.totalUnreadable)")
             }
             let credsRestored = r.categories.reduce(0) { $0 + $1.credentialsRestored }
             if credsRestored > 0 {
-                CompatLabeledContent("API keys restored", value: "\(credsRestored)")
+                CompatLabeledContent(AppLocalized("API keys restored"), value: "\(credsRestored)")
             }
             // [T-restore-result-severity] Two tiers, told apart by colour AND
             // icon so the difference survives for colour-blind users:

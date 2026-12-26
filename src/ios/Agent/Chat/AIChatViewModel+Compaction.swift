@@ -8,6 +8,49 @@ extension AIChatViewModel {
 
     // MARK: - Context Compaction
 
+    /// No opt-in, no work. Only an ordinary successful user turn schedules
+    /// this. In particular: no timer, no background wake-up or automatic
+    /// retries. Foreground work owns the queue, Stop, and all status rows.
+    func scheduleIdleSummary() {
+        guard AutoCompactSetting.mode() == .seamless, idleSummaryTask == nil,
+              !isHelper, sessionSource != "shortcut", !turnWasStopped, !canResume,
+              let sid = sessionId, let entry = resolveCurrentEntry(),
+              let target = messages.last, target.role == .assistant, target.error == nil,
+              !target.isCompactedHistory, !target.isQueued,
+              let anchor = agentHistory.last?.dbMessageId,
+              cachedLatestMarker?.lastCompactedMessageId != anchor,
+              let policy = currentContextPolicy()?.policy, policy.compactThreshold > 0 else { return }
+        let plan = IdleSummaryPlan(session: sid, entry: entry.id, marker: cachedLatestMarker?.id,
+                                   anchor: anchor, trigger: policy.compactThreshold)
+        idleSummaryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.idleSummaryTask = nil }
+            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+            guard self.acceptsIdleSummary(plan), self.messages.last?.id == target.id,
+                  self.indexOfNthFromLastUserText(Self.compactKeepRecentUserTurns + 1) != nil else { return }
+            self.ensureContextFixedTokens()
+            guard self.measureOutboundContextTokens() >= plan.trigger else { return }
+            await self.compactBefore(target.id, idle: plan)
+        }
+    }
+
+    struct IdleSummaryPlan {
+        let session: String
+        let entry: String
+        let marker: String?
+        let anchor: String
+        let trigger: Int
+    }
+
+    private func acceptsIdleSummary(_ plan: IdleSummaryPlan) -> Bool {
+        !Task.isCancelled && AutoCompactSetting.mode() == .seamless &&
+        !isProcessing && !isCompacting && compactTask == nil && promptQueue.isEmpty &&
+        !showCompactBeforeSendPrompt && !showContextExhaustedPrompt && !turnWasStopped &&
+        sessionId == plan.session && cachedLatestMarker?.id == plan.marker &&
+        agentHistory.last?.dbMessageId == plan.anchor && resolveCurrentEntry()?.id == plan.entry &&
+        currentContextPolicy()?.policy.compactThreshold == plan.trigger
+    }
+
     /// Check context usage against the model's policy thresholds.
     /// Resolves the entry via `resolveCurrentEntry()` — the SAME resolution the
     /// send path uses (availability re-routing, cachedSessionModelId fallback,
@@ -23,7 +66,7 @@ extension AIChatViewModel {
         let contextWindow = resolved.window
         guard contextWindow > 0 else { return .ok }
 
-        let policy = ContextPolicy(contextWindow: contextWindow, isUserCap: resolved.isUserCap)
+        let policy = ContextPolicy.managed(contextWindow: contextWindow, isUserCap: resolved.isUserCap)
         // [T-ctx-measure-outbound] Judge the request that is about to go out.
         //
         // This used to be `max(estimateContextTokens(), lastReportedContextTokens())`.
@@ -243,7 +286,7 @@ extension AIChatViewModel {
         guard let entry = resolveCurrentEntry() else { return (warmUp, false) }
         let resolved = resolvedContextWindow(for: entry.model)
         guard resolved.window > 0, contextFixedTokens > 0 else { return (warmUp, false) }
-        let policy = ContextPolicy(contextWindow: resolved.window, isUserCap: resolved.isUserCap)
+        let policy = ContextPolicy.managed(contextWindow: resolved.window, isUserCap: resolved.isUserCap)
         let line = policy.compactThreshold > 0 ? policy.compactThreshold : resolved.window
         let budget = Int(Double(line) / contextCalibrationRatio(for: entry.model.id)) - contextFixedTokens
         let echo = contextEchoesReasoning
@@ -281,7 +324,7 @@ extension AIChatViewModel {
         guard let entry = resolveCurrentEntry() else { return nil }
         let resolved = resolvedContextWindow(for: entry.model)
         guard resolved.window > 0 else { return nil }
-        return (ContextPolicy(contextWindow: resolved.window, isUserCap: resolved.isUserCap), resolved.window)
+        return (ContextPolicy.managed(contextWindow: resolved.window, isUserCap: resolved.isUserCap), resolved.window)
     }
 
     /// False for the exhausted-only tiers (windows under 64K), where a model
@@ -1045,7 +1088,12 @@ extension AIChatViewModel {
     ///   effectiveAgentHistory() on its next API call — so no special resume
     ///   handoff is needed.
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
-                        allowDuringProcessing: Bool = false) async {
+                        allowDuringProcessing: Bool = false, idle: IdleSummaryPlan? = nil) async {
+        if let idle {
+            guard acceptsIdleSummary(idle) else { return }
+        } else {
+            idleSummaryTask?.cancel()
+        }
         guard allowDuringProcessing || !isProcessing else {
             logger.info("[Compact] Cannot compact while processing")
             appendSystemInfo("Cannot compact while processing.", icon: "arrow.down.right.and.arrow.up.left")
@@ -1066,7 +1114,7 @@ extension AIChatViewModel {
         // quota an hour ago may be fine now, so the burn list must not persist
         // across compactions. `isCompacting` above makes runs non-overlapping,
         // so a plain reset here is safe.
-        Self.compactFailedEntryIds.removeAll()
+        if idle == nil { Self.compactFailedEntryIds.removeAll() }
 
         // Find the boundary UI message.
         guard let boundaryIndex = messages.firstIndex(where: { $0.id == chatMessageId }) else { return }
@@ -1099,6 +1147,7 @@ extension AIChatViewModel {
         // the marker, but we still need to locate the boundary in agentHistory to
         // size the compacted range.
         let allRaw = await ChatStore.shared.loadMessages(sessionId: sessionId)
+        if let idle, !acceptsIdleSummary(idle) { return }
         var firstKeptMessageId: String? = nil
         if let bso = boundaryUIMsg.sourceSortOrder,
            let rawMsg = allRaw.first(where: { $0.sortOrder == bso }) {
@@ -1186,6 +1235,38 @@ extension AIChatViewModel {
 
         logger.info("[Compact] range: startIdx=\(startIdx) endExclusive=\(endExclusive) historyCount=\(endExclusive - startIdx)")
 
+        // Prepare silently *before* acquiring the foreground lock. A regular
+        // send can proceed normally while this single, pinned request runs.
+        // An edit, deletion, reload or turn mutating agentHistory cancels it.
+        // Never route a speculative request to a fallback provider.
+        var prepared: String?
+        if let idle {
+            guard acceptsIdleSummary(idle), firstKeptMessageId == idle.anchor,
+                  allRaw.contains(where: { $0.id == idle.anchor }),
+                  let entry = resolveCurrentEntry(), entry.id == idle.entry else { return }
+            var start = 0
+            if let previous = cachedLatestMarker {
+                guard previous.version >= 2, let oldAnchor = previous.lastCompactedMessageId,
+                      let index = agentHistory.firstIndex(where: { $0.dbMessageId == oldAnchor }) else { return }
+                start = index + 1
+            }
+            // The v2 marker is inclusive. effectiveHistory replays the last
+            // three user turns as warm-up; a second offset would duplicate
+            // the retained tail. Skip if nothing predates that warm-up.
+            guard start < endExclusive, endExclusive == agentHistory.count,
+                  let firstKept = indexOfNthFromLastUserText(Self.compactKeepRecentUserTurns),
+                  firstKept > start else { return }
+            var text = buildConversationTextForSummary(Array(agentHistory[start..<endExclusive]))
+            if let previous = cachedLatestMarker?.summary {
+                text = "Previous context summary:\n\(previous)\n\nNew conversation to merge:\n\(text)"
+            }
+            guard let result = try? await generateCompactSummaryOnce(conversationText: text,
+                          entry: entry, overallStartedAt: Date(), idle: idle),
+                  !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  acceptsIdleSummary(idle), messages.last?.id == chatMessageId else { return }
+            prepared = result
+        }
+
         isCompacting = true
         // [T-ios-inloop-compact-freeze] When invoked mid-agent-loop
         // (allowDuringProcessing=true) isProcessing is ALREADY true and must
@@ -1216,7 +1297,7 @@ extension AIChatViewModel {
         let statusMsg = ChatMessage(role: .systemInfo, content: "Compacting conversation...")
         statusMsg.systemIcon = "arrow.down.right.and.arrow.up.left"
         statusMsg.isCompactLoading = true
-        messages.append(statusMsg)
+        if idle == nil { messages.append(statusMsg) }
 
         defer {
             isCompacting = false
@@ -1278,11 +1359,15 @@ extension AIChatViewModel {
         let summary: String
         do {
             try Task.checkCancellation()
-            summary = try await generateCompactSummaryWithSplitting(
-                messages: toCompact,
-                statusMsg: statusMsg,
-                previousSummary: previousSummaryText
-            )
+            if let prepared {
+                summary = prepared
+            } else {
+                summary = try await generateCompactSummaryWithSplitting(
+                    messages: toCompact,
+                    statusMsg: statusMsg,
+                    previousSummary: previousSummaryText
+                )
+            }
             try Task.checkCancellation()
         } catch is CancellationError {
             logger.info("[Compact] Cancelled by user")
@@ -1417,8 +1502,11 @@ extension AIChatViewModel {
         }
 
         // Phase B: update cache so effectiveAgentHistory() starts using the new summary immediately.
+        guard self.sessionId == sessionId else { return }
         self.cachedLatestMarker = marker
-        self.sessionCompactionCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)
+        let savedCount = await ChatStore.shared.compactMarkerCount(sessionId: sessionId)
+        guard self.sessionId == sessionId, cachedLatestMarker?.id == marker.id else { return }
+        self.sessionCompactionCount = savedCount
 
         // Phase B: do NOT mutate agentHistory. It stays full; summary is synthesized
         // at inference time via effectiveAgentHistory().
@@ -1508,7 +1596,7 @@ extension AIChatViewModel {
         logger.info("[CtxMeter] compacted marker=\(marker.id.prefix(8)) measured \(compactMeasuredBefore)→\(self.measureOutboundContextTokens())")
 
         // Scroll to bottom so the user sees the compact divider and retained messages.
-        forceScrollToBottom.send()
+        if idle == nil { forceScrollToBottom.send() }
 
         // [T-compact-queued-drain] Success tail: run any prompts that were
         // enqueued while the compact was in flight. Previously only the
@@ -1897,7 +1985,8 @@ extension AIChatViewModel {
         conversationText: String,
         entry: ModelEntry,
         statusMsg: ChatMessage? = nil,
-        overallStartedAt: Date
+        overallStartedAt: Date,
+        idle: IdleSummaryPlan? = nil
     ) async throws -> String {
         // [T-opencode-every-entry] Built through the shared factory, with this
         // conversation's live session id. This used to call a hand-written copy
@@ -2006,6 +2095,8 @@ extension AIChatViewModel {
         logger.debug("[Compact] N2 shadow model=\(shadow.modelId) estimated=\(shadow.inputTokens) legacy=\(shadow.legacyTokens) delta=\(shadow.deltaFromLegacy) reserve=\(shadow.outputReserve) window=\(shadow.contextWindow.map { String($0) } ?? "unknown") fits=\(shadow.fitsKnownWindow.map { $0 ? "true" : "false" } ?? "unknown")")
         #endif
 
+        try Task.checkCancellation()
+        if let idle, !acceptsIdleSummary(idle) { throw CancellationError() }
         let stream = try await provider.streamMessage(
             messages: [LLMMessage(role: .user, content: compactUserMessage)],
             systemPrompt: systemPrompt,

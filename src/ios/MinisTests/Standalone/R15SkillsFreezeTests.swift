@@ -42,24 +42,41 @@ check("SkillsManagementView.swift was found", !skills.isEmpty)
 let root = section(skills, from: "struct SkillsManagementView: View {", to: "private func forceSyncAllSkills()") ?? ""
 let row = section(root, from: "ForEach(filteredSkills) { skill in", to: ".onDelete { offsets in") ?? ""
 check("the Skills row source was found", !row.isEmpty)
+let skillsInfo = section(root, from: "List {", to: "if store.skills.isEmpty") ?? ""
+check("the skills info card uses the English key, native divider and verified disclosure limits",
+      skillsInfo.contains("AppLocalized(\"How the agent reads skills\")")
+      && skillsInfo.contains("Divider()")
+      && skillsInfo.contains("up to 20 skills, with each description capped at 200 characters")
+      && skillsInfo.contains("SKILL.md after that skill is triggered"))
+check("skills are grouped in one compact section",
+      root.contains("Section {\n                ForEach(filteredSkills) { skill in"))
 check("SkillsManagementView uses the enclosing route callback and holds no modal selection state",
       root.contains("var onOpenSkill: ((String) -> Void)? = nil")
       && !root.contains("selectedSkillForDetail"))
 check("the skill row no longer pushes a closure NavigationLink destination",
-      !row.contains("NavigationLink {") && !row.contains("NavigationLink(destination:"))
-check("the row's detail opener is a whole-row feedback Button that routes the skill id",
-      row.contains("Button {")
-      && row.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
-      && row.contains("} label: {")
-      && row.contains(".buttonStyle(SettingsNavigationButtonStyle())")
-      && row.contains(".listRowInsets(EdgeInsets())"))
+       !row.contains("NavigationLink {") && !row.contains("NavigationLink(destination:"))
+check("the row's detail opener routes the skill id through the native button",
+       row.contains("Button {")
+       && row.contains("if let onOpenSkill { onOpenSkill(skill.id) }")
+       && row.contains("} label: {")
+       && row.contains(".buttonStyle(SkillRowSelectionStyle())")
+       && row.contains(".listRowInsets(EdgeInsets())"))
 check("the row keeps the name, source badge, 2-line description and the Toggle",
       row.contains("Text(skill.name).font(.body)")
       && row.contains("importSourceBadge(skill.importSource)")
       && row.contains(".lineLimit(2)")
       && row.contains("Toggle(AppLocalized(\"\"), isOn: Binding("))
-check("the Toggle is a sibling after the style's Button (not inside its label) and still writes the store",
-      row.contains("                    .buttonStyle(SettingsNavigationButtonStyle())\n                    .listRowInsets(EdgeInsets())\n                    Toggle(AppLocalized(\"\"), isOn: Binding(\n                        get: { skill.isEnabled },\n                        set: { store.setEnabled(skill.id, enabled: $0) }\n                    ))\n                    .labelsHidden()"))
+let buttonStyleEnd = row.range(of: ".buttonStyle(SkillRowSelectionStyle())")?.upperBound
+let toggleStart = row.range(of: "Toggle(AppLocalized(\"\"), isOn: Binding(")?.lowerBound
+check("the Toggle remains outside the detail Button label and still writes the store",
+       buttonStyleEnd != nil && toggleStart != nil && buttonStyleEnd! < toggleStart!
+       && row.contains("set: { store.setEnabled(skill.id, enabled: $0) }"))
+check("the native Button press preference paints the full row without an extra gesture",
+       row.contains(".modifier(SkillRowFill())")
+       && row.contains(".listRowInsets(EdgeInsets())")
+       && skills.contains(".preference(key: SkillRowPressed.self, value: configuration.isPressed)")
+       && skills.contains("content.backgroundPreferenceValue(SkillRowPressed.self)")
+       && !row.contains("settingsRowPressFeedback()"))
 check("the disclosure chevron stays for sighted users, is hidden from VoiceOver and opens the detail",
       row.contains("Image(systemName: CompatSymbol.resolve(\"chevron.right\"))")
       && row.contains(".onTapGesture { onOpenSkill?(skill.id) }")

@@ -1410,12 +1410,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// from the confirm dialog's "Compact & Enable Auto-Compact" button or
     /// the "..." menu's Auto Compact toggle; persisted in UserDefaults so
     /// future conversations inherit it.
-    @Published var autoCompactEnabled: Bool = UserDefaults.standard.bool(forKey: "autoCompactOnThreshold") {
-        didSet {
-            guard autoCompactEnabled != oldValue else { return }
-            UserDefaults.standard.set(autoCompactEnabled, forKey: "autoCompactOnThreshold")
-        }
+    var autoCompactEnabled: Bool {
+        get { AutoCompactSetting.mode() != .ask }
+        set { AutoCompactSetting.select(newValue ? .standard : .ask) }
     }
+    var idleSummaryTask: Task<Void, Never>?
     /// When true, shows a prompt telling user to start a new session or clear chat.
     @Published var showContextExhaustedPrompt = false
     /// Message text held back while the compact-before-send prompt is shown.
@@ -1677,6 +1676,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Session ID for persistence integration. Set by the view on appear.
     var sessionId: String? {
         didSet {
+            if sessionId != oldValue { idleSummaryTask?.cancel() }
             // A helper shares its parent's pool; never restamp it with the
             // child's id (that would move tab persistence to the child).
             if helperConfig == nil { browserTabPool.sessionId = sessionId }
@@ -1782,7 +1782,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var titleGenEpoch: UInt = 0
 
     /// Unified conversation history used by both Anthropic and Gemini agent loops.
-    var agentHistory: [AgentMessage] = []
+    var agentHistory: [AgentMessage] = [] {
+        didSet { idleSummaryTask?.cancel() }
+    }
 
     #if DEBUG
     /// [T-ios-log-noise-reduction] High-water mark of how many agentHistory

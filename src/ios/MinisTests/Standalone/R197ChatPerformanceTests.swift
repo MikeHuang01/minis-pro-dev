@@ -113,6 +113,30 @@ check("A3 overlay layout and toolbar share the gate; completed tools remain visi
             previewGate.contains($0) || previewHost.contains($0)
         }))
 
+// A collapsed thumbnail must not hide the history, reserve its inset, or
+// rescan snapshots on each published update to the displayed block.
+let toolSheet = source("Views/Chat/ToolLiveSheet.swift")
+let toolCard = between(toolSheet, "private struct ToolStatusBar: View {", "private func move(to idx: Int)")
+let thumbnailMount = between(toolSheet, "private func collapsedBarContent(", "static var toolPreviewBinding:")
+check("A3 tool card observes the displayed step and shares the default-on preview preference",
+      toolSheet.contains("@AppStorage(\"toolPreviewEnabled\") private var toolPreviewEnabled: Bool = true")
+        && toolCard.contains("@ObservedObject var block: AssistantBlock")
+        && toolCard.contains("case .streaming, .running: live = true")
+        && toolCard.contains("let visible = previewEnabled && (live || previewedID == block.id)"))
+check("A3 finished preview has an independent toggle and releases its inset",
+      toolCard.contains("if previewEnabled && !live {")
+        && toolCard.contains("previewedID = visible ? nil : block.id")
+        && toolCard.contains(".onChange(of: block.id) { _ in previewedID = nil }")
+        && toolCard.contains(".padding(.leading, visible ? previewInset : 12)")
+        && toolCard.contains("if visible { thumbnail().zIndex(1) }"))
+check("A3 preview snapshots are resolved outside the per-block update path",
+      thumbnailMount.contains("let snapshot = toolPreviewEnabled ? toolSnapshots.first(")
+        && thumbnailMount.contains("snapshot: snapshot,") && !toolCard.contains("toolSnapshots.first("))
+check("A3 completed tools retain title tap, pager and preview long press",
+      toolCard.contains(".onTapGesture { withAnimation { expanded = true } }")
+        && toolCard.contains("if toolBlocks.count > 1 {")
+        && toolCard.contains("Toggle(isOn: FloatingToolBar.toolPreviewBinding)"))
+
 // MARK: - B/C. applySnapshot no longer re-scans inside its loops
 
 check("B footer id computed once, outside the per-message loop",

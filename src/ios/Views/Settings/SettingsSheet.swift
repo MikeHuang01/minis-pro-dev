@@ -41,6 +41,7 @@ enum SettingsDestination: Hashable {
     // [T-opt-decouple]
     case modelOptimization
     case memory
+    case contextManagement
     case storage
     case mountedFolders
     case sharedFolders
@@ -67,39 +68,68 @@ enum SettingsDestination: Hashable {
     case mcpServerDetail(serverId: String)
 }
 
-/// UIKit owns touch-down, scrolling and activation. On iOS 16 the native cell
-/// can clear its selection before the push even starts. Bridge that gap only
-/// after a real navigation, with one opaque row fill (never a tint overlay).
-/// A fresh row on pop must not highlight just because the path is still set.
+/// Only the native value link reports a press. Neither the accessory nor a
+/// second gesture recognizer should participate in activating the route.
+private struct SettingsLinkStyle: ButtonStyle {
+    let pressChanged: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.onChange(of: configuration.isPressed, perform: pressChanged)
+    }
+}
+
+/// On iOS 16 the cell clears its selection ~2 frames before the path changes.
+/// Keep one local fill across that interval, never paint a second pulse on a
+/// late push. The permissions sheet uses its own button style and a direct
+/// presentation binding rather than a link.
 struct SettingsTransitionFill: ViewModifier {
     let selected: Bool
+    var isLink = false
+    private enum Phase: Equatable { case idle, pressing, bridging, pushing }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showing = false
+    @State private var phase: Phase = .idle
+
+    @ViewBuilder private func styled(_ content: Content) -> some View {
+        if isLink {
+            content.buttonStyle(SettingsLinkStyle { pressed in
+                guard isEnabled, !selected else { return }
+                if pressed { setPhase(.pressing) }
+                else if phase == .pressing { setPhase(.bridging) }
+            })
+        } else {
+            content
+        }
+    }
 
     func body(content: Content) -> some View {
-        content
-            .listRowBackground(showing && selected && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)
+        styled(content)
+            .listRowBackground(phase != .idle && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)
+            .onChange(of: isEnabled) { if !$0 { setPhase(.idle) } }
             .onChange(of: selected) { active in
-                setShowing(active && isEnabled)
+                if !active || !isEnabled { setPhase(.idle) }
+                else if !isLink || phase != .idle { setPhase(.pushing) }
             }
-            .onDisappear { setShowing(false) }
-            .task(id: showing) {
-                guard showing else { return }
-                // This bounds the visual feedback only; it never starts or delays navigation.
-                do { try await Task.sleep(nanoseconds: reduceMotion ? 120_000_000 : 320_000_000) }
+            .onDisappear { setPhase(.idle) }
+            .task(id: phase) {
+                let current = phase
+                guard current == .bridging || current == .pushing else { return }
+                // SwiftUI cancels the release timer when the push starts. A
+                // cancelled swipe cannot leave a row held awaiting navigation.
+                let duration: UInt64 = current == .bridging || reduceMotion ? 120_000_000 : 320_000_000
+                do { try await Task.sleep(nanoseconds: duration) }
                 catch { return }
-                guard !Task.isCancelled else { return }
-                setShowing(false)
+                guard !Task.isCancelled, phase == current else { return }
+                setPhase(.idle)
             }
     }
 
-    private func setShowing(_ value: Bool) {
-        guard showing != value else { return }
+    private func setPhase(_ value: Phase) {
+        guard phase != value else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
-        withTransaction(transaction) { showing = value }
+        withTransaction(transaction) { phase = value }
     }
 }
 
@@ -308,6 +338,8 @@ struct SettingsSheet: View {
             return settingsPage(ModelOptimizationSettingsView())
         case .memory:
             return settingsPage(MemoryManagementView())
+        case .contextManagement:
+            return settingsPage(ContextManagementView())
         case .storage:
             return settingsPage(StorageManagementView())
         case .mountedFolders:
@@ -410,7 +442,7 @@ struct SettingsSheet: View {
         }
         .foregroundColor(.primary)
         .accessibilityIdentifier(id)
-        .modifier(SettingsTransitionFill(selected: navPath.first == destination))
+        .modifier(SettingsTransitionFill(selected: navPath.first == destination, isLink: true))
         .id(id))
     }
 
@@ -509,6 +541,15 @@ struct SettingsSheet: View {
                     Text("Memory")
                 } icon: {
                     SettingsRowIcon(symbol: "brain.head.profile", size: 10.5, color: .purple)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            settingsNavigationRow(.contextManagement, id: "settings.agent.contextManagement") {
+                Label {
+                    Text(AppLocalized("Context Management"))
+                } icon: {
+                    SettingsRowIcon(symbol: "text.alignleft", size: 10.5, color: .indigo)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())

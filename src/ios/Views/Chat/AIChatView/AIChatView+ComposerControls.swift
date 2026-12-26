@@ -32,7 +32,7 @@ extension AIChatView {
         // iOS 17 Menu branch and the iOS 16 confirmationDialog branch below
         // announce the same thing; otherwise VoiceOver reads "plus".
         let icon = Image(systemName: CompatSymbol.resolve("plus"))
-            .font(.system(size: 18, weight: .medium))
+            .font(.system(size: 18, weight: .regular))
             .foregroundColor(ChatColors.secondaryText)
             .frame(width: 34, height: 34)
             .accessibilityLabel(Text(LKey("Add attachment"), comment: "VoiceOver label for the attachment button"))
@@ -382,8 +382,7 @@ extension AIChatView {
             }
         } label: {
             Text(AppLocalized("/"))
-                .font(.system(size: 18, weight: .semibold, design: .rounded))
-                .italic()
+                .font(.system(size: 19, weight: .medium, design: .rounded))
                 .foregroundColor(ChatColors.secondaryText)
                 .frame(width: 34, height: 34)
                 .background(ChatColors.inputIconBg)
@@ -391,6 +390,7 @@ extension AIChatView {
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
         }
         .buttonStyle(PressHighlightButtonStyle(shape: Circle()))
+        .accessibilityLabel(Text(LKey("Commands")))
     }
 
     /// "Exit Edit Mode" capsule shown while editing a past message.

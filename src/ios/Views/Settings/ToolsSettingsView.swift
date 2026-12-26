@@ -203,6 +203,129 @@ enum AgentRunEnvironment: String, CaseIterable, Identifiable {
     static var isStrictlyDevice: Bool { current == .device }
 }
 
+struct ContextManagementView: View {
+    @ObservedObject private var store = ProviderConfigStore.shared
+    @AppStorage(AutoCompactSetting.modeKey) private var mode = ""
+    @AppStorage(AutoCompactSetting.legacyKey) private var previouslyAutomatic = false
+    @AppStorage(AutoCompactSetting.key) private var percent = 0
+    @AppStorage(AutoCompactSetting.fixedKey) private var fixed = false
+    @AppStorage(AutoCompactSetting.tokenKey) private var tokens = AutoCompactSetting.defaultTokens
+    @State private var edit = ""
+    @State private var editingLimit = false
+
+    private var selected: AutoCompactSetting.Mode {
+        AutoCompactSetting.Mode(rawValue: mode) ?? (mode.isEmpty && previouslyAutomatic ? .standard : .ask)
+    }
+
+    var body: some View {
+        Form {
+            methods
+            trigger
+            preview
+        }
+        .navigationTitle(AppLocalized("Context Management"))
+        .navigationBarTitleDisplayMode(.inline)
+        .alert(AppLocalized("Fixed Token Count"), isPresented: $editingLimit) {
+            TextField("16000 – 100000000", text: $edit).keyboardType(.numberPad)
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(AppLocalized("Save")) { if let n = validLimit { tokens = n } }
+                .disabled(validLimit == nil)
+        } message: { Text(verbatim: "16,000 – 100,000,000") }
+    }
+
+    private var validLimit: Int? {
+        guard let n = Int(edit), (AutoCompactSetting.minimumTokens...AutoCompactSetting.maximumTokens).contains(n) else { return nil }
+        return n
+    }
+
+    private var methods: some View {
+        Section {
+            method(.seamless, AppLocalized("Seamless Compaction"), AppLocalized("Summarize earlier messages in the background after a reply, before the conversation fills up. This may incur model charges."))
+            method(.standard, AppLocalized("Standard Compaction"), AppLocalized("Automatically summarize earlier messages near capacity. The conversation waits for the summary."))
+            method(.ask, AppLocalized("Ask Each Time"), AppLocalized("Ask before sending to a nearly full conversation. Running tasks still compact automatically."))
+        } header: {
+            Text(AppLocalized("Compaction Method"))
+        } footer: {
+            if mode.isEmpty && !previouslyAutomatic {
+                Text(AppLocalized("No method chosen yet. You will be asked when you first send to a nearly full conversation."))
+            }
+        }
+    }
+
+    private func method(_ value: AutoCompactSetting.Mode, _ title: String, _ subtitle: String) -> some View {
+        Button {
+            AutoCompactSetting.select(value)
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundColor(.primary)
+                    Text(subtitle).font(.subheadline).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if value == selected { Image(systemName: "checkmark").foregroundColor(.accentColor) }
+            }.contentShape(Rectangle())
+        }.accessibilityAddTraits(value == selected ? .isSelected : [])
+    }
+
+    private var trigger: some View {
+        Section {
+            Picker(AppLocalized("Compaction Trigger"), selection: $fixed) {
+                Text(AppLocalized("Percentage")).tag(false)
+                Text(AppLocalized("Fixed Token Count")).tag(true)
+            }.pickerStyle(.segmented)
+            if fixed {
+                Button {
+                    edit = String(tokens)
+                    editingLimit = true
+                } label: {
+                    HStack {
+                        Text(AppLocalized("Compaction Trigger")).foregroundColor(.primary)
+                        Spacer()
+                        Text(verbatim: tokens.formatted())
+                        Image(systemName: "pencil")
+                    }
+                }
+            } else {
+                Picker(AppLocalized("Compaction Trigger"), selection: $percent) {
+                    Text(AppLocalized("Automatic (85%)")).tag(0)
+                    ForEach([30, 40, 50, 60, 65, 70, 75, 80, 85], id: \.self) { p in
+                        Text(verbatim: "\(p)%").tag(p)
+                    }
+                    if percent == 90 { Text(verbatim: "90%").tag(90) }
+                }.pickerStyle(.menu)
+            }
+        } footer: {
+            Text(AppLocalized("Automatic uses about 85% of each model's effective window. Lower limits trigger earlier; model safety margins and group caps still apply."))
+        }
+    }
+
+    @ViewBuilder private var preview: some View {
+        Section {
+            if let id = store.defaultPrimaryGroupId, let group = store.group(for: id),
+               let entryID = ModelGroupRouter.resolve(group: group, sessionId: "__resolve__", store: store),
+               let entry = store.entry(for: entryID) {
+                let native = entry.model.contextWindowTokens
+                let cap = group.contextLimitTokens ?? 0
+                let capped = cap > 0 && cap < Int.max && (native <= 0 || cap < native)
+                let window = capped ? cap : native
+                let threshold = ContextPolicy.managed(contextWindow: window, isUserCap: capped).compactThreshold
+                LabeledContent(AppLocalized("Model"), value: entry.model.displayName)
+                LabeledContent(AppLocalized("Context Window"), value: window > 0 ? window.formatted() : "—")
+                LabeledContent(AppLocalized("Compaction Trigger"), value: triggerDescription(threshold, window))
+            } else {
+                Text(AppLocalized("No default model available")).foregroundColor(.secondary)
+            }
+        } header: { Text(AppLocalized("Default Model")) }
+    }
+
+    private func triggerDescription(_ threshold: Int, _ window: Int) -> String {
+        guard window > 0 else { return "—" }
+        guard threshold > 0 else { return AppLocalized("Automatic compaction unavailable for this window") }
+        let share = (Double(threshold) / Double(window)).formatted(.percent.precision(.fractionLength(0...1)))
+        return "\(threshold.formatted()) · \(share)"
+    }
+}
+
 struct ToolsSettingsView: View {
     /// [T-env-tag-refresh] Re-renders the Runtime Environment picker when the
     /// device-environment probe lands after this page was opened.
@@ -217,7 +340,6 @@ struct ToolsSettingsView: View {
     @AppStorage(QueuedMessageDelivery.key) private var queuedMessageDelivery: String = QueuedMessageDelivery.app.rawValue
     @AppStorage(LongToolMode.key) private var longToolMode: String = LongToolMode.wait.rawValue
     @AppStorage(LongToolMode.thresholdKey) private var longToolThreshold: Double = LongToolMode.defaultThreshold
-    @AppStorage(AutoCompactSetting.key) private var autoCompactPercent: Int = 0
     @State private var jitDebugger: Bool? = nil
     /// [T-trollstore-jit] Executable memory without a debugger (TrollStore /
     /// jailbreak below iOS 26). nil until probed in onAppear.
@@ -357,7 +479,6 @@ struct ToolsSettingsView: View {
             messageDeliverySection
 
             longToolSection
-            autoCompactSection
 
             Section {
                 toolRow(AppLocalized("Browser Use"), tool: "browser_use", icon: "globe", isOn: $browserEnabled)
@@ -563,21 +684,6 @@ struct ToolsSettingsView: View {
             Text(longToolMode == LongToolMode.background.rawValue
                  ? AppLocalized("A command still running after this time keeps running in the background. The reply ends right away, and when the command finishes its output is sent to the agent, which continues on its own.")
                  : AppLocalized("The reply waits until every command has finished."))
-        }
-    }
-
-    /// [T-auto-compact-percent]
-    private var autoCompactSection: some View {
-        Section {
-            Picker(AppLocalized("Auto-Compact Context"), selection: $autoCompactPercent) {
-                Text(AppLocalized("Near Full")).tag(0)
-                Text(verbatim: "60%").tag(60)
-                Text(verbatim: "70%").tag(70)
-                Text(verbatim: "80%").tag(80)
-                Text(verbatim: "90%").tag(90)
-            }
-        } footer: {
-            Text(AppLocalized("When the conversation fills this share of the model's context, earlier messages are summarized automatically and the agent carries on with its work. Near Full (the default) compacts when about 20K tokens are left. Models under 64K never compact automatically."))
         }
     }
 

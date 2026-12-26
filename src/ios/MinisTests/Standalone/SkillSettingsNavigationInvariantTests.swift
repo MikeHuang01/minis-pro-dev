@@ -40,19 +40,19 @@ let rootSections = [
 ].joined(separator: "\n")
 let stableAgentIDs = [
     "settings.agent.tools", "settings.agent.subagents", "settings.agent.skills",
-    "settings.agent.soul", "settings.agent.memory", "settings.agent.mcp",
+    "settings.agent.soul", "settings.agent.memory", "settings.agent.contextManagement", "settings.agent.mcp",
     "settings.agent.environmentVariables", "settings.agent.enhancedBackground",
 ]
 let idPositions = stableAgentIDs.compactMap { agentSection.range(of: "id: \"\($0)\"")?.lowerBound }
 check("every Agent Runtime row has an explicit stable identity",
-      stableAgentIDs.count == 8 && idPositions.count == stableAgentIDs.count)
+      stableAgentIDs.count == 9 && idPositions.count == stableAgentIDs.count)
 check("Agent Runtime identities follow the visual row order",
       idPositions.elementsEqual(idPositions.sorted { $0 < $1 }))
 check("root settings sections route through the shared row helper (no inline NavigationLink or LazyDestination)",
       !rootSections.contains("NavigationLink {") && !rootSections.contains("LazyDestination"))
 let rootRouteNames = [
     "providers", "modelGroups", "usage", "appearance", "tools", "subAgents",
-    "skills", "soul", "memory", "mcpIntegrations", "environments", "background",
+    "skills", "soul", "memory", "contextManagement", "mcpIntegrations", "environments", "background",
     "storage", "sharedFolders", "mountedFolders", "cloudSync", "backupAndRestore",
     "permissions", "faceIDProtection", "logs", "about",
 ]
@@ -60,7 +60,7 @@ let rootRowsHaveRoutes = rootRouteNames.allSatisfy {
     rootSections.contains("settingsNavigationRow(.\($0),")
 }
 check("each visible root destination is exposed by the shared typed-path row helper",
-      rootRouteNames.count == 21 && rootRowsHaveRoutes)
+      rootRouteNames.count == 22 && rootRowsHaveRoutes)
 let destinationSwitch = section(settings,
                                 from: "fileprivate func settingsDestination(_ dest: SettingsDestination)",
                                 to: "private func pushSettings(_ destination: SettingsDestination)") ?? ""
@@ -72,7 +72,7 @@ check("each root path value still resolves to a destination view",
 let rootRowIDs = [
     "settings.providers", "settings.modelGroups", "settings.usage", "settings.appearance",
     "settings.agent.tools", "settings.agent.subagents", "settings.agent.skills", "settings.agent.soul",
-    "settings.agent.memory", "settings.agent.mcp", "settings.agent.environmentVariables",
+    "settings.agent.memory", "settings.agent.contextManagement", "settings.agent.mcp", "settings.agent.environmentVariables",
     "settings.agent.enhancedBackground", "settings.storage", "settings.sharedFolders",
     "settings.mountedFolders", "settings.cloudSync", "settings.backupAndRestore",
     "settings.permissions", "settings.faceIDProtection", "settings.logs", "settings.about",
@@ -142,11 +142,12 @@ check("root rows use native press feedback with no custom state or layout mutati
       && !sharedRow.contains("heldSettingsRowID")
       && !sharedRow.contains("scaleEffect")
       && !sharedRow.contains("offset("))
-check("root rows leave the grouped card to UIKit when idle; only the selected transition may supply a fill",
+check("root rows leave the grouped card to UIKit when idle; no second pulse for late pushes",
       !sharedRow.contains(".listRowBackground(")
-      && sharedRow.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination))")
+      && sharedRow.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination, isLink: true))")
       && settings.components(separatedBy: ".listRowBackground(").count == 2
-      && settings.contains(".listRowBackground(showing && selected && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
+      && settings.contains(".listRowBackground(phase != .idle && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
+      && settings.contains("else if !isLink || phase != .idle { setPhase(.pushing) }")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("heldSettingsRowID"))
 let settingsBody = section(settings, from: "var body: some View {", to: "/// A pushed page answers the row tap") ?? ""

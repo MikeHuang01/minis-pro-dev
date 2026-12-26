@@ -1,9 +1,7 @@
 name: r17-unit-tests
 
-# L2 integration attempt for the R17/R18 SQLite behavior suites.
-# Manual only; read-only permissions; never publishes.  The legacy
-# MinisUnitTests scheme has not run in this repository's CI before, so failures
-# here are kept visible and must not be hidden by skipping tests.
+# Manual, read-only simulator integration suites. A new branch may not see
+# the device build's dependency cache; a cold start must still run the tests.
 
 on:
   workflow_dispatch:
@@ -51,9 +49,9 @@ jobs:
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot
 
-      - name: Restore native dependency cache (exact build key, or newest compatible prefix)
+      - name: Restore native dependency cache (device build owns the cache)
         id: cache-deps
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             deps/libs
@@ -63,20 +61,13 @@ jobs:
             deps/lame-build
             deps/build
           key: minis-r17-deps-v1-${{ runner.os }}-${{ hashFiles('deps/build_*.sh', 'deps/prepare_alpine_rootfs.sh', 'deps/ish/**', 'deps/proot/**', 'deps/aot/tools/**', 'deps/rclone-mobile/**', 'deps/lame-3.100/configure') }}-aot2d81ceb7-god67d4c65
-          # R19.6 changes deps/ish/fs/fake.* and the FileGuard hooks, so the
-          # exact key is new. Restore the newest previous cache as a seed;
-          # the simulator iSH libraries are always rebuilt below from HEAD,
-          # and the simulator LAME/FFmpeg builds have their own cache guards.
-          restore-keys: |
-            minis-r17-deps-v1-${{ runner.os }}-
 
-      - name: Verify restored native dependencies (seed or exact)
-        run: |
-          set -e
-          echo "cache-hit=${{ steps.cache-deps.outputs.cache-hit }}"
-          test -f deps/resources/alpine-rootfs.zip
-          test -d deps/frameworks/FFmpeg.xcframework
-          test -d deps/frameworks/Rclone.xcframework
+      - name: Install pinned Go for a cold simulator build
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.5'
+          cache-dependency-path: deps/rclone-mobile/go.sum
 
       - name: Install simulator cross-compile tools
         run: |
@@ -86,6 +77,25 @@ jobs:
           export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
           meson --version
           ninja --version
+
+      - name: Bootstrap missing device slices and shared resources
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          find deps scripts -type f \( -name '*.sh' -o -name configure -o -name 'config.*' -o -name install-sh -o -name depcomp -o -name missing -o -name ltmain.sh -o -name compile \) -exec chmod +x {} +
+          bash deps/build_lame.sh
+          bash deps/build_ffmpeg.sh
+          ISH_JIT=1 bash deps/build_ish.sh release
+          bash deps/prepare_alpine_rootfs.sh
+          bash deps/build_rclone_ios.sh
+
+      - name: Verify native dependencies before simulator compilation
+        run: |
+          set -e
+          test -f deps/resources/alpine-rootfs.zip
+          test -d deps/frameworks/FFmpeg.xcframework
+          test -d deps/frameworks/Rclone.xcframework
 
       - name: Build simulator LAME, FFmpeg and unified xcframeworks
         env:

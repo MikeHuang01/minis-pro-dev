@@ -1033,22 +1033,30 @@ check("model-row member pill: 5 pt sides, 2 pt top/bottom (header pill untouched
       && hints.contains(".padding(.horizontal, 6)\n                    .padding(.vertical, 1)\n                    .compatBackground(QuotaTagStyle.background(level), in: Capsule())")
       && hints.contains(".offset(y: 2)"))
 do {
-    let r = picker.range(of: "private func expandedEntryRow(")!
-    let body = String(picker[r.lowerBound..<picker.range(of: "quickTestButton(entry)", range: r.upperBound..<picker.endIndex)!.lowerBound])
-    let stackedR = picker.range(of: "private func stackedMemberRow(")!
-    let stacked = String(picker[stackedR.lowerBound..<picker.range(of: "private func memberRowTags(", range: stackedR.upperBound..<picker.endIndex)!.lowerBound])
+    // R19.8: row controls are siblings; the adaptive text layout now lives in
+    // separate button labels. Inspect each actual function, not the span up to
+    // the first Quick Test call (which now precedes the label definition).
+    func pickerFunction(_ marker: String) -> String {
+        guard let start = picker.range(of: "private func " + marker),
+              let end = picker.range(of: "\n    }", range: start.upperBound..<picker.endIndex) else { return "" }
+        return picker[start.lowerBound..<end.lowerBound].split(separator: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+    }
+    let body = pickerFunction("memberLabel(")
+    let stacked = pickerFunction("stackedMemberRow(")
+    let tags = "memberRowTags(isActive: isActive, disabled: disabled)"
     check("group member row: name + tags on one line when they fit, else tags on their own line (ViewThatFits only)",
           body.contains("ViewThatFits(in: .horizontal)") && body.contains(".fixedSize(horizontal: true, vertical: false)")
-          && body.components(separatedBy: "memberRowTags(entry,").count - 1 == 1
+          && body.components(separatedBy: tags).count - 1 == 1
           && body.components(separatedBy: "stackedMemberRow(entry,").count - 1 == 1
           && body.contains("ViewThatFits(in: .horizontal) {\n                    HStack(alignment: .quotaCapCenter, spacing: 4) {")
           && !body.contains("#available")
-          && stacked.contains("VStack(alignment: .leading") && stacked.contains("memberRowTags(entry,"))
+          && stacked.contains("VStack(alignment: .leading") && stacked.contains("memberRowName(entry,") && stacked.contains(tags))
     check("group member row: the text column takes the free width, no Spacer",
-          body.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !body.contains("\n            Spacer()\n"))
-    let e = picker.range(of: "private func entryRow(_ entry: ModelEntry)")!
-    let ebody = String(picker[e.lowerBound..<picker.range(of: "quickTestButton(entry)", range: e.upperBound..<picker.endIndex)!.lowerBound])
-    check("provider-section row: same Spacer fix", ebody.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !ebody.contains("\n                Spacer()\n"))
+          body.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !body.contains("Spacer("))
+    let ebody = pickerFunction("entryLabel(")
+    check("provider-section row: same Spacer fix", ebody.contains(".frame(maxWidth: .infinity, alignment: .leading)") && !ebody.contains("Spacer("))
     check("provider-section row: id + tags on one line when they fit, else the id keeps the width and tags drop below (ViewThatFits only)",
           ebody.contains("ViewThatFits(in: .horizontal)")
           && ebody.components(separatedBy: "entryRowSubtitle(entry, traits: traits)").count - 1 == 2
@@ -1056,6 +1064,20 @@ do {
           && ebody.contains("entryRowSubtitle(entry, traits: traits)\n                                .fixedSize(horizontal: true, vertical: false)")
           && ebody.contains("                        }\n                        VStack(alignment: .leading, spacing: 2) {\n                            entryRowSubtitle(entry, traits: traits)")
           && !ebody.contains("#available"))
+    let member = pickerFunction("expandedEntryRow(")
+    let direct = pickerFunction("entryRow(")
+    let button = pickerFunction("selectionButton<")
+    let quick = pickerFunction("quickTestButton(")
+    check("picker: member selection closes before the independent quota and quick test controls",
+          member.contains("selectionButton(entry, group: parentGroup, selected: isActive, disabled: disabled) {\n                memberLabel(entry, isActive: isActive, disabled: disabled)\n            }\n            if !isSystem { memberQuota(entry) }\n            quickTestButton(entry)")
+          && pickerFunction("memberQuota(").contains("ModelQuotaMemberPill(instanceId: entry.providerInstanceId,"))
+    check("picker: direct selection and quick test are sibling buttons with explicit styles",
+          direct.contains("selectionButton(entry, group: nil, selected: isSelected, disabled: disabled) {\n                entryLabel(entry, traits: traits, isSelected: isSelected, disabled: disabled)\n            }\n            quickTestButton(entry)")
+          && button.contains(".buttonStyle(SelectionStyle())") && quick.contains(".buttonStyle(.borderless)"))
+    let labels = [body, stacked, ebody, pickerFunction("memberRowTags("), pickerFunction("entryRowTags("), pickerFunction("entryRowSubtitle("), pickerFunction("memberRowName(")]
+    check("picker: no nested button, quota action, or quick test inside a selection label",
+          labels.allSatisfy { !$0.isEmpty && !$0.contains("Button {") && !$0.contains("Button(")
+              && !$0.contains("memberQuota(") && !$0.contains("ModelQuotaMemberPill(") })
 }
 do {
     let chatModelsSrc = source("Agent/Chat/ChatModels.swift")

@@ -775,8 +775,28 @@ check("source: view model reset clears a previous reading",
       vm.contains("func resetFirstTokenLatency() {\n        if sessionFirstTokenLatency != nil {\n            sessionFirstTokenLatency = nil\n        }\n    }"))
 check("source: view model record ignores later tool iterations and invalid values",
       vm.contains("func recordFirstTokenLatency(_ latency: TimeInterval) {\n        guard sessionFirstTokenLatency == nil else { return }\n        guard latency.isFinite, latency > 0 else { return }\n        sessionFirstTokenLatency = latency\n    }"))
+// Check the complete rebind branch, including the memory-owner invalidation
+// preceding telemetry cleanup. Draft promotion (nil -> id) must skip it.
+let expectedRebind = """
+if let oldValue, oldValue != sessionId {
+    memoryPreferenceOwner = nil
+    memoryPreferenceRevision &+= 1
+    if sessionId == nil { sessionMemoryEnabled = true }
+    sessionGeneration &+= 1
+    resetFirstTokenLatency()
+    sessionCompactionCount = 0
+    pendingMessageSaveFailures.removeAll()
+}
+"""
+let sessionObserver = vm.components(separatedBy: "var sessionId: String? {\n        didSet {").dropFirst().first?
+    .components(separatedBy: "\n        }\n    }").first ?? ""
+let rebindLines = sessionObserver.components(separatedBy: .newlines)
+    .map { $0.trimmingCharacters(in: .whitespaces) }
+let expectedLines = expectedRebind.components(separatedBy: .newlines)
+    .map { $0.trimmingCharacters(in: .whitespaces) }
 check("source: rebinding the VM to a different session drops the old reading",
-       vm.contains("if let oldValue, oldValue != sessionId {\n                sessionGeneration &+= 1\n                resetFirstTokenLatency()\n                sessionCompactionCount = 0\n                pendingMessageSaveFailures.removeAll()\n            }"))
+      rebindLines.suffix(expectedLines.count).elementsEqual(expectedLines)
+      && occurrences(of: "resetFirstTokenLatency()", in: sessionObserver) == 1)
 check("source: VM publishes session-isolated compaction count",
       vm.contains("@Published var sessionCompactionCount: Int = 0"))
 check("source: loading/restoring a session clears the reading with the counters",

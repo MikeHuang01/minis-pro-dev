@@ -109,8 +109,8 @@ let destinationReturn = section(settings,
 check("R19.7 iOS16 crash fix: every large settings builder returns AnyView at a small boundary",
       destinationReturn.contains("-> AnyView {")
       && !destinationReturn.contains("-> some View")
-      && destinationReturn.contains("private func settingsPage<Page: View>(_ page: Page) -> AnyView")
-      && destinationReturn.contains("AnyView(page.settingsNavigationResponse())")
+      && settings.contains("private func settingsPage<Page: View>(_ page: Page) -> AnyView")
+      && settings.contains("AnyView(page.settingsNavigationResponse())")
       && sharedRow.contains(") -> AnyView {")
       && sharedRow.contains("AnyView(NavigationLink(value: destination) {")
       && settings.contains("private var aboutFeedbackRow: AnyView")
@@ -144,7 +144,7 @@ check("root rows keep the grouped white card background and no listRowBackground
       && !settings.contains(".listRowBackground(")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("heldSettingsRowID"))
-let settingsBody = section(settings, from: "var body: some View {", to: "/// Settings push destination,") ?? ""
+let settingsBody = section(settings, from: "var body: some View {", to: "/// A pushed page answers the row tap") ?? ""
 check("Settings root keeps low-frequency body-build and first-appearance timing markers",
       settingsBody.contains("[SettingsSheet] body build took")
       && settingsBody.contains("initToAppear=")

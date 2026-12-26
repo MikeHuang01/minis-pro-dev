@@ -188,7 +188,7 @@ check("Anthropic OAuth/Eager/DualAuth paths all prepare requests and bridge resp
       && oauth.contains("streamSession.transformData(data)")
       && oauth.contains("ProviderDefinitionRuntime.shared.transformResponse(")
       && providersView.contains("SettingsDestination.providerDefinitions")
-      && code(read("Views/Settings/SettingsSheet.swift")).contains("case .providerDefinitions:\n                ProviderDefinitionViews()")
+      && code(read("Views/Settings/SettingsSheet.swift")).contains("case .providerDefinitions:\n            return settingsPage(ProviderDefinitionViews())")
       && code(read("Views/Providers/ProviderInstanceDetailView.swift")).contains("runtime.isLogging(providerId:")
       && code(read("Views/Providers/ProviderInstanceDetailView.swift")).contains("runtime.setLogging(providerId:"))
 

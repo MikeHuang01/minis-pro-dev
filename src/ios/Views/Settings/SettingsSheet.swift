@@ -98,27 +98,10 @@ struct SettingsSheet: View {
     // disappear and continuously re-evaluated destinations while a pushed
     // page was visible. Native NavigationLink restores white cards, full-row
     // hit testing and system/Bot-like row feedback with no global press state.
-    /// [T-settings-represent-guard] While true, a second "open Settings" request
-    /// is dropped instead of cycling the sheet.
-    ///
-    /// The crash breadcrumbs on a real device show the failing pattern exactly:
-    ///
-    ///     pid 35194  sheet.show(21:13:54.179) → sheet.hide(21:13:54.763)
-    ///                → sheet.show(21:13:54.791)   [167 ms apart]
-    ///     pid 35170  sheet.hide(21:13:55.447) → sheet.show(21:13:55.531) [271 ms]
-    ///     pid 35082  sheet.hide(21:13:58.495) → sheet.show(…)            [78 ms]
-    ///     pid 35002  sheet.hide(21:13:56.319) → sheet.show(21:13:56.600) [156 ms]
-    ///
-    /// Every one of those processes then went 60 MB → 289 / 428 / 675 MB or
-    /// was killed outright, while the processes that showed Settings ONCE
-    /// (35181: 52 MB, 35205: 58 MB) stayed flat. Replacing `activeToolSheet`
-    /// simultaneously tears down the old sheet (`sheet(item:)` is keyed by the
-    /// enum's `id`) and asks `SheetBridge` to present a new one; half-constructed
-    /// sheets stack up and are never released.
-    ///
-    /// The sheet clears this in `onDisappear`, i.e. once it is really gone, so a
-    /// dismissal followed by a genuine re-open still works — only a re-open that
-    /// lands while the previous sheet is still present/dismissing is ignored.
+    /// [T-settings-represent-guard] While true, another "open Settings" request
+    /// is dropped while the previous sheet is still present or dismissing.
+    /// `endPresentation()` resets it when the presenting sheet actually dismisses;
+    /// the 3 s stale window prevents a dropped request from wedging Settings.
     nonisolated(unsafe) private static var presentationInFlight = false
     /// When the in-flight flag was armed. A request that never turns into a
     /// visible sheet (another presentation was already up, so iOS dropped it)

@@ -40,7 +40,7 @@ check("normal Settings list exposes Enhanced Background Execution",
       settings.components(separatedBy: "Text(AppLocalized(\"Enhanced Background Execution\"))").count - 1 == 1
       && settings.contains("EnhancedBackgroundSettingsView()"))
 check("the background Settings destination remains available",
-      settings.contains("case .background:\n                EnhancedBackgroundSettingsView()"))
+      settings.contains("case .background:\n            return settingsPage(EnhancedBackgroundSettingsView())"))
 check("the visible control toggles the existing master preference",
       background.contains("Toggle(AppLocalized(\"Enhanced Background Execution\"), isOn: $keepAlive.enhancedBackgroundEnabled)"))
 

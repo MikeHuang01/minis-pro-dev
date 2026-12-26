@@ -703,7 +703,19 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     // MARK: - Published State
 
-    @Published var messages: [ChatMessage] = []
+    @Published var messages: [ChatMessage] = [] {
+        didSet {
+            // [T-r197-toolpreview-memo] A new array (load, window reload,
+            // compaction, reorder) can change which blocks the tool preview
+            // lists, so advance the structure revision. Runs on every array
+            // assignment — all of which already republish the vm — and never on
+            // in-place block content/status mutation.
+            if messages.count != oldValue.count
+                || !zip(messages, oldValue).allSatisfy({ $0.0 === $0.1 }) {
+                ToolPreviewStructure.bump()
+            }
+        }
+    }
     /// [T-in-chat-search] "Search in Chat" for this conversation. Not
     /// @Published: the search bar and the highlighted rows observe it
     /// directly, so typing a query never re-renders the whole chat page.

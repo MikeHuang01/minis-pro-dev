@@ -366,6 +366,27 @@ if [ -f src/ios/Providers/ProviderDefinitionRuntime.swift ] && [ -f src/ios/Mini
   echo "::endgroup::"
 fi
 
+# R19.7 official Bot provider-definition compatibility: real JavaScriptCore
+# execution against the production runtime (kept in its own temp dir because
+# both harness executables use @main).
+if [ -f src/ios/Providers/ProviderDefinitionRuntime.swift ] && [ -f src/ios/MinisTests/Standalone/R197BotOfficialCompatTests.swift ]; then
+  echo "::group::R197BotOfficialCompatTests"
+  r197_pd_tmp="$(mktemp -d)"
+  if (
+    cp src/ios/Providers/ProviderDefinitionRuntime.swift "$r197_pd_tmp/ProviderDefinitionRuntime.swift"
+    cp src/ios/MinisTests/Standalone/R197BotOfficialCompatTests.swift "$r197_pd_tmp/ProviderDefinitionHarness.swift"
+    swiftc "$r197_pd_tmp/ProviderDefinitionRuntime.swift" "$r197_pd_tmp/ProviderDefinitionHarness.swift" -o "$r197_pd_tmp/r197-provider-runtime"
+    "$r197_pd_tmp/r197-provider-runtime"
+  ) 2>&1 | tee test-logs/R197BotOfficialCompatTests.log; then
+    echo "PASS R197BotOfficialCompatTests"
+  else
+    echo "::error::R197BotOfficialCompatTests failed"
+    failed=1
+  fi
+  rm -rf "$r197_pd_tmp"
+  echo "::endgroup::"
+fi
+
 # R19.6 E4: compile and execute the SHIPPING bounded TTY output queue (the
 # exact header included by ISHKernel.m) with the host C compiler. Covers FIFO
 # order, bounded drop-oldest accounting, producer blocking/wakeup at the high

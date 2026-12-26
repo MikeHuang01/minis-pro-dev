@@ -180,9 +180,9 @@ extension AIChatView {
 
     @ViewBuilder
     var floatingToolPreview: some View {
-        let allToolBlocks = vm.messages
-            .filter { $0.role == .assistant && !$0.isCompactedHistory }
-            .flatMap { $0.blocks.filter { $0.toolStatus != nil } }
+        // [T-r197-toolpreview-memo] One memoized scan instead of two fresh
+        // `messages × blocks` sweeps per body pass (this one + hasAnyToolBlocks).
+        let allToolBlocks = toolPreviewMemo.toolBlocks(in: vm.messages)
         // [T-tool-bar-close]
         if !allToolBlocks.isEmpty, toolStatusBarEnabled {
             // [T-ios-crash-objectdestroy-composer-uaf] Capture `vm` itself, not
@@ -216,9 +216,10 @@ extension AIChatView {
 
     /// Whether the floating tool preview is visible.
     private var hasAnyToolBlocks: Bool {
-        vm.messages.contains(where: {
-            $0.role == .assistant && !$0.isCompactedHistory && $0.blocks.contains { $0.toolStatus != nil }
-        })
+        // [T-r197-toolpreview-memo] Shares the memo with `floatingToolPreview`,
+        // so the sweep runs at most once per body pass instead of once per
+        // read (this helper is evaluated four times in `messagesArea`).
+        !toolPreviewMemo.toolBlocks(in: vm.messages).isEmpty
     }
 
     // MARK: - Floating Speech Button

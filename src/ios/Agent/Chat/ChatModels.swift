@@ -3,6 +3,51 @@ import Foundation
 import SwiftUI
 import UIKit
 
+// MARK: - [T-r197-toolpreview-memo] Tool-preview structure revision
+
+// BEGIN R197 ToolPreviewStructure
+
+/// Monotonic counter that advances only when the STRUCTURE of "which blocks
+/// have a `toolStatus`" can change — never on a per-token text flush, never on
+/// a tool status flip.
+///
+/// The floating tool preview needs the list of tool-bearing blocks. Deriving it
+/// means walking every message × block, which AIChatView.body used to repeat on
+/// each re-evaluation (keystroke, scroll flag, streaming tick). This revision
+/// lets the derived cache short-circuit at O(1) instead:
+///
+/// - ADVANCES when the `messages` array is reassigned (source change, window
+///   reload, compaction, reorder) — see the `AIChatViewModel.messages` observer.
+/// - ADVANCES when a block is appended / removed (any `ChatMessage.blocks`
+///   write) or its `toolStatus` moves to/from `nil` — see the `blocks` and
+///   `toolStatus` observers on `ChatMessage` / `AssistantBlock`.
+/// - ADVANCES when a message's `isCompactedHistory` flips in place — that flag
+///   is part of the preview's membership predicate, so a same-object flip must
+///   invalidate even though array identities are unchanged.
+///
+/// A block whose status goes nil → non-nil is covered by the `toolStatus`
+/// observer's edge check, so the cache's membership list is never left stale.
+///
+/// Reads only happen on the MainActor (all tool-preview evaluation is in
+/// SwiftUI body); writes can arrive from a background tool thread, hence the
+/// lock. Wrap-around is harmless: the cache compares equality, and a collision
+/// across 2^64 increments cannot occur in a session.
+enum ToolPreviewStructure {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var _revision: UInt64 = 0
+
+    static var revision: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return _revision
+    }
+
+    static func bump() {
+        lock.lock(); defer { lock.unlock() }
+        _revision &+= 1
+    }
+}
+// END R197 ToolPreviewStructure
+
 // MARK: - Models
 
 /// Structured metadata for a user-attached file (image, document, etc.).
@@ -55,7 +100,22 @@ final class ChatMessage: Identifiable, ObservableObject {
     let role: ChatMessageRole
     @Published var content: String
     /// For assistant turns: ordered list of content blocks (text + tool calls)
-    @Published var blocks: [AssistantBlock] = []
+    @Published var blocks: [AssistantBlock] = [] {
+        didSet {
+            // [T-r197-toolpreview-memo] Any append / removal / replacement can
+            // change which blocks the floating tool preview lists. Hooking the
+            // property here covers EVERY mutation site centrally (stream
+            // append, echo removal, retry truncation, turn-completion cleanup,
+            // DB reload) instead of asking each one to remember a bump. Fires
+            // once per array WRITE — including a write of an equal array, which
+            // is harmless (one extra walk) — and never per streamed token,
+            // because text growth mutates `AssistantBlock.content`, not this
+            // array. It does NOT imply "zero scans while streaming": the
+            // revision only has to be unchanged for the cache to hit, and an
+            // equal-array write still costs one rebuild.
+            ToolPreviewStructure.bump()
+        }
+    }
     /// Error that terminated this assistant turn (nil = no error).
     @Published var error: String?
     /// Number of mid-stream auto-retries that completed successfully before this turn finished.
@@ -72,7 +132,17 @@ final class ChatMessage: Identifiable, ObservableObject {
     /// True when this message is queued but not yet injected into the agent loop.
     @Published var isQueued = false
     /// True if this message is from the compacted history zone (read-only, no actions).
-    @Published var isCompactedHistory = false
+    @Published var isCompactedHistory = false {
+        didSet {
+            // [T-r197-toolpreview-memo] `isCompactedHistory` is part of the
+            // preview's MEMBERSHIP predicate (`role == .assistant &&
+            // !isCompactedHistory`), and it can be flipped in place on an
+            // existing ChatMessage — which leaves the `messages` array's
+            // identities untouched, so the array observer would miss it. Bump
+            // on the edge only, so a redundant re-set costs nothing.
+            if oldValue != isCompactedHistory { ToolPreviewStructure.bump() }
+        }
+    }
     /// True when this compact divider is still loading (LLM generating summary).
     @Published var isCompactLoading = false
     /// SF Symbol name for systemInfo rows (e.g. "brain.head.profile", "arrow.down.right.and.arrow.up.left").
@@ -604,7 +674,19 @@ final class AssistantBlock: Identifiable, ObservableObject {
         content = thinkingContentBuffer
     }
     /// Status for tool blocks (nil for text blocks).
-    @Published var toolStatus: ToolBlockStatus?
+    @Published var toolStatus: ToolBlockStatus? {
+        didSet {
+            // [T-r197-toolpreview-memo] Only a nil↔non-nil EDGE changes which
+            // blocks the floating tool preview lists. A live status flip
+            // (streaming → running → success) leaves membership alone, so it
+            // must NOT bump — the preview reads status live off the block
+            // reference and stays correct without rebuilding. Guarding on the
+            // edge is what keeps streaming at O(1) here.
+            if (oldValue == nil) != (toolStatus == nil) {
+                ToolPreviewStructure.bump()
+            }
+        }
+    }
     /// Live progress for a running shell command (nil when nothing to show).
     ///
     /// Kept OUT of `content` on purpose: content is persisted, replayed to the

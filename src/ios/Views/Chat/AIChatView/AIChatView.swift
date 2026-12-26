@@ -145,6 +145,57 @@ final class CachedViewModel: ObservableObject {
     }
 }
 
+/// [T-r197-toolpreview-memo] Derived-value cache for the floating tool preview.
+///
+/// `floatingToolPreview` collects the tool-bearing blocks of every message, and
+/// `hasFloatingPreview` reads the SAME yes/no answer four times in
+/// `messagesArea` (`padding(.bottom:)` ×2, `animation(value:)` ×2). Because
+/// `AIChatView` observes the whole view model through `CachedViewModel` (which
+/// forwards every `objectWillChange`), each of those used to re-run a full
+/// `messages × blocks` sweep — one per keystroke that republishes `inputText`,
+/// per `isNearBottom`/`isAtFirstTurn` scroll-flag write, and per streaming tick.
+///
+/// This memo answers at O(1) whenever `ToolPreviewStructure.revision` is
+/// unchanged (the overwhelmingly common case: streaming a reply, typing,
+/// scrolling). A rebuild — a plain walk of messages × blocks — happens only
+/// when that revision moves: a message array is replaced, a block's
+/// `toolStatus` crosses the nil boundary, a `blocks` array is rewritten, or a
+/// message's `isCompactedHistory` flips (all membership-affecting edges).
+/// A live status flip (streaming → running → done) leaves the revision alone;
+/// it is picked up because the cached array holds the block REFERENCES, whose
+/// `toolStatus` is read live. So "no walk while streaming" here means no
+/// STRUCTURAL change during a token flush, not a blanket zero-cost claim.
+///
+/// Deliberately a reference type held in `@State`: mutating it must not itself
+/// invalidate the body that is reading it. Not `@MainActor`-annotated — it is
+/// only ever touched from `body` (main), and a plain class avoids any actor
+/// -isolation friction when stored as `@State`.
+final class ToolPreviewMemo {
+    /// nil = never resolved. An OPTIONAL (not a sentinel value) so the
+    /// "resolved, zero tool blocks" case is cached too — otherwise the empty
+    /// result would re-walk the whole transcript on every one of the five reads
+    /// per body pass, which is the common case at the start of a session.
+    private var revision: UInt64?
+    private var blocks: [AssistantBlock] = []
+
+    /// Tool-bearing blocks in transcript order — exactly the array
+    /// `FloatingToolBar` was previously handed, preserving the
+    /// `role == .assistant && !isCompactedHistory` filter.
+    func toolBlocks(in messages: [ChatMessage]) -> [AssistantBlock] {
+        let current = ToolPreviewStructure.revision
+        if revision == current { return blocks }
+        var found: [AssistantBlock] = []
+        for message in messages where message.role == .assistant && !message.isCompactedHistory {
+            for block in message.blocks where block.toolStatus != nil {
+                found.append(block)
+            }
+        }
+        revision = current
+        blocks = found
+        return found
+    }
+}
+
 // MARK: - Main View
 
 struct AIChatView: View {
@@ -170,6 +221,10 @@ struct AIChatView: View {
     @AppStorage("returnKeyBehavior") var returnKeyBehavior: Int = 0
     /// [T-tool-bar-close] Appearance > Tool Status Bar > Show Status Bar.
     @AppStorage(FloatingToolBar.toolBarKey) var toolStatusBarEnabled: Bool = true
+    /// [T-r197-toolpreview-memo] Cached tool-preview scan, shared by
+    /// `floatingToolPreview` and `hasFloatingPreview`. `@State` so the box
+    /// survives body re-evaluations without being re-created by them.
+    @State var toolPreviewMemo = ToolPreviewMemo()
 
     /// The actual ViewModel — always derived from the @StateObject to avoid
     /// the @ObservedObject re-init-on-body-recompute problem.

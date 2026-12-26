@@ -465,6 +465,13 @@ extension CollectionViewMessageListV3.Coordinator {
             // The first message of a transcript gets a header (nothing to
             // compare against).
             var lastSpeakerWasUser = true
+            // [T-r197-snapshot-on] Hoisted out of the per-message loop below:
+            // the footer decision used `messages.last(where: { $0.role ==
+            // .assistant })` on EVERY assistant message, i.e. a full backward
+            // scan per row → O(N²) on a long tool-heavy project transcript,
+            // re-run on every streaming block-count change. One scan up front
+            // is all the loop ever needed.
+            let lastAssistantMessageId = messages.last(where: { $0.role == .assistant })?.id
             for message in displayMessages {
                 switch message.role {
                 case .user, .compactDivider, .systemInfo:
@@ -536,7 +543,7 @@ extension CollectionViewMessageListV3.Coordinator {
                     // footer IS needed later (e.g. showUsage toggled by
                     // double-tap), the toggle triggers a snapshot refresh
                     // which re-evaluates this condition.
-                    let isLastAssistant = (message.id == messages.last(where: { $0.role == .assistant })?.id)
+                    let isLastAssistant = (message.id == lastAssistantMessageId)
                     let needsFooter = isLastAssistant
                         || message.error != nil
                         || (cellBridges[message.id]?.showUsage == true)
@@ -692,6 +699,21 @@ extension CollectionViewMessageListV3.Coordinator {
                 // height known now is outgrown by the next chunk, and precalc is
                 // only rewritten when a snapshot applies.
                 let growingIds = Self.liveAssistantMessageIds(messages: messages, isProcessing: vm.isProcessing)
+                // [T-r197-snapshot-on] O(1) id → message for the seed loop
+                // below. It used `messages.first(where: { $0.id == msgId })`
+                // for every `.wholeMessage` row, i.e. one full scan per user
+                // bubble → O(N²) on a long project transcript, paid again on
+                // every streaming block-count change. Built over `messages`
+                // (the same array the old `first(where:)` searched), NOT over
+                // `messageIndex` — that one is indexed on the rendered window
+                // (`displayMessages`) and would be off by the page start once
+                // history paging prepends rows. First occurrence wins, exactly
+                // like `first(where:)`.
+                var messageById: [UUID: ChatMessage] = [:]
+                messageById.reserveCapacity(messages.count)
+                for message in messages where messageById[message.id] == nil {
+                    messageById[message.id] = message
+                }
                 for (i, item) in newItems.enumerated() {
                     // [T-ios-scroll-decel-height-drift] Register the stable
                     // content key for this index so a later self-size writes the
@@ -961,7 +983,7 @@ extension CollectionViewMessageListV3.Coordinator {
                         // cell lands at its true height and contentSize stays
                         // stable through the glide. Falls back to the coarse
                         // estimator for compactDivider / systemInfo / empty.
-                        if let msg = messages.first(where: { $0.id == msgId }),
+                        if let msg = messageById[msgId],
                            msg.role == .user {
                             // Real wrap is bounded by maxContentWidth (the
                             // .frame(maxWidth:) on BridgedWholeMessageV3); using

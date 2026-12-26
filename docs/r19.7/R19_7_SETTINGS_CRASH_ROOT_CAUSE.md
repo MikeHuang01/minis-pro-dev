@@ -53,7 +53,7 @@ Minis      ___swift_instantiateConcreteTypeFromMangledNameV2 + 0x40
 2. `SettingsSheet.settingsDestination` 改为普通 switch + `-> AnyView`；`settingsPage` 在每条独立分支中包 `AnyView(page.settingsNavigationResponse())`，不再生成 40 路 `_ConditionalContent`。首次 R19.7 CI dSYM 实测 destination 最大符号从 930 B 降到 **126 B**。
 3. `settingsNavigationRow` 返回 `AnyView`；反馈按钮、确认弹窗及每个根行在进入 `List`/`Section` 的 `TupleView` 前分别擦除；8 个根 section 自身也返回 `AnyView(Section…)`，使 `List` 的 content 变成 `TupleView<(AnyView × 8)>`，而不是 8 个不同巨型 opaque 类型；`body` 最外层再包 `AnyView(root)` 后叠加 appearance 修饰器。第一次仅擦除 destination（destination 930→126 B，但 body 仍 950 B）；第二次只擦外层 root 后 body 符号仍 950 B，因为保留的 8 个 opaque section 仍在编译期展开。第三次因此同时擦除全部 section 本体，再由 CI dSYM 复测 body 长度。
 4. 清理过时按压实现注释；更新按压/导航/ProviderDefinition 契约测试到新结构，移除虚假的“proven typed root”断言。
-5. 新增 `scripts/r197_settings_metadata_gate.py` 并在真实 archive 后执行：解析 dSYM 的 Mach-O symbol table，检查编译产物中 `SettingsSheet.body` 与 `settingsDestination` 直接符号长度（回归阈值 800 B）。它拒绝已知崩溃旧包（body 1096 B / destination 929 B）和最终 R19.6 包（body 950 B / destination 930 B）；R19.7 必须实际产出并通过，不能只靠源码 grep。
+5. 新增 `scripts/r197_settings_metadata_gate.py` 并在真实 archive 后执行：解析 dSYM 的 Mach-O symbol table，检查编译产物中 `SettingsSheet.body` 与 `settingsDestination` 直接符号长度（回归阈值 800 B）。它拒绝已知崩溃旧包（body 1096 B / destination 929 B）和最终 R19.6 包（body 950 B / destination 930 B）以及仅擦外层 root 的中间 R19.7 构建（body 仍 950 B）；最终 R19.7 真实 dSYM（UUID d9569ca7…）为 **body 675 B / destination 126 B，门禁 PASS**，不能只靠源码 grep。
 6. 新增 hosted XCTest `R197SettingsSheetHostingTests`，在模拟器通过真实 `UIWindow + UIHostingController(SettingsSheet)` 加载并执行两轮布局。该测试防宿主崩溃；**iOS 16.0.2 真机仍是最终判据**。
 
 ## 5. 验证口径

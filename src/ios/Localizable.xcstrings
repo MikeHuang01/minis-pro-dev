@@ -1,6 +1,822 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Summarize earlier messages in the background before the conversation fills up.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Summarize earlier messages in the background before the conversation fills up."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在对话快满之前，提前在后台总结较早的消息。"
+          }
+        }
+      }
+    },
+    "No method chosen yet. You will be asked how to compact when you first send to a nearly full conversation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No method chosen yet. You will be asked how to compact when you first send to a nearly full conversation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你还没有选择。第一次给快满的对话发送消息时，会询问你用哪种方式。"
+          }
+        }
+      }
+    },
+    "Background summaries use the selected model and may incur charges.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background summaries use the selected model and may incur charges."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台总结会调用所选模型，可能产生费用。"
+          }
+        }
+      }
+    },
+    "The fixed limit exceeds this model's automatic trigger. The automatic value shown above applies.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The fixed limit exceeds this model's automatic trigger. The automatic value shown above applies."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定值超过此模型的自动触发点，实际使用上方显示的自动值。"
+          }
+        }
+      }
+    },
+    "Enter thousands of tokens (60–100,000). For example, 892 means 892,000 tokens.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter thousands of tokens (60–100,000). For example, 892 means 892,000 tokens."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按千（k）输入，范围 60–100,000。例如输入 892 表示 892,000 个 Token。"
+          }
+        }
+      }
+    },
+    "Use the same token count for all models, at least 60k. If it is too large for a model, its automatic trigger applies.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the same token count for all models, at least 60k. If it is too large for a model, its automatic trigger applies."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对所有模型都用同一个 Token 数，最少 60k。模型装不下这么多时，使用它的自动触发点。"
+          }
+        }
+      }
+    },
+    "How much context to use before compacting. Automatic is about 85%; a lower percentage only triggers earlier.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How much context to use before compacting. Automatic is about 85%; a lower percentage only triggers earlier."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上下文用到多少时压缩。“自动”约为 85%；设定较低的百分比只会让压缩提前。"
+          }
+        }
+      }
+    },
+    "AI Providers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI Providers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 服务商"
+          }
+        }
+      }
+    },
+    "1 day ago": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 day ago"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 天前"
+          }
+        }
+      }
+    },
+    "Unable to read this file as text.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to read this file as text."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法以文本方式读取此文件。"
+          }
+        }
+      }
+    },
+    "Wake Settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wake Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "唤醒设置"
+          }
+        }
+      }
+    },
+    "New Scheduled Task": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Scheduled Task"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建定时任务"
+          }
+        }
+      }
+    },
+    "Tasks run while Minis Pro is active. Quitting the app clears these schedules.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasks run while Minis Pro is active. Quitting the app clears these schedules."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务在 Minis Pro 运行时执行。彻底退出应用后，定时计划不会保留。"
+          }
+        }
+      }
+    },
+    "No scheduled tasks yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No scheduled tasks yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有定时任务"
+          }
+        }
+      }
+    },
+    "Tap + to create a task, or ask in a chat, for example: Summarize the news every day at 8 AM.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap + to create a task, or ask in a chat, for example: Summarize the news every day at 8 AM."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击 + 新建，或在对话中让 Minis Pro 帮你安排，例如“每天早上 8 点总结新闻”。"
+          }
+        }
+      }
+    },
+    "Runs: %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs: %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已触发 %lld 次"
+          }
+        }
+      }
+    },
+    " · Remaining: %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · Remaining: %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · 剩余 %lld 次"
+          }
+        }
+      }
+    },
+    "Edit Scheduled Task": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Scheduled Task"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑定时任务"
+          }
+        }
+      }
+    },
+    "The task changed. Check its status and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The task changed. Check its status and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务状态已变化，请检查后重试。"
+          }
+        }
+      }
+    },
+    "Run while Minis Pro is active": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run while Minis Pro is active"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Minis Pro 运行时执行"
+          }
+        }
+      }
+    },
+    "iOS may suspend the app in the background. If the same process resumes, an overdue timer can run late. Quitting the app clears the schedule.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS may suspend the app in the background. If the same process resumes, an overdue timer can run late. Quitting the app clears the schedule."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 可能挂起后台应用。若原进程仍在，恢复运行后可补执行到期任务。彻底退出应用后，定时计划不会保留。"
+          }
+        }
+      }
+    },
+    "Due reminders": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Due reminders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "到期提醒"
+          }
+        }
+      }
+    },
+    "Open Notification Settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Notification Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开系统通知设置"
+          }
+        }
+      }
+    },
+    "A reminder is not a wake-up or a receipt. It may still appear after quitting. Scheduling reminders also requires background notifications in Minis Pro.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A reminder is not a wake-up or a receipt. It may still appear after quitting. Scheduling reminders also requires background notifications in Minis Pro."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提醒不会自动唤醒应用，也不代表任务已执行。退出后仍可能收到已安排的提醒。安排提醒还需在 Minis Pro 中开启后台通知。"
+          }
+        }
+      }
+    },
+    "Show count on the home button": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show count on the home button"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在首页按钮上显示数量"
+          }
+        }
+      }
+    },
+    "The home clock counts enabled tasks, excluding paused and finished tasks.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The home clock counts enabled tasks, excluding paused and finished tasks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首页时钟显示已启用的定时任务数量，不含已暂停或已结束的任务。"
+          }
+        }
+      }
+    },
+    "If iOS suspends the app, open Minis Pro to let pending timers continue. A terminated process cannot resume its timers.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If iOS suspends the app, open Minis Pro to let pending timers continue. A terminated process cannot resume its timers."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "若 iOS 挂起应用，可打开 Minis Pro 继续等待中的任务。进程被终止后，定时器无法恢复。"
+          }
+        }
+      }
+    },
+    "Run Now uses the next scheduled run. Pausing or deleting does not retract a prompt already sent to a model.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run Now uses the next scheduled run. Pausing or deleting does not retract a prompt already sent to a model."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“立即执行”会提前使用下一次计划。暂停或删除任务不会撤回已发送给模型的提示。"
+          }
+        }
+      }
+    },
+    "Tasks with a preset tool, a child session, a replay or a dependency can be managed here but not edited.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasks with a preset tool, a child session, a replay or a dependency can be managed here but not edited."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "含预设工具、子会话、重放或依赖的任务可在此管理，但不能在此编辑。"
+          }
+        }
+      }
+    },
+    "Known Issues": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Known Issues"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已知问题"
+          }
+        }
+      }
+    },
+    "Task name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务名称"
+          }
+        }
+      }
+    },
+    "Task instructions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task instructions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务提示词"
+          }
+        }
+      }
+    },
+    "Each run sends these instructions to a model and may incur charges. The task name may appear in notifications.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each run sends these instructions to a model and may incur charges. The task name may appear in notifications."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次执行都会将提示词发送给模型，可能产生费用。任务名称可能显示在通知中。"
+          }
+        }
+      }
+    },
+    "Target chat": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target chat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标会话"
+          }
+        }
+      }
+    },
+    "Repeat": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repeat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重复"
+          }
+        }
+      }
+    },
+    "Once": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Once"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅一次"
+          }
+        }
+      }
+    },
+    "Weekdays": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekdays"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周一至周五"
+          }
+        }
+      }
+    },
+    "Interval": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interval"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按间隔"
+          }
+        }
+      }
+    },
+    "Interval in minutes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interval in minutes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "间隔分钟数"
+          }
+        }
+      }
+    },
+    "Remaining runs (blank for unlimited)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remaining runs (blank for unlimited)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剩余次数（留空不限）"
+          }
+        }
+      }
+    },
+    "Run at": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run at"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "执行时间"
+          }
+        }
+      }
+    },
+    "Enter the interval in minutes and the number of runs left. Leave the count blank to repeat until paused.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the interval in minutes and the number of runs left. Leave the count blank to repeat until paused."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "填写间隔分钟数和剩余次数。次数留空则持续重复，直至暂停。"
+          }
+        }
+      }
+    },
+    "Target chat is no longer available.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target chat is no longer available."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标会话已不存在，请重新选择。"
+          }
+        }
+      }
+    },
+    "Check the task settings and choose a future time or a valid repeat interval.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the task settings and choose a future time or a valid repeat interval."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查任务设置，选择未来的时间或有效的重复间隔。"
+          }
+        }
+      }
+    },
+    "Configure a chat model before creating a task.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configure a chat model before creating a task."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先配置聊天模型，再创建任务。"
+          }
+        }
+      }
+    },
+    "Task paused": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task paused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停"
+          }
+        }
+      }
+    },
+    "Waiting for a task to finish": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for a task to finish"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待其他任务完成"
+          }
+        }
+      }
+    },
+    "The last run could not be delivered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The last run could not be delivered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一次未能将任务发送到会话。"
+          }
+        }
+      }
+    },
     "Automatic compaction unavailable for this window": {
       "extractionState": "manual",
       "localizations": {
@@ -33429,7 +34245,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Agent 运行"
+            "value" : "Agent 运行时"
           }
         },
         "zh-Hant" : {
@@ -118302,7 +119118,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "等待首次响应、以及两段响应之间的最长等待时间，超过后视为连接卡住并重试。这不是总生成时长的限制：只要回复持续到达就不会超时。本地模型处理很长的上下文需要几分钟时，可以调大。调大后，连接真的断开时也要等这么久才会发现。仅保存在本机。"
+            "value" : "等待首次响应、以及两段响应之间的最长等待时间，超过后视为连接卡住并重试。这不是总生成时长的限制：只要回复持续到达就不会超时。本地模型处理很长的上下文可能需要几分钟，可以调大。调大后，连接真的断开时也要等这么久才会发现。仅保存在本机。"
           }
         },
         "zh-Hant" : {

@@ -77,8 +77,13 @@ enum PressFeedback {
 /// and vertical padding itself. Native `NavigationLink` rows keep the system
 /// highlight and must not use this style.
 struct SettingsRowButtonStyle: ButtonStyle {
+    private let activated: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
+
+    init(activated: Bool = false) {
+        self.activated = activated
+    }
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -87,7 +92,8 @@ struct SettingsRowButtonStyle: ButtonStyle {
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
             .contentShape(Rectangle())
-            .background(configuration.isPressed ? PressFeedback.rowFill(colorScheme) : Color.clear)
+            .background((configuration.isPressed || activated) && isEnabled
+                ? PressFeedback.rowFill(colorScheme) : Color.clear)
             .opacity(isEnabled ? 1 : 0.45)
     }
 }

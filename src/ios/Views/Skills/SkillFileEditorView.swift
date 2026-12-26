@@ -2,13 +2,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// R19.2: the skill-file screen is owned end-to-end by UIKit and is presented
-/// as an independent `UINavigationController` in a full-screen modal — not as a
-/// SwiftUI navigation/list destination holding an in-line text editor.
+/// The typed Settings route carries only the file identity. Its read-only
+/// UIKit viewport has no text binding and never proposes a document height.
+/// Only Edit presents an independent UIKit navigation controller.
 ///
 /// Why this shape (R18.2/R18.3/R19 device evidence):
 ///  - R18.2 kept a `UIViewRepresentable` around a `UITextView` while the SwiftUI
-///    destination still carried `@State`/`@Binding` text, an observed store, a
+///    destination still owned and bound the text, observed a store, and had a
 ///    conditional toolbar and an overlay. The R18.3 device diagnostic still
 ///    showed an AttributeGraph loop and ~20 MB/s footprint growth on SKILL.md.
 ///  - R19 moved the editor into a UIKit `UIViewController` but the screen was
@@ -18,83 +18,46 @@ import UIKit
 ///    `didAppear`. Measuring a representable's text view inside a SwiftUI list
 ///    row is a layout/measurement surface we no longer want.
 ///
-/// The new flow never gives the whole file to a text/render view on first
-/// layout:
-///  1. Tap a file row → `SkillFileEditorPresenter.present(...)` grabs the
-///     top-most UIKit view controller and presents a fresh
-///     `UINavigationController` full-screen. SwiftUI is not in the editor's
-///     layout path at all.
-///  2. `SkillFilePreviewViewController` reads the (small) skill file once on the
-///     main actor, splits it into BOUNDED pages (by line, capped by characters)
-///     and shows ONE page in a read-only `UILabel` inside a `UIScrollView`. The
-///     first layout pass carries an empty label; the first page is rendered only
-///     in `viewDidAppear`, so no file text is measured during the transition
-///     that killed R19. No editable TextKit view exists yet.
-///  3. Tapping Edit creates the controlled `SkillFileEditorViewController`
-///     (an editable `UITextView`) only for files under a hard size cap; huge
-///     files stay read-only with an explanation.
-///
-/// Everything the R18.2/R18.3 work required to keep is preserved: viewing
-/// SKILL.md and any regular file, editing, dirty detection, Save (bottom-right),
-/// write-back through `SkillStore.writeSkillFile`, error alerting, back
-/// navigation, and "no Save means no disk write". Diagnostics are hashed/count
-/// only (never file content): `skills.file.load.start/end/didAppear/page/
-/// layout/memory/edit.open/edit.first/discard/saved/save.failed/disappear`.
-enum SkillFileEditorPresenter {
-    /// Present the skill-file screen full-screen from the current top-most
-    /// UIKit controller. `onSaved` runs on the main thread after a successful
-    /// write so the caller can refresh its snapshotted file list.
-    static func present(skillId: String,
-                        relativePath: String,
-                        onSaved: @escaping () -> Void) {
-        guard let top = topMostViewController() else {
-            CrashBreadcrumbs.record("skills.file.present.failed",
-                                    detail: "no-top-vc skill=\(hash(skillId)) path=\(hash(relativePath))")
-            return
-        }
-        let preview = SkillFilePreviewViewController(skillId: skillId,
-                                                     relativePath: relativePath,
-                                                     onSaved: onSaved)
-        let nav = UINavigationController(rootViewController: preview)
-        nav.modalPresentationStyle = .fullScreen
-        top.present(nav, animated: true)
+struct SkillFileScreen: View {
+    let skillId: String
+    let relativePath: String
+    @State private var handle = SkillPreviewHandle()
+
+    var body: some View {
+        SkillPreviewViewport(skillId: skillId, relativePath: relativePath, handle: handle)
+            .navigationTitle((relativePath as NSString).lastPathComponent)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .compatTopBarTrailing) {
+                    Button(AppLocalized("Edit")) { handle.preview?.editTapped() }
+                }
+            }
+    }
+}
+
+private final class SkillPreviewHandle {
+    weak var preview: SkillFilePreviewViewController?
+}
+
+private struct SkillPreviewViewport: UIViewControllerRepresentable {
+    let skillId: String
+    let relativePath: String
+    let handle: SkillPreviewHandle
+
+    func makeUIViewController(context: Context) -> SkillFilePreviewViewController {
+        let preview = SkillFilePreviewViewController(skillId: skillId, relativePath: relativePath)
+        handle.preview = preview
+        return preview
     }
 
-    private static func topMostViewController() -> UIViewController? {
-        guard var current = Compat14AppWindow.key?.rootViewController else { return nil }
-        var hops = 0
-        while let presented = current.presentedViewController, hops < 12 {
-            current = presented
-            hops += 1
-        }
-        // An alert/action sheet cannot present; anchor on whatever presents it.
-        if current is UIAlertController {
-            current = current.presentingViewController ?? current
-        }
-        if let nav = current as? UINavigationController,
-           let top = nav.visibleViewController, top !== current {
-            return topMostViewController(from: top)
-        }
-        if let tab = current as? UITabBarController,
-           let selected = tab.selectedViewController, selected !== current {
-            return topMostViewController(from: selected)
-        }
-        return current
-    }
+    func updateUIViewController(_ controller: SkillFilePreviewViewController, context: Context) {}
 
-    private static func topMostViewController(from base: UIViewController) -> UIViewController? {
-        var current = base
-        while let presented = current.presentedViewController {
-            current = presented
-        }
-        if let nav = current as? UINavigationController,
-           let top = nav.visibleViewController, top !== current {
-            return topMostViewController(from: top)
-        }
-        return current
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: SkillFilePreviewViewController,
+                      context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height,
+              width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
     }
-
-    private static func hash(_ value: String) -> String { CrashBreadcrumbs.hash8(value) }
 }
 
 // MARK: - Page model
@@ -102,7 +65,7 @@ enum SkillFileEditorPresenter {
 /// Bounded page slicing for the read-only preview. Pages break on line
 /// boundaries when possible and are capped by a character budget so a single
 /// pathological line cannot make one page unbounded.
-struct SkillFilePage {
+struct SkillFilePage: Sendable {
     let text: String
     let charCount: Int
 }
@@ -144,7 +107,7 @@ enum SkillFilePaginator {
             if bufferCount + width > pageCharBudget, !buffer.isEmpty { flush() }
             buffer.append(ch)
             bufferCount += width
-            if ch == "\n" && bufferCount >= pageCharBudget / 2 {
+            if ch.isNewline && bufferCount >= pageCharBudget / 2 {
                 flush()
             }
         }
@@ -156,7 +119,7 @@ enum SkillFilePaginator {
 
 /// Format-free, privacy-safe summary of a file used by diagnostics. Counts and
 /// lengths only — never a slice of the content.
-struct SkillFileStats {
+struct SkillFileStats: Sendable {
     let utf16Count: Int
     let lineCount: Int
     let maxLineLength: Int
@@ -169,7 +132,7 @@ extension String {
         var maxLen = 0
         var current = 0
         for ch in self {
-            if ch == "\n" {
+            if ch.isNewline {
                 lines += 1
                 if current > maxLen { maxLen = current }
                 current = 0
@@ -186,15 +149,42 @@ extension String {
     }
 }
 
-// MARK: - Read-only paginated preview
+// MARK: - Read-only viewport
 
-final class SkillFilePreviewViewController: UIViewController {
+/// Every visible chunk has identical typography and margins. Keep its final
+/// newline: UILabel doesn't allocate a line fragment after a trailing break,
+/// so the next cell continues on the next baseline, including blank lines.
+private final class SkillTextCell: UITableViewCell {
+    let contentLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        contentLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentLabel.numberOfLines = 0
+        contentLabel.lineBreakMode = .byWordWrapping
+        contentLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        contentLabel.textColor = .label
+        contentView.addSubview(contentLabel)
+        NSLayoutConstraint.activate([
+            contentLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+            contentLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            contentLabel.topAnchor.constraint(equalTo: contentView.topAnchor),
+            contentLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+}
+
+final class SkillFilePreviewViewController: UIViewController, UITableViewDataSource {
     private let skillId: String
     private let relativePath: String
-    private let onSaved: () -> Void
-
-    private let scrollView = UIScrollView()
-    private let contentLabel = UILabel()
+    private let table = UITableView(frame: .zero, style: .plain)
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private var tableBottom: NSLayoutConstraint?
+    private var loading: Task<Void, Never>?
     private let pageLabel = UILabel()
     private let prevButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
@@ -207,12 +197,13 @@ final class SkillFilePreviewViewController: UIViewController {
     private var didRecordAppear = false
     private var isEditableSize = false
 
-    init(skillId: String, relativePath: String, onSaved: @escaping () -> Void) {
+    init(skillId: String, relativePath: String) {
         self.skillId = skillId
         self.relativePath = relativePath
-        self.onSaved = onSaved
         super.init(nibName: nil, bundle: nil)
     }
+
+    deinit { loading?.cancel() }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -225,16 +216,18 @@ final class SkillFilePreviewViewController: UIViewController {
         let root = UIView()
         root.backgroundColor = .systemBackground
 
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.alwaysBounceVertical = true
-        root.addSubview(scrollView)
-
-        contentLabel.translatesAutoresizingMaskIntoConstraints = false
-        contentLabel.numberOfLines = 0
-        contentLabel.lineBreakMode = .byWordWrapping
-        contentLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        contentLabel.textColor = .label
-        scrollView.addSubview(contentLabel)
+        table.translatesAutoresizingMaskIntoConstraints = false
+        table.dataSource = self
+        table.separatorStyle = .none
+        table.contentInsetAdjustmentBehavior = .never
+        table.contentInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        table.rowHeight = UITableView.automaticDimension
+        table.estimatedRowHeight = 600
+        table.register(SkillTextCell.self, forCellReuseIdentifier: "chunk")
+        root.addSubview(table)
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(spinner)
+        spinner.startAnimating()
 
         pageLabel.translatesAutoresizingMaskIntoConstraints = false
         pageLabel.font = .preferredFont(forTextStyle: .caption1)
@@ -251,17 +244,15 @@ final class SkillFilePreviewViewController: UIViewController {
         root.addSubview(nextButton)
 
         let guide = root.safeAreaLayoutGuide
+        tableBottom = table.bottomAnchor.constraint(equalTo: guide.bottomAnchor)
+        tableBottom?.isActive = true
+        for control in [prevButton, nextButton, pageLabel] as [UIView] { control.isHidden = true }
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: guide.topAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: prevButton.topAnchor, constant: -8),
-
-            contentLabel.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
-            contentLabel.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -12),
-            contentLabel.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
-            contentLabel.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
-            contentLabel.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+            table.topAnchor.constraint(equalTo: guide.topAnchor),
+            table.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            table.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            spinner.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: root.centerYAnchor),
 
             prevButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
             prevButton.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -8),
@@ -273,19 +264,6 @@ final class SkillFilePreviewViewController: UIViewController {
             pageLabel.trailingAnchor.constraint(lessThanOrEqualTo: nextButton.leadingAnchor, constant: -8),
         ])
         view = root
-
-        navigationItem.title = (relativePath as NSString).lastPathComponent
-        navigationItem.largeTitleDisplayMode = .never
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
-            title: AppLocalized("Done"),
-            style: .done,
-            target: self,
-            action: #selector(doneTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: AppLocalized("Edit"),
-            style: .plain,
-            target: self,
-            action: #selector(editTapped))
     }
 
     private func configurePageButton(_ button: UIButton, title: String, action: Selector) {
@@ -307,11 +285,6 @@ final class SkillFilePreviewViewController: UIViewController {
             didRecordAppear = true
             CrashBreadcrumbs.record("skills.file.didAppear",
                                     detail: "skill=\(hash(skillId)) path=\(hash(relativePath)) pages=\(pages.count) chars=\(stats.utf16Count)")
-            // Render the FIRST page only after the appearance marker: the
-            // first layout pass carries an empty label, so it cannot measure
-            // file text. R19's crash happened between load.end and didAppear,
-            // so this ordering also localises any future failure precisely.
-            renderPage()
             recordLayout()
             recordMemory()
         }
@@ -319,9 +292,7 @@ final class SkillFilePreviewViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // Pushing the editor also makes the preview disappear; only the exit
-        // from the whole file screen is the `disappear` phase we care about.
-        guard isMovingFromParent || navigationController?.isBeingDismissed == true else { return }
+        guard presentedViewController == nil else { return }
         CrashBreadcrumbs.record("skills.file.disappear",
                                 detail: "skill=\(hash(skillId)) path=\(hash(relativePath))")
     }
@@ -333,24 +304,69 @@ final class SkillFilePreviewViewController: UIViewController {
         didLoadContent = true
         CrashBreadcrumbs.record("skills.file.load.start",
                                 detail: "skill=\(hash(skillId)) path=\(hash(relativePath))")
-        let loaded = SkillStore.shared.readSkillFile(skillId, relativePath: relativePath) ?? ""
-        fullText = loaded
-        stats = loaded.skillFileStats()
-        pages = SkillFilePaginator.paginate(loaded)
-        isEditableSize = stats.utf16Count <= SkillFilePaginator.maxEditableChars
-        CrashBreadcrumbs.record("skills.file.load.end",
-                                detail: "skill=\(hash(skillId)) path=\(hash(relativePath)) chars=\(stats.utf16Count) lines=\(stats.lineCount) maxLine=\(stats.maxLineLength) pages=\(pages.count) editable=\(isEditableSize) fp=\(memoryMB())MB")
+        let dirs = SkillStore.shared.skillSearchDirectories(for: skillId)
+        let path = relativePath
+        let worker = Task.detached(priority: .userInitiated) { () -> (String, SkillFileStats, [SkillFilePage])? in
+            // Same Library-first lookup as SkillStore.readSkillFile. Keep disk I/O
+            // and the full UTF-16/statistics walk off the navigation thread.
+            for dir in [dirs.library, dirs.rootfs] {
+                guard !Task.isCancelled else { return nil }
+                guard let loaded = try? String(contentsOf: dir.appendingPathComponent(path), encoding: .utf8) else { continue }
+                let stats = loaded.skillFileStats()
+                guard !Task.isCancelled else { return nil }
+                let pages = SkillFilePaginator.paginate(loaded)
+                return (stats.utf16Count <= SkillFilePaginator.maxEditableChars ? loaded : "", stats, pages)
+            }
+            return nil
+        }
+        loading = Task { [weak self] in
+            let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, let self else { return }
+            self.spinner.stopAnimating()
+            guard let (loaded, stats, pages) = result else {
+                let message = UILabel()
+                message.numberOfLines = 0
+                message.textAlignment = .center
+                message.text = AppLocalized("Unable to read this file as text.")
+                self.table.backgroundView = message
+                return
+            }
+            self.fullText = loaded
+            self.stats = stats
+            self.pages = pages
+            self.isEditableSize = stats.utf16Count <= SkillFilePaginator.maxEditableChars
+            self.renderPage()
+            CrashBreadcrumbs.record("skills.file.load.end",
+                                    detail: "skill=\(self.hash(self.skillId)) path=\(self.hash(path)) chars=\(stats.utf16Count) lines=\(stats.lineCount) maxLine=\(stats.maxLineLength) pages=\(pages.count) editable=\(self.isEditableSize) fp=\(self.memoryMB())MB")
+        }
+    }
+
+    private var paged: Bool { !isEditableSize && pages.count > 1 }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        paged ? 1 : pages.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard let cell = tableView.dequeueReusableCell(withIdentifier: "chunk", for: indexPath) as? SkillTextCell else {
+            return UITableViewCell()
+        }
+        let page = pages[paged ? pageIndex : indexPath.row]
+        cell.contentLabel.text = page.text.isEmpty ? AppLocalized("(empty)") : page.text
+        return cell
     }
 
     private func renderPage() {
         guard !pages.isEmpty else { return }
         let page = pages[min(pageIndex, pages.count - 1)]
-        contentLabel.text = page.text.isEmpty ? AppLocalized("(empty)") : page.text
+        for control in [prevButton, nextButton, pageLabel] as [UIView] { control.isHidden = !paged }
+        tableBottom?.constant = paged ? -56 : 0
         pageLabel.text = String(format: AppLocalized("%lld / %lld"),
                                 Int64(pageIndex + 1), Int64(pages.count))
         prevButton.isEnabled = pageIndex > 0
         nextButton.isEnabled = pageIndex < pages.count - 1
-        scrollView.setContentOffset(.zero, animated: false)
+        table.reloadData()
+        table.setContentOffset(CGPoint(x: 0, y: -table.contentInset.top), animated: false)
         CrashBreadcrumbs.record("skills.file.page",
                                 detail: "skill=\(hash(skillId)) i=\(pageIndex + 1)/\(pages.count) pageChars=\(page.charCount)")
     }
@@ -367,11 +383,8 @@ final class SkillFilePreviewViewController: UIViewController {
         renderPage()
     }
 
-    @objc private func doneTapped() {
-        dismiss(animated: true)
-    }
-
-    @objc private func editTapped() {
+    func editTapped() {
+        guard presentedViewController == nil, !pages.isEmpty else { return }
         guard isEditableSize else {
             let alert = UIAlertController(
                 title: AppLocalized("Read-only"),
@@ -387,9 +400,10 @@ final class SkillFilePreviewViewController: UIViewController {
                                                    onSaved: { [weak self] savedText in
             guard let self else { return }
             self.applySavedText(savedText)
-            self.onSaved()
         })
-        navigationController?.pushViewController(editor, animated: true)
+        let nav = UINavigationController(rootViewController: editor)
+        nav.modalPresentationStyle = .fullScreen
+        present(nav, animated: true)
     }
 
     /// After a save, refresh the preview so returning to it shows the new
@@ -404,8 +418,8 @@ final class SkillFilePreviewViewController: UIViewController {
     }
 
     private func recordLayout() {
-        let bounds = contentLabel.bounds
-        let content = scrollView.contentSize
+        let bounds = table.bounds
+        let content = table.contentSize
         CrashBreadcrumbs.record("skills.file.layout",
                                 detail: "skill=\(hash(skillId)) w=\(Int(bounds.width)) h=\(Int(bounds.height)) cw=\(Int(content.width)) ch=\(Int(content.height)) pages=\(pages.count)")
     }
@@ -549,13 +563,13 @@ final class SkillFileEditorViewController: UIViewController, UITextViewDelegate 
                 self.didConfirmBack = true
                 CrashBreadcrumbs.record("skills.file.discard",
                                         detail: "skill=\(self.hash(self.skillId)) path=\(self.hash(self.relativePath))")
-                self.navigationController?.popViewController(animated: true)
+                self.dismiss(animated: true)
             })
             alert.addAction(UIAlertAction(title: AppLocalized("Cancel"), style: .cancel))
             present(alert, animated: true)
             return
         }
-        navigationController?.popViewController(animated: true)
+        dismiss(animated: true)
     }
 
     @objc private func saveTapped() {
@@ -570,7 +584,7 @@ final class SkillFileEditorViewController: UIViewController, UITextViewDelegate 
             CrashBreadcrumbs.record("skills.file.saved",
                                     detail: "skill=\(hash(skillId)) path=\(hash(relativePath)) chars=\(content.utf16.count)")
             onSaved(content)
-            navigationController?.popViewController(animated: true)
+            dismiss(animated: true)
         } catch {
             CrashBreadcrumbs.record("skills.file.save.failed",
                                     detail: "skill=\(hash(skillId)) path=\(hash(relativePath)) error=\(type(of: error))")

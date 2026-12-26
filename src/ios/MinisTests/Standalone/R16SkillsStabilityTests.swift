@@ -230,16 +230,14 @@ check("row detail is still a Button selecting the outer navigation route",
 check("the enable Toggle stays a sibling and writes through the store",
       row.contains("Toggle(AppLocalized(\"\"), isOn: Binding(")
       && row.contains("set: { store.setEnabled(skill.id, enabled: $0) }"))
-// [R19.2-skill-file-host] R19.2 replaced the SwiftUI push with a plain Button
-// that has UIKit present the file screen full-screen; the saved callback still
-// refreshes the parent snapshot.
-check("file rows still present the file screen and refresh the parent snapshot after saving",
-      body.contains("SkillFileEditorPresenter.present(skillId: skillId,")
-      && body.contains("relativePath: relativePath) {")
-      && body.contains("refreshUpdatedAgo()\n                                reloadDetailSnapshot()"))
-check("the pushed detail still has its own Done action that pops the route",
-      detail.contains("if let onDone { onDone() }")
-      && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))
+check("file rows route by path; the detail refreshes when popping back after editing",
+      body.contains("onOpenFile(relativePath)")
+      && body.contains(".onAppear {\n            refreshUpdatedAgo()")
+      && body.contains("reloadDetailSnapshot()\n        }\n        .onDisappear")
+      && !body.contains("readSkillFile("))
+check("the pushed detail uses native Back instead of a duplicate Done button",
+      !detail.contains("onDone") && !detail.contains(".navigationBarBackButtonHidden")
+      && detail.contains("store.deleteSkill(skillId)\n                presentationMode.wrappedValue.dismiss()"))
 
 print("\n[6] Circuit breaker predicate")
 func tripped(_ storageReady: Bool, _ total: Int, _ missing: Int) -> Bool {

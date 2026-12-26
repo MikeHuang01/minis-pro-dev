@@ -31,8 +31,15 @@ import Foundation
             return toggle < installed && installed < add && add < clear
         }())
         check("empty installed state uses Bot wording", definition.contains("No definition files installed"))
-        let addTexts = ["Import file", "https://example.com/provider.js", "Import from URL", "Paste from Clipboard", "Start from Template"]
-        check("add area contains all four import paths", addTexts.allSatisfy { definition.contains($0) })
+        let addTexts = [
+            "Import file", "TextField(\"\", text: $urlText", "https://example.com/provider.js",
+            "placeholderText", "Import from URL", "Paste from Clipboard", "Start from Template",
+        ]
+        check("add area contains all import paths", addTexts.allSatisfy { definition.contains($0) })
+        check("URL example is a placeholder rather than editable text",
+              definition.contains("TextField(\"\", text: $urlText")
+              && definition.contains("prompt: Text(\"https://example.com/provider.js\")")
+              && definition.contains("Color(UIColor.placeholderText)"))
         check("risk notice lives in add-section footer", definition.contains("Definition files run their own code") && definition.contains("} footer: {"))
         check("inline log history was removed", !definition.contains("ForEach(visibleEntries)") && !definition.contains("visibleEntryLimit"))
         check("Bot configuration editor remains available", definition.contains("ProviderDefinitionBotView(definition: definition)"))
@@ -77,4 +84,3 @@ import Foundation
             exit(1)
         }
         print("R197ProviderDefinitionAlignmentTests passed")
-

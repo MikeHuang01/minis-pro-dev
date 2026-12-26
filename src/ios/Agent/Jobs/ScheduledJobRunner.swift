@@ -40,6 +40,9 @@ enum ScheduledJobRunner {
             return
         }
         let preclaimed = runNowSlot != nil
+        // Re-arming (edit, run now, skip) supersedes the old slot. Never
+        // remove a newly armed reminder using an asynchronous job-wide scan.
+        if let old = job.nextFireAt { cancelInsurance(job, plannedAt: old) }
         job.task?.cancel()
         job.task = nil
         guard job.isEnabled, job.state == .pending else {
@@ -47,6 +50,21 @@ enum ScheduledJobRunner {
             if preclaimed { job.fireInFlight = false }
             return
         }
+        if job.fireInFlight && !preclaimed {
+            // The previous, now-cancelled owner may still be unwinding an
+            // awaited session load. A zero-delay resume must not consume an
+            // occurrence merely because the old fire still holds its claim.
+            job.nextFireAt = firstFireAt
+            job.task = Task { @MainActor in
+                while job.fireInFlight {
+                    do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                }
+                guard mayDeliver(job) else { return }
+                arm(job, firstFireAt: firstFireAt)
+            }
+            return
+        }
+        job.firingSlot = nil
         switch job.trigger {
         case .immediate:
             job.nextFireAt = Date()
@@ -65,6 +83,7 @@ enum ScheduledJobRunner {
                     return
                 }
                 await fire(job, claimed: preclaimed)
+                guard !Task.isCancelled, job.isEnabled else { return }
                 AgentJobRegistry.shared.finish(job.id, state: .done, result: nil, keepIfChildRunning: true)
             }
 
@@ -139,6 +158,7 @@ enum ScheduledJobRunner {
                     if (note.object as? String) == ofJobId { break }
                 }
                 await fire(job, upstreamJobId: ofJobId)
+                guard !Task.isCancelled, job.isEnabled else { return }
                 AgentJobRegistry.shared.finish(job.id, state: .done, result: nil, keepIfChildRunning: true)
             }
         }
@@ -224,6 +244,8 @@ enum ScheduledJobRunner {
     /// Returns whether the run was started.
     @discardableResult
     static func runNow(_ job: AgentJob, expectedRun: Int? = nil) -> Bool {
+        guard !RootfsMaintenanceState.shared.isActive, AgentToolSwitch.scheduled.isEnabled,
+              AgentJobRegistry.shared.job(id: job.id) === job else { return false }
         guard ScheduledFireClaim.isSameRun(expected: expectedRun, current: runsDone(job)),
               canRunNow(job), let slot = job.nextFireAt, claimFire(job) else {
             logger.info("[Sched] RUN NOW \(job.logLabel) refused — run already started, queued, or nothing to run")
@@ -298,6 +320,16 @@ enum ScheduledJobRunner {
 
     // MARK: - Fire
 
+    /// A timer can lose ownership while session creation / loading suspends.
+    /// In particular a pause then immediate resume re-enables the same object,
+    /// but the previous timer is cancelled and must never submit its prompt.
+    private static func mayDeliver(_ job: AgentJob) -> Bool {
+        !Task.isCancelled && job.isEnabled && job.state == .pending &&
+            AgentJobRegistry.shared.job(id: job.id) === job &&
+            (job.origin != .cli || AgentToolSwitch.scheduled.isEnabled) &&
+            !RootfsMaintenanceState.shared.isActive
+    }
+
     /// Land the prompt on the target. Returns the session the prompt went to.
     ///
     /// [T-sched-run-now] Starts with the claim (`claimFire`), unless the
@@ -323,6 +355,7 @@ enum ScheduledJobRunner {
             }
         }
         defer { job.fireInFlight = false }
+        guard mayDeliver(job) else { return nil }
         let registry = AgentJobRegistry.shared
         var prompt = job.prompt ?? ""
         if let up = upstreamJobId, let upstream = registry.job(id: up) {
@@ -338,7 +371,7 @@ enum ScheduledJobRunner {
 
         switch job.target {
         case .new:
-            guard let entry = resolveModel(for: job) else {
+            guard let (entry, source) = resolveModel(for: job) else {
                 logger.warning("[Sched] fire \(job.id.prefix(8)): no model to run on")
                 registry.recordFire(job.id, sessionId: nil, ok: false)
                 return nil
@@ -346,17 +379,16 @@ enum ScheduledJobRunner {
             let session = await ChatStore.shared.createSession(modelId: entry.model.id,
                                                                title: job.label.map { "Scheduled · \($0)" },
                                                                source: sourceTag)
-            if let override = job.modelEntryId, ProviderConfigStore.shared.entry(for: override) != nil {
-                ProviderConfigStore.shared.setBinding(
-                    SessionModelBinding(sessionId: session.id, primarySource: .directEntry(modelEntryId: override)),
-                    for: session.id)
-            }
+            guard mayDeliver(job) else { return nil }
+            ProviderConfigStore.shared.setBinding(
+                SessionModelBinding(sessionId: session.id, primarySource: source), for: session.id)
             // [T-opt-freeze] Same freeze as an interactive session: a job run
             // keeps the mode it started with.
             ModelOptimizationSettings.freeze(for: session.id, modelID: entry.model.id)
             applyThinkingLevel(job, sessionId: session.id, entry: entry)
             let (vm, _) = ViewModelCache.shared.getOrCreate(for: session.id)
             await vm.loadSession()
+            guard mayDeliver(job), vm.sessionId == session.id else { return nil }
             vm.sessionSource = sourceTag
             let outcome = vm.submitProgrammaticPrompt(text, origin: .job(jobId: job.id), silent: true,
                                                      presetToolCall: presetFor(job))
@@ -367,12 +399,15 @@ enum ScheduledJobRunner {
 
         case .followUp(let sid):
             guard await ChatStore.shared.getSession(sid) != nil else {
+                guard mayDeliver(job) else { return nil }
                 logger.warning("[Sched] fire \(job.id.prefix(8)): follow-up session \(sid.prefix(8)) is gone — abort")
                 registry.recordFire(job.id, sessionId: nil, ok: false)
                 return nil
             }
+            guard mayDeliver(job) else { return nil }
             let (vm, fresh) = ViewModelCache.shared.getOrCreate(for: sid)
             if fresh || vm.messages.isEmpty { await vm.loadSession() }
+            guard mayDeliver(job), vm.sessionId == sid else { return nil }
             applyThinkingLevel(job, sessionId: sid, entry: vm.resolveCurrentEntry())
             let outcome = vm.submitProgrammaticPrompt(text, origin: .job(jobId: job.id), silent: true,
                                                      presetToolCall: presetFor(job))
@@ -410,10 +445,12 @@ enum ScheduledJobRunner {
                 return nil
             }
             let slotReservation = "sched:\(job.id)"
+            guard mayDeliver(job), AgentToolSwitch.agents.isEnabled else { return nil }
             registry.reserveChildStart(key: slotReservation, parent: parentSid)
             defer { registry.releaseChildStart(key: slotReservation) }
             let (parentVM, parentFresh) = ViewModelCache.shared.getOrCreate(for: parentSid)
             if parentFresh { await parentVM.loadSession() }
+            guard mayDeliver(job), AgentToolSwitch.agents.isEnabled else { return nil }
             guard let resolution = SubAgentModelResolver.resolve(subAgent: nil, parent: parentVM) else {
                 logger.warning("[Sched] fire \(job.id.prefix(8)): parent has no model")
                 registry.recordFire(job.id, sessionId: nil, ok: false)
@@ -425,6 +462,7 @@ enum ScheduledJobRunner {
                                                                source: sourceTag,
                                                                parentSessionId: parentSid,
                                                                parentToolUseId: nil)
+            guard mayDeliver(job), AgentToolSwitch.agents.isEnabled else { return nil }
             ProviderConfigStore.shared.setBinding(
                 SessionModelBinding(sessionId: session.id, primarySource: resolution.source), for: session.id)
             applyThinkingLevel(job, sessionId: session.id, entry: resolution.entry)
@@ -435,6 +473,7 @@ enum ScheduledJobRunner {
             // R19.5 P2: the scheduled child must accept its first prompt
             // synchronously (guard outcome == .sent below).
             _ = await child.ensureModelHistoryLoaded(reason: "scheduledChildStart")
+            guard mayDeliver(job), AgentToolSwitch.agents.isEnabled, child.sessionId == session.id else { return nil }
             child.sessionSource = sourceTag
             child.helperConfig = HelperConfig(parentSessionId: parentSid, parentToolUseId: "",
                                               jobId: job.id, maxTurns: AIChatViewModel.helperMaxTurns,
@@ -607,13 +646,16 @@ enum ScheduledJobRunner {
         logger.info("[Sched] \(job.id.prefix(8)) thinking=\(level.rawValue) on \(sessionId.prefix(8))")
     }
 
-    private static func resolveModel(for job: AgentJob) -> ModelEntry? {
+    private static func resolveModel(for job: AgentJob) -> (ModelEntry, SessionModelSource)? {
         let store = ProviderConfigStore.shared
-        if let override = job.modelEntryId, let e = store.entry(for: override) { return e }
+        if let override = job.modelEntryId, let e = store.entry(for: override) {
+            return (e, .directEntry(modelEntryId: e.id))
+        }
         if let gid = store.defaultPrimaryGroupId, let group = store.group(for: gid),
            let id = ModelGroupRouter.resolve(group: group, sessionId: job.id, store: store),
-           let e = store.entry(for: id) { return e }
-        return store.resolvedAgentLoopEntries.first
+           let e = store.entry(for: id) { return (e, .group(groupId: gid, resolvedEntryId: e.id)) }
+        guard let entry = store.resolvedAgentLoopEntries.first else { return nil }
+        return (entry, .directEntry(modelEntryId: entry.id))
     }
 
     /// Sleep until `date`. Returns false when cancelled.

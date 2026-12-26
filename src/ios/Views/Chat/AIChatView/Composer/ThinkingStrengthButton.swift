@@ -54,9 +54,12 @@ struct ThinkingStrengthButton: View {
         .foregroundColor(supported ? ChatColors.secondaryText : ChatColors.tertiaryText)
         .padding(.horizontal, 4)
         .frame(height: 34)
-        .frame(maxWidth: 72)
+        // Compact labels (including 最大) fit at full size in 64 pt. Keep
+        // the original width budget for longer localized tier names.
+        .frame(maxWidth: current.displayName.count <= 3 ? 64 : 72)
         .background(Capsule().fill(ChatColors.inputIconBg))
-        .overlay(Capsule().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+        .overlay(Capsule().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.75)
+            .allowsHitTesting(false))
         .contentShape(Capsule())
         .opacity(supported ? 1 : 0.55)
     }

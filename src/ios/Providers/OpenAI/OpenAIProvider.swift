@@ -1007,6 +1007,11 @@ final class OpenAIProvider: LLMProvider {
 
     // MARK: - Streaming for Agent (tool use)
 
+    var streamIdleSeconds: Int {
+        if isOAuth && customBaseURL == nil { return ResponseIdleTimeoutSetting.defaultSeconds }
+        return ResponseIdleTimeoutSetting.seconds(forInstanceId: providerInstanceId)
+    }
+
     /// Build and execute a streaming request, returning raw SSE lines for the agent provider to parse.
     func streamRaw(
         body: [String: Any],
@@ -1128,27 +1133,13 @@ final class OpenAIProvider: LLMProvider {
         logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)
         #endif
 
-        // [T-sse-idle-timeout] A provider whose response idle timeout is set
-        // above the session's 600 s needs the transport to wait as long, or
-        // URLSession ends the stream first. Chat Completions only; a provider
-        // with no setting (the default) is not touched.
-        if !isResponsesAPI,
-           let longer = ResponseIdleTimeoutSetting.requestTimeout(
-               forIdleSeconds: ResponseIdleTimeoutSetting.seconds(forInstanceId: providerInstanceId)) {
+        // Keep URLSession's own inactivity limit above the app's sliding
+        // deadline when the instance setting exceeds its 600 s session default.
+        let idleSeconds = streamIdleSeconds
+        if let longer = ResponseIdleTimeoutSetting.requestTimeout(forIdleSeconds: idleSeconds) {
             request.timeoutInterval = longer
         }
-        // [T-stream-open-timeout] `timeoutIntervalForRequest` is NOT a bound on
-        // the wait for the response head here: that interval is reset by any
-        // byte, including a response head the relay never sends, and a task
-        // that is accepted but never answered can sit past it. The agent loop's
-        // stall watchdog cannot cover this window either — it is only armed
-        // once this method has RETURNED a stream object. So the open gets the
-        // same idle budget the watchdog applies to the body: the provider's
-        // response idle timeout (120 s unless the user raised it), never more.
-        // Responses API has no setting of its own, so it keeps the default.
-        let streamOpenTimeout: TimeInterval = isResponsesAPI
-            ? TimeInterval(ResponseIdleTimeoutSetting.defaultSeconds)
-            : TimeInterval(ResponseIdleTimeoutSetting.seconds(forInstanceId: providerInstanceId))
+        let streamIdleTimeout = TimeInterval(idleSeconds)
         // [T-ios-stream-connection-reuse] Own session for this stream; see
         // `makeStreamingSession()`. This is the agent loop's request path — the
         // one the 22:11 stall happened on.
@@ -1162,8 +1153,7 @@ final class OpenAIProvider: LLMProvider {
             // release. Cancellation while waiting for the lease throws
             // CancellationError and is handled by the existing catch below.
             (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
-                try await session.compat14Bytes(for: request,
-                                                requestTimeout: streamOpenTimeout)
+                try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout)
             }
         } catch {
             session.finishTasksAndInvalidate()
@@ -1177,9 +1167,9 @@ final class OpenAIProvider: LLMProvider {
         }
 
         if !(200..<300).contains(statusCode) {
+            defer { session.finishTasksAndInvalidate() }
             var body = ""
             for try await line in byteStream.lines { body += line }
-            session.finishTasksAndInvalidate()
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
 

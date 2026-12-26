@@ -3,6 +3,58 @@ import XCTest
 
 final class ContextPolicyTests: XCTestCase {
 
+    func testContextPreviewMatchesRecordedAutomaticAndFixedValues() {
+        let model = AutoCompactSetting.Preview(name: "Example", native: 1_050_000, groupLimit: nil)
+        XCTAssertEqual(model.threshold(.percent(0)), 892_500)
+        XCTAssertEqual(model.suggestedTokens, 892_000)
+        XCTAssertEqual(model.threshold(.tokens(model.suggestedTokens)), 892_000)
+        XCTAssertEqual(AutoCompactSetting.tokenLabel(model.window), "1.1M")
+        XCTAssertEqual(AutoCompactSetting.tokenLabel(892_500), "892.5k")
+        XCTAssertEqual(AutoCompactSetting.tokenLabel(892_000), "892k")
+        XCTAssertEqual(AutoCompactSetting.tokenLabel(0), "—")
+    }
+
+    func testContextPreviewHonorsGroupLimitAndFallsBackForSmallModels() {
+        let capped = AutoCompactSetting.Preview(name: "Group", native: 1_050_000, groupLimit: 128_000)
+        XCTAssertTrue(capped.capped)
+        XCTAssertEqual(capped.window, 128_000)
+        XCTAssertEqual(capped.threshold(.tokens(892_000)), capped.threshold(.percent(0)))
+        XCTAssertEqual(capped.threshold(.tokens(60_000)), 60_000)
+        let small = AutoCompactSetting.Preview(name: "Small", native: 32_000, groupLimit: 1_000_000)
+        XCTAssertFalse(small.capped)
+        XCTAssertEqual(small.window, 32_000)
+        XCTAssertEqual(small.threshold(.tokens(60_000)), 0)
+        XCTAssertEqual(small.suggestedTokens, 60_000)
+    }
+
+    func testManagedRequestGuardFollowsFixedValueAndSafetyFallback() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: AutoCompactSetting.fixedKey)
+        defaults.set(892_000, forKey: AutoCompactSetting.tokenKey)
+        let trigger = AutoCompactSetting.Trigger.current(defaults)
+        for (window, cap, line) in [(1_050_000, false, 892_000), (128_000, false, 108_000),
+                                    (128_000, true, 108_800), (32_000, true, 27_200)] {
+            let policy = ContextPolicy.managed(contextWindow: window, isUserCap: cap, trigger: trigger)
+            XCTAssertEqual(policy.compactThreshold, line)
+            XCTAssertEqual(policy.check(estimatedTokens: line - 1, contextWindow: window), .ok)
+            XCTAssertEqual(policy.check(estimatedTokens: line, contextWindow: window), .needsCompact)
+        }
+        XCTAssertEqual(defaults.integer(forKey: AutoCompactSetting.tokenKey), 892_000)
+    }
+
+    func testFixedTokenEditorLimitsWithoutChangingExistingPreferences() {
+        XCTAssertEqual(AutoCompactSetting.editedTokens(thousands: "892"), 892_000)
+        XCTAssertEqual(AutoCompactSetting.editedTokens(thousands: "60"), 60_000)
+        XCTAssertEqual(AutoCompactSetting.editedTokens(thousands: "100000"), 100_000_000)
+        for text in ["59", "", "-1", "100001", "60.5", String(Int.max)] {
+            XCTAssertNil(AutoCompactSetting.editedTokens(thousands: text))
+        }
+        XCTAssertEqual(AutoCompactSetting.Trigger.tokens(42_389).line(window: 1_050_000), 42_389)
+        XCTAssertEqual(AutoCompactSetting.Trigger.tokens(64_000).line(window: 1_050_000), 64_000)
+    }
+
     func testManagedContextUsesSameTriggerForPreviewAndRequests() {
         let p = ContextPolicy.managed(contextWindow: 1_050_000, isUserCap: false, trigger: .percent(0))
         XCTAssertEqual(p.compactThreshold, 892_500)

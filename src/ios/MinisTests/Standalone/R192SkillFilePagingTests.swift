@@ -15,7 +15,7 @@
 //         UITextView on first load
 //       - `pageCharBudget` is a small bounded constant
 //       - a hard `maxEditableChars` cap and the Edit gate
-//       - no SwiftUI representable / NavigationStack wrapper
+//       - no text binding, editable view or second navigation stack in the viewport
 //       - privacy-safe diagnostics (hashes/counts only)
 //
 // Evidence boundary: this proves the paging algorithm and the source contracts.
@@ -63,7 +63,7 @@ enum ModelPaginator {
             if bufferCount + width > pageCharBudget, !buffer.isEmpty { flush() }
             buffer.append(ch)
             bufferCount += width
-            if ch == "\n" && bufferCount >= pageCharBudget / 2 { flush() }
+            if ch.isNewline && bufferCount >= pageCharBudget / 2 { flush() }
         }
         flush()
         if pages.isEmpty { pages.append(Page(text: "", charCount: 0)) }
@@ -108,6 +108,12 @@ do {
     check("emoji pages respect the UTF-16 budget and stay lossless",
           emojiPages.allSatisfy { $0.charCount <= ModelPaginator.pageCharBudget }
           && emojiPages.map(\.text).joined() == emoji)
+    let mixed = String(repeating: "汉字 👩🏽‍💻 e\u{301}\r\n\r\n\n", count: 500)
+    let chunks = ModelPaginator.paginate(mixed)
+    check("adjacent cells preserve exact UTF-8, blank lines, composed emoji and CRLF",
+          chunks.count > 1 && chunks.map(\.text).joined().utf8.elementsEqual(mixed.utf8)
+          && chunks.allSatisfy { $0.text.utf16.count == $0.charCount && $0.charCount <= ModelPaginator.pageCharBudget }
+          && chunks.dropLast().allSatisfy { $0.text.last?.isNewline == true })
 }
 
 // MARK: - 2. Source contracts on the shipping file
@@ -117,26 +123,37 @@ let editor = readIOS("Views/Skills/SkillFileEditorView.swift")
 check("the shipping editor source was found", !editor.isEmpty)
 check("the read-only preview owns a plain UILabel, not an editable text view",
       editor.contains("final class SkillFilePreviewViewController: UIViewController")
-      && editor.contains("private let contentLabel = UILabel()"))
+      && editor.contains("class SkillTextCell: UITableViewCell")
+      && editor.contains("let contentLabel = UILabel()")
+      && editor.contains("tableView.dequeueReusableCell(withIdentifier: \"chunk\", for: indexPath)")
+      && editor.contains("let page = pages[paged ? pageIndex : indexPath.row]"))
 check("the whole file is never assigned to a text view on load",
       !editor.contains("textView.text = loaded")
       && editor.contains("pages = SkillFilePaginator.paginate(loaded)"))
 check("page budget is the same small bounded constant the model uses",
-      editor.contains("static let pageCharBudget = \(ModelPaginator.pageCharBudget)"))
+      editor.contains("static let pageCharBudget = \(ModelPaginator.pageCharBudget)")
+      && editor.contains("if ch.isNewline && bufferCount >= pageCharBudget / 2"))
 check("editing is gated by a hard size cap",
       editor.contains("static let maxEditableChars =")
       && editor.contains("guard isEditableSize else {"))
-check("the editor text view is only built after Edit pushes the editor controller",
+check("the editor text view is only built after Edit presents the editor controller",
       editor.contains("final class SkillFileEditorViewController: UIViewController, UITextViewDelegate")
-      && editor.contains("navigationController?.pushViewController(editor, animated: true)"))
-check("no SwiftUI representable or SwiftUI navigation wrapper around the file screen",
-      !editor.contains("UIViewControllerRepresentable")
+      && editor.contains("UINavigationController(rootViewController: editor)")
+      && editor.contains("nav.modalPresentationStyle = .fullScreen"))
+check("the read-only viewport has no binding, observable store, or nested navigation wrapper",
+      editor.contains("struct SkillPreviewViewport: UIViewControllerRepresentable")
+      && editor.contains("return CGSize(width: width, height: height)")
+      && !editor.contains("@Binding") && !editor.contains("@ObservedObject")
       && !editor.contains("struct SkillFileEditorView")
       && !editor.contains("NavigationStack")
       && !editor.contains("NavigationView"))
-check("the file screen is presented as a full-screen UIKit navigation controller",
-      editor.contains("nav.modalPresentationStyle = .fullScreen")
-      && editor.contains("UINavigationController(rootViewController: preview)"))
+check("normal preview scrolls continuously; very large files retain paged read-only navigation",
+      !editor.contains("UINavigationController(rootViewController: preview)")
+      && editor.contains("private var paged: Bool { !isEditableSize && pages.count > 1 }")
+      && editor.contains("paged ? 1 : pages.count") && editor.contains("control.isHidden = !paged")
+      && editor.contains("prevButton.isEnabled = pageIndex > 0")
+      && editor.contains("nextButton.isEnabled = pageIndex < pages.count - 1")
+      && editor.contains("Task.detached(priority: .userInitiated)"))
 check("write-back still goes through SkillStore.writeSkillFile",
       editor.contains("try SkillStore.shared.writeSkillFile(skillId, relativePath: relativePath, content: content)"))
 check("diagnostics are hashed/count only (no file content echoed)",

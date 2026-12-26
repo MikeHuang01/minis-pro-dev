@@ -1320,8 +1320,52 @@ enum AutoCompactSetting {
     static let fixedKey = "agent.context.fixed"
     static let tokenKey = "agent.context.tokens"
     static let defaultTokens = 64_000
+    // Previously saved exact counts remain valid; new edits start at 60k.
     static let minimumTokens = 16_000
+    static let minimumNewTokens = 60_000
     static let maximumTokens = 100_000_000
+
+    struct Preview {
+        let name: String
+        let window: Int
+        let capped: Bool
+
+        init(name: String, native: Int, groupLimit: Int?) {
+            self.name = name
+            let cap = groupLimit ?? 0
+            let binds = cap > 0 && cap < Int.max && (native <= 0 || cap < native)
+            capped = binds
+            window = binds ? cap : native
+        }
+
+        func threshold(_ trigger: Trigger) -> Int {
+            ContextPolicy.managed(contextWindow: window, isUserCap: capped, trigger: trigger).compactThreshold
+        }
+
+        /// One fixed count for every model, not a percentage recalculated on
+        /// each switch. Seed it only on first selecting the fixed segment.
+        var suggestedTokens: Int {
+            let line = threshold(.percent(0))
+            guard line > 0 else { return minimumNewTokens }
+            return max(minimumNewTokens, min(maximumTokens, line / 1_000 * 1_000))
+        }
+    }
+
+    /// Compact decimal SI units, half up (1,050,000 → 1.1M; 892,500 → 892.5k).
+    /// Keep the original integer for the policy, editor and VoiceOver.
+    static func tokenLabel(_ value: Int) -> String {
+        guard value >= 1_000 else { return value > 0 ? String(value) : "—" }
+        let millions = value >= 1_000_000
+        let step = millions ? 100_000 : 100
+        let tenths = value / step + (value % step >= step / 2 ? 1 : 0)
+        let fraction = tenths % 10 == 0 ? "" : ".\(tenths % 10)"
+        return "\(tenths / 10)\(fraction)" + (millions ? "M" : "k")
+    }
+
+    static func editedTokens(thousands: String) -> Int? {
+        guard let k = Int(thousands), (minimumNewTokens / 1_000...maximumTokens / 1_000).contains(k) else { return nil }
+        return k * 1_000
+    }
 
     static func mode(_ defaults: UserDefaults = .standard) -> Mode {
         if let value = defaults.string(forKey: modeKey) { return Mode(rawValue: value) ?? .ask }

@@ -367,6 +367,10 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     /// deadline of our own: the wait is then bounded only by the session's
     /// `timeoutIntervalForRequest`, as it always was.
     private let requestOpenTimeout: TimeInterval?
+    /// Optional sliding response-idle deadline. It starts when the request is
+    /// put on the wire and resets for each received body-data callback. Nil
+    /// preserves the legacy body behaviour.
+    private let bodyIdleTimeout: TimeInterval?
 
     /// Guards every mutable field below. The paths that touch them run on
     /// different threads: the URLSession delegate callbacks (their own
@@ -391,6 +395,8 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     /// that a later request could have reused).
     private var teardownStarted = false
     private var openTimer: DispatchSourceTimer?
+    private var bodyIdleTimer: DispatchSourceTimer?
+    private var bodyIdleDeadline: DispatchTime?
 
     let lineStream: AsyncThrowingStream<String, Error>
     private let continuation: AsyncThrowingStream<String, Error>.Continuation
@@ -402,10 +408,12 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     /// `super.init()`.
     init(request: URLRequest,
          configuration: URLSessionConfiguration,
-         requestOpenTimeout: TimeInterval? = nil) {
+         requestOpenTimeout: TimeInterval? = nil,
+         bodyIdleTimeout: TimeInterval? = nil) {
         self.request = request
         self.configuration = configuration
         self.requestOpenTimeout = requestOpenTimeout
+        self.bodyIdleTimeout = bodyIdleTimeout.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         var captured: AsyncThrowingStream<String, Error>.Continuation?
         self.lineStream = AsyncThrowingStream<String, Error> { continuation in
             captured = continuation
@@ -466,6 +474,10 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
                 self.task = task
                 lock.unlock()
 
+                // The opt-in sliding deadline owns request→head and head→body
+                // waits as one continuous idle interval. Legacy callers keep
+                // using the separate requestOpenTimeout path below.
+                startBodyIdleTimer()
                 task.resume()
 
                 // Armed after the task is on the wire, so the deadline measures
@@ -503,6 +515,8 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        resetBodyIdleTimer()
         lineBuffer.append(data)
         emitBufferedLines()
     }
@@ -515,6 +529,7 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
         // and left the head continuation suspended for ever. No-op once the
         // head is in.
         _ = resolveHead(.failure(error ?? URLError(.badServerResponse)))
+        guard let transport = takeTransport() else { return }
         // A final line without a trailing newline still counts.
         if !lineBuffer.isEmpty, let line = String(data: lineBuffer, encoding: .utf8) {
             self.continuation.yield(line)
@@ -525,8 +540,7 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
         } else {
             self.continuation.finish()
         }
-        let (_, liveSession) = takeTransport()
-        (liveSession ?? session).finishTasksAndInvalidate()
+        (transport.session ?? session).finishTasksAndInvalidate()
     }
 
     // MARK: Internals
@@ -555,6 +569,8 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     /// settled the open, so the caller must not tear anything down.
     @discardableResult
     private func resolveHead(_ result: Result<URLResponse, Error>) -> Bool {
+        let isSuccess: Bool
+        if case .success = result { isSuccess = true } else { isSuccess = false }
         lock.lock()
         guard !headResolved else { lock.unlock(); return false }
         headResolved = true
@@ -562,9 +578,12 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
         responseContinuation = nil
         let timer = openTimer
         openTimer = nil
+        let idleTimer = isSuccess ? nil : bodyIdleTimer
+        if !isSuccess { bodyIdleTimer = nil; bodyIdleDeadline = nil }
         lock.unlock()
         // One-shot deadline: it covers the head only, never the body.
         timer?.cancel()
+        idleTimer?.cancel()
         guard let continuation else { return true }
         switch result {
         case .success(let response):
@@ -578,18 +597,22 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     /// Detach the transport so it can be torn down outside the lock.
     /// Exactly once: a second caller gets nothing, which is what makes the
     /// cancellation → `onTermination` → cancellation chain harmless.
-    private func takeTransport() -> (task: URLSessionDataTask?, session: URLSession?) {
+    private func takeTransport() -> (task: URLSessionDataTask?, session: URLSession?)? {
         lock.lock()
         guard !teardownStarted else {
             lock.unlock()
-            return (nil, nil)
+            return nil
         }
         teardownStarted = true
         let task = self.task
         let session = self.session
+        let idleTimer = bodyIdleTimer
+        bodyIdleTimer = nil
+        bodyIdleDeadline = nil
         self.task = nil
         self.session = nil
         lock.unlock()
+        idleTimer?.cancel()
         return (task, session)
     }
 
@@ -598,11 +621,65 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     /// exactly once whatever the delegate does afterwards.
     private func streamOpenTimedOut() {
         guard resolveHead(.failure(URLError(.timedOut))) else { return }
-        let (task, session) = takeTransport()
-        task?.cancel()
-        session?.invalidateAndCancel()
+        guard let transport = takeTransport() else { return }
+        transport.task?.cancel()
+        transport.session?.invalidateAndCancel()
         // Nothing will ever read a body; end the line sequence too so a
         // consumer that started iterating cannot park on it.
+        continuation.finish(throwing: URLError(.timedOut))
+    }
+
+    private func startBodyIdleTimer() {
+        guard let timeout = bodyIdleTimeout else { return }
+        lock.lock()
+        guard !teardownStarted, bodyIdleTimer == nil else { lock.unlock(); return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "minis.compat14.bytes.body-idle"))
+        let deadline = DispatchTime.now() + timeout
+        bodyIdleDeadline = deadline
+        bodyIdleTimer = timer
+        timer.setEventHandler { [weak self] in self?.bodyIdleTimerFired() }
+        timer.schedule(deadline: deadline, leeway: .milliseconds(20))
+        timer.resume()
+        lock.unlock()
+    }
+
+    private func resetBodyIdleTimer() {
+        guard let timeout = bodyIdleTimeout else { return }
+        lock.lock()
+        // Do not re-arm a GCD timer for every packet. The handler below
+        // checks this latest deadline and re-arms only on a stale wake-up.
+        if !teardownStarted, bodyIdleTimer != nil { bodyIdleDeadline = DispatchTime.now() + timeout }
+        lock.unlock()
+    }
+
+    private func bodyIdleTimerFired() {
+        lock.lock()
+        guard !teardownStarted, let deadline = bodyIdleDeadline else { lock.unlock(); return }
+        guard DispatchTime.now().uptimeNanoseconds >= deadline.uptimeNanoseconds else {
+            bodyIdleTimer?.schedule(deadline: deadline, leeway: .milliseconds(20))
+            lock.unlock()
+            return
+        }
+        // Claim the single terminal outcome under this same lock before
+        // cancelling the URLSession task. Its delegate completion callback may
+        // race back immediately; after this claim it must not finish the stream
+        // a second time or replace the timeout with cancellation.
+        teardownStarted = true
+        let headContinuation = responseContinuation
+        responseContinuation = nil
+        headResolved = true
+        let task = self.task
+        let session = self.session
+        self.task = nil
+        self.session = nil
+        let timer = bodyIdleTimer
+        bodyIdleTimer = nil
+        bodyIdleDeadline = nil
+        lock.unlock()
+        timer?.cancel()
+        task?.cancel()
+        session?.invalidateAndCancel()
+        headContinuation?.resume(throwing: URLError(.timedOut))
         continuation.finish(throwing: URLError(.timedOut))
     }
 
@@ -621,9 +698,9 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
         // tear the transport down — that is what this call has always done.
         // Only the continuation resume inside `resolveHead` is once-only.
         _ = resolveHead(.failure(error))
-        let (task, session) = takeTransport()
-        task?.cancel()
-        session?.invalidateAndCancel()
+        guard let transport = takeTransport() else { return }
+        transport.task?.cancel()
+        transport.session?.invalidateAndCancel()
         continuation.finish(throwing: error)
     }
 
@@ -661,6 +738,19 @@ extension URLSession {
     func compat14Bytes(for request: URLRequest,
                        requestTimeout: TimeInterval) async throws -> (Compat14AsyncBytes, URLResponse) {
         try await compat14OpenedBytes(for: request, openTimeout: requestTimeout)
+    }
+
+    /// Opt-in response idle deadline for model streams. Unlike the legacy
+    /// open-only deadline, this starts when the request is dispatched and
+    /// resets on every received body-data callback, covering the first byte
+    /// and each subsequent inter-data gap with one timer.
+    func compat14Bytes(for request: URLRequest,
+                       idleTimeout: TimeInterval) async throws -> (Compat14AsyncBytes, URLResponse) {
+        let loader = Compat14BytesLoader(request: request,
+                                         configuration: configuration,
+                                         bodyIdleTimeout: idleTimeout)
+        let response = try await loader.start()
+        return (Compat14AsyncBytes(loader: loader), response)
     }
 
     /// Shared implementation: a nil (or non-positive) deadline arms no timer.

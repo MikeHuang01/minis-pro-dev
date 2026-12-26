@@ -2142,6 +2142,21 @@ extension AIChatViewModel {
         logger.warning("[NewSessionDefault] tier=3 latest-provider MISS sid=\(sessionId.prefix(8)) — no enabled+credentialed provider with a usable text model; session left without binding (resolveCurrentEntry will fall back to global config)")
     }
 
+    /// Read-only preview: use the very same three tiers as a normal new chat.
+    /// No binding, model optimization freeze, or session creation from Settings.
+    /// A load-balanced group may select another member for a real session id.
+    static func contextDefaultPreview(store: ProviderConfigStore) async -> AutoCompactSetting.Preview? {
+        if let id = store.defaultPrimaryGroupId, let group = store.group(for: id),
+           let entryID = ModelGroupRouter.resolve(group: group, sessionId: "__resolve__", store: store),
+           let entry = store.entry(for: entryID) {
+            return .init(name: entry.model.displayName, native: entry.model.contextWindowTokens,
+                         groupLimit: group.contextLimitTokens)
+        }
+        let recent = await resolveLastUsedEntry(excludingSessionId: "", store: store)
+        guard !Task.isCancelled, let entry = recent ?? resolveLatestProviderTextEntry(store: store) else { return nil }
+        return .init(name: entry.model.displayName, native: entry.model.contextWindowTokens, groupLimit: nil)
+    }
+
     /// [T-newchat-default-model-fallback-ios] Tier-2 helper: scan the most
     /// recent sessions and return the first ModelEntry on this device that
     /// matches one of their stored `modelId`s and is currently usable

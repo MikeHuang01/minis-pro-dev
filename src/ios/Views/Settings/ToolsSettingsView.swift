@@ -209,7 +209,9 @@ struct ContextManagementView: View {
     @AppStorage(AutoCompactSetting.legacyKey) private var previouslyAutomatic = false
     @AppStorage(AutoCompactSetting.key) private var percent = 0
     @AppStorage(AutoCompactSetting.fixedKey) private var fixed = false
-    @AppStorage(AutoCompactSetting.tokenKey) private var tokens = AutoCompactSetting.defaultTokens
+    @AppStorage(AutoCompactSetting.tokenKey) private var tokens = 0
+    @State private var model: AutoCompactSetting.Preview?
+    @State private var resolved = false
     @State private var edit = ""
     @State private var editingLimit = false
 
@@ -225,29 +227,54 @@ struct ContextManagementView: View {
         }
         .navigationTitle(AppLocalized("Context Management"))
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: [store.configRevision, store.authRevision]) {
+            let next = await AIChatViewModel.contextDefaultPreview(store: store)
+            guard !Task.isCancelled else { return }
+            model = next
+            // Build 22 persisted the segment alone when the user never
+            // entered a number. Keep every explicitly stored count intact.
+            if fixed && tokens == 0, let next { tokens = next.suggestedTokens }
+            resolved = true
+        }
         .alert(AppLocalized("Fixed Token Count"), isPresented: $editingLimit) {
-            TextField("16000 – 100000000", text: $edit).keyboardType(.numberPad)
+            TextField("60 – 100000", text: $edit).keyboardType(.numberPad)
             Button(AppLocalized("Cancel"), role: .cancel) {}
             Button(AppLocalized("Save")) { if let n = validLimit { tokens = n } }
                 .disabled(validLimit == nil)
-        } message: { Text(verbatim: "16,000 – 100,000,000") }
+        } message: { Text(AppLocalized("Enter thousands of tokens (60–100,000). For example, 892 means 892,000 tokens.")) }
     }
 
     private var validLimit: Int? {
-        guard let n = Int(edit), (AutoCompactSetting.minimumTokens...AutoCompactSetting.maximumTokens).contains(n) else { return nil }
-        return n
+        if edit == String(fixedTokens / 1_000) { return fixedTokens }
+        return AutoCompactSetting.editedTokens(thousands: edit)
+    }
+
+    private var fixedTokens: Int {
+        (AutoCompactSetting.minimumTokens...AutoCompactSetting.maximumTokens).contains(tokens)
+            ? tokens : AutoCompactSetting.defaultTokens
+    }
+
+    private var fixedBinding: Binding<Bool> {
+        Binding(get: { fixed }, set: { enabled in
+            if enabled && tokens == 0, let model {
+                tokens = model.suggestedTokens
+            }
+            fixed = enabled
+        })
     }
 
     private var methods: some View {
         Section {
-            method(.seamless, AppLocalized("Seamless Compaction"), AppLocalized("Summarize earlier messages in the background after a reply, before the conversation fills up. This may incur model charges."))
+            method(.seamless, AppLocalized("Seamless Compaction"), AppLocalized("Summarize earlier messages in the background before the conversation fills up."))
             method(.standard, AppLocalized("Standard Compaction"), AppLocalized("Automatically summarize earlier messages near capacity. The conversation waits for the summary."))
             method(.ask, AppLocalized("Ask Each Time"), AppLocalized("Ask before sending to a nearly full conversation. Running tasks still compact automatically."))
         } header: {
             Text(AppLocalized("Compaction Method"))
         } footer: {
             if mode.isEmpty && !previouslyAutomatic {
-                Text(AppLocalized("No method chosen yet. You will be asked when you first send to a nearly full conversation."))
+                Text(AppLocalized("No method chosen yet. You will be asked how to compact when you first send to a nearly full conversation."))
+            } else if selected == .seamless {
+                Text(AppLocalized("Background summaries use the selected model and may incur charges."))
             }
         }
     }
@@ -259,70 +286,82 @@ struct ContextManagementView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).foregroundColor(.primary)
-                    Text(subtitle).font(.subheadline).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle).font(.footnote).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if value == selected { Image(systemName: "checkmark").foregroundColor(.accentColor) }
+                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundColor(.accentColor)
+                    .opacity(value == selected ? 1 : 0).accessibilityHidden(true)
             }.contentShape(Rectangle())
         }.accessibilityAddTraits(value == selected ? .isSelected : [])
     }
 
     private var trigger: some View {
         Section {
-            Picker(AppLocalized("Compaction Trigger"), selection: $fixed) {
+            Picker(AppLocalized("Compaction Trigger"), selection: fixedBinding) {
                 Text(AppLocalized("Percentage")).tag(false)
                 Text(AppLocalized("Fixed Token Count")).tag(true)
-            }.pickerStyle(.segmented)
+            }.pickerStyle(.segmented).disabled(!resolved && tokens == 0)
             if fixed {
                 Button {
-                    edit = String(tokens)
+                    edit = String(fixedTokens / 1_000)
                     editingLimit = true
                 } label: {
                     HStack {
                         Text(AppLocalized("Compaction Trigger")).foregroundColor(.primary)
                         Spacer()
-                        Text(verbatim: tokens.formatted())
-                        Image(systemName: "pencil")
+                        HStack(spacing: 4) {
+                            Text(verbatim: fixedTokens.isMultiple(of: 1_000) ? String(fixedTokens / 1_000) : fixedTokens.formatted())
+                                .foregroundColor(.primary)
+                            if fixedTokens.isMultiple(of: 1_000) { Text(verbatim: "k").foregroundColor(.secondary) }
+                        }.accessibilityElement(children: .ignore).accessibilityLabel(Text(verbatim: fixedTokens.formatted()))
                     }
                 }
             } else {
-                Picker(AppLocalized("Compaction Trigger"), selection: $percent) {
+                Picker(AppLocalized("Compaction Trigger"), selection: Binding(
+                    get: { (20...85).contains(percent) || percent == 90 ? percent : 0 },
+                    set: { percent = $0 })) {
                     Text(AppLocalized("Automatic (85%)")).tag(0)
                     ForEach([30, 40, 50, 60, 65, 70, 75, 80, 85], id: \.self) { p in
                         Text(verbatim: "\(p)%").tag(p)
                     }
-                    if percent == 90 { Text(verbatim: "90%").tag(90) }
+                    if ((20...85).contains(percent) || percent == 90),
+                       ![30, 40, 50, 60, 65, 70, 75, 80, 85].contains(percent) {
+                        Text(verbatim: "\(percent)%").tag(percent)
+                    }
                 }.pickerStyle(.menu)
             }
         } footer: {
-            Text(AppLocalized("Automatic uses about 85% of each model's effective window. Lower limits trigger earlier; model safety margins and group caps still apply."))
+            if fixed {
+                Text(AppLocalized("Use the same token count for all models, at least 60k. If it is too large for a model, its automatic trigger applies."))
+            } else {
+                Text(AppLocalized("How much context to use before compacting. Automatic is about 85%; a lower percentage only triggers earlier."))
+            }
         }
     }
 
     @ViewBuilder private var preview: some View {
         Section {
-            if let id = store.defaultPrimaryGroupId, let group = store.group(for: id),
-               let entryID = ModelGroupRouter.resolve(group: group, sessionId: "__resolve__", store: store),
-               let entry = store.entry(for: entryID) {
-                let native = entry.model.contextWindowTokens
-                let cap = group.contextLimitTokens ?? 0
-                let capped = cap > 0 && cap < Int.max && (native <= 0 || cap < native)
-                let window = capped ? cap : native
-                let threshold = ContextPolicy.managed(contextWindow: window, isUserCap: capped).compactThreshold
-                LabeledContent(AppLocalized("Model"), value: entry.model.displayName)
-                LabeledContent(AppLocalized("Context Window"), value: window > 0 ? window.formatted() : "—")
-                LabeledContent(AppLocalized("Compaction Trigger"), value: triggerDescription(threshold, window))
-            } else {
-                Text(AppLocalized("No default model available")).foregroundColor(.secondary)
+            let window = model?.window ?? 0
+            let threshold = model?.threshold(fixed ? .tokens(fixedTokens) : .percent(percent)) ?? 0
+            LabeledContent(AppLocalized("Model"), value: model?.name ?? "—")
+            LabeledContent(AppLocalized("Context Window"), value: AutoCompactSetting.tokenLabel(window))
+                .accessibilityValue(Text(verbatim: window > 0 ? window.formatted() : "—"))
+            LabeledContent(AppLocalized("Compaction Trigger"), value: triggerDescription(threshold, window))
+        } header: { Text(AppLocalized("Default Model")) } footer: {
+            if resolved && model == nil {
+                Text(AppLocalized("No default model available"))
+            } else if fixed, let model, model.threshold(.percent(0)) > 0,
+                      fixedTokens > model.threshold(.percent(0)) {
+                Text(AppLocalized("The fixed limit exceeds this model's automatic trigger. The automatic value shown above applies."))
             }
-        } header: { Text(AppLocalized("Default Model")) }
+        }
     }
 
     private func triggerDescription(_ threshold: Int, _ window: Int) -> String {
         guard window > 0 else { return "—" }
         guard threshold > 0 else { return AppLocalized("Automatic compaction unavailable for this window") }
-        let share = (Double(threshold) / Double(window)).formatted(.percent.precision(.fractionLength(0...1)))
-        return "\(threshold.formatted()) · \(share)"
+        let share = (Double(threshold) / Double(window)).formatted(.percent.precision(.fractionLength(0)))
+        return "\(AutoCompactSetting.tokenLabel(threshold)) · \(share)"
     }
 }
 

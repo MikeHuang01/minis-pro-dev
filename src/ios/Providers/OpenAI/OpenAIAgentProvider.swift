@@ -55,11 +55,10 @@ final class OpenAIAgentProvider: AgentProvider {
     var model: LLMModel { provider.model }
     var defaultMaxTokens: Int { provider.usesChatCompletionsAPI ? 16_384 : 32_768 }
 
-    /// [T-sse-idle-timeout] The provider's own setting, on the Chat
-    /// Completions path only. The Responses API / Codex path keeps the default.
+    /// [T-sse-idle-timeout] The provider instance's device-local response idle
+    /// setting, shared by both Chat Completions and Responses streaming paths.
     var responseIdleTimeout: TimeInterval {
-        guard provider.usesChatCompletionsAPI else { return TimeInterval(ResponseIdleTimeoutSetting.defaultSeconds) }
-        return TimeInterval(ResponseIdleTimeoutSetting.seconds(forInstanceId: provider.providerInstanceId))
+        TimeInterval(provider.streamIdleSeconds)
     }
 
     // BEGIN ChatCompletionsReasoningActivity

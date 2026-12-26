@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Minimal, rate-limited diagnostics for the provider-definition entry path.
@@ -125,7 +126,10 @@ struct ProviderDefinitionViews: View {
             Section {
                 Button { showImporter = true } label: { Label(AppLocalized("Import file"), systemImage: "doc.badge.plus") }
                 HStack {
-                    TextField("https://example.com/provider.js", text: $urlText).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("", text: $urlText,
+                              prompt: Text("https://example.com/provider.js")
+                                .foregroundColor(Color(UIColor.placeholderText)))
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button(AppLocalized("Import from URL")) { importURL() }.disabled(URL(string: urlText)?.scheme != "https")
                 }
                 Button { importClipboard() } label: { Label(AppLocalized("Paste from Clipboard"), systemImage: "doc.on.clipboard") }

@@ -19,6 +19,17 @@ let native = detail.range(of: "private func providerWebSearchSection(")
     .flatMap { start in detail.range(of: "// MARK: - Credential Section", range: start.lowerBound..<detail.endIndex).map { String(detail[start.lowerBound..<$0.lowerBound]) } } ?? ""
 let definitions = detail.range(of: "private func providerDefinitionSection(")
     .flatMap { start in detail.range(of: "private func providerWebSearchSection(", range: start.lowerBound..<detail.endIndex).map { String(detail[start.lowerBound..<$0.lowerBound]) } } ?? ""
+let timeout = detail.range(of: "private func responseIdleTimeoutSection(")
+    .flatMap { start in detail.range(of: "/// Out-of-range or non-numeric input", range: start.lowerBound..<detail.endIndex).map { String(detail[start.lowerBound..<$0.lowerBound]) } } ?? ""
+func pickerSource(in source: String, label: String) -> String {
+    guard let start = source.range(of: "Text(AppLocalized(\"\(label)\"))"),
+          let picker = source.range(of: "Picker(selection: Binding(", range: source.startIndex..<start.lowerBound),
+          let end = source.range(of: ".foregroundStyle(.secondary)", range: start.upperBound..<source.endIndex) else { return "" }
+    return String(source[picker.lowerBound..<end.upperBound])
+}
+let definitionPicker = pickerSource(in: definitions, label: "Definition File")
+let searchAdapterPicker = pickerSource(in: native, label: "Search Adapter")
+let timeoutPicker = pickerSource(in: timeout, label: "Response idle timeout")
 
 check("provider detail hosts Web Search section before custom User-Agent",
       detail.contains("providerWebSearchSection(instance)") && detail.range(of: "providerWebSearchSection(instance)")!.lowerBound < detail.range(of: "customUserAgentSection(instance)")!.lowerBound)
@@ -51,10 +62,36 @@ check("definition picker is single-select and disassociates previous definitions
 check("no unbound logging rows unless diagnostic switches need turning off",
       definitions.contains("if associated != nil || runtime.isLogging(providerId: instance.id) || runtime.isTracing(providerId: instance.id)")
       && definitions.contains("else if definitions.isEmpty"))
-check("definition management remains available outside the settings navigation stack",
-      definitions.contains("showDefinitionManager = true")
-      && detail.contains(".sheet(isPresented: $showDefinitionManager, onDismiss: { definitionRefresh.toggle() })")
-      && detail.contains("ProviderDefinitionViews()"))
+check("provider detail no longer adds a definition-manager action",
+       !detail.contains("Manage Definition Files")
+       && !detail.contains("showDefinitionManager")
+       && detail.contains("providerDefinitionSection(instance)"))
+check("definition section retains the native row and settings footer layout",
+       definitions.contains("Picker(selection: Binding(")
+       && definitions.contains("Text(AppLocalized(\"Definition File\")).foregroundStyle(.primary)")
+       && definitions.contains("Choose a definition file to link it to this provider."))
+check("response idle timeout covers Chat Completions and Responses but excludes direct Codex OAuth",
+       detail.contains("if (instance.providerType == .openAI || instance.providerType == .openAIResponses)\n                && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {\n                responseIdleTimeoutSection(instance)"))
+check("API-key Responses with a custom base URL keeps the same idle timeout setting",
+       detail.contains("instance.providerType == .openAIResponses")
+       && detail.contains("instance.effectiveCustomBaseURL == nil"))
+check("response idle timeout reads and writes the existing per-instance setting",
+       timeout.contains("ResponseIdleTimeoutSetting.seconds(forInstanceId: instance.id)")
+       && timeout.contains("ResponseIdleTimeoutSetting.set(picked, forInstanceId: instance.id)"))
+check("definition and search adapter selected values stay secondary without disabling pickers",
+       !definitionPicker.isEmpty
+       && definitionPicker.contains(".tint(Color(UIColor.secondaryLabel))")
+       && definitionPicker.contains("Text(AppLocalized(\"Definition File\")).foregroundStyle(.primary)")
+       && !definitionPicker.contains(".disabled(")
+       && !searchAdapterPicker.isEmpty
+       && searchAdapterPicker.contains(".tint(Color(UIColor.secondaryLabel))")
+       && searchAdapterPicker.contains("Text(AppLocalized(\"Search Adapter\")).foregroundStyle(.primary)")
+       && !searchAdapterPicker.contains(".disabled("))
+check("response idle timeout keeps native group header and secondary value tint",
+       timeoutPicker.contains("Text(AppLocalized(\"Response idle timeout\")).foregroundStyle(.primary)")
+       && timeoutPicker.contains(".tint(Color(UIColor.secondaryLabel))")
+       && !timeoutPicker.contains(".disabled(")
+       && detail.contains("} header: {\n            Text(AppLocalized(\"Response idle timeout\"))"))
 let manager = readIOS("Views/Providers/ProviderDefinitionViews.swift")
 let availability = service.components(separatedBy: "enum WebSearchService {").first ?? ""
 check("detail readiness and native requests share the full endpoint mismatch policy",

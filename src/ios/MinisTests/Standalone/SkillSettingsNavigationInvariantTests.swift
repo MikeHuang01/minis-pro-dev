@@ -1,8 +1,8 @@
 #!/usr/bin/env swift
 // [T-skill-settings-navigation-invariant] Root settings rows must use one
 // typed-path Button action rather than closure NavigationLinks. This pins the
-// route contract, pressed-only visual state and Settings-scoped animation
-// suppression. Animated UIKit/SwiftUI behavior still needs a device.
+// route contract, button-local feedback and silent restoration of deep links.
+// Animated UIKit/SwiftUI behavior still needs a device.
 //
 // Run: swift SkillSettingsNavigationInvariantTests.swift
 import Foundation
@@ -39,8 +39,8 @@ let rootSections = [
     section(settings, from: "private var aboutSection: AnyView {", to: "private func applyPendingDeepLink() {") ?? "",
 ].joined(separator: "\n")
 let stableAgentIDs = [
-    "settings.agent.tools", "settings.agent.subagents", "settings.agent.skills",
-    "settings.agent.soul", "settings.agent.memory", "settings.agent.contextManagement", "settings.agent.mcp",
+    "settings.agent.tools", "settings.agent.subagents", "settings.agent.contextManagement",
+    "settings.agent.skills", "settings.agent.soul", "settings.agent.memory", "settings.agent.mcp",
     "settings.agent.environmentVariables", "settings.agent.enhancedBackground",
 ]
 let idPositions = stableAgentIDs.compactMap { agentSection.range(of: "id: \"\($0)\"")?.lowerBound }
@@ -48,6 +48,10 @@ check("every Agent Runtime row has an explicit stable identity",
       stableAgentIDs.count == 9 && idPositions.count == stableAgentIDs.count)
 check("Agent Runtime identities follow the visual row order",
       idPositions.elementsEqual(idPositions.sorted { $0 < $1 }))
+check("the settings headers keep their intended case and context has a teal contraction icon",
+      rootSections.contains("Text(AppLocalized(\"AI Providers\")).textCase(nil)")
+      && agentSection.contains("Text(AppLocalized(\"Agent Runtime\")).textCase(nil)")
+      && agentSection.contains("SettingsRowIcon(symbol: \"arrow.down.right.and.arrow.up.left\", size: 10.5, color: .teal)"))
 check("root settings sections route through the shared row helper (no inline NavigationLink or LazyDestination)",
       !rootSections.contains("NavigationLink {") && !rootSections.contains("LazyDestination"))
 let rootRouteNames = [
@@ -88,8 +92,10 @@ check("the new Background row follows Skills, preserving existing row positions"
 print("\n[2] Path append, highlight and disclosure invariants")
 let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: AnyView {") ?? ""
 let appendAction = section(settings, from: "private func appendSettingsDestination(", to: "private func resetSettingsPath()") ?? ""
-check("R19.6 iOS16 crash fix: shared row is a value-driven NavigationLink with a full-width target and stable accessibility id",
-      sharedRow.contains("NavigationLink(value: destination)")
+check("the shared root button passes only its typed destination and keeps a full-width target with a stable id",
+      sharedRow.contains("SettingsActionButton {")
+      && sharedRow.contains("pushSettings(destination)")
+      && !sharedRow.contains("NavigationLink")
       && !sharedRow.contains("settingsDestination(destination)")
       && sharedRow.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && sharedRow.contains(".contentShape(Rectangle())")
@@ -112,7 +118,10 @@ check("R19.7 iOS16 crash fix: every large settings builder returns AnyView at a 
       && settings.contains("private func settingsPage<Page: View>(_ page: Page) -> AnyView")
       && settings.contains("AnyView(page.settingsNavigationResponse())")
       && sharedRow.contains(") -> AnyView {")
-      && sharedRow.contains("AnyView(NavigationLink(value: destination) {")
+      && sharedRow.contains("let title = AnyView(label())")
+      && sharedRow.contains("AnyView(SettingsActionButton {")
+      && settings.contains("private var settingsList: AnyView {")
+      && settings.contains("return AnyView(List {")
       && settings.contains("private var aboutFeedbackRow: AnyView")
       && settings.contains("let button = AnyView(")
       && settings.contains("let decoratedRoot = AnyView(root)")
@@ -122,9 +131,11 @@ check("R19.6 the definitions manager is a SettingsDestination value route and ev
       settings.contains("case providerDefinitions")
       && destinationSwitch.contains("case .providerDefinitions:\n            return settingsPage(ProviderDefinitionViews())")
       && settings.contains(".settingsNavigationResponse()"))
-check("all Settings path appends are centralized through a disabled-animation transaction",
-      appendAction.contains("Transaction(animation: nil)")
-      && appendAction.contains("transaction.disablesAnimations = true")
+check("the root push animates exactly once, while the default deep-link append remains nonanimated",
+      settings.contains("guard navPath.isEmpty else { return }\n        appendSettingsDestination(destination, animated: true)")
+      && appendAction.contains("animated: Bool = false")
+      && appendAction.contains("Transaction(animation: animated ? .default : nil)")
+      && appendAction.contains("transaction.disablesAnimations = !animated")
       && appendAction.contains("withTransaction(transaction)")
       && appendAction.contains("navPath.append(destination)"))
 let directPathAppends = settings.components(separatedBy: "navPath.append(").count - 1
@@ -134,20 +145,21 @@ let pendingRoute = section(settings,
 check("deep links use the same centralized append/reset path contract",
       directPathAppends == 1 && pendingRoute.contains("resetSettingsPath()")
       && !pendingRoute.contains("navPath.append("))
-check("native NavigationLink supplies the disclosure indicator, without a duplicate manual chevron",
-      !sharedRow.contains("Image(systemName: \"chevron.right\")"))
+check("the button supplies one RTL-aware disclosure indicator hidden from VoiceOver",
+      sharedRow.components(separatedBy: "Image(systemName: \"chevron.forward\")").count == 2
+      && sharedRow.contains(".accessibilityHidden(true)") && !sharedRow.contains("chevron.right"))
 check("root rows use native press feedback with no custom state or layout mutation",
       !sharedRow.contains("configuration.isPressed")
       && !sharedRow.contains("settingsRowPress")
       && !sharedRow.contains("heldSettingsRowID")
       && !sharedRow.contains("scaleEffect")
       && !sharedRow.contains("offset("))
-check("root rows leave the grouped card to UIKit when idle; no second pulse for late pushes",
-      !sharedRow.contains(".listRowBackground(")
-      && sharedRow.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination, isLink: true))")
-      && settings.components(separatedBy: ".listRowBackground(").count == 2
-      && settings.contains(".listRowBackground(phase != .idle && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
-      && settings.contains("else if !isLink || phase != .idle { setPhase(.pushing) }")
+check("only the settings list customizes the surface; no separate cell fill or path-driven pulse",
+      !settings.contains(".listRowBackground(")
+      && !settings.contains("SettingsTransitionFill") && !settings.contains("navPath.first == destination")
+      && settings.contains(".scrollContentBackground(.hidden)") && settings.contains(".background(surface.ignoresSafeArea())")
+      && settings.contains("traits.userInterfaceStyle == .dark || traits.accessibilityContrast == .high")
+      && settings.contains("return .systemGroupedBackground")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("heldSettingsRowID"))
 let settingsBody = section(settings, from: "var body: some View {", to: "/// A pushed page answers the row tap") ?? ""
@@ -155,7 +167,7 @@ check("Settings root keeps low-frequency body-build and first-appearance timing 
       settingsBody.contains("[SettingsSheet] body build took")
       && settingsBody.contains("initToAppear=")
       && settingsBody.contains("bodyToAppear="))
-check("root navigation is owned by native NavigationLink and never delayed by a manual asyncAfter push",
+check("root navigation is never delayed by a manual asyncAfter push",
       !settings.contains("DispatchQueue.main.asyncAfter")
       && !settings.contains("pendingRouteStartedAt"))
 
@@ -170,12 +182,16 @@ check("the visible Skills row keeps its label/icon and uses the stable identity"
       skillRow.contains("Text(\"Skills\")")
       && skillRow.contains("SettingsRowIcon(symbol: \"puzzlepiece.extension\"")
       && agentSection.contains("id: \"settings.agent.skills\""))
-check("the .skills Settings destination builds SkillsManagementView",
+check("the Skills destination pushes only once onto the current Settings path",
       destination.contains("case .skills:\n            return settingsPage(SkillsManagementView { skillId in")
-      && destination.contains("pushSettings(.skillDetail(id: skillId))"))
-check("skill detail is a route in the same Settings navigation host",
-      destination.contains("case .skillDetail(let skillId):\n            return settingsPage(SkillDetailView(skillId: skillId)")
-      && destination.contains("withTransaction(transaction) { navPath.removeLast() }"))
+      && destination.contains("guard navPath.last == .skills else { return }")
+      && destination.contains("appendSettingsDestination(.skillDetail(id: skillId), animated: true)"))
+check("skill detail and read-only files use distinct typed destinations, without duplicate sheet or Done",
+      destination.contains("case .skillDetail(let skillId):\n            return settingsPage(SkillDetailView(skillId: skillId) { path in")
+      && destination.contains("guard navPath.last == .skillDetail(id: skillId) else { return }")
+      && destination.contains("appendSettingsDestination(.skillFile(id: skillId, path: path), animated: true)")
+      && destination.contains("case .skillFile(let id, let path):\n            return settingsPage(SkillFileScreen(skillId: id, relativePath: path))")
+      && !destination.contains(".sheet(") && !destination.contains("navPath.removeLast()"))
 check("a Skills deep link appends SettingsDestination.skills",
       pendingRoute.contains("case .skills:\n            appendSettingsDestination(.skills)"))
 
@@ -192,8 +208,7 @@ let searchablePosition = skillsRoot.range(of: ".compatSearchable(text: $searchQu
 check("Skills fixes the title bar to inline before searchable is attached",
       titlePosition != nil && inlineModePosition != nil && searchablePosition != nil
       && titlePosition! < inlineModePosition! && inlineModePosition! < searchablePosition!)
-// [R17-freeze] The detail is pushed into the Settings host stack, not presented
-// as a second modal from the Skills destination.
+// The searchable list never installs a second navigation stack or detail presenter.
 let skillsRootBody = section(skillsRoot, from: "    var body: some View {", to: ".sheet(isPresented: $showImportSheet)") ?? ""
 check("the Settings Skills root List is not wrapped in another NavigationStack/View",
       !skillsRootBody.isEmpty
@@ -210,21 +225,25 @@ check("only explicit import/browser actions add presentations to Skills",
 print("\n[5] File editor feedback-loop invariants")
 let editor = source("Views/Skills/SkillFileEditorView.swift")
 let fileRow = section(skills, from: "Section(header: Text(LKey(\"Files\"))) {", to: "if let updateError {") ?? ""
-check("the Settings file row asks UIKit to present the whole file screen itself",
-      fileRow.contains("Button {")
-      && fileRow.contains("SkillFileEditorPresenter.present(skillId: skillId,")
+check("the Settings file row forwards only a relative path, not the document",
+      fileRow.contains("SettingsActionButton {")
+      && fileRow.contains("onOpenFile(relativePath)")
       && !fileRow.contains("NavigationLink")
       && !fileRow.contains("SkillFileDetailView"))
-check("no SwiftUI representable or SwiftUI text state remains around the file screen",
-      !editor.contains("UIViewControllerRepresentable")
+check("the read-only bridge uses viewport dimensions only, never SwiftUI text state",
+      editor.contains("struct SkillPreviewViewport: UIViewControllerRepresentable")
+      && editor.contains("return CGSize(width: width, height: height)")
+      && !editor.contains("@Binding") && !editor.contains("@ObservedObject")
       && !editor.contains("struct SkillFileEditorView")
       && !fileRow.contains("@State") && !fileRow.contains("@ObservedObject")
       && !fileRow.contains("@Binding")
       && !fileRow.contains("TextEditor(text: $content)")
       && !fileRow.contains(".onChange(of: content)"))
-check("the file screen is a full-screen UIKit navigation controller with a bounded read-only preview",
+check("only the editor uses a full-screen UIKit controller; the preview has bounded reusable cells",
       editor.contains("nav.modalPresentationStyle = .fullScreen")
-      && editor.contains("UINavigationController(rootViewController: preview)")
+      && editor.contains("UINavigationController(rootViewController: editor)")
+      && !editor.contains("UINavigationController(rootViewController: preview)")
+      && editor.contains("tableView.dequeueReusableCell(withIdentifier: \"chunk\", for: indexPath)")
       && editor.contains("SkillFilePaginator.paginate(loaded)")
       && editor.contains("static let pageCharBudget = 2000"))
 check("the editor owns dirty state and Save enablement and suppresses programmatic callbacks",

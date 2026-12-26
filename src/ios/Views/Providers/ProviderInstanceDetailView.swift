@@ -38,7 +38,6 @@ struct ProviderInstanceDetailView: View {
     @State private var showKeyRevealed = false
     @State private var webSearchRefresh = false
     @State private var definitionRefresh = false
-    @State private var showDefinitionManager = false
 
     private var instance: ProviderInstance? {
         store.instance(for: instanceId)
@@ -66,16 +65,6 @@ struct ProviderInstanceDetailView: View {
         }
         .sheet(item: $quotaConsoleURL) { url in
             MinisLinkPreviewView(url: url, browserPool: nil)
-        }
-        .sheet(isPresented: $showDefinitionManager, onDismiss: { definitionRefresh.toggle() }) {
-            CompatNavigationStack {
-                ProviderDefinitionViews()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(AppLocalized("Done")) { showDefinitionManager = false }
-                        }
-                    }
-            }
         }
         .sheet(item: $thinkingEditorRequest) { req in
             ThinkingRuleEditorView(
@@ -276,10 +265,11 @@ struct ProviderInstanceDetailView: View {
                 customUserAgentSection(instance)
             }
 
-            // MARK: Response idle timeout (OpenAI-compatible Chat Completions only)
-            // [T-sse-idle-timeout] Not for Codex sign-in (Responses API), nor
-            // for any other provider type: their streams keep the 120 s default.
-            if instance.providerType == .openAI
+            // MARK: Response idle timeout (OpenAI-compatible Chat Completions / Responses)
+            // [T-sse-idle-timeout] Applies to both OpenAI protocols. The direct
+            // Codex OAuth route stays on the default; a custom endpoint can use
+            // the per-instance timeout just like an API-key connection.
+            if (instance.providerType == .openAI || instance.providerType == .openAIResponses)
                 && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {
                 responseIdleTimeoutSection(instance)
             }
@@ -507,7 +497,7 @@ struct ProviderInstanceDetailView: View {
         let definitions = runtime.definitions
         let associated = definitions.first { $0.providerIds.contains(instance.id) }
         Section {
-            Picker(AppLocalized("Definition File"), selection: Binding(
+            Picker(selection: Binding(
                 get: { ProviderDefinitionRuntime.shared.definitions.first(where: { $0.providerIds.contains(instance.id) })?.id ?? "" },
                 set: { selectedId in
                     let runtime = ProviderDefinitionRuntime.shared
@@ -525,8 +515,12 @@ struct ProviderInstanceDetailView: View {
                 ForEach(definitions) { definition in
                     Text(definition.name).tag(definition.id)
                 }
+            } label: {
+                Text(AppLocalized("Definition File")).foregroundStyle(.primary)
             }
             .pickerStyle(.menu)
+            .tint(Color(UIColor.secondaryLabel))
+            .foregroundStyle(.secondary)
             if associated != nil || runtime.isLogging(providerId: instance.id) || runtime.isTracing(providerId: instance.id) {
                 Toggle(AppLocalized("Log Provider Definition"), isOn: Binding(
                     get: { runtime.isLogging(providerId: instance.id) },
@@ -548,9 +542,6 @@ struct ProviderInstanceDetailView: View {
                 } else {
                     Text(AppLocalized("Choose a definition file to link it to this provider."))
                 }
-                Button(AppLocalized("Manage Definition Files")) { showDefinitionManager = true }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(Color.accentColor)
             }
         }
     }
@@ -575,7 +566,7 @@ struct ProviderInstanceDetailView: View {
                 }
             ))
             .disabled(!adapterAvailable)
-            Picker(AppLocalized("Search Adapter"), selection: Binding(
+            Picker(selection: Binding(
                 get: { automatic ? "automatic" : override },
                 set: { value in
                     UserDefaults.standard.set(value, forKey: WebSearchSettings.overridePrefix + instance.id)
@@ -602,8 +593,12 @@ struct ProviderInstanceDetailView: View {
                 Text("Brave Search").tag("brave")
                 Text("Exa").tag("exa")
                 Text(AppLocalized("Off")).tag("off")
+            } label: {
+                Text(AppLocalized("Search Adapter")).foregroundStyle(.primary)
             }
             .pickerStyle(.menu)
+            .tint(Color(UIColor.secondaryLabel))
+            .foregroundStyle(.secondary)
         } header: {
             Text(AppLocalized("Web Search"))
         } footer: {
@@ -914,7 +909,7 @@ struct ProviderInstanceDetailView: View {
 
     private func responseIdleTimeoutSection(_ instance: ProviderInstance) -> some View {
         Section {
-            Picker(AppLocalized("Response idle timeout"), selection: Binding(
+            Picker(selection: Binding(
                 get: { responseIdleIsCustom ? Self.responseIdleCustomTag : responseIdleSeconds },
                 set: { picked in
                     if picked == Self.responseIdleCustomTag {
@@ -930,7 +925,12 @@ struct ProviderInstanceDetailView: View {
                     Text(Self.responseIdleLabel(seconds)).tag(seconds)
                 }
                 Text(AppLocalized("Custom…")).tag(Self.responseIdleCustomTag)
+            } label: {
+                Text(AppLocalized("Response idle timeout")).foregroundStyle(.primary)
             }
+            .pickerStyle(.menu)
+            .tint(Color(UIColor.secondaryLabel))
+            .foregroundStyle(.secondary)
             if responseIdleIsCustom {
                 HStack {
                     Text(AppLocalized("Seconds (30–3600)"))

@@ -195,7 +195,7 @@ struct SkillsManagementView: View {
                         sortAscending.toggle()
                     } label: {
                         Label(
-                            sortAscending ? "Ascending" : "Descending",
+                            sortAscending ? AppLocalized("Ascending") : AppLocalized("Descending"),
                             systemImage: CompatSymbol.resolve(sortAscending ? "arrow.up" : "arrow.down")
                         )
                     }
@@ -284,15 +284,20 @@ struct SkillsManagementView: View {
         case .file:
             Image(systemName: CompatSymbol.resolve("doc"))
                 .font(.caption2)
-                .foregroundColor(.orange)
+                .foregroundColor(.yellow)
+                .accessibilityLabel(Text(AppLocalized("File import")))
         case .bundled:
             Image(systemName: CompatSymbol.resolve("shippingbox"))
                 .font(.caption2)
                 .foregroundColor(.green)
+                .accessibilityLabel(Text(AppLocalized("Built-in")))
         case .session:
-            Image(systemName: CompatSymbol.resolve("bubble.left.and.text.bubble.right"))
+            // Legacy directory recovery can also assign .session. Never guess
+            // bundled provenance from a skill's name or rewrite its metadata.
+            Image(systemName: CompatSymbol.resolve("doc.text"))
                 .font(.caption2)
-                .foregroundColor(.purple)
+                .foregroundColor(.orange)
+                .accessibilityLabel(Text(AppLocalized("Session created")))
         }
     }
 }
@@ -372,6 +377,14 @@ private struct ImportSkillSheet: View {
         case url = "URL"
         case paste = "Paste"
         case file = "File"
+
+        var label: String {
+            switch self {
+            case .url: return "URL"
+            case .paste: return AppLocalized("Paste")
+            case .file: return AppLocalized("File")
+            }
+        }
     }
 
     var body: some View {
@@ -379,7 +392,7 @@ private struct ImportSkillSheet: View {
             Form {
                 Picker(AppLocalized("Import Method"), selection: $importMode) {
                     ForEach(ImportMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(mode.label).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -559,7 +572,7 @@ private struct SettingsActionIcon: View {
 
 struct SkillDetailView: View {
     let skillId: String
-    var onDone: (() -> Void)? = nil
+    let onOpenFile: (String) -> Void
     @ObservedObject private var store = SkillStore.shared
     @State private var isUpdating = false
     @State private var showFilePicker = false
@@ -600,13 +613,14 @@ struct SkillDetailView: View {
 
     private static func relativeTime(_ date: Date) -> String {
         let seconds = Int(Date().timeIntervalSince(date))
-        if seconds < 60 { return "just now" }
+        if seconds < 60 { return AppLocalized("just now") }
         let minutes = seconds / 60
-        if minutes < 60 { return "\(minutes) min ago" }
+        if minutes < 60 { return String(format: AppLocalized("%lld min ago"), Int64(minutes)) }
         let hours = minutes / 60
-        if hours < 24 { return "\(hours) hr ago" }
+        if hours < 24 { return String(format: AppLocalized("%lld hr ago"), Int64(hours)) }
         let days = hours / 24
-        return "\(days) day\(days == 1 ? "" : "s") ago"
+        if days == 1 { return AppLocalized("1 day ago") }
+        return String(format: AppLocalized("%lld days ago"), Int64(days))
     }
 
     var body: some View {
@@ -638,14 +652,14 @@ struct SkillDetailView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    CompatLabeledContent("Version", value: skill.version)
+                    CompatLabeledContent(AppLocalized("Version"), value: skill.version)
                     if let modDate = snapshot.disk.latestModDate {
-                        CompatLabeledContent("Last Modified") {
+                        CompatLabeledContent(AppLocalized("Last Modified")) {
                             Text(Self.relativeTime(modDate))
                                 .foregroundColor(.secondary)
                         }
                     }
-                    CompatLabeledContent("Source") {
+                    CompatLabeledContent(AppLocalized("Source")) {
                         switch skill.importSource {
                         case .url(let url):
                             if showSourceURLCopied {
@@ -778,33 +792,28 @@ struct SkillDetailView: View {
                 // ── File list ─────────────────────────────────────────
                 Section(header: Text(LKey("Files"))) {
                     ForEach(snapshot.disk.files, id: \.self) { relativePath in
-                        // [R19.2-skill-file-host] Present the file screen as an
-                        // independent UIKit navigation controller in a
-                        // full-screen modal instead of pushing it inside this
-                        // SwiftUI list. A representable text view inside a
-                        // navigation/list destination was still measured by the
-                        // enclosing SwiftUI layout and crashed on SKILL.md (R19
-                        // device log: load.end(3896) → 87→2340 MB before
-                        // didAppear). Nothing editable lives in this tree now.
-                        Button {
+                        // Route by identity only. The list never measures file
+                        // text. Returning refreshes the snapshot via onAppear.
+                        SettingsActionButton {
                             CrashBreadcrumbs.record("skills.file.open",
                                                     detail: "id=\(CrashBreadcrumbs.hash8(skillId)) path=\(CrashBreadcrumbs.hash8(relativePath))")
-                            SkillFileEditorPresenter.present(skillId: skillId,
-                                                             relativePath: relativePath) {
-                                refreshUpdatedAgo()
-                                reloadDetailSnapshot()
-                            }
-                            SettingsRowPressSignal.resolveAfterPresentation()
+                            onOpenFile(relativePath)
                         } label: {
-                            Label {
-                                Text(relativePath)
-                                    .font(.system(.subheadline, design: .monospaced))
-                            } icon: {
-                                Image(systemName: CompatSymbol.resolve(fileIcon(for: relativePath)))
-                                    .foregroundColor(.secondary)
+                            HStack {
+                                Label {
+                                    Text(relativePath)
+                                        .font(.system(.subheadline, design: .monospaced))
+                                } icon: {
+                                    Image(systemName: CompatSymbol.resolve(fileIcon(for: relativePath)))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.forward")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(Color(UIColor.tertiaryLabel))
+                                    .accessibilityHidden(true)
                             }
                         }
-                        .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
                 }
@@ -832,18 +841,10 @@ struct SkillDetailView: View {
             }
         }
         .compatInsetGroupedList()
-        .navigationTitle(skill?.name ?? "Skill")
+        .navigationTitle(skill?.name ?? AppLocalized("Skill"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // [T-skill-detail-freeze] The detail is presented in its own
-            // navigation stack inside a sheet, so it needs an explicit Done
-            // button (the pushed route used to get the system Back button).
-            ToolbarItem(placement: .compatTopBarLeading) {
-                Button(AppLocalized("Done")) {
-                    if let onDone { onDone() }
-                    else { presentationMode.wrappedValue.dismiss() }
-                }
-            }
+            // The enclosing Settings stack already supplies Back and edge-swipe.
             ToolbarItem(placement: .compatTopBarTrailing) {
                 Button { shareSkill() } label: {
                     Image(systemName: CompatSymbol.resolve("square.and.arrow.up"))
@@ -1042,13 +1043,7 @@ struct SkillDetailView: View {
 
     private func refreshUpdatedAgo() {
         guard let skill else { updatedAgoText = ""; return }
-        let elapsed = Date().timeIntervalSince(skill.updatedAt)
-        switch elapsed {
-        case ..<60:      updatedAgoText = "just now"
-        case ..<3600:    updatedAgoText = "\(Int(elapsed / 60)) min ago"
-        case ..<86400:   updatedAgoText = "\(Int(elapsed / 3600)) hr ago"
-        default:         updatedAgoText = "\(Int(elapsed / 86400)) days ago"
-        }
+        updatedAgoText = Self.relativeTime(skill.updatedAt)
     }
 
     /// [T-skill-detail-freeze][R16-skills-detail-snapshot] Load the detail's

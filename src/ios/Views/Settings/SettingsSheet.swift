@@ -33,6 +33,7 @@ enum SettingsDestination: Hashable {
     case usage
     case skills
     case skillDetail(id: String)
+    case skillFile(id: String, path: String)
     // [T-ios-assistant-header-open-soul]
     case soul
     // [T-tools-master-switch]
@@ -68,68 +69,37 @@ enum SettingsDestination: Hashable {
     case mcpServerDetail(serverId: String)
 }
 
-/// Only the native value link reports a press. Neither the accessory nor a
-/// second gesture recognizer should participate in activating the route.
-private struct SettingsLinkStyle: ButtonStyle {
-    let pressChanged: (Bool) -> Void
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.onChange(of: configuration.isPressed, perform: pressChanged)
-    }
-}
-
-/// On iOS 16 the cell clears its selection ~2 frames before the path changes.
-/// Keep one local fill across that interval, never paint a second pulse on a
-/// late push. The permissions sheet uses its own button style and a direct
-/// presentation binding rather than a link.
-struct SettingsTransitionFill: ViewModifier {
-    let selected: Bool
-    var isLink = false
-    private enum Phase: Equatable { case idle, pressing, bridging, pushing }
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
+/// One full-width native button, like Permissions → Background. Only a real
+/// activation continues the same fill; cancelling a scroll never starts a hold.
+struct SettingsActionButton<Label: View>: View {
+    let action: () -> Void
+    let label: () -> Label
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: Phase = .idle
+    @State private var activated = false
 
-    @ViewBuilder private func styled(_ content: Content) -> some View {
-        if isLink {
-            content.buttonStyle(SettingsLinkStyle { pressed in
-                guard isEnabled, !selected else { return }
-                if pressed { setPhase(.pressing) }
-                else if phase == .pressing { setPhase(.bridging) }
-            })
-        } else {
-            content
+    init(action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+        self.action = action
+        self.label = label
+    }
+
+    var body: some View {
+        Button {
+            guard !activated else { return }
+            activated = true
+            action()
+        } label: {
+            label()
         }
-    }
-
-    func body(content: Content) -> some View {
-        styled(content)
-            .listRowBackground(phase != .idle && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)
-            .onChange(of: isEnabled) { if !$0 { setPhase(.idle) } }
-            .onChange(of: selected) { active in
-                if !active || !isEnabled { setPhase(.idle) }
-                else if !isLink || phase != .idle { setPhase(.pushing) }
-            }
-            .onDisappear { setPhase(.idle) }
-            .task(id: phase) {
-                let current = phase
-                guard current == .bridging || current == .pushing else { return }
-                // SwiftUI cancels the release timer when the push starts. A
-                // cancelled swipe cannot leave a row held awaiting navigation.
-                let duration: UInt64 = current == .bridging || reduceMotion ? 120_000_000 : 320_000_000
-                do { try await Task.sleep(nanoseconds: duration) }
-                catch { return }
-                guard !Task.isCancelled, phase == current else { return }
-                setPhase(.idle)
-            }
-    }
-
-    private func setPhase(_ value: Phase) {
-        guard phase != value else { return }
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { phase = value }
+        .buttonStyle(SettingsRowButtonStyle(activated: activated))
+        .onDisappear { activated = false }
+        .task(id: activated) {
+            guard activated else { return }
+            // The timeout only clears feedback. It never initiates navigation.
+            do { try await Task.sleep(nanoseconds: reduceMotion ? 120_000_000 : 320_000_000) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            activated = false
+        }
     }
 }
 
@@ -201,20 +171,34 @@ struct SettingsSheet: View {
         Self.presentStart = CFAbsoluteTimeGetCurrent()
     }
 
+    // Keep the root list's styling out of the already large body metadata.
+    // Sampled in the light appearance; dark and high contrast remain adaptive.
+    private var settingsList: AnyView {
+        let surface = Color(UIColor { traits in
+            if traits.userInterfaceStyle == .dark || traits.accessibilityContrast == .high {
+                return .systemGroupedBackground
+            }
+            return UIColor(red: 237.0 / 255, green: 238.0 / 255, blue: 245.0 / 255, alpha: 1)
+        })
+        return AnyView(List {
+            providersSection
+            appearanceSection
+            agentSection
+            storageSection
+            networkSection
+            permissionsSection
+            logsSection
+            aboutSection
+        }
+        .compatInsetGroupedList()
+        .scrollContentBackground(.hidden)
+        .background(surface.ignoresSafeArea()))
+    }
+
     var body: some View {
         let bodyStartedAt = CFAbsoluteTimeGetCurrent()
         let root = Compat14PathStack(path: $navPath) {
-            List {
-                providersSection
-                appearanceSection
-                agentSection
-                storageSection
-                networkSection
-                permissionsSection
-                logsSection
-                aboutSection
-            }
-            .compatInsetGroupedList()
+            settingsList
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -319,15 +303,16 @@ struct SettingsSheet: View {
             return settingsPage(UsageStatsView())
         case .skills:
             return settingsPage(SkillsManagementView { skillId in
-                pushSettings(.skillDetail(id: skillId))
+                guard navPath.last == .skills else { return }
+                appendSettingsDestination(.skillDetail(id: skillId), animated: true)
             })
         case .skillDetail(let skillId):
-            return settingsPage(SkillDetailView(skillId: skillId) {
-                guard !navPath.isEmpty else { return }
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { navPath.removeLast() }
+            return settingsPage(SkillDetailView(skillId: skillId) { path in
+                guard navPath.last == .skillDetail(id: skillId) else { return }
+                appendSettingsDestination(.skillFile(id: skillId, path: path), animated: true)
             })
+        case .skillFile(let id, let path):
+            return settingsPage(SkillFileScreen(skillId: id, relativePath: path))
         case .soul:
             return settingsPage(SoulSettingsView())
         case .tools:
@@ -396,15 +381,16 @@ struct SettingsSheet: View {
         }
     }
 
-    /// Deep links and page-level programmatic pushes append a typed value to
-    /// the same `NavigationPath` the native rows push onto.
+    /// Ignore a second root tap during the push. The stack still owns the
+    /// transition and the interactive back swipe; deep links restore silently.
     private func pushSettings(_ destination: SettingsDestination) {
-        appendSettingsDestination(destination)
+        guard navPath.isEmpty else { return }
+        appendSettingsDestination(destination, animated: true)
     }
 
-    private func appendSettingsDestination(_ destination: SettingsDestination) {
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
+    private func appendSettingsDestination(_ destination: SettingsDestination, animated: Bool = false) {
+        var transaction = Transaction(animation: animated ? .default : nil)
+        transaction.disablesAnimations = !animated
         withTransaction(transaction) {
             navPath.append(destination)
         }
@@ -418,31 +404,29 @@ struct SettingsSheet: View {
         }
     }
 
-    /// A native value-driven disclosure row in the list. This is deliberately
-    /// `NavigationLink(value:)`, NOT `NavigationLink { settingsDestination(...) }`:
-    /// the closure form gives every root row a generic Destination equal to the
-    /// entire nested conditional settings-switch view. On iOS 16.0.2 opening
-    /// Settings made Swift's runtime demangle that recursive generic metadata
-    /// on the main thread until stack exhaustion (EXC_BAD_ACCESS/SIGSEGV in
-    /// `_gatherGenericParameterCounts` / `decodeGenericArgs`). The root already
-    /// registers `navigationDestination(for: SettingsDestination.self)`; value
-    /// links share that single route enum (including `.providerDefinitions`),
-    /// keep the destination lazy, and retain UIKit's full-row touch target.
-    /// The fill follows only the first push, not deeper route changes.
+    /// No cell-selection highlight competing with our button. Erase both the
+    /// label and row; never instantiate a destination in the root list.
     private func settingsNavigationRow<Label: View>(
         _ destination: SettingsDestination,
         id: String,
         @ViewBuilder label: () -> Label
     ) -> AnyView {
-        AnyView(NavigationLink(value: destination) {
-            label()
-                .font(.body)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+        let title = AnyView(label())
+        return AnyView(SettingsActionButton {
+            pushSettings(destination)
+        } label: {
+            HStack(spacing: 8) {
+                title.frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
         }
         .foregroundColor(.primary)
+        .listRowInsets(EdgeInsets())
         .accessibilityIdentifier(id)
-        .modifier(SettingsTransitionFill(selected: navPath.first == destination, isLink: true))
         .id(id))
     }
 
@@ -464,7 +448,7 @@ struct SettingsSheet: View {
                 Label { Text("Token Usage") } icon: { SettingsRowIcon(symbol: "chart.line.uptrend.xyaxis", size: 10.5, color: .green) }
             }
         } header: {
-            Text("LLM Providers")
+            Text(AppLocalized("AI Providers")).textCase(nil)
         } footer: {
             Text("Configure which models the agent uses, manage API keys & OAuth for each provider, and create model groups for fallback or load balancing.")
         })
@@ -487,7 +471,7 @@ struct SettingsSheet: View {
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
     private var agentSection: AnyView {
-        AnyView(Section(header: Text("Agent Runtime")) {
+        AnyView(Section(header: Text(AppLocalized("Agent Runtime")).textCase(nil)) {
             // [T-tools-granular-switches] First row: per-tool switches.
             settingsNavigationRow(.tools, id: "settings.agent.tools") {
                 Label {
@@ -512,6 +496,15 @@ struct SettingsSheet: View {
                     // wider person.2.wave.2 reached the edge of the 21pt
                     // circle at this section's icon size.
                     SettingsRowIcon(symbol: HelperAccent.glyph, size: 10.5, color: HelperAccent.color)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            settingsNavigationRow(.contextManagement, id: "settings.agent.contextManagement") {
+                Label {
+                    Text(AppLocalized("Context Management"))
+                } icon: {
+                    SettingsRowIcon(symbol: "arrow.down.right.and.arrow.up.left", size: 10.5, color: .teal)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -541,15 +534,6 @@ struct SettingsSheet: View {
                     Text("Memory")
                 } icon: {
                     SettingsRowIcon(symbol: "brain.head.profile", size: 10.5, color: .purple)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            settingsNavigationRow(.contextManagement, id: "settings.agent.contextManagement") {
-                Label {
-                    Text(AppLocalized("Context Management"))
-                } icon: {
-                    SettingsRowIcon(symbol: "text.alignleft", size: 10.5, color: .indigo)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())

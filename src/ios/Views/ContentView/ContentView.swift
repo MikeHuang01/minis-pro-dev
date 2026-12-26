@@ -321,6 +321,7 @@ struct ContentView: View {
     // showSettings consolidated into activeToolSheet (.settings)
     @State var showTerminal = false
     @State var showAlarmList = false
+    @AppStorage(AgentToolSwitch.scheduled.key) var homeSchedulesEnabled = AgentToolSwitch.scheduled.defaultValue
     @State var hasAlarms = false
     @State var activeToolSheet: ToolSheet?
     #if DEBUG

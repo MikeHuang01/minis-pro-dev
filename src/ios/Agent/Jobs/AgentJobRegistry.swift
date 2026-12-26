@@ -110,18 +110,18 @@ enum AgentJobState: String {
 @MainActor
 final class AgentJob: Identifiable {
     let id: String
-    let label: String?
+    fileprivate(set) var label: String?
     let origin: AgentJobOrigin
-    let trigger: AgentJobTrigger
+    fileprivate(set) var trigger: AgentJobTrigger
     let target: AgentJobTarget
     /// The prompt text for prompt-carrying targets (nil for `.rerun`).
-    let prompt: String?
+    fileprivate(set) var prompt: String?
     /// Mutable: a wait-mode helper converts to `.followUpParent` when the
     /// user sends a follow-up while it is still running.
     var then: AgentJobThen
     /// User-facing title (helper `tool_title`, scheduled `--label`); shows on
     /// the capsule and in the completion header.
-    let title: String
+    fileprivate(set) var title: String
 
     private(set) var state: AgentJobState = .pending
     private(set) var firedCount = 0
@@ -474,6 +474,51 @@ final class AgentJobRegistry: ObservableObject {
 
     func job(id: String) -> AgentJob? { jobs[id] }
 
+    // Keep the job identity, destination, fire log and downstream completion
+    // hooks. Replacing a job through cancel/register would trigger those hooks.
+    @discardableResult
+    func reviseSchedule(_ job: AgentJob, expectedRun: Int, expectedEnabled: Bool,
+                        expectedNext: Date?, title: String, prompt: String,
+                        trigger: AgentJobTrigger, first: Date, adjustSchedule: Bool) -> Bool {
+        guard jobs[job.id] === job, job.origin == .cli, job.state == .pending,
+              job.trigger != .immediate, !job.fireInFlight, !job.target.isChildOfCurrent,
+              !ScheduledTaskDetailStore.isProcessingNow(job), !ScheduledJobRunner.isQueuedNow(job),
+              job.presetToolCall == nil, !prompt.isEmpty, !title.isEmpty,
+              job.isEnabled == expectedEnabled, job.nextFireAt == expectedNext,
+              ScheduledJobRunner.runsDone(job) == expectedRun,
+              AgentToolSwitch.scheduled.isEnabled, !RootfsMaintenanceState.shared.isActive,
+              first > Date() else { return false }
+        switch job.target { case .new, .followUp: break; default: return false }
+        switch job.trigger { case .once, .loop, .cron: break; default: return false }
+        let remaining: Int?
+        switch trigger {
+        case .once(let after):
+            guard after > 0, after <= ScheduledJobRunner.maxDurationSeconds else { return false }
+            remaining = nil
+        case .loop(let seconds, let total):
+            guard seconds >= 60, seconds <= ScheduledJobRunner.maxDurationSeconds,
+                  total.map({ $0 > expectedRun }) ?? true else { return false }
+            remaining = total.map { $0 - expectedRun }
+        case .cron(let hour, let minute, let days, _, _):
+            guard (0...23).contains(hour), (0...59).contains(minute), days.isSubset(of: Set(1...7)) else { return false }
+            remaining = nil
+        default: return false
+        }
+        job.remaining = remaining
+        job.label = title
+        job.title = title
+        job.prompt = prompt
+        job.trigger = trigger
+        if job.isEnabled {
+            ScheduledJobRunner.arm(job, firstFireAt: first)
+        } else if adjustSchedule {
+            if case .cron = trigger { job.pausedFireDelay = nil }
+            else { job.pausedFireDelay = max(0, first.timeIntervalSinceNow) }
+        }
+        objectWillChange.send()
+        return true
+    }
+
     func job(label: String) -> AgentJob? {
         jobs.values
             .filter { $0.label == label && ($0.state == .pending || $0.state == .running) }
@@ -497,7 +542,10 @@ final class AgentJobRegistry: ObservableObject {
     func setEnabled(jobId: String, enabled: Bool) {
         guard let job = jobs[jobId] else { return }
         if !enabled, job.isEnabled {
-            job.pausedFireDelay = job.nextFireAt.map { max(0, $0.timeIntervalSinceNow) }
+            // Calendar schedules resume at the next matching local clock slot,
+            // not at an arbitrary time shifted by the duration of the pause.
+            if case .cron = job.trigger { job.pausedFireDelay = nil }
+            else { job.pausedFireDelay = job.nextFireAt.map { max(0, $0.timeIntervalSinceNow) } }
         }
         job.isEnabled = enabled && AgentToolSwitch.scheduled.isEnabled
         if enabled {
@@ -968,6 +1016,11 @@ final class AgentJobRegistry: ObservableObject {
     /// otherwise see a timer end. Cheap (a pass over a small map); the tracker
     /// publishes only when a set actually changes.
     func jobsDidChange() {
+        let enabledCount = jobs.values.reduce(into: 0) { count, job in
+            if job.origin == .cli && job.trigger != .immediate && job.isEnabled &&
+                (job.state == .pending || job.state == .running) { count += 1 }
+        }
+        if enabledScheduleCount != enabledCount { enabledScheduleCount = enabledCount }
         SessionActivityTracker.shared.setJobSessions(scheduled: sessionsKeptActiveBySchedule,
                                                      delegating: parentsWithActiveChildren)
         // [T-scheduled-banner] The chat's top banner shows the next of these.
@@ -997,7 +1050,8 @@ final class AgentJobRegistry: ObservableObject {
                 if job.state == .pending { ScheduledJobRunner.arm(job, firstFireAt: firstFireAt) }
             } else if job.isEnabled {
                 ScheduledTaskGate.remember(jobId: job.id)
-                job.pausedFireDelay = job.nextFireAt.map { max(0, $0.timeIntervalSinceNow) }
+                if case .cron = job.trigger { job.pausedFireDelay = nil }
+                else { job.pausedFireDelay = job.nextFireAt.map { max(0, $0.timeIntervalSinceNow) } }
                 job.isEnabled = false
                 job.task?.cancel()
                 job.task = nil
@@ -1015,6 +1069,7 @@ final class AgentJobRegistry: ObservableObject {
     /// with them without polling; the banner reads each job's next fire time
     /// itself, once a second.
     @Published private(set) var activeScheduleJobIdsBySession: [String: Set<String>] = [:]
+    @Published private(set) var enabledScheduleCount = 0
 
     private var activeScheduleJobIdsByChat: [String: Set<String>] {
         var out: [String: Set<String>] = [:]

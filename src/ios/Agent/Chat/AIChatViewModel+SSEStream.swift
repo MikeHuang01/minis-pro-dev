@@ -618,8 +618,14 @@ extension AIChatViewModel {
         // [T-stream-watchdog-single-timer] One watchdog per stream (see
         // StreamStallWatchdog): a 1s tick checks how long the loop has been
         // waiting for the next event and fires once that passes the timeout.
+        // Both OpenAIAgentProvider parsers exclusively use streamRaw. Its
+        // transport times every byte, including partial lines; racing it with
+        // an event timer would falsely time out a healthy fragmented response.
+        // Never synthesize a model event for a byte (would corrupt TTFT).
+        let transportOwnsIdle = provider is OpenAIAgentProvider
         let stallWatchdog = StreamStallWatchdog()
         let stallTick = Task {
+            guard !transportOwnsIdle else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let waitStart = stallWatchdog.waitStart else { continue }
@@ -645,20 +651,23 @@ extension AIChatViewModel {
         defer { stallTick.cancel() }
         do {
         while true {
-            stallWatchdog.beginWait(at: Date())
-            let maybeEvent: AgentStreamEvent? = try await withThrowingTaskGroup(of: AgentStreamEvent?.self) { group in
-                group.addTask { try await iterBox.next() }
-                group.addTask {
-                    // No timer here: suspends until the watchdog fires (throws)
-                    // or the event above wins and cancelAll() releases it.
-                    try await stallWatchdog.wait()
-                    return nil
+            let maybeEvent: AgentStreamEvent?
+            if transportOwnsIdle {
+                maybeEvent = try await iterBox.next()
+            } else {
+                stallWatchdog.beginWait(at: Date())
+                maybeEvent = try await withThrowingTaskGroup(of: AgentStreamEvent?.self) { group in
+                    group.addTask { try await iterBox.next() }
+                    group.addTask {
+                        try await stallWatchdog.wait()
+                        return nil
+                    }
+                    let result = try await group.next()!
+                    group.cancelAll()
+                    return result
                 }
-                let result = try await group.next()!
-                group.cancelAll()
-                return result
+                stallWatchdog.endWait()
             }
-            stallWatchdog.endWait()
             guard let event = maybeEvent else { break }
             try Task.checkCancellation()
             // [T-ios-composer-telemetry-ttft] 真实输出事件一到就按墙钟打点，

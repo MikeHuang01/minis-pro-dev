@@ -144,40 +144,39 @@ check("the file picker import/update path refreshes the snapshot",
 check("renaming refreshes the snapshot",
       detail.contains("store.renameSkill(skillId, newName: newName)\n        refreshUpdatedAgo()\n        reloadDetailSnapshot()"))
 
-// MARK: 3. File rows present an independent UIKit host and refresh the detail after save
-//
-// [R19.2-skill-file-host] R19 still pushed a UIViewControllerRepresentable
-// into the SwiftUI list; the device log reached skills.file.load.end(3896)
-// then grew 87→2340 MB before didAppear. R19.2 drops the SwiftUI destination
-// entirely: the row is a plain Button that asks UIKit to present a
-// full-screen UINavigationController. Editable TextKit is only created after
-// the user taps Edit, and only for bounded file sizes.
+// MARK: 3. A path-only route, bounded viewport and independently hosted editor
 
 let fileRow = section(detail, from: "Section(header: Text(LKey(\"Files\"))) {", to: "if let updateError {") ?? ""
 check("the file row is a plain Button, not a NavigationLink destination in the List",
       !fileRow.isEmpty
-      && fileRow.contains("Button {")
-      && fileRow.contains("SkillFileEditorPresenter.present(skillId: skillId,")
+      && fileRow.contains("SettingsActionButton {")
+      && fileRow.contains("onOpenFile(relativePath)")
       && !fileRow.contains("NavigationLink")
       && !fileRow.contains("SkillFileDetailView"))
-check("the file row still refreshes the parent snapshot after a successful save",
-      fileRow.contains("relativePath: relativePath) {")
-      && fileRow.contains("refreshUpdatedAgo()")
-      && fileRow.contains("reloadDetailSnapshot()"))
+check("the parent refreshes its snapshot on return, not while laying out the file row",
+      detail.contains(".onAppear {\n            refreshUpdatedAgo()")
+      && detail.contains("reloadDetailSnapshot()\n        }\n        .onDisappear")
+      && !fileRow.contains("readSkillFile("))
 let fileEditor = readIOS("Views/Skills/SkillFileEditorView.swift")
-check("no SwiftUI representable / navigation wrapper remains around the file screen",
-      !fileEditor.contains("UIViewControllerRepresentable")
+check("the SwiftUI bridge cannot measure file contents through a text binding or a second stack",
+      fileEditor.contains("struct SkillPreviewViewport: UIViewControllerRepresentable")
+      && fileEditor.contains("return CGSize(width: width, height: height)")
+      && fileEditor.contains("func updateUIViewController(_ controller: SkillFilePreviewViewController, context: Context) {}")
+      && !fileEditor.contains("@Binding") && !fileEditor.contains("@ObservedObject")
       && !fileEditor.contains("struct SkillFileEditorView")
       && !fileEditor.contains("NavigationStack")
       && !fileEditor.contains("NavigationView"))
-check("UIKit host presents a full-screen UINavigationController itself",
-      fileEditor.contains("enum SkillFileEditorPresenter")
-      && fileEditor.contains("let nav = UINavigationController(rootViewController: preview)")
+check("only editing opens a full-screen navigation controller",
+      fileEditor.contains("func editTapped()")
+      && fileEditor.contains("let nav = UINavigationController(rootViewController: editor)")
       && fileEditor.contains("nav.modalPresentationStyle = .fullScreen")
-      && fileEditor.contains("top.present(nav, animated: true)"))
+      && fileEditor.contains("present(nav, animated: true)")
+      && !fileEditor.contains("UINavigationController(rootViewController: preview)"))
 check("the preview is read-only and paginated before any editable text view exists",
       fileEditor.contains("final class SkillFilePreviewViewController: UIViewController")
-      && fileEditor.contains("private let contentLabel = UILabel()")
+      && fileEditor.contains("class SkillTextCell: UITableViewCell")
+      && fileEditor.contains("let contentLabel = UILabel()")
+      && fileEditor.contains("tableView.dequeueReusableCell(withIdentifier: \"chunk\", for: indexPath)")
       && fileEditor.contains("SkillFilePaginator.paginate(loaded)")
       && fileEditor.contains("static let pageCharBudget = 2000")
       && !fileEditor.contains("textView.text = loaded"))
@@ -207,9 +206,17 @@ check("diagnostics never log file content, only hashes and counts",
       fileEditor.contains("chars=\\(stats.utf16Count) lines=\\(stats.lineCount) maxLine=\\(stats.maxLineLength)")
       && !fileEditor.contains("detail: page.text")
       && !fileEditor.contains("detail: loaded"))
-check("detail Done delegates to route pop while retaining standalone dismiss fallback",
-      detail.contains("if let onDone { onDone() }")
-      && detail.contains("else { presentationMode.wrappedValue.dismiss() }"))
+check("detail inherits the native Back button; only confirmed deletion explicitly dismisses it",
+      !detail.contains("onDone") && !detail.contains(".navigationBarBackButtonHidden")
+      && detail.contains("store.deleteSkill(skillId)\n                presentationMode.wrappedValue.dismiss()"))
+check("localized detail labels do not rely on CompatLabeledContent translating strings",
+      ["Version", "Last Modified", "Source"].allSatisfy { detail.contains("CompatLabeledContent(AppLocalized(\"\($0)\")") })
+let badges = section(skills, from: "private func importSourceBadge(", to: "private struct SkillRowPressed:") ?? ""
+check("badges preserve source provenance and never infer built-in status from the name",
+      badges.contains("switch source") && badges.contains("case .session:") && !badges.contains("skill.name")
+      && badges.contains("resolve(\"doc.text\")") && badges.contains("resolve(\"doc\")")
+      && badges.contains("resolve(\"shippingbox\")") && badges.contains("resolve(\"link\")")
+      && !badges.contains("bubble.left"))
 
 if failures > 0 {
     print("R15SkillsFreezeTests FAILED (\(failures))")

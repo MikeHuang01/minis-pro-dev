@@ -35,7 +35,7 @@ struct OffloadPermissionSettingsView: View {
                 // still visually a settings link (icon + native-looking chevron),
                 // its title/back come from the destination's own nav bar, and the
                 // destination is not constructed until `isBackgroundSheetPresented` flips.
-                Button {
+                SettingsActionButton {
                     isBackgroundSheetPresented = true
                 } label: {
                     HStack(spacing: 8) {
@@ -54,10 +54,7 @@ struct OffloadPermissionSettingsView: View {
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
-                // Touch alone never arms a hold: a scroll can cancel this button.
-                .buttonStyle(SettingsRowButtonStyle())
                 .listRowInsets(EdgeInsets())
-                .modifier(SettingsTransitionFill(selected: isBackgroundSheetPresented))
             }
 
             Section {

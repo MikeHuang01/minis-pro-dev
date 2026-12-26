@@ -1196,10 +1196,16 @@ final class ProviderDefinitionRuntime {
 
     private static func extractBotValue(in body: String, propertyPattern: String) -> BotValue? {
         guard let regex = try? NSRegularExpression(pattern: propertyPattern) else { return nil }
-        let ns = body as NSString
-        guard let match = regex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
-        let open = match.range.location + match.range.length - 1
-        guard let close = Self.matchingDelimiter(in: ns, open: open, openChar: 0x5B, closeChar: 0x5D) else { return nil }
+            let ns = body as NSString
+            guard let match = regex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+            let open = match.range.location + match.range.length - 1
+            // `fields/models/rules` are arrays (`[`…`]`); official
+            // `static capabilities` is an object (`{`…`}`). This helper used
+            // to hard-code square brackets, so capabilities were always nil.
+            let openChar = ns.character(at: open)
+            let closeChar: unichar = openChar == 0x7B ? 0x7D : 0x5D
+            guard openChar == 0x5B || openChar == 0x7B,
+                  let close = Self.matchingDelimiter(in: ns, open: open, openChar: openChar, closeChar: closeChar) else { return nil }
         let literal = ns.substring(with: NSRange(location: open, length: close - open + 1))
         return Self.parseJSValue(literal)
     }
@@ -1278,6 +1284,9 @@ final class ProviderDefinitionRuntime {
                 }
             }
             model.provider = (o["provider"] ?? o["vendor"])?.stringValue
+            // [R19.7 BOT-OFFICIAL] Per-model `capabilities` is a nested literal
+            // object; preserve it for the deny-only capability resolver.
+            model.capabilities = o["capabilities"]
             models.append(model)
         }
         return models

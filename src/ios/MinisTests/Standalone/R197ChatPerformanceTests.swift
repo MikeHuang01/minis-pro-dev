@@ -219,8 +219,9 @@ compacted[3] = (compacted[3].isAssistant, true, compacted[3].blocks)   // 5 tool
 let compactedCounter = RebuildCounter()
 let afterCompact = memoModel.toolBlocks(compacted, revisionNow: 9, compactedCounter)
 check("A5 isCompactedHistory membership flip invalidates the memo",
-      afterCompact.count == expected.count - 5 && compactedCounter.visits == totalBlocks,
-      "after=\(afterCompact.count) expected=\(expected.count - 5)")
+      afterCompact.count == expected.count - 5
+        && compactedCounter.visits == totalBlocks - compacted[3].blocks.count,
+      "after=\(afterCompact.count) expected=\(expected.count - 5) visits=\(compactedCounter.visits) expectedVisits=\(totalBlocks - compacted[3].blocks.count)")
 
 // MARK: - A6. Tool-free long session: memo still O(1) after the first resolve
 

@@ -119,7 +119,7 @@ struct ProviderDefinitionViews: View {
                     }
                 }
             }
-            Section(header: Text(AppLocalized("Add"))) {
+            Section {
                 Button { showImporter = true } label: { Label(AppLocalized("Import file"), systemImage: "doc.badge.plus") }
                 HStack {
                     TextField("https://example.com/provider.js", text: $urlText).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -127,6 +127,8 @@ struct ProviderDefinitionViews: View {
                 }
                 Button { importClipboard() } label: { Label(AppLocalized("Paste from Clipboard"), systemImage: "doc.on.clipboard") }
                 Button { installTemplate() } label: { Label(AppLocalized("Start from Template"), systemImage: "sparkles") }
+            } header: {
+                Text(AppLocalized("Add"))
             } footer: {
                 Text(AppLocalized("Definition files run their own code in the app, can see full conversations and provider keys, and can connect to any address. Install only files you trust. You can also ask your assistant to write one."))
             }

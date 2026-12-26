@@ -2,9 +2,6 @@ import Foundation
 
 /// Source-contract checks for the R19.7 provider-definition settings page.
 /// Run with: swift src/ios/MinisTests/Standalone/R197ProviderDefinitionAlignmentTests.swift
-@main
-struct R197ProviderDefinitionAlignmentTests {
-    static func main() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -27,7 +24,7 @@ struct R197ProviderDefinitionAlignmentTests {
 
         let toggle = definition.range(of: "Toggle(AppLocalized(\"Use AI Provider Definition Files\")")?.lowerBound
         let installed = definition.range(of: "AppLocalized(\"No definition files installed\")")?.lowerBound
-        let add = definition.range(of: "Section(header: Text(AppLocalized(\"Add\")))")?.lowerBound
+        let add = definition.range(of: "Text(AppLocalized(\"Add\"))")?.lowerBound
         let clear = definition.range(of: "AppLocalized(\"Clear All Logs and Traces\")")?.lowerBound
         check("definition page order is toggle → installed → add → clear", {
             guard let toggle, let installed, let add, let clear else { return false }
@@ -79,5 +76,5 @@ struct R197ProviderDefinitionAlignmentTests {
             exit(1)
         }
         print("R197ProviderDefinitionAlignmentTests passed")
-    }
-}
+
+

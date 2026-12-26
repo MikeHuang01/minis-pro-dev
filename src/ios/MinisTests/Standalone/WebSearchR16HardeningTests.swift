@@ -61,7 +61,7 @@ check("web_search schema explains provider-native adapters may return fewer",
 // unrelated URL-building code cannot satisfy them by accident.
 let bodyDeclaration = service.range(of: "var body: [String: Any] = [:]")
 let responsesSwitchStart = bodyDeclaration.flatMap { service.range(of: "case \"openaiResponses\":", range: $0.upperBound..<service.endIndex) }
-let chatSwitchStart = responsesSwitchStart.flatMap { service.range(of: "case \"openaiChat\":", range: $0.upperBound..<service.endIndex) }
+  let chatSwitchStart = responsesSwitchStart.flatMap { service.range(of: "case \"openaiChat\", \"openRouter\", \"xAI\":", range: $0.upperBound..<service.endIndex) }
 let chatSwitchEnd = chatSwitchStart.flatMap { service.range(of: "case \"gemini\":", range: $0.upperBound..<service.endIndex) }
 let geminiSwitchEnd = chatSwitchEnd.flatMap { service.range(of: "default:", range: $0.upperBound..<service.endIndex) }
 let responsesSwitchBody = responsesSwitchStart.flatMap { start in
@@ -149,7 +149,7 @@ check("Search loop records failed native mismatch results and continues to the n
       && !service.contains("errors.append(result.output)")
       && service.contains("return Result(output: \"Error: all Web Search sources failed. \" + errors.joined(separator: \" | \"), success: false)"))
 
-let usabilityStart = service.range(of: "static func isAdapterUsable(")
+let usabilityStart = service.range(of: "static func adapterUsableWithoutProviderGate(")
 let usabilityEnd = usabilityStart.flatMap { service.range(of: "    enum Provider:", range: $0.upperBound..<service.endIndex) }
 let usabilityBody = usabilityStart.flatMap { start in
     usabilityEnd.map { String(service[start.lowerBound..<$0.lowerBound]) }

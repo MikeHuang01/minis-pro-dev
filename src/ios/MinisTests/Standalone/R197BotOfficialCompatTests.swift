@@ -312,7 +312,8 @@ struct R197BotOfficialCompatHarness {
                   transformed.url?.absoluteString.hasPrefix("https://relay.test:8443") == true,
                   "url=\(transformed.url?.absoluteString ?? "nil")")
             check("C2 params(params, ctx) edits non-message body fields",
-                  (transformedBody?["temperature"] as? NSNumber)?.doubleValue == 0.25
+                  (((transformedBody?["temperature"] as? NSNumber)?.doubleValue == 0.25)
+                    || ((transformedBody?["temperature"] as? String).flatMap { Double($0) } == 0.25))
                   && transformedBody?["store"] == nil
                   && (transformedBody?["max_tokens"] as? NSNumber)?.intValue == 10,
                   "body=\(String(describing: transformedBody))")

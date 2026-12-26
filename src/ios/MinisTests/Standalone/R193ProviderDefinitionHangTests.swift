@@ -58,11 +58,11 @@ check("definition page has no identity churn in its refresh path",
       !view.contains(".id(refreshId)") && !view.contains("refreshId = UUID()"))
 check("main page still refreshes on appear via one memory snapshot",
       view.contains("let counts = reload()")
-      && view.contains("let snapshot = ProviderDefinitionRuntime.shared.snapshot()")
-      && view.contains("if definitions != snapshot.definitions { definitions = snapshot.definitions }")
-      && view.contains("return (snapshot.definitions.count, snapshot.entries.count)"))
+      && view.contains("let latest = ProviderDefinitionRuntime.shared.definitions")
+      && view.contains("if definitions != latest { definitions = latest }")
+      && view.contains("return latest.count"))
 check("refresh is idempotent: unchanged empty snapshots do not invalidate state",
-      view.contains("if definitions != snapshot.definitions { definitions = snapshot.definitions }")
+      view.contains("if definitions != latest { definitions = latest }")
       && !view.contains("@State private var entries")
       && !view.contains("reload(); reload()") && !view.contains("onChange(of: definitions)"))
 check("main page does not observe ProviderConfigStore or expand instances inline",
@@ -152,7 +152,7 @@ check("onRequest/onResponse/onStreamEvent inputs expose the documented fields",
       && executorBlock.contains("\"providerId\": providerId, \"url\": urlString, \"status\": statusCode, \"line\": line"))
 check("Bot class-style shims, metadata extraction and headers/config bridge exist",
       runtime.contains("private static func extractBotMetadata(from source: String)")
-      && runtime.contains("var OpenAIResponsesProvider = __MinisProviderBase")
+      && runtime.contains("class OpenAIResponsesProvider extends Provider {}")
       && runtime.contains("function registerProvider(cls)")
       && runtime.contains("function __minisPdCallBotHeaders(headersJson, ctxJson)")
       && runtime.contains("var result = instance.headers(headers, ctx)")

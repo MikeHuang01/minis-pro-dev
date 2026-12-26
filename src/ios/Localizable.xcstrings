@@ -1,6 +1,29 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Download failed or file is too large (1 MB limit)" : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download failed or file is too large (1 MB limit)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载失败或文件过大（上限 1 MB）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下載失敗或檔案過大（上限 1 MB）"
+          }
+        }
+      }
+    },
     "Log Provider Definition" : {
       "extractionState": "manual",
       "localizations": {

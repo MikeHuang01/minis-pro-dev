@@ -22,8 +22,8 @@
 //   C. applySnapshot's seed loop called `messages.first(where: { $0.id == msgId })`
 //      once per user row → O(N²). Replaced by an O(N) `messageById` dictionary.
 //
-// Static-only harness: it compiles the Foundation-only revision block from
-// shipping source and executes a model of the exact predicates; it does not
+// This harness checks the shipping revision block by source contract and
+// executes a model of the predicates; it does not
 // claim an Xcode/simulator run or a device measurement.
 import Foundation
 
@@ -99,6 +99,19 @@ check("A3 both call sites share the memo (no independent re-scan)",
       messagesArea.contains("toolPreviewMemo.toolBlocks(in: vm.messages)")
         && !messagesArea.contains("$0.blocks.contains { $0.toolStatus != nil }")
         && !messagesArea.contains("flatMap { $0.blocks.filter { $0.toolStatus != nil } }"))
+
+let previewGate = between(messagesArea, "private var floatingToolBlocks: [AssistantBlock] {", "\n    }")
+let previewHost = between(messagesArea, "var floatingToolPreview: some View {", "// MARK: - Floating Speech Button")
+check("A3 disabled and empty previews skip the sole memo lookup",
+      previewGate.contains("guard toolStatusBarEnabled, !vm.messages.isEmpty else { return [] }\n        return toolPreviewMemo.toolBlocks(in: vm.messages)")
+        && messagesArea.components(separatedBy: "toolPreviewMemo.toolBlocks(").count == 2)
+check("A3 overlay layout and toolbar share the gate; completed tools remain visible",
+      messagesArea.contains("let hasFloatingPreview = !floatingToolBlocks.isEmpty")
+        && previewHost.contains("let allToolBlocks = floatingToolBlocks\n        if !allToolBlocks.isEmpty {")
+        && previewHost.contains("FloatingToolBar(toolBlocks: allToolBlocks")
+        && !["isProcessing", "isStreaming", "toolPreviewEnabled"].contains(where: {
+            previewGate.contains($0) || previewHost.contains($0)
+        }))
 
 // MARK: - B/C. applySnapshot no longer re-scans inside its loops
 

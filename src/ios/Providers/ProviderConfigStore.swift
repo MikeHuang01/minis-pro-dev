@@ -1987,8 +1987,17 @@ final class ProviderConfigStore: ObservableObject {
         // re-add them via reconcileDefinitionModels below, so a refresh can
         // never mark them unavailable, duplicate them, or delete them.
         let definitionModelIds = Set(ProviderDefinitionRuntime.shared.botModels(for: instanceId).map(\.id))
-        let existing = Self.collapsingRepeatedEntries(
-            config.modelEntries.filter { $0.providerInstanceId == instanceId && !definitionModelIds.contains($0.baseModel.id) })
+        let allExisting = Self.collapsingRepeatedEntries(config.modelEntries.filter { $0.providerInstanceId == instanceId })
+        // A same-ID vendor response adopts the existing entry (UUID and user
+        // overrides included). Never recreate or drop a definition-only row
+        // while rebuilding the vendor catalog.
+        let owned = Self.definitionOwnership(for: instanceId)
+        let preservedDefinitions = allExisting.filter {
+            !seenModelIds.contains($0.baseModel.id) && (definitionModelIds.contains($0.baseModel.id)
+                || owned[$0.baseModel.id] == $0.uuid)
+        }
+        let preservedUUIDs = Set(preservedDefinitions.map(\.uuid))
+        let existing = allExisting.filter { !preservedUUIDs.contains($0.uuid) }
         // Capture UUIDs that existed before the refresh. Any that are absent afterward
         // must be pruned from groups / agent-loop list so stale references don't linger.
         let existingEntryIds = Set(existing.map(\.id))
@@ -2050,6 +2059,7 @@ final class ProviderConfigStore: ObservableObject {
             )
         }
         config.modelEntries.append(contentsOf: newEntries)
+        config.modelEntries.append(contentsOf: preservedDefinitions)
 
         // [T-model-absence-grace] Catalog entries the provider did NOT list this
         // time are KEPT, marked unavailable, and only deleted once the absence
@@ -2205,7 +2215,7 @@ final class ProviderConfigStore: ObservableObject {
         }
 
         // Re-attach Bot-defined models (if any definition still provides them).
-        _ = reconcileDefinitionModels(for: instanceId, persist: false)
+        _ = reconcileDefinitionModels(for: instanceId, persist: false, vendorIDs: seenModelIds)
         save()
         // `removed` is what really left the list now; a model the provider
         // merely stopped listing stays for the grace window and is `unlisted`.
@@ -2215,7 +2225,41 @@ final class ProviderConfigStore: ObservableObject {
 
     // MARK: - [R19.6 BOT-ENGINE] Provider-definition (Bot) models
 
-    private static let definitionAppliedModelsKeyPrefix = "modelProviderDefinition.appliedModels."
+    // R19.7 recorded *all advertised IDs*, including existing API entries.
+    // Do not migrate that ambiguous list into deletion authority. Only the
+    // exact locally-created UUID can be removed by a later reconciliation.
+    private static let definitionAppliedModelsKeyPrefix = "modelProviderDefinition.ownedUUIDs.v2."
+
+    private static func definitionOwnership(for instanceId: String) -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: definitionAppliedModelsKeyPrefix + instanceId) as? [String: String] ?? [:]
+    }
+
+    static func definitionModelChanges(instance: ProviderInstance, entries: [ModelEntry],
+                                       provided: [ProviderDefinitionRuntime.BotModel],
+                                       previous: [String: String], vendorIDs: Set<String>)
+        -> (removed: Set<String>, added: [ModelEntry], owned: [String: String]) {
+        let providedIDs = Set(provided.map(\.id))
+        var removed = Set<String>()
+        var added: [ModelEntry] = []
+        var owned: [String: String] = [:]
+        var existing = Set<String>()
+        for entry in entries where entry.providerInstanceId == instance.id {
+            let id = entry.baseModel.id
+            if previous[id] == entry.uuid, !vendorIDs.contains(id), !entry.isUserModified,
+               entry.userModifiedAt == nil {
+                if !providedIDs.contains(id) { removed.insert(entry.uuid); continue }
+                owned[id] = entry.uuid
+            }
+            existing.insert(id)
+        }
+        for bot in provided where existing.insert(bot.id).inserted {
+            let entry = ModelEntry(providerInstanceId: instance.id,
+                                   model: definitionLLMModel(from: bot, instance: instance))
+            added.append(entry)
+            owned[bot.id] = entry.uuid
+        }
+        return (removed, added, owned)
+    }
 
     /// Convert a Bot-declared model into the app's LLMModel shape.
     static func definitionLLMModel(from bot: ProviderDefinitionRuntime.BotModel,
@@ -2249,37 +2293,32 @@ final class ProviderConfigStore: ObservableObject {
     ///
     /// - Returns: true when `config.modelEntries` changed.
     @discardableResult
-    func reconcileDefinitionModels(for instanceId: String? = nil, persist: Bool = true) -> Bool {
+    func reconcileDefinitionModels(for instanceId: String? = nil, persist: Bool = true,
+                                   vendorIDs: Set<String> = []) -> Bool {
         let runtime = ProviderDefinitionRuntime.shared
         let defaults = UserDefaults.standard
         var changed = false
         for instance in config.instances where instanceId == nil || instance.id == instanceId {
             let provided = runtime.botModels(for: instance.id)
-            let providedIds = Set(provided.map(\.id))
             let key = Self.definitionAppliedModelsKeyPrefix + instance.id
-            let previous = Set(defaults.stringArray(forKey: key) ?? [])
-            let stale = previous.subtracting(providedIds)
-            if !stale.isEmpty {
-                let before = config.modelEntries.count
-                config.modelEntries.removeAll { entry in
-                    entry.providerInstanceId == instance.id
-                        && stale.contains(entry.baseModel.id)
-                        && !entry.isCustom && entry.overrides.isEmpty && !entry.isHidden
+            let previous = Self.definitionOwnership(for: instance.id)
+            guard !previous.isEmpty || !provided.isEmpty else { continue }
+            let changes = Self.definitionModelChanges(instance: instance, entries: config.modelEntries,
+                                                       provided: provided, previous: previous, vendorIDs: vendorIDs)
+            if !changes.removed.isEmpty {
+                // An unavailable local definition is not a user-initiated
+                // model deletion. Preserve group/session composite references
+                // for re-enable and do not emit cross-device tombstones.
+                config.modelEntries.removeAll {
+                    $0.providerInstanceId == instance.id && changes.removed.contains($0.uuid)
                 }
-                if config.modelEntries.count != before { changed = true }
-            }
-            var existingIds = Set(config.modelEntries
-                .filter { $0.providerInstanceId == instance.id }
-                .map { $0.baseModel.id })
-            for bot in provided where !existingIds.contains(bot.id) {
-                config.modelEntries.append(ModelEntry(
-                    providerInstanceId: instance.id,
-                    model: Self.definitionLLMModel(from: bot, instance: instance)))
-                existingIds.insert(bot.id)
                 changed = true
-                logger.info("[ModelList] definition model added: instance=\(instance.label)(\(instance.id.prefix(8))) model=\(bot.id)")
             }
-            defaults.set(Array(providedIds), forKey: key)
+            if !changes.added.isEmpty {
+                config.modelEntries.append(contentsOf: changes.added)
+                changed = true
+            }
+            if changes.owned != previous { defaults.set(changes.owned, forKey: key) }
         }
         if changed && persist { save() }
         return changed
@@ -3188,29 +3227,40 @@ final class ProviderConfigStore: ObservableObject {
             // ModelEntry rows (which replaceEntries preserves as definition
             // models). A throwing definition keeps its previous cached list.
             let providerId = instance.id
-            let dynamicError: String?
+            let staged: ProviderDefinitionRuntime.PreparedModels?
             do {
-                _ = try await Task.detached(priority: .utility) {
-                    try ProviderDefinitionRuntime.shared.fetchDynamicModels(providerId: providerId)
+                staged = try await Task.detached(priority: .utility) {
+                    try ProviderDefinitionRuntime.shared.prepareDynamicModels(providerId: providerId)
                 }.value
-                dynamicError = nil
             } catch {
-                dynamicError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                staged = nil
+                logger.warning("[ModelList] definition models() failed instance=\(instance.label): \(error.localizedDescription)")
             }
-            if let dynamicError {
-                logger.warning("[ModelList] definition models() failed instance=\(instance.label): \(dynamicError)")
+            guard !Task.isCancelled, configRevision == revision, authRevision == auth,
+                  config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {
+                throw CancellationError()
             }
-            if self.reconcileDefinitionModels(for: instance.id, persist: true) {
-                self.objectWillChange.send()
-            }
-            let result = try await Self.fetchModelsWithFallback(instance, forceRefresh: true)
-            // A disabled/deleted instance or rotated config must not be
-            // resurrected by a late response. Never mutate entries on failure.
+            // No cache or entry writes before the final epoch check. In
+            // particular, save() in reconcile would invalidate our own fetch.
+            let vendor: Result<ModelFetchResult, Error>
+            do { vendor = .success(try await Self.fetchModelsWithFallback(instance, forceRefresh: true)) }
+            catch is CancellationError { throw CancellationError() }
+            catch { vendor = .failure(error) }
             guard !Task.isCancelled, configRevision == revision, authRevision == auth,
                   modelRefreshScopeKey(for: instance.id) == credentialScope,
                   config.instances.contains(where: { $0.id == instance.id && $0.isEnabled }) else {
                 throw CancellationError()
             }
+            if let staged, !ProviderDefinitionRuntime.shared.commitDynamicModels(staged) {
+                throw CancellationError()
+            }
+            // A working models(ctx) is still useful when /models is unavailable.
+            // On success replaceEntries performs reconciliation and saves once.
+            if case .failure(let error) = vendor {
+                if staged != nil { _ = reconcileDefinitionModels(for: instance.id) }
+                throw error
+            }
+            let result = try vendor.get()
             let diff = replaceEntries(for: instance.id, models: result.models, caller: caller)
             // Fallback data is usable, but it is not a fresh vendor response.
             if result.vendorError == nil {
@@ -3225,7 +3275,7 @@ final class ProviderConfigStore: ObservableObject {
             if !(error is CancellationError) && !Task.isCancelled {
                 recordModelRefreshFailure(for: credentialScope)
             }
-            // Nothing was replaced: the list on screen is the list from before.
+            // No vendor replacement; validated definition results may have changed.
             let kept = config.modelEntries.filter { $0.providerInstanceId == instance.id }.count
             outcome = ModelRefreshOutcome(source: .kept, diff: ModelListDiff(total: kept),
                                           vendorError: Self.keptReason(error))

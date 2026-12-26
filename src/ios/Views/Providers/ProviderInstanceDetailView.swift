@@ -37,6 +37,8 @@ struct ProviderInstanceDetailView: View {
     @State private var pendingDeleteModelEntry: ModelEntry?
     @State private var showKeyRevealed = false
     @State private var webSearchRefresh = false
+    @State private var definitionRefresh = false
+    @State private var showDefinitionManager = false
 
     private var instance: ProviderInstance? {
         store.instance(for: instanceId)
@@ -64,6 +66,16 @@ struct ProviderInstanceDetailView: View {
         }
         .sheet(item: $quotaConsoleURL) { url in
             MinisLinkPreviewView(url: url, browserPool: nil)
+        }
+        .sheet(isPresented: $showDefinitionManager, onDismiss: { definitionRefresh.toggle() }) {
+            CompatNavigationStack {
+                ProviderDefinitionViews()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(AppLocalized("Done")) { showDefinitionManager = false }
+                        }
+                    }
+            }
         }
         .sheet(item: $thinkingEditorRequest) { req in
             ThinkingRuleEditorView(
@@ -490,6 +502,7 @@ struct ProviderInstanceDetailView: View {
 
     @ViewBuilder
     private func providerDefinitionSection(_ instance: ProviderInstance) -> some View {
+        let _ = definitionRefresh
         let runtime = ProviderDefinitionRuntime.shared
         let definitions = runtime.definitions
         let associated = definitions.first { $0.providerIds.contains(instance.id) }
@@ -504,6 +517,8 @@ struct ProviderInstanceDetailView: View {
                     if !selectedId.isEmpty {
                         runtime.setAssociated(selectedId, providerId: instance.id, associated: true)
                     }
+                    ProviderConfigStore.shared.syncDefinitionModels()
+                    definitionRefresh.toggle()
                 }
             )) {
                 Text(AppLocalized("None")).tag("")
@@ -511,26 +526,32 @@ struct ProviderInstanceDetailView: View {
                     Text(definition.name).tag(definition.id)
                 }
             }
-            Toggle(AppLocalized("Log Provider Definition"), isOn: Binding(
-                get: { runtime.isLogging(providerId: instance.id) },
-                set: { runtime.setLogging(providerId: instance.id, logs: $0) }
-            ))
-            Toggle(AppLocalized("Trace Provider Definition"), isOn: Binding(
-                get: { runtime.isTracing(providerId: instance.id) },
-                set: { runtime.setLogging(providerId: instance.id, trace: $0) }
-            ))
+            .pickerStyle(.menu)
+            if associated != nil || runtime.isLogging(providerId: instance.id) || runtime.isTracing(providerId: instance.id) {
+                Toggle(AppLocalized("Log Provider Definition"), isOn: Binding(
+                    get: { runtime.isLogging(providerId: instance.id) },
+                    set: { runtime.setLogging(providerId: instance.id, logs: $0); definitionRefresh.toggle() }
+                ))
+                Toggle(AppLocalized("Trace Provider Definition"), isOn: Binding(
+                    get: { runtime.isTracing(providerId: instance.id) },
+                    set: { runtime.setLogging(providerId: instance.id, trace: $0); definitionRefresh.toggle() }
+                ))
+            }
         } header: {
-            Text(AppLocalized("AI 服务商定义文件"))
+            Text(AppLocalized("AI Provider Definition Files"))
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 if let associated {
                     Text(String(format: AppLocalized("Associated definition file: %@. It runs when the global definition-file switch is on and can read this provider's credentials."), associated.name))
-                } else {
+                } else if definitions.isEmpty {
                     Text(AppLocalized("Installed definition files do not apply to this provider. Add one in AI Providers > AI Provider Definition Files."))
+                } else {
+                    Text(AppLocalized("Choose a definition file to link it to this provider."))
                 }
+                Button(AppLocalized("Manage Definition Files")) { showDefinitionManager = true }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(Color.accentColor)
             }
-            NavigationLink(AppLocalized("Manage Definition Files"), value: SettingsDestination.providerDefinitions)
-                .font(.caption)
         }
     }
 
@@ -540,62 +561,66 @@ struct ProviderInstanceDetailView: View {
         let override = WebSearchSettings.adapterOverride(providerId: instance.id)
         let modelId = store.entries(for: instance.id).first?.model.id
         let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: modelId)
-        let adapterAvailable = WebSearchSettings.isAdapterUsable(override: override, instance: instance, modelId: modelId)
+        // A provider switch is not an adapter capability. Keep the menu usable
+        // when automatic discovery fails, and when the user turned search off.
+        let adapterAvailable = WebSearchSettings.isAdapterRoutable(override: override, instance: instance, modelId: modelId)
+        let automatic = override == "automatic" || override.isEmpty
         let enabled = WebSearchSettings.isProviderEnabled(providerId: instance.id)
         Section {
             Toggle(AppLocalized("Web Search"), isOn: Binding(
-                get: { WebSearchSettings.isProviderEnabled(providerId: instance.id) },
+                get: { enabled && adapterAvailable },
                 set: { value in
                     WebSearchSettings.setProviderEnabled(value, providerId: instance.id)
                     webSearchRefresh.toggle()
                 }
             ))
+            .disabled(!adapterAvailable)
             Picker(AppLocalized("Search Adapter"), selection: Binding(
-                get: { WebSearchSettings.adapterOverride(providerId: instance.id) },
+                get: { automatic ? "automatic" : override },
                 set: { value in
                     UserDefaults.standard.set(value, forKey: WebSearchSettings.overridePrefix + instance.id)
                     if value == "off" {
                         WebSearchSettings.setProviderEnabled(false, providerId: instance.id)
                     } else if value == "automatic" || value.isEmpty {
-                        WebSearchSettings.setProviderEnabled(WebSearchSettings.defaultProviderEnabled(providerId: instance.id), providerId: instance.id)
+                        UserDefaults.standard.removeObject(forKey: WebSearchSettings.providerEnabledPrefix + instance.id)
                     } else {
                         WebSearchSettings.setProviderEnabled(true, providerId: instance.id)
                     }
                     webSearchRefresh.toggle()
                 }
             )) {
-                Text(override == "automatic" || override.isEmpty
+                Text(automatic
                      ? (adapterAvailable ? AppLocalized("Automatic") : AppLocalized("Automatic (none)"))
                      : AppLocalized("Automatic")).tag("automatic")
-                Text("Anthropic (web_search_20250305)").tag("anthropic")
-                Text("OpenAI Responses (web_search)").tag("openaiResponses")
-                Text("OpenAI Chat (web_search_options)").tag("openaiChat")
                 Text("OpenRouter (web plugin)").tag("openRouter")
                 Text("xAI (web_search)").tag("xAI")
                 Text("Gemini (googleSearch)").tag("gemini")
+                Text("Anthropic (web_search_20250305)").tag("anthropic")
+                Text("OpenAI Responses (web_search)").tag("openaiResponses")
+                Text("OpenAI Chat (web_search_options)").tag("openaiChat")
                 Text("Tavily").tag("tavily")
                 Text("Brave Search").tag("brave")
                 Text("Exa").tag("exa")
                 Text(AppLocalized("Off")).tag("off")
             }
-            Text(webSearchStatus(adapter: adapter, override: override, available: adapterAvailable, enabled: enabled))
-                .font(.caption)
-                .foregroundColor(enabled && !adapterAvailable ? .orange : .secondary)
+            .pickerStyle(.menu)
         } header: {
             Text(AppLocalized("Web Search"))
         } footer: {
-            Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; choose another for a relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(webSearchStatus(adapter: adapter, override: override, available: adapterAvailable, enabled: enabled))
+                Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; choose another for a relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
+            }
         }
     }
 
     private func webSearchStatus(adapter: String, override: String, available: Bool, enabled: Bool) -> String {
+        if override == "off" { return AppLocalized("Web Search is disabled for this provider.") }
+        guard available else { return AppLocalized("No usable web search adapter is available for this provider.") }
         guard enabled else { return AppLocalized("Web Search is disabled for this provider.") }
-        if override == "off" { return AppLocalized("Off") }
         if override == "automatic" || override.isEmpty {
-            guard available else { return AppLocalized("Automatic (none)") }
             return String(format: AppLocalized("Automatic — available adapter: %@"), webSearchAdapterTitle(adapter))
         }
-        guard available else { return AppLocalized("No usable web search adapter is available for this provider.") }
         return String(format: AppLocalized("Available adapter: %@"), webSearchAdapterTitle(adapter))
     }
 

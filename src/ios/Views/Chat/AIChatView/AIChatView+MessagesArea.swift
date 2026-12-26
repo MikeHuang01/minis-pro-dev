@@ -33,7 +33,8 @@ extension AIChatView {
     }
 
     var messagesArea: some View {
-        ZStack {
+        let hasFloatingPreview = !floatingToolBlocks.isEmpty
+        return ZStack {
             CollectionViewMessageListV3(
                 vm: vm,
                 inputFocused: inputFocused,
@@ -178,13 +179,17 @@ extension AIChatView {
 
     // MARK: - Floating Tool Preview
 
+    // Completed tools remain accessible between turns. Only the status bar
+    // switch (not the separate preview-window preference) hides this history.
+    private var floatingToolBlocks: [AssistantBlock] {
+        guard toolStatusBarEnabled, !vm.messages.isEmpty else { return [] }
+        return toolPreviewMemo.toolBlocks(in: vm.messages)
+    }
+
     @ViewBuilder
     var floatingToolPreview: some View {
-        // [T-r197-toolpreview-memo] One memoized scan instead of two fresh
-        // `messages × blocks` sweeps per body pass (this one + hasAnyToolBlocks).
-        let allToolBlocks = toolPreviewMemo.toolBlocks(in: vm.messages)
-        // [T-tool-bar-close]
-        if !allToolBlocks.isEmpty, toolStatusBarEnabled {
+        let allToolBlocks = floatingToolBlocks
+        if !allToolBlocks.isEmpty {
             // [T-ios-crash-objectdestroy-composer-uaf] Capture `vm` itself, not
             // `self`: these closures are stored in FloatingToolBar, and a
             // captured AIChatView copy crashed in `destroy for FloatingToolBar`
@@ -214,14 +219,6 @@ extension AIChatView {
         }
     }
 
-    /// Whether the floating tool preview is visible.
-    private var hasAnyToolBlocks: Bool {
-        // [T-r197-toolpreview-memo] Shares the memo with `floatingToolPreview`,
-        // so the sweep runs at most once per body pass instead of once per
-        // read (this helper is evaluated four times in `messagesArea`).
-        !toolPreviewMemo.toolBlocks(in: vm.messages).isEmpty
-    }
-
     // MARK: - Floating Speech Button
 
     /// Floating read-replies player control (compact ↔ expanded capsule), shown
@@ -245,11 +242,6 @@ extension AIChatView {
         // excess over that head start, plus a 10pt gap.
         let maxStack: CGFloat = 2 * 36 + 10
         return max(0, maxStack + 10 - 48)
-    }
-
-    /// Whether the floating tool preview is visible.
-    private var hasFloatingPreview: Bool {
-        hasAnyToolBlocks && toolStatusBarEnabled
     }
 
     /// Max content width — unconstrained in compact (portrait iPhone),

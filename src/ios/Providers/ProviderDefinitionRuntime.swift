@@ -55,7 +55,10 @@ final class ProviderDefinitionRuntime {
     /// record; this cache lets `reconcileDefinitionModels` keep the models
     /// returned by a network-backed definition across launches and only
     /// replace them after the next successful refresh.
-    private let dynamicModelsCacheKey = "modelProviderDefinitions.dynamicModels.v1"
+    // v1 contained only a provider ID, not enough to attribute a model to a script.
+    private let dynamicModelsCacheKey = "modelProviderDefinitions.dynamicModels.v2."
+    private var modelEpochs: [String: UInt] = [:]
+    private var modelSnapshots: [String: DynamicCache] = [:]
     private let logLimit = 120
     private let maxSourceBytes = 1_000_000
     fileprivate let hookTimeoutSeconds: TimeInterval = 2.0
@@ -455,6 +458,7 @@ final class ProviderDefinitionRuntime {
             if let botId = definition.botProviderId, !botId.isEmpty, botId != definition.id {
                 UserDefaults.standard.set(data, forKey: "modelProviderDefinition.config.\(botId)")
             }
+            UserDefaults.standard.set(UUID().uuidString, forKey: "modelProviderDefinition.revision.\(definition.id)")
         }
         return stored
     }
@@ -481,6 +485,7 @@ final class ProviderDefinitionRuntime {
     /// model id (first definition wins). Used by ProviderConfigStore to surface
     /// Bot-provided models in the model list/picker/routing.
     func botModels(for providerId: String) -> [BotModel] {
+        guard isEnabled else { return [] }
         let active = activeState(providerId: providerId).definitions
         var seen = Set<String>()
         var result: [BotModel] = []
@@ -492,32 +497,41 @@ final class ProviderDefinitionRuntime {
             }
         }
         if !active.isEmpty {
-            for model in cachedDynamicModels(providerId: providerId) where seen.insert(model.id).inserted {
+            for model in cachedDynamicModels(providerId: providerId, active: active) where seen.insert(model.id).inserted {
                 result.append(model)
             }
         }
         return result
     }
 
-    private func cachedDynamicModels(providerId: String) -> [BotModel] {
-        guard let data = UserDefaults.standard.data(forKey: dynamicModelsCacheKey),
-              let cache = try? JSONDecoder().decode([String: [BotModel]].self, from: data) else {
-            return []
-        }
-        return cache[providerId] ?? []
+    private struct DynamicCache: Codable, Sendable {
+        let scope: [String]
+        let models: [BotModel]
     }
 
-    private func storeDynamicModels(_ models: [BotModel], providerId: String) {
-        let defaults = UserDefaults.standard
-        var cache: [String: [BotModel]] = [:]
-        if let data = defaults.data(forKey: dynamicModelsCacheKey),
-           let decoded = try? JSONDecoder().decode([String: [BotModel]].self, from: data) {
-            cache = decoded
+    private static func modelScope(_ active: [Definition]) -> [String] {
+        active.flatMap { d -> [String] in
+            [d.id, d.sha256, d.version,
+             UserDefaults.standard.string(forKey: "modelProviderDefinition.revision.\(d.id)") ?? ""]
         }
-        cache[providerId] = models
-        if let data = try? JSONEncoder().encode(cache) {
-            defaults.set(data, forKey: dynamicModelsCacheKey)
+    }
+
+    private func cachedDynamicModels(providerId: String, active: [Definition]) -> [BotModel] {
+        guard !active.isEmpty else { return [] }
+        let scope = Self.modelScope(active)
+        lock.lock(); defer { lock.unlock() }
+        if modelSnapshots[providerId] == nil,
+           let data = UserDefaults.standard.data(forKey: dynamicModelsCacheKey + providerId) {
+            modelSnapshots[providerId] = try? JSONDecoder().decode(DynamicCache.self, from: data)
         }
+        guard let snapshot = modelSnapshots[providerId], snapshot.scope == scope else { return [] }
+        return snapshot.models
+    }
+
+    private func invalidateModelsLocked(_ providerId: String) {
+        modelEpochs[providerId, default: 0] &+= 1
+        modelSnapshots.removeValue(forKey: providerId)
+        UserDefaults.standard.removeObject(forKey: dynamicModelsCacheKey + providerId)
     }
 
     // MARK: - [R19.7 BOT-OFFICIAL] Capability downgrades
@@ -526,8 +540,12 @@ final class ProviderDefinitionRuntime {
     /// class-level `static capabilities` with the model's own `capabilities`
     /// (model entries win). Never enables a capability — only denies.
     func capabilityOverrides(for definition: Definition, model: BotModel?) -> BotCapabilityOverrides {
-        let classCaps = definition.botCapabilities
-            ?? sourceText(for: definition).flatMap { Self.extractBotMetadata(from: $0)?.capabilities }
+        // R19.7 persisted botHasModelsMethod even when false. With that
+        // metadata present, nil capabilities means no limits, not a reason to
+        // read and reparse a script on each makeAgentTools call.
+        let classCaps = definition.botCapabilities ?? (definition.botHasModelsMethod == nil
+            ? sourceText(for: definition).flatMap { Self.extractBotMetadata(from: $0)?.capabilities }
+            : nil)
         var overrides = Self.parseCapabilities(classCaps)
         if let modelCaps = model?.capabilities {
             let merged = Self.parseCapabilities(modelCaps)
@@ -541,6 +559,7 @@ final class ProviderDefinitionRuntime {
     /// denies it). Used by the model picker / tool registration to stop offering
     /// a tool the provider cannot answer.
     func capabilityOverrides(for providerId: String) -> [String: BotCapabilityOverrides] {
+        guard isEnabled else { return [:] }
         let active = activeState(providerId: providerId).definitions
         var out: [String: BotCapabilityOverrides] = [:]
         var classWide = BotCapabilityOverrides()
@@ -556,6 +575,10 @@ final class ProviderDefinitionRuntime {
                 out[model.id] = Self.mergeCapabilities(base: out[model.id] ?? BotCapabilityOverrides(),
                                                        extra: perModel)
             }
+        }
+        for model in cachedDynamicModels(providerId: providerId, active: active) where model.capabilities != nil {
+            out[model.id] = Self.mergeCapabilities(base: out[model.id] ?? BotCapabilityOverrides(),
+                                                   extra: Self.parseCapabilities(model.capabilities))
         }
         if classWide != BotCapabilityOverrides() { out["*"] = classWide }
         return out
@@ -647,9 +670,38 @@ final class ProviderDefinitionRuntime {
     // MARK: - [R19.7 BOT-OFFICIAL] Dynamic models() and Provider.send()
 
     /// Result of running a definition's own `models(ctx)`.
-    struct DynamicModelsResult {
+    struct DynamicModelsResult: Sendable {
         var models: [BotModel]
         var definitionName: String
+    }
+
+    struct PreparedModels: Sendable {
+        fileprivate let providerId: String
+        fileprivate let epoch: UInt
+        fileprivate let scope: [String]
+        fileprivate let data: Data
+        let results: [DynamicModelsResult]
+    }
+
+    // Production refresh stages JS results until the caller validates its own
+    // configuration/auth epoch. Synchronous consumers retain the original API.
+    func fetchDynamicModels(providerId: String) throws -> [DynamicModelsResult] {
+        guard let staged = try prepareDynamicModels(providerId: providerId) else { return [] }
+        guard commitDynamicModels(staged) else { throw CancellationError() }
+        return staged.results
+    }
+
+    @discardableResult
+    func commitDynamicModels(_ staged: PreparedModels) -> Bool {
+        let providerId = staged.providerId
+        lock.lock(); defer { lock.unlock() }
+        let current = state.definitions.filter { $0.enabled && $0.providerIds.contains(providerId) }
+        guard !Task.isCancelled, isEnabled, modelEpochs[providerId, default: 0] == staged.epoch,
+              Self.modelScope(current) == staged.scope else { return false }
+        modelEpochs[providerId, default: 0] &+= 1
+        modelSnapshots[providerId] = DynamicCache(scope: staged.scope, models: staged.results.flatMap(\.models))
+        UserDefaults.standard.set(staged.data, forKey: dynamicModelsCacheKey + providerId)
+        return true
     }
 
     /// Runs `async models(ctx)` for every enabled definition linked to
@@ -658,10 +710,16 @@ final class ProviderDefinitionRuntime {
     /// static `models` data is already surfaced by `botModels(for:)`.
     /// Throws when a definition's models() fails, so a provider whose model
     /// list cannot be resolved is visible instead of silently empty.
-    func fetchDynamicModels(providerId: String) throws -> [DynamicModelsResult] {
-        guard isEnabled else { return [] }
-        let active = activeState(providerId: providerId).definitions
-        guard !active.isEmpty else { return [] }
+    func prepareDynamicModels(providerId: String) throws -> PreparedModels? {
+        guard isEnabled else { return nil }
+        lock.lock()
+        loadLocked()
+        let active = state.definitions.filter { $0.enabled && $0.providerIds.contains(providerId) }
+        guard !active.isEmpty else { lock.unlock(); return nil }
+        modelEpochs[providerId, default: 0] &+= 1
+        let epoch = modelEpochs[providerId, default: 0]
+        lock.unlock()
+        let scope = Self.modelScope(active)
         var results: [DynamicModelsResult] = []
         var seen = Set<String>()
         let overallDeadline = Date().addingTimeInterval(chainTimeoutSeconds)
@@ -686,8 +744,8 @@ final class ProviderDefinitionRuntime {
         // Only a successful pass reaches here; failed throws above keep the
         // previous known-good list. Definitions without models(ctx) produce an
         // empty list and clear stale dynamic entries for this provider.
-        storeDynamicModels(results.flatMap(\.models), providerId: providerId)
-        return results
+        let data = try JSONEncoder().encode(DynamicCache(scope: scope, models: results.flatMap(\.models)))
+        return PreparedModels(providerId: providerId, epoch: epoch, scope: scope, data: data, results: results)
     }
 
     /// A self-answered response: the definition produced the complete payload
@@ -777,6 +835,7 @@ final class ProviderDefinitionRuntime {
         loadLocked()
         guard let i = state.definitions.firstIndex(where: { $0.id == id }), state.definitions[i].enabled != enabled else { return }
         state.definitions[i].enabled = enabled
+        for providerId in state.definitions[i].providerIds { invalidateModelsLocked(providerId) }
         scheduleSaveLocked()
     }
     func setAssociated(_ definitionId: String, providerId: String, associated: Bool) {
@@ -790,6 +849,7 @@ final class ProviderDefinitionRuntime {
             guard state.definitions[i].providerIds.contains(providerId) else { return }
             state.definitions[i].providerIds.removeAll { $0 == providerId }
         }
+        invalidateModelsLocked(providerId)
         scheduleSaveLocked()
     }
     func setLogging(providerId: String, logs: Bool? = nil, trace: Bool? = nil) {
@@ -842,13 +902,16 @@ final class ProviderDefinitionRuntime {
                                 botBaseClass: bot?.baseClass, botAPIVersion: bot?.apiVersion,
                                 botFieldsSummary: bot?.fieldsSummary,
                                 botModelsSummary: bot?.modelsSummary, botRulesCount: bot?.rulesCount,
-                                botFields: bot?.fields, botModels: bot?.models,
+                                 botFields: bot?.fields, botModels: bot?.models ?? [],
                                 botRules: bot?.rules, botMethods: bot?.methods,
                                 botFormat: bot?.format, botCapabilities: bot?.capabilities,
-                                botHasSend: bot?.hasSend, botHasModelsMethod: bot?.hasModelsMethod,
+                                 botHasSend: bot?.hasSend, botHasModelsMethod: bot?.hasModelsMethod ?? false,
                                 botHasAuth: bot?.hasAuth)
         lock.lock(); defer { lock.unlock() }
         loadLocked()
+        for providerId in state.definitions.first(where: { $0.id == id })?.providerIds ?? [] {
+            invalidateModelsLocked(providerId)
+        }
         state.definitions.removeAll { $0.id == id }
         state.definitions.append(record)
         scheduleSaveLocked()
@@ -1433,6 +1496,7 @@ final class ProviderDefinitionRuntime {
         lock.lock()
         loadLocked()
         guard let d = state.definitions.first(where: { $0.id == id }) else { lock.unlock(); return }
+        for providerId in d.providerIds { invalidateModelsLocked(providerId) }
         state.definitions.removeAll { $0.id == id }
         scheduleSaveLocked()
         lock.unlock()

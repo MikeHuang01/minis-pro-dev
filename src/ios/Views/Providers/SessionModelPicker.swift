@@ -10,6 +10,7 @@ struct SessionModelPicker: View {
     @ObservedObject private var store = ProviderConfigStore.shared
     @Environment(\.presentationMode) private var presentationMode
     @State private var pendingNonTextOutput: PendingSelection?
+    @State private var bindingInFlight = false
 
     private struct PendingSelection: Identifiable {
         let id = UUID()
@@ -124,7 +125,10 @@ struct SessionModelPicker: View {
     }
 
     private func bindToGroup(_ group: ModelGroup) {
-        Task {
+        guard !bindingInFlight else { return }
+        bindingInFlight = true
+        Task { @MainActor in
+            defer { bindingInFlight = false }
             guard let sid = await resolveSessionId() else { return }
             await SessionModelBinder.bind(group: group, sessionId: sid)
             presentationMode.wrappedValue.dismiss()
@@ -132,7 +136,10 @@ struct SessionModelPicker: View {
     }
 
     private func bindToEntry(_ entry: ModelEntry, inGroup group: ModelGroup? = nil) {
-        Task {
+        guard !bindingInFlight else { return }
+        bindingInFlight = true
+        Task { @MainActor in
+            defer { bindingInFlight = false }
             guard let sid = await resolveSessionId() else { return }
             await SessionModelBinder.bind(entry: entry, inGroup: group, sessionId: sid)
             presentationMode.wrappedValue.dismiss()
@@ -170,21 +177,24 @@ enum SessionModelBinder {
         }
     }
 
-    static func bind(entry: ModelEntry, inGroup group: ModelGroup? = nil, sessionId sid: String) async {
-        let store = ProviderConfigStore.shared
+    static func entryBinding(_ entry: ModelEntry, groupID: String?, sessionID: String,
+                             existing: SessionModelBinding?) -> SessionModelBinding {
         let source: SessionModelSource
-        if let group {
-            source = .group(groupId: group.id, resolvedEntryId: entry.id)
+        if let groupID {
+            source = .group(groupId: groupID, resolvedEntryId: entry.id)
         } else {
             source = .directEntry(modelEntryId: entry.id)
         }
-        let existing = store.binding(for: sid)
-        let binding = SessionModelBinding(
-            sessionId: sid,
-            primarySource: source,
-            subModelSource: existing?.subModelSource
-        )
+        return SessionModelBinding(sessionId: sessionID, primarySource: source, subModelSource: existing?.subModelSource)
+    }
+
+    static func bind(entry: ModelEntry, inGroup group: ModelGroup? = nil, sessionId sid: String) async {
+        let store = ProviderConfigStore.shared
+        let binding = entryBinding(entry, groupID: group?.id, sessionID: sid, existing: store.binding(for: sid))
         store.setBinding(binding, for: sid)
+        // Update only after an actual session selection, never on a canceled
+        // non-text confirmation or selection in the separate voice picker.
+        ModelOptimizationSettings.activeModelID = entry.model.id
         if let group, let thinkLevel = group.defaultThinkingLevel {
             var cfg = store.inferenceConfig(for: sid) ?? SessionInferenceConfig()
             cfg.thinkingLevel = thinkLevel

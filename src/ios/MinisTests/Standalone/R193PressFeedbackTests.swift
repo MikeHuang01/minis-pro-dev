@@ -41,12 +41,26 @@ check("settings root rows are type-erased value-driven NavigationLinks with comp
       && settings.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && settings.contains(".contentShape(Rectangle())")
       && settings.contains("private var aboutFeedbackRow: AnyView"))
-check("settings root rows keep the grouped card background and have no global press state",
-      !settings.contains(".listRowBackground(")
+let transitionFill = between(settings, "struct SettingsTransitionFill: ViewModifier {", "struct SettingsSheet: View {")
+check("R19.8 only committed pushes get an opaque row fill; nil restores the system card",
+      settings.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination))")
+      && settings.components(separatedBy: ".listRowBackground(").count == 2
+      && transitionFill.contains(".listRowBackground(showing && selected && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
+      && !transitionFill.contains(".overlay") && !transitionFill.contains(".opacity(")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("settingsRowPress")
       && !settings.contains("heldSettingsRowID")
       && !settings.contains("SettingsNavigationRowButtonStyle"))
+check("R19.8 transition is local, bounded, cancellable and cannot consume a swipe or activate a destination",
+      transitionFill.contains("@State private var showing = false")
+      && transitionFill.contains(".onChange(of: selected)")
+      && transitionFill.contains("setShowing(active && isEnabled)")
+      && transitionFill.contains(".onDisappear { setShowing(false) }")
+      && transitionFill.contains(".task(id: showing)")
+      && transitionFill.contains("reduceMotion ? 120_000_000 : 320_000_000")
+      && transitionFill.contains("guard !Task.isCancelled else { return }")
+      && !transitionFill.contains("Gesture") && !transitionFill.contains(".gesture(")
+      && !transitionFill.contains(".onAppear") && !transitionFill.contains("navPath"))
 check("session rows use the same Bot palette and asymmetric timing",
       rows.contains("PressFeedback.overlayTint(colorScheme)")
       && rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))
@@ -90,7 +104,9 @@ check("Tools search, scheduled-task, tool-loading and system-change rows use who
 let permissionsBackgroundRow = between(permissions, "isBackgroundSheetPresented = true\n                } label: {", "Section {\n                Toggle(AppLocalized(\"Allow minis-config\")")
 let permissionsApprovalRows = between(permissions, "private var approvalModeSection: some View {", "// MARK: - Section 2")
 check("Permissions Background, approval-mode and device-capability rows use whole-row feedback",
-      permissionsBackgroundRow.contains(".buttonStyle(SettingsNavigationButtonStyle())")
+      permissionsBackgroundRow.contains(".buttonStyle(SettingsRowButtonStyle())")
+      && permissionsBackgroundRow.contains(".modifier(SettingsTransitionFill(selected: isBackgroundSheetPresented))")
+      && !permissionsBackgroundRow.contains("SettingsNavigationButtonStyle()")
       && permissionsBackgroundRow.contains(".listRowInsets(EdgeInsets())")
       && permissionsBackgroundRow.contains("voiceCatalog.isReadyForCurrentLanguage")
       && permissionsApprovalRows.contains(".buttonStyle(SettingsRowButtonStyle())")

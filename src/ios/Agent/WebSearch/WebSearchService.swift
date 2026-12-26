@@ -45,9 +45,9 @@ enum WebSearchSettings {
     @MainActor private static func adapterUsableWithoutProviderGate(_ adapter: String, instance: ProviderInstance) -> Bool {
         if WebSearchPolicy.independentAdapters.contains(adapter) { return isConfigured }
         guard WebSearchPolicy.nativeAdapters.contains(adapter),
-              WebSearchPolicy.explicitAdapterMismatchMessage(adapter: adapter,
-                                                             providerType: instance.providerType.rawValue,
-                                                             customBase: instance.effectiveCustomBaseURL) == nil else { return false }
+              WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter,
+                                                           providerType: instance.providerType.rawValue,
+                                                           customBase: instance.effectiveCustomBaseURL) == nil else { return false }
         if instance.providerType == .openRouter,
            (ProviderKeychainHelper.loadAPIKey(instanceId: instance.id) ?? "").isEmpty,
            !instance.allowsEmptyAPIKey { return false }
@@ -102,10 +102,8 @@ enum WebSearchSettings {
                                instance: instance, modelId: entry.model.id)
     }
 
-    /// Whether the resolved adapter can be offered to the model. Automatic only
-    /// yields adapters that fit the provider address and sign-in; an explicit
-    /// override to a native adapter is still offered so the request can report
-    /// a precise error if that endpoint refuses it.
+    /// Offer only enabled, routable adapters. A relay with unknown capabilities
+    /// can still be selected manually, but known endpoint mismatches cannot.
     @MainActor static func isAdapterUsable(override: String, instance: ProviderInstance, modelId: String?) -> Bool {
         guard isProviderEnabled(providerId: instance.id) else { return false }
         return isAdapterRoutable(override: override, instance: instance, modelId: modelId)
@@ -504,11 +502,6 @@ enum WebSearchService {
         if let mismatch = WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter,
                                                                        providerType: providerType.rawValue,
                                                                        customBase: customBase) {
-            throw NativeSearchError(message: mismatch)
-        }
-        if let mismatch = WebSearchPolicy.explicitAdapterMismatchMessage(adapter: adapter,
-                                                                          providerType: providerType.rawValue,
-                                                                          customBase: customBase) {
             throw NativeSearchError(message: mismatch)
         }
         let credential = try await resolveCredential(instance: instance, providerType: providerType)

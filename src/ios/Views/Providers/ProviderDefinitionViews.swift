@@ -55,8 +55,11 @@ struct ProviderDefinitionViews: View {
         List {
             Section {
                 Toggle(AppLocalized("Use AI Provider Definition Files"), isOn: $enabled)
+                    .onChange(of: enabled) { _ in
+                        ProviderConfigStore.shared.syncDefinitionModels()
+                    }
+            } footer: {
                 Text(AppLocalized("When off, definition files below do not run and providers send requests as usual. When on, requests from providers linked to a definition file pass through it before being sent."))
-                    .font(.caption).foregroundStyle(.secondary)
             }
             if definitions.isEmpty {
                 Section(header: Text(AppLocalized("Installed"))) {
@@ -126,7 +129,7 @@ struct ProviderDefinitionViews: View {
                     Button(AppLocalized("Import from URL")) { importURL() }.disabled(URL(string: urlText)?.scheme != "https")
                 }
                 Button { importClipboard() } label: { Label(AppLocalized("Paste from Clipboard"), systemImage: "doc.on.clipboard") }
-                Button { installTemplate() } label: { Label(AppLocalized("Start from Template"), systemImage: "sparkles") }
+                Button { installTemplate() } label: { Label(AppLocalized("Start from Template"), systemImage: "square.and.pencil") }
             } header: {
                 Text(AppLocalized("Add"))
             } footer: {
@@ -143,7 +146,7 @@ struct ProviderDefinitionViews: View {
             }
         }
         .compatInsetGroupedList()
-        .navigationTitle("AI 服务商定义文件")
+        .navigationTitle(AppLocalized("AI Provider Definition Files"))
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.plainText, .javaScript, .json]) { result in
             switch result {

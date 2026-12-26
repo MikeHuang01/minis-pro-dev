@@ -67,6 +67,42 @@ enum SettingsDestination: Hashable {
     case mcpServerDetail(serverId: String)
 }
 
+/// UIKit owns touch-down, scrolling and activation. On iOS 16 the native cell
+/// can clear its selection before the push even starts. Bridge that gap only
+/// after a real navigation, with one opaque row fill (never a tint overlay).
+/// A fresh row on pop must not highlight just because the path is still set.
+struct SettingsTransitionFill: ViewModifier {
+    let selected: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showing = false
+
+    func body(content: Content) -> some View {
+        content
+            .listRowBackground(showing && selected && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)
+            .onChange(of: selected) { active in
+                setShowing(active && isEnabled)
+            }
+            .onDisappear { setShowing(false) }
+            .task(id: showing) {
+                guard showing else { return }
+                // This bounds the visual feedback only; it never starts or delays navigation.
+                do { try await Task.sleep(nanoseconds: reduceMotion ? 120_000_000 : 320_000_000) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                setShowing(false)
+            }
+    }
+
+    private func setShowing(_ value: Bool) {
+        guard showing != value else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { showing = value }
+    }
+}
+
 struct SettingsSheet: View {
     @Binding var showTerminal: Bool
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
@@ -92,12 +128,6 @@ struct SettingsSheet: View {
     /// is created, `onAppear` once its body has been built and laid out, so the
     /// delta is the cost the watchdog was measuring. Logged only when slow.
     nonisolated(unsafe) private static var presentStart: CFAbsoluteTime = 0
-    // R19.5: root rows are native NavigationLink(value:) rows again (same
-    // pattern as official OpenMinis). The earlier button + delayed path.push
-    // and global press-state experiment caused grouped card backgrounds to
-    // disappear and continuously re-evaluated destinations while a pushed
-    // page was visible. Native NavigationLink restores white cards, full-row
-    // hit testing and system/Bot-like row feedback with no global press state.
     /// [T-settings-represent-guard] While true, another "open Settings" request
     /// is dropped while the previous sheet is still present or dismissing.
     /// `endPresentation()` resets it when the presenting sheet actually dismisses;
@@ -365,10 +395,8 @@ struct SettingsSheet: View {
     /// `_gatherGenericParameterCounts` / `decodeGenericArgs`). The root already
     /// registers `navigationDestination(for: SettingsDestination.self)`; value
     /// links share that single route enum (including `.providerDefinitions`),
-    /// keep the destination lazy, and retain UIKit's full-row selection fill
-    /// from touch-down through the whole push transition.
-    /// No `.listRowBackground`/custom pressed state is involved, so the
-    /// inset-grouped white cards stay intact.
+    /// keep the destination lazy, and retain UIKit's full-row touch target.
+    /// The fill follows only the first push, not deeper route changes.
     private func settingsNavigationRow<Label: View>(
         _ destination: SettingsDestination,
         id: String,
@@ -382,6 +410,7 @@ struct SettingsSheet: View {
         }
         .foregroundColor(.primary)
         .accessibilityIdentifier(id)
+        .modifier(SettingsTransitionFill(selected: navPath.first == destination))
         .id(id))
     }
 

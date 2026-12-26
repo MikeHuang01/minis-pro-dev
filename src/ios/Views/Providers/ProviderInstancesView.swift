@@ -128,6 +128,8 @@ struct ProviderInstancesView: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
+            } footer: {
+                Text(AppLocalized("Use JavaScript files to add support for new providers or customize provider requests."))
             }
         }
         .compatInsetGroupedList()

@@ -219,14 +219,37 @@ if let retry = body(of: "func streamWithAutoRetry(", in: fb).map(code) {
           openAt != nil && resetAt != nil && openAt! < resetAt!)
 } else { check("streamWithAutoRetry found", false) }
 
-for fn in ["private func bindToGroup(", "private func bindToEntry("] {
-    if let b = body(of: fn, in: picker) {
+// Since the composer sheet and full picker share SessionModelBinder, check
+// each actual writer separately — the picker wrappers only await that writer.
+for (wrapper, signature, next) in [
+    ("private func bindToGroup(", "static func bind(group:", "static func entryBinding("),
+    ("private func bindToEntry(", "static func bind(entry:", "// MARK: - Compact Display Helper")
+] {
+    let call = signature.contains("group:") ? "await SessionModelBinder.bind(group:" : "await SessionModelBinder.bind(entry:"
+    if let start = picker.range(of: wrapper),
+       let end = picker.range(of: "\n    }", range: start.upperBound..<picker.endIndex) {
+        let path = code(String(picker[start.upperBound..<end.lowerBound]))
+        check("\(wrapper) delegates to the corresponding binder", path.contains(call))
+    } else { check("\(wrapper) found", false) }
+    if let start = picker.range(of: signature),
+       let end = picker.range(of: next, range: start.upperBound..<picker.endIndex) {
+        let b = code(String(picker[start.upperBound..<end.lowerBound]))
         let set = offset("store.setBinding(binding, for: sid)", in: b)
         let post = offset("name: .sessionModelBindingChanged", in: b)
-        check("\(fn) writes the binding before posting the switch",
+        check("\(signature) writes the binding before posting the switch",
               set != nil && post != nil && set! < post!)
-    } else { check("\(fn) found", false) }
+    } else { check("\(signature) found", false) }
 }
+
+let unified = code(source("Views/Providers/UnifiedModelPicker.swift"))
+check("selection rows use native button presses, not competing zero-distance drag/tap gestures",
+      unified.contains(".buttonStyle(SelectionStyle())") && unified.contains("configuration.isPressed")
+      && !unified.contains(".settingsRowPressFeedback(") && !unified.contains(".onTapGesture")
+      && !unified.contains("DragGesture("))
+check("one main button plus a separate quick test in each model row",
+      unified.contains("selectionButton(entry, group: nil,") && unified.contains("selectionButton(entry, group: parentGroup,")
+      && unified.components(separatedBy: "quickTestButton(entry)").count == 3
+      && unified.contains(".buttonStyle(.borderless)") && unified.contains("config.chooseEntry(entry, inGroup: group,"))
 
 check("setBinding persists through save()",
       store.contains("func setBinding(_ binding: SessionModelBinding, for sessionId: String) {\n        config.sessionBindings[sessionId] = binding\n        save()"))

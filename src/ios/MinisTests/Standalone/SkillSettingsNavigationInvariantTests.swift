@@ -142,9 +142,11 @@ check("root rows use native press feedback with no custom state or layout mutati
       && !sharedRow.contains("heldSettingsRowID")
       && !sharedRow.contains("scaleEffect")
       && !sharedRow.contains("offset("))
-check("root rows keep the grouped white card background and no listRowBackground override",
+check("root rows leave the grouped card to UIKit when idle; only the selected transition may supply a fill",
       !sharedRow.contains(".listRowBackground(")
-      && !settings.contains(".listRowBackground(")
+      && sharedRow.contains(".modifier(SettingsTransitionFill(selected: navPath.first == destination))")
+      && settings.components(separatedBy: ".listRowBackground(").count == 2
+      && settings.contains(".listRowBackground(showing && selected && isEnabled ? PressFeedback.rowFill(colorScheme) : nil)")
       && !settings.contains("SettingsRowPressTracker")
       && !settings.contains("heldSettingsRowID"))
 let settingsBody = section(settings, from: "var body: some View {", to: "/// A pushed page answers the row tap") ?? ""

@@ -56,9 +56,10 @@ import Foundation
         let toolsSource = try String(contentsOf: ios.appendingPathComponent("Agent/Chat/AIChatViewModel+ToolDefinitions.swift"), encoding: .utf8)
         let runtimeSource = try String(contentsOf: ios.appendingPathComponent("Providers/ProviderDefinitionRuntime.swift"), encoding: .utf8)
         check("official async models(ctx) is consumed by provider model refresh",
-              storeSource.contains("fetchDynamicModels(providerId: providerId)")
-              && runtimeSource.contains("storeDynamicModels(results.flatMap(\\.models), providerId: providerId)")
-              && runtimeSource.contains("cachedDynamicModels(providerId: providerId)"))
+              storeSource.contains("prepareDynamicModels(providerId: providerId)")
+              && storeSource.contains("ProviderDefinitionRuntime.shared.commitDynamicModels(staged)")
+              && runtimeSource.contains("snapshot.scope == scope")
+              && runtimeSource.contains("cachedDynamicModels(providerId: providerId, active: active)"))
         check("official Provider.send is routed from both OpenAI send and stream paths",
               openAISource.components(separatedBy: "sendViaDefinition(").count - 1 >= 2
               && openAISource.contains("aggregateCustomBotSend(custom)")
@@ -76,5 +77,4 @@ import Foundation
             exit(1)
         }
         print("R197ProviderDefinitionAlignmentTests passed")
-
 

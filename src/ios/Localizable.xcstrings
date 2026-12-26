@@ -116,6 +116,22 @@
         }
       }
     },
+    "Use JavaScript files to add support for new providers or customize provider requests." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {"stringUnit": {"state": "translated", "value": "Use JavaScript files to add support for new providers or customize provider requests."}},
+        "zh-Hans": {"stringUnit": {"state": "translated", "value": "用 JavaScript 文件接入 App 不支持的服务，或修改服务商请求的内容。"}},
+        "zh-Hant": {"stringUnit": {"state": "translated", "value": "用 JavaScript 檔案接入 App 不支援的服務，或修改服務商請求的內容。"}}
+      }
+    },
+    "Choose a definition file to link it to this provider." : {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {"stringUnit": {"state": "translated", "value": "Choose a definition file to link it to this provider."}},
+        "zh-Hans": {"stringUnit": {"state": "translated", "value": "选择一个定义文件，将其关联到此服务商。"}},
+        "zh-Hant": {"stringUnit": {"state": "translated", "value": "選擇一個定義檔案，將其關聯到此服務商。"}}
+      }
+    },
     "Manage Definition Files" : {
       "extractionState": "manual",
       "localizations": {

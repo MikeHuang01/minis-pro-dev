@@ -54,8 +54,10 @@ struct OffloadPermissionSettingsView: View {
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
-                .buttonStyle(SettingsNavigationButtonStyle())
+                // Touch alone never arms a hold: a scroll can cancel this button.
+                .buttonStyle(SettingsRowButtonStyle())
                 .listRowInsets(EdgeInsets())
+                .modifier(SettingsTransitionFill(selected: isBackgroundSheetPresented))
             }
 
             Section {

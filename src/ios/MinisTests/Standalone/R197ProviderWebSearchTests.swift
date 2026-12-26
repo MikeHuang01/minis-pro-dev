@@ -29,7 +29,15 @@ check("provider Web Search toggle and adapter picker persist per-instance choice
       && native.contains("Text(\"xAI (web_search)\").tag(\"xAI\")"))
 check("dynamic automatic none/available status follows effective adapter",
       native.contains("Automatic (none)") && native.contains("Automatic — available adapter: %@")
-      && native.contains("WebSearchSettings.isAdapterUsable"))
+      && native.contains("WebSearchSettings.isAdapterRoutable(override: override")
+      && native.contains("get: { enabled && adapterAvailable }")
+      && native.contains(".disabled(!adapterAvailable)"))
+check("automatic restores discovery instead of persisting a stale availability result",
+      native.contains("removeObject(forKey: WebSearchSettings.providerEnabledPrefix + instance.id)")
+      && !native.contains("setProviderEnabled(WebSearchSettings.defaultProviderEnabled"))
+check("search status appears as a footer, not as a third settings row",
+      native.contains("} footer: {") && native.contains("Text(webSearchStatus(")
+      && native.range(of: "} footer: {")!.lowerBound < native.range(of: "Text(webSearchStatus(")!.lowerBound)
 check("global Agent Tools switch remains separate",
       native.contains("The Agent Tools Web Search switch is still the global tool switch."))
 check("no forced provider Web Search section identity reset",
@@ -37,7 +45,26 @@ check("no forced provider Web Search section identity reset",
 check("definition picker is single-select and disassociates previous definitions",
       definitions.contains("Text(AppLocalized(\"None\")).tag(\"\")")
       && definitions.contains("runtime.setAssociated(definition.id, providerId: instance.id, associated: false)")
-      && definitions.contains("runtime.setAssociated(selectedId, providerId: instance.id, associated: true)"))
+      && definitions.contains("runtime.setAssociated(selectedId, providerId: instance.id, associated: true)")
+      && definitions.contains("ProviderConfigStore.shared.syncDefinitionModels()")
+      && definitions.contains("definitionRefresh.toggle()"))
+check("no unbound logging rows unless diagnostic switches need turning off",
+      definitions.contains("if associated != nil || runtime.isLogging(providerId: instance.id) || runtime.isTracing(providerId: instance.id)")
+      && definitions.contains("else if definitions.isEmpty"))
+check("definition management remains available outside the settings navigation stack",
+      definitions.contains("showDefinitionManager = true")
+      && detail.contains(".sheet(isPresented: $showDefinitionManager, onDismiss: { definitionRefresh.toggle() })")
+      && detail.contains("ProviderDefinitionViews()"))
+let manager = readIOS("Views/Providers/ProviderDefinitionViews.swift")
+let availability = service.components(separatedBy: "enum WebSearchService {").first ?? ""
+check("detail readiness and native requests share the full endpoint mismatch policy",
+      availability.contains("WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter")
+      && !availability.contains("WebSearchPolicy.explicitAdapterMismatchMessage(")
+      && service.components(separatedBy: "WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter").count == 3
+      && policy.contains("return explicitAdapterMismatchMessage(adapter: adapter"))
+check("master switch syncs model visibility, help outside switch row",
+      manager.contains(".onChange(of: enabled) { _ in\n                        ProviderConfigStore.shared.syncDefinitionModels()")
+      && manager.contains("} footer: {\n                Text(AppLocalized(\"When off, definition files below"))
 check("definition logger and tracer controls remain wired",
       definitions.contains("runtime.isLogging(providerId: instance.id)")
       && definitions.contains("runtime.isTracing(providerId: instance.id)")

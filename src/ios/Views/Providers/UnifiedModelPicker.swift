@@ -112,6 +112,22 @@ struct ModelPickerConfig {
     var onSelectInGroup: (@MainActor (ModelEntry, ModelGroup) -> Void)?
     var onAddMulti: (@MainActor (Set<String>) -> Void)?
 
+    /// Keep the caller in charge of confirmation / async session creation.
+    @MainActor
+    func chooseEntry(_ entry: ModelEntry, inGroup group: ModelGroup? = nil,
+                     toggle: (String) -> Void, dismiss: () -> Void) {
+        guard isDisabled?(entry) != true else { return }
+        if let group, let onSelectInGroup {
+            onSelectInGroup(entry, group)
+        } else if mode == .multi {
+            toggle(entry.id)
+            return
+        } else {
+            onSelect?(entry)
+        }
+        if dismissOnSelect { dismiss() }
+    }
+
     enum Mode { case single, multi }
     enum GroupScope {
         case all
@@ -814,10 +830,11 @@ struct UnifiedModelPicker: View {
             Image(systemName: CompatSymbol.resolve("bolt.badge.checkmark"))
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(.accentColor)
-                .frame(width: 32, height: 32)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .accessibilityIdentifier("picker.quickTest.\(entry.id)")
         .accessibilityLabel(Text("Quick Test \(entry.model.displayName)"))
     }
 
@@ -910,10 +927,70 @@ struct UnifiedModelPicker: View {
 
     // MARK: - Group Row
 
+    // A zero-distance drag for highlight can win over the tap on iOS 16.
+    // Use native button press/cancellation instead. Explicit styles also keep
+    // List from forwarding a single tap to all buttons in the row.
+    private struct SelectionStyle: ButtonStyle {
+        @Environment(\.colorScheme) private var scheme
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 16)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+                .background(configuration.isPressed ? PressFeedback.rowFill(scheme) : Color.clear)
+        }
+    }
+
     @ViewBuilder
     private func groupRow(_ group: ModelGroup) -> some View {
         let isSelected = isGroupSelected(group)
 
+        HStack(spacing: 0) {
+            Button {
+                config.onSelectGroup?(group)
+                dismissIfNeeded()
+            } label: {
+                groupLabel(group, isSelected: isSelected)
+            }
+            .buttonStyle(SelectionStyle())
+            .accessibilityIdentifier("picker.group.\(group.id)")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.string = "group:\(group.id)"
+                    MinisToast.show(AppLocalized("Copied: \(group.name)"))
+                } label: {
+                    Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
+                }
+            }
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if expandedGroupIds.contains(group.id) {
+                        _ = expandedGroupIds.remove(group.id)
+                    } else {
+                        expandedGroupIds.insert(group.id)
+                    }
+                }
+            } label: {
+                Image(systemName: CompatSymbol.resolve(expandedGroupIds.contains(group.id) ? "chevron.up" : "chevron.down"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(Color(UIColor.tertiarySystemFill))
+                    .clipShape(Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("picker.expand.\(group.id)")
+            .padding(.trailing, 8)
+        }
+        .listRowInsets(EdgeInsets())
+    }
+
+    private func groupLabel(_ group: ModelGroup, isSelected: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: CompatSymbol.resolve(isSelected ? "checkmark.circle.fill" : "circle"))
                 .font(.system(size: 20))
@@ -950,42 +1027,7 @@ struct UnifiedModelPicker: View {
                     .clipShape(Capsule())
                     .fixedSize()
             }
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    if expandedGroupIds.contains(group.id) {
-                        _ = expandedGroupIds.remove(group.id)
-                    } else {
-                        expandedGroupIds.insert(group.id)
-                    }
-                }
-            } label: {
-                Image(systemName: CompatSymbol.resolve(expandedGroupIds.contains(group.id) ? "chevron.up" : "chevron.down"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .frame(width: 28, height: 28)
-                    .background(Color(UIColor.tertiarySystemFill))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .settingsRowPressFeedback()
-        .contentShape(Rectangle())
-        .onTapGesture {
-            config.onSelectGroup?(group)
-            dismissIfNeeded()
-        }
-        .contextMenu {
-            Button {
-                UIPasteboard.general.string = "group:\(group.id)"
-                MinisToast.show(AppLocalized("Copied: \(group.name)"))
-            } label: {
-                Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
-            }
-        }
-        .listRowInsets(EdgeInsets())
     }
 
     private func isGroupSelected(_ group: ModelGroup) -> Bool {
@@ -1164,6 +1206,20 @@ struct UnifiedModelPicker: View {
             || (isSystem && VoiceProviderResolver.isSystemEntry(config.currentEntryId?()))
         let disabled = config.isDisabled?(entry) ?? false
 
+        HStack(spacing: 0) {
+            selectionButton(entry, group: parentGroup, selected: isActive, disabled: disabled) {
+                memberLabel(entry, isActive: isActive, disabled: disabled)
+            }
+            // The quota pill is itself a Button. Keep it outside the selection
+            // label so checking quota never also changes the active model.
+            if !isSystem { memberQuota(entry) }
+            quickTestButton(entry)
+                .padding(.trailing, 10)
+        }
+        .listRowInsets(EdgeInsets())
+    }
+
+    private func memberLabel(_ entry: ModelEntry, isActive: Bool, disabled: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: CompatSymbol.resolve(isActive ? "checkmark.circle.fill" : "circle"))
                 .font(.system(size: 17))
@@ -1183,9 +1239,9 @@ struct UnifiedModelPicker: View {
                     HStack(alignment: .quotaCapCenter, spacing: 4) {
                         memberRowName(entry, disabled: disabled)
                             .fixedSize(horizontal: true, vertical: false)
-                        memberRowTags(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
+                        memberRowTags(isActive: isActive, disabled: disabled)
                     }
-                    stackedMemberRow(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
+                    stackedMemberRow(entry, isActive: isActive, disabled: disabled)
                 }
                 HStack(spacing: 4) {
                     if let instanceLabel = store.instance(for: entry.providerInstanceId)?.label {
@@ -1206,30 +1262,6 @@ struct UnifiedModelPicker: View {
             // more 10 pt stack gap even with nothing to push apart, which
             // wrapped the name and the provider · id line early.
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            quickTestButton(entry)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .settingsRowPressFeedback()
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !disabled else { return }
-            if let inGroup = config.onSelectInGroup {
-                inGroup(entry, parentGroup)
-            } else {
-                config.onSelect?(entry)
-            }
-            dismissIfNeeded()
-        }
-        .listRowInsets(EdgeInsets())
-        .contextMenu {
-            Button {
-                UIPasteboard.general.string = "entry:\(entry.compositeKey)"
-                MinisToast.show(AppLocalized("Copied: \(entry.model.displayName)"))
-            } label: {
-                Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
-            }
         }
     }
 
@@ -1243,27 +1275,24 @@ struct UnifiedModelPicker: View {
 
     /// [ios14] Stacked member row: name on its own line, tags underneath. The
     /// iOS 14 stand-in for the `ViewThatFits` single-line variant.
-    private func stackedMemberRow(_ entry: ModelEntry, isSystem: Bool, isActive: Bool, disabled: Bool) -> some View {
+    private func stackedMemberRow(_ entry: ModelEntry, isActive: Bool, disabled: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             memberRowName(entry, disabled: disabled)
             HStack(alignment: .center, spacing: 4) {
-                memberRowTags(entry, isSystem: isSystem, isActive: isActive, disabled: disabled)
+                memberRowTags(isActive: isActive, disabled: disabled)
             }
         }
     }
 
-    /// Tags after a group member's name: quota pill, Active badge, "unavailable".
-    @ViewBuilder
-    private func memberRowTags(_ entry: ModelEntry, isSystem: Bool, isActive: Bool, disabled: Bool) -> some View {
-        // [T-quota-group-member-pill] Group rows have no provider header, so the
-        // model's (or its account's) quota sits right after the name, before the
-        // Active badge; tap → quota sheet.
-        if !isSystem {
-            ModelQuotaMemberPill(instanceId: entry.providerInstanceId,
-                                 modelId: entry.baseModel.id) {
-                quotaDetailProvider = ProviderEditTarget(id: entry.providerInstanceId)
-            }
+    private func memberQuota(_ entry: ModelEntry) -> some View {
+        ModelQuotaMemberPill(instanceId: entry.providerInstanceId,
+                             modelId: entry.baseModel.id) {
+            quotaDetailProvider = ProviderEditTarget(id: entry.providerInstanceId)
         }
+    }
+
+    @ViewBuilder
+    private func memberRowTags(isActive: Bool, disabled: Bool) -> some View {
         if isActive {
             activeBadge
         }
@@ -1489,10 +1518,42 @@ struct UnifiedModelPicker: View {
             return eid == entry.id
         }()
 
-        // Tap-gesture pattern (not a Button wrapper) so the trailing Quick Test
-        // Button nests correctly — a Button inside a Button's label doesn't route
-        // taps in SwiftUI.
-        return HStack(spacing: 10) {
+        return HStack(spacing: 0) {
+            selectionButton(entry, group: nil, selected: isSelected, disabled: disabled) {
+                entryLabel(entry, traits: traits, isSelected: isSelected, disabled: disabled)
+            }
+            quickTestButton(entry)
+                .padding(.trailing, 10)
+        }
+        .opacity(disabled ? 0.6 : 1)
+        .listRowInsets(EdgeInsets())
+    }
+
+    private func selectionButton<LabelContent: View>(_ entry: ModelEntry, group: ModelGroup?,
+                                                     selected: Bool, disabled: Bool,
+                                                     @ViewBuilder label: () -> LabelContent) -> some View {
+        Button {
+            config.chooseEntry(entry, inGroup: group, toggle: toggleSelection,
+                               dismiss: { presentationMode.wrappedValue.dismiss() })
+        } label: {
+            label()
+        }
+        .buttonStyle(SelectionStyle())
+        .disabled(disabled)
+        .accessibilityIdentifier("picker.entry.\(group?.id ?? "direct").\(entry.id)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = "entry:\(entry.compositeKey)"
+                MinisToast.show(AppLocalized("Copied: \(entry.model.displayName)"))
+            } label: {
+                Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
+            }
+        }
+    }
+
+    private func entryLabel(_ entry: ModelEntry, traits: ModelDisplayTraits, isSelected: Bool, disabled: Bool) -> some View {
+        HStack(spacing: 10) {
                 Image(systemName: CompatSymbol.resolve(isSelected ? "checkmark.circle.fill" : "circle"))
                     .font(.system(size: 20))
                     .foregroundColor(isSelected ? Color.accentColor : Color(UIColor.tertiaryLabel))
@@ -1549,34 +1610,6 @@ struct UnifiedModelPicker: View {
                 // [T-model-row-premature-wrap] Same fix as the group rows: the
                 // column takes the free width instead of a Spacer.
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                quickTestButton(entry)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .opacity(disabled ? 0.6 : 1)
-        .settingsRowPressFeedback()
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !disabled else { return }
-            if isMulti {
-                toggleSelection(entry.id)
-            } else {
-                // Remember which model the request path should resolve the
-                // per-model optimisation key against.
-                ModelOptimizationSettings.activeModelID = entry.model.id
-                config.onSelect?(entry)
-                dismissIfNeeded()
-            }
-        }
-        .listRowInsets(EdgeInsets())
-        .contextMenu {
-            Button {
-                UIPasteboard.general.string = "entry:\(entry.compositeKey)"
-                MinisToast.show(AppLocalized("Copied: \(entry.model.displayName)"))
-            } label: {
-                Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
-            }
         }
     }
 

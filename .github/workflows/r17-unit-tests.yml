@@ -131,7 +131,7 @@ jobs:
           # wrong, non-iOS runtime).
           xcrun simctl bootstatus "$UDID" -b
 
-      - name: Run R17–R19.6 behavior suites on iOS Simulator
+      - name: Run R17–R19.8 behavior suites on iOS Simulator
         run: |
           set -o pipefail
           mkdir -p test-results
@@ -152,6 +152,8 @@ jobs:
             -only-testing:MinisTests/R19DisplayHistoryPagingTests \
             -only-testing:MinisTests/VADBackendSelectionTests \
             -only-testing:MinisTests/R197SettingsSheetHostingTests \
+            -only-testing:MinisTests/R198DefinitionStoreTests \
+            -only-testing:MinisTests/R198ModelPickerTests \
             CODE_SIGNING_ALLOWED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.2 \
             test 2>&1 | tee xcodebuild-unit-tests.log

@@ -387,6 +387,15 @@ if [ -f src/ios/Providers/ProviderDefinitionRuntime.swift ] && [ -f src/ios/Mini
   echo "::endgroup::"
 fi
 
+# R19.8: required @main lifecycle harness, linked to the shipping runtime.
+run_cmd R198DefinitionLifecycleTests bash -c '
+  tmp="$(mktemp -d)" || exit 1
+  trap "rm -f \"$tmp/r198-def\"; rmdir \"$tmp\"" EXIT
+  swiftc src/ios/Providers/ProviderDefinitionRuntime.swift \
+    src/ios/MinisTests/Standalone/R198DefinitionLifecycleTests.swift \
+    -o "$tmp/r198-def" && "$tmp/r198-def"
+'
+
 # R19.6 E4: compile and execute the SHIPPING bounded TTY output queue (the
 # exact header included by ISHKernel.m) with the host C compiler. Covers FIFO
 # order, bounded drop-oldest accounting, producer blocking/wakeup at the high

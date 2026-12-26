@@ -211,7 +211,13 @@ struct SettingsSheet: View {
         } destination: { dest in
             settingsDestination(dest)
         }
-        let decoratedRoot = root
+        // R19.7: also erase the root before applying appearance modifiers.
+        // The first R19.7 build proved destination erasure worked (930 B → 126 B)
+        // but the body symbol stayed 950 B because the eight opaque sections and
+        // onAppear/onReceive/toolbar builder still formed one long generic type.
+        // AnyView here is the outermost small boundary; inner sections already
+        // erase every row before their own TupleView is built.
+        let decoratedRoot = AnyView(root)
         .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
         .appFontScale()
         let bodyBuildMS = (CFAbsoluteTimeGetCurrent() - bodyStartedAt) * 1000

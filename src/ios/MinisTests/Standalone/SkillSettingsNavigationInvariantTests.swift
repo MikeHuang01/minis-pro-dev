@@ -114,7 +114,8 @@ check("R19.7 iOS16 crash fix: every large settings builder returns AnyView at a 
       && sharedRow.contains(") -> AnyView {")
       && sharedRow.contains("AnyView(NavigationLink(value: destination) {")
       && settings.contains("private var aboutFeedbackRow: AnyView")
-      && settings.contains("let button = AnyView("))
+      && settings.contains("let button = AnyView(")
+      && settings.contains("let decoratedRoot = AnyView(root)"))
 check("R19.6 the definitions manager is a SettingsDestination value route and every pushed page reports its response",
       settings.contains("case providerDefinitions")
       && destinationSwitch.contains("case .providerDefinitions:\n            return settingsPage(ProviderDefinitionViews())")

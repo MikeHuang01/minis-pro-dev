@@ -151,6 +151,7 @@ jobs:
             -only-testing:MinisTests/HeavyResourceSchedulerTests \
             -only-testing:MinisTests/R19DisplayHistoryPagingTests \
             -only-testing:MinisTests/VADBackendSelectionTests \
+            -only-testing:MinisTests/R197SettingsSheetHostingTests \
             CODE_SIGNING_ALLOWED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.2 \
             test 2>&1 | tee xcodebuild-unit-tests.log

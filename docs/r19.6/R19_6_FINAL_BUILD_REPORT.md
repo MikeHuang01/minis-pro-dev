@@ -34,12 +34,12 @@
 3. **FileGuard 硬链接锁**：alias rebuild 先锁内快照 roots，host 遍历/反向 hook 在 alias mutex 外写入临时表，独立 rebuild mutex+TLS 防重入，完成后锁内 generation 校验再 swap；失败保留旧完整表；set/invalidate 正确换代释放。
 4. **CloudKit App 发起路径租约**：CloudSyncEngine 手动/周期 CKSyncEngine send/fetch、zone 查询/删除；ICloudSharedZoneTransport 启动/force fetch/分页 query/zone CRUD/CKModifyRecordsOperation 回调期持有；MigrationEngine safeguard query/fetcher/zone 查询删除均包 background network lease。明确边界：CKSyncEngine 内部后续系统后台调度不能被 scheduler 取消/计量，delegate callback 不持租约。
 5. **逐请求逐模型用量持久化**：`StoredTokenUsage` 新增可选 `modelId`/`requestScoped`（随既有 token_usage JSON，无新 DB 列/迁移爆炸）；AgentLoop 每工具迭代把该次 `streamResult.turnUsage` 写到该请求自己的 assistant 行（真实 activeEntryId 模型，含 group fallback）；UsageLedgerAssistantRow 读取 in-blob `requestModelId`，优先级 in-blob requestModelId→消息 model_id 行快照→仅 run 单一已知模型，requestScoped 但无模型 id 记 unattributed 不猜；稳定 message id 幂等、旧数据兼容。N196 N2 harness 增单 turn 跨模型精确分桶场景，source gate 真跑 PASS。仍不能拆分旧式单个 aggregate 行的历史混合模型数据。
-6. **P6 非显示图片路径迁移**：AnthropicAgentProvider downscale 去私有 NSCache 改共享 `NativeMediaImageCache.loadSharedDecodedImageSync`/bounded decode+lease；`AIChatViewModel.resizedImageData` 走共享缓存 content fingerprint；ImagePipelineRepro/ImageRealIosD harness 同步适配并通过 gate。远程视频仍整段下载取帧（AVFoundation Range 分支未能证明不完整缓冲，已撤回，不假称解决）。
+6. **P6 非显示图片路径迁移**：AnthropicAgentProvider downscale 去私有 NSCache 改共享 `NativeMediaImageCache.loadSharedDecodedImageSync`/bounded decode+lease；`AIChatViewModel.resizedImageData` 走共享缓存 content fingerprint；ImagePipelineRepro/ImageRealIosD harness 同步适配并通过 gate。远程视频在最终代码中默认先走 `AVURLAsset`/`AVAssetImageGenerator` 尝试按需 Range 取帧（HEAD 条件验证和取帧均持 `.network` 租约），失败才回退 URLSession 整段下载。该路径未在真机/真实服务器验证，不能保证所有服务器只读取所需区间。
 
 ## 5. 仍如实保留的边界
 
 - **真机全部未验收**：两条视频按压持续/定义文件 push、Background 行、Bot 配置、FileGuard syscall/mmap/回收站、P2 长会话、P6 刷新/导出、Widget/Soul、真实 VAD 推理与性能。请按 `R19_6_真机测试步骤.md`。
-- CloudKit 只能包 App 发起操作，系统内部调度不能取消/计量；远程视频仍整段下载；Bot 仅静态字面量 fields/models/rules；JS 对极端动态代码有理论绕过；FileGuard 文本预检不能穷尽任意脚本，内核兜底为主；旧式单行混合模型 aggregate 不能回溯拆分；Widget/Soul/Intent真机待验；Android 未改；未发布 Release、不进入 R20。
+- CloudKit 只能包 App 发起操作，系统内部调度不能取消/计量；远程视频默认尝试 Range，但服务器不支持或请求失败时仍回退整段下载，真机行为待验；Bot 仅静态字面量 fields/models/rules；JS 对极端动态代码有理论绕过；FileGuard 文本预检不能穷尽任意脚本，内核兜底为主；旧式单行混合模型 aggregate 不能回溯拆分；Widget/Soul/Intent真机待验；Android 未改；未发布 Release、不进入 R20。
 
 ## 6. 交付与校验
 

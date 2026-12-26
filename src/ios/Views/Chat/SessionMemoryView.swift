@@ -9,6 +9,7 @@ import SwiftUI
 
 struct SessionMemoryView: View {
     @ObservedObject var vm: AIChatViewModel
+    @AppStorage("memory.global.enabled") private var masterEnabled = true
     @Environment(\.presentationMode) private var presentationMode
     /// [T-memory-per-file-injection] Bumped whenever a per-file switch changes
     /// (here, in another view, or from a settings reset) so `autoInjected`
@@ -18,9 +19,23 @@ struct SessionMemoryView: View {
     var body: some View {
         CompatNavigationStack {
             List {
+                Section {
+                    Toggle(AppLocalized("memory_session_enabled"), isOn: Binding(
+                        get: { masterEnabled && vm.memoryEnabled },
+                        set: { vm.setSessionMemoryEnabled($0) }
+                    ))
+                    .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)
+                    Button(AppLocalized("memory_session_reset")) {
+                        MemoryInjectionPolicy.resetSessionOverrides(sessionId: vm.memoryScopeID)
+                        vm.resetFrozenDynamicPrompt()
+                    }
+                    .disabled(vm.isHelper)
+                } footer: {
+                    Text(AppLocalized(masterEnabled ? "memory_session_scope" : "memory_global_off"))
+                }
                 // Section 1: Auto-injected memories
                 Section {
-                    ForEach(autoInjected, id: \.name) { item in
+                    ForEach(autoInjected, id: \.fileName) { item in
                         HStack(spacing: 8) {
                             NavigationLink {
                                 MemoryContentView(title: item.name, content: item.content, fileURL: item.fileURL)
@@ -29,13 +44,10 @@ struct SessionMemoryView: View {
                                     dimmed: !item.hasContent ? false : !item.isInjected)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            // [T-memory-per-file-injection] One switch per file:
-                            // off = excluded from the system prompt for every
-                            // chat on this device; the file itself stays intact.
                             Toggle(AppLocalized("Inject into system prompt"), isOn: injectionBinding(for: item))
                                 .labelsHidden()
                                 .fixedSize()
-                                .disabled(!item.hasContent)
+                                .disabled(!item.hasContent || !deviceAllows(item))
                                 .accessibilityLabel(Text(item.fileName))
                         }
                     }
@@ -44,7 +56,8 @@ struct SessionMemoryView: View {
                 } footer: {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(AppLocalized("Loaded into system prompt at the start of each agent turn."))
-                        Text(AppLocalized("Turn off a switch to stop injecting that file. The file stays on disk and can be turned back on at any time. This applies to every chat on this device."))
+                        Text(AppLocalized("memory_session_files_footer"))
+                        Text(AppLocalized("memory_session_soul_footer"))
                         Text(AppLocalized("Only the 3 most recent enabled daily logs are injected. Turning off SOUL.md stops its personality text; the assistant's name and response style still apply."))
                     }
                 }
@@ -130,20 +143,20 @@ struct SessionMemoryView: View {
         let isInjected: Bool
     }
 
+    private func deviceAllows(_ item: AutoItem) -> Bool {
+        guard !vm.isHelper else { return false }
+        switch item.kind {
+        case .soul: return SoulPersonalityLibrary.primaryEnabledForPrompt()
+        case .global, .daily: return masterEnabled && vm.memoryEnabled && MemoryInjectionPolicy.isInjectionEnabled(item.fileName)
+        }
+    }
+
     private func injectionBinding(for item: AutoItem) -> Binding<Bool> {
-        Binding(get: { item.isEnabled }, set: { on in
-            switch item.kind {
-            case .soul:
-                // SOUL.md uses the personality library's own switch, the same
-                // one the Soul settings screen flips.
-                Task { @MainActor in
-                    _ = SoulPersonalityLibrary.setPrimaryEnabledForPrompt(on)
-                    refreshToken &+= 1
-                }
-            case .global, .daily:
-                MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName)
-                refreshToken &+= 1
-            }
+        let scopeID = vm.memoryScopeID
+        return Binding(get: { item.isEnabled }, set: { on in
+            guard vm.memoryScopeID == scopeID, deviceAllows(item) else { return }
+            MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName, sessionId: scopeID)
+            vm.resetFrozenDynamicPrompt()
         })
     }
 
@@ -161,7 +174,7 @@ struct SessionMemoryView: View {
         // previously only surfaced GLOBAL.md + daily logs, so users had
         // no way to confirm SOUL.md was reaching the model.
         let soulURL = memDir.appendingPathComponent("SOUL.md")
-        let soulEnabled = SoulPersonalityLibrary.primaryEnabledForPrompt()
+        let soulEnabled = vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()
         if fm.fileExists(atPath: soulURL.path),
            let content = try? String(contentsOf: soulURL, encoding: .utf8),
            !content.isEmpty {
@@ -187,8 +200,9 @@ struct SessionMemoryView: View {
         }
 
         // GLOBAL.md
+        guard masterEnabled, vm.memoryEnabled else { return items }
         let globalURL = memDir.appendingPathComponent("GLOBAL.md")
-        let globalEnabled = MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName)
+        let globalEnabled = MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: vm.memoryScopeID)
         if fm.fileExists(atPath: globalURL.path),
            let content = try? String(contentsOf: globalURL, encoding: .utf8),
            !content.isEmpty {
@@ -218,7 +232,7 @@ struct SessionMemoryView: View {
         // on). `isInjected` comes from the same policy the prompt loader uses:
         // the first 3 ENABLED logs are injected, the rest are visible but
         // marked as over the limit.
-        for candidate in MemoryInjectionPolicy.dailyLogCandidates() {
+        for candidate in MemoryInjectionPolicy.dailyLogCandidates(sessionId: vm.memoryScopeID) {
             let detail: String
             if !candidate.isEnabled {
                 detail = offDetail

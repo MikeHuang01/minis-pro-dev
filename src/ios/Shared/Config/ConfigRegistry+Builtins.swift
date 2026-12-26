@@ -64,28 +64,14 @@ extension ConfigRegistry {
         ))
     }
 
-    // MARK: Memory — global default toggle for the persistent memory feature
-    //
-    // `memory.enabled` mirrors the Settings → Memory switch
-    // (MemoryManagementView, AppStorage key "memory.global.enabled").
-    // It is the global DEFAULT applied to newly created sessions: a new
-    // chat starts with its per-session memoryEnabled seeded from this
-    // value (see ChatStore.getMemoryEnabled). It does NOT retroactively
-    // flip already-open sessions — those carry their own per-session
-    // toggle, changed via the /memory slash command.
-    //
-    // When off, new sessions skip auto-injection of GLOBAL.md + recent
-    // daily logs into the system prompt AND drop the memory_get /
-    // memory_write tools from the registered tool list
-    // (see AIChatViewModel.makeAgentTools). So this one bool gates both
-    // injection and tool access for sessions that inherit the default.
+    // MARK: Memory — device-wide master gate, independent of stored chat choices
 
     @MainActor
     private static func registerMemory(into r: ConfigRegistry) {
         r.register(AppStorageBoolField(
             path: "memory.enabled",
-            displayName: "Memory enabled (global default)",
-            description: "Default for whether NEW chat sessions start with memory on. When on, a new session auto-injects GLOBAL.md + recent daily logs into the system prompt and exposes the memory_get / memory_write tools. When off, new sessions get neither. Already-open sessions keep their own per-session setting (toggle with /memory) and are not changed by this.",
+            displayName: "Memory enabled (all chats)",
+            description: "Device-wide master switch. Off disables GLOBAL.md and daily memory injection, memory_get and memory_write for all chats. Turning it on restores each chat's saved preference. Use /memory for the current chat only. SOUL personality remains independent.",
             userDefaultsKey: "memory.global.enabled",
             defaultValue: true
         ))

@@ -164,6 +164,7 @@ jobs:
             -only-testing:MinisTests/R197SettingsSheetHostingTests \
             -only-testing:MinisTests/R198DefinitionStoreTests \
             -only-testing:MinisTests/R198ModelPickerTests \
+            -only-testing:MinisTests/R198MemoryScopeTests \
             CODE_SIGNING_ALLOWED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.2 \
             test 2>&1 | tee xcodebuild-unit-tests.log

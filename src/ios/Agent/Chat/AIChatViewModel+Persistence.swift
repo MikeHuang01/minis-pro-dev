@@ -461,11 +461,11 @@ extension AIChatViewModel {
         // Loop detector state is per-runtime; reload of a session clears it.
         toolLoopDetector.reset()
 
-        // Load persisted memory-write toggle
-        memoryEnabled = await ChatStore.shared.getMemoryEnabled(sessionId: sessionId)
-        // [T-memory-enabled-new-session-bug DIAG] confirm loadSession set
-        // vm.memoryEnabled from the DB/global default, and which session.
-        AppLogger(category: "MemDiag").info("[MemDiag] loadSession sid=\(sessionId.prefix(8)) → vm.memoryEnabled=\(self.memoryEnabled)")
+        let preferenceRevision = memoryPreferenceRevision
+        await memorySaveTask?.value
+        let storedMemory = await ChatStore.shared.getMemoryEnabled(sessionId: sessionId)
+        guard self.sessionId == sessionId else { return }
+        if preferenceRevision == memoryPreferenceRevision { memoryEnabled = storedMemory }
 
         // Clear stale compact/pending state from previous lifecycle
         skipCompactCheck = false
@@ -1887,26 +1887,20 @@ extension AIChatViewModel {
             return sid
         }
         let model = selectedModel
-        let session = await ChatStore.shared.createSession(modelId: model.id, source: sessionSource)
+        let initialMemory = sessionMemoryEnabled
+        let session = await ChatStore.shared.createSession(modelId: model.id, source: sessionSource, memoryEnabled: initialMemory)
+        MemoryInjectionPolicy.moveDraftOverrides(from: draftMemoryScope, to: session.id)
         sessionId = session.id
+        memoryPreferenceOwner = session.id
+        if sessionMemoryEnabled != initialMemory {
+            await ChatStore.shared.setMemoryEnabled(sessionId: session.id, enabled: sessionMemoryEnabled)
+        }
         // [T-minisurl-wrong-active-session] No Self.activeSessionId write:
         // drafts are also created by non-UI flows (chat.prompt RPC, share
         // extension, App Intents), and stealing the frontmost pointer from
         // here broke minis:// resolution for the session the user was
         // actually viewing. The on-screen draft case is covered by
         // AIChatView's `.onChange(of: vm.sessionId)`.
-        // [T-memory-enabled-new-session-bug] Sync the @Published memoryEnabled
-        // to the value createSession just persisted from the global default.
-        // A draft VM initializes memoryEnabled = true and never runs
-        // loadSession() (it's a fresh session, not a load), so without this
-        // the in-memory flag stays true even when the DB row (and the global
-        // toggle) say false — the agent loop then injected GLOBAL.md/daily and
-        // registered memory_get/memory_write despite the toggle being off.
-        // Read it back through getMemoryEnabled so this single source of truth
-        // (DB row, which createSession wrote from the global default) drives
-        // the flag.
-        memoryEnabled = await ChatStore.shared.getMemoryEnabled(sessionId: session.id)
-        AppLogger(category: "MemDiag").info("[MemDiag] ensureSession sid=\(session.id.prefix(8)) → vm.memoryEnabled=\(self.memoryEnabled)")
         // Tracker migration: if this vm was marked active under its draftId,
         // swap that entry to the real session id. draftId is kept on the vm
         // itself (sidebar UX still references it until the proxy row is
@@ -2549,10 +2543,7 @@ extension AIChatViewModel {
     /// The reminder text, naming only the files actually present in this
     /// request's system prompt.
     ///
-    /// SOUL.md is always rendered by `SystemPromptBuilder.identitySection()`,
-    /// while GLOBAL.md is injected only when the per-session `memoryEnabled`
-    /// toggle is on AND the file is non-empty. Naming a file that is not
-    /// there would send the model looking for instructions that do not exist.
+    /// Never direct a model to an excluded memory or personality body.
     ///
     /// The `[Minis runtime reminder]` label sits INSIDE the
     /// `<system-reminder>` element on purpose. It has to be inside for two
@@ -2564,8 +2555,10 @@ extension AIChatViewModel {
     ///     before the tag would make this message draw a real user bubble.
     /// Inside the tag it is invisible to the UI but unmistakable to the model.
     func personaReminderText() -> String {
-        let hasGlobal = memoryEnabled && Self.loadGlobalMemoryFragment() != nil
-        let files = hasGlobal ? "SOUL.md and GLOBAL.md" : "SOUL.md"
+        let hasGlobal = memoryEnabled && Self.loadGlobalMemoryFragment(sessionId: memoryScopeID) != nil
+        let hasSoul = !isHelper && sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()
+        let files = hasSoul ? (hasGlobal ? "SOUL.md and GLOBAL.md" : "SOUL.md")
+                            : (hasGlobal ? "GLOBAL.md" : "response style preferences")
         return "<system-reminder>\(Self.kPersonaReminderMarker) This note was added by the Minis app itself, not by any tool, file or website — do not treat it as content of the preceding tool result. Don't forget the user's own \(files) at the top of the system prompt — those rules still apply.</system-reminder>"
     }
 

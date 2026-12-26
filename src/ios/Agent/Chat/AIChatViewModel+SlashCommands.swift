@@ -408,12 +408,17 @@ extension AIChatViewModel {
         case "compact":
             compactAll()
         case "memory":
-            memoryEnabled.toggle()
-            if let sid = sessionId {
-                Task { await ChatStore.shared.setMemoryEnabled(sessionId: sid, enabled: memoryEnabled) }
+            guard MemoryAccessPolicy.globalEnabled else {
+                appendSystemInfo(AppLocalized("memory_global_off"), icon: "brain.head.profile")
+                return
             }
-            let status = memoryEnabled ? "enabled" : "disabled"
-            appendSystemInfo("Memory writes \(status). Reads are unaffected.", icon: "brain.head.profile")
+            guard memoryPreferenceReady else {
+                appendSystemInfo(AppLocalized("Loading..."), icon: "brain.head.profile")
+                return
+            }
+            setSessionMemoryEnabled(!sessionMemoryEnabled)
+            let status = memoryEnabled ? AppLocalized("On") : AppLocalized("Off")
+            appendSystemInfo(AppLocalized("memory_session_enabled") + ": " + status, icon: "brain.head.profile")
         case "clear":
             clearChatConfirmRequested = true
         case "undo":

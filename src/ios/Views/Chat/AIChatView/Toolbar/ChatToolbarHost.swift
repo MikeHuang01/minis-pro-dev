@@ -379,10 +379,8 @@ private struct ChatTrailingMenu: View, Equatable {
                 Label(LKey("MCPs in Session"), systemImage: CompatSymbol.resolve("wrench.and.screwdriver"))
             }
 
-            if memoryEnabled {
-                Button { onMemories() } label: {
-                    Label(LKey("Memories in Session"), systemImage: CompatSymbol.resolve("brain.head.profile"))
-                }
+            Button { onMemories() } label: {
+                Label(LKey("Memories in Session"), systemImage: CompatSymbol.resolve("brain.head.profile"))
             }
 
             Toggle(isOn: Binding(
@@ -706,10 +704,8 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
             UIAction(title: AppLocalized("MCPs in Session"),
                      image: UIImage(systemName: CompatSymbol.resolve("wrench.and.screwdriver"))) { _ in coordinator.parent.onMCPs() },
         ]
-        if key.memoryEnabled {
-            sessionGroup.append(UIAction(title: AppLocalized("Memories in Session"),
-                                         image: UIImage(systemName: CompatSymbol.resolve("brain.head.profile"))) { _ in coordinator.parent.onMemories() })
-        }
+        sessionGroup.append(UIAction(title: AppLocalized("Memories in Session"),
+                                     image: UIImage(systemName: CompatSymbol.resolve("brain.head.profile"))) { _ in coordinator.parent.onMemories() })
         sessionGroup.append(UIAction(title: AppLocalized("Speak Responses"),
                                      image: UIImage(systemName: CompatSymbol.resolve("speaker.wave.2")),
                                      state: key.speakEnabled ? .on : .off) { _ in

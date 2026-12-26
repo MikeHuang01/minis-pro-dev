@@ -82,7 +82,7 @@ extension AIChatViewModel {
         // Personality section from SOUL.md's body. The original wording
         // is preserved inside SystemPromptBuilder.identityTemplate so we
         // don't regress model behavior that depended on it.
-        (helperConfig != nil ? helperIdentitySection : SystemPromptBuilder.identitySection())
+        (helperConfig != nil ? helperIdentitySection : SystemPromptBuilder.identitySection(includePrimaryBody: sessionSoulEnabled))
             + Self.userCallPromptFragment()
             + "You should proactively use shell commands to accomplish the user's tasks — installing packages (apk add), "
             + "writing and running scripts, managing files, networking, and any other operations a Linux terminal can perform.\n\n"
@@ -395,8 +395,8 @@ extension AIChatViewModel {
         // SystemPromptBuilder.identitySection() in the static half and is NOT
         // affected by this toggle.
         if memoryEnabled {
-            if let global = Self.loadGlobalMemoryFragment() { parts.append(global) }
-            if let daily = Self.loadRecentDailyMemoryFragment() { parts.append(daily) }
+            if let global = Self.loadGlobalMemoryFragment(sessionId: memoryScopeID) { parts.append(global) }
+            if let daily = Self.loadRecentDailyMemoryFragment(sessionId: memoryScopeID) { parts.append(daily) }
 
             // [T-sysprompt-split-freeze] Say out loud that the excerpts above are
             // a snapshot. Freezing is invisible to the model otherwise: it would
@@ -431,7 +431,7 @@ extension AIChatViewModel {
         let gate = sid + (memoryEnabled ? "|mem-on" : "|mem-off")
             + "|minisdev-\(MinisDevEnvironmentInstaller.agentCapabilityRevision())"
         // Default (nothing switched off) keeps the exact pre-existing key.
-        let selection = MemoryInjectionPolicy.signature()
+        let selection = MemoryInjectionPolicy.signature(sessionId: memoryScopeID)
         return selection == "all" ? gate : gate + "|inj-" + selection
     }
 
@@ -506,7 +506,7 @@ extension AIChatViewModel {
             // byte-identical to the pre-existing footer. Only when the user
             // has excluded files do we append the authoritative note — the
             // generic sentence above would otherwise claim they were injected.
-            let excluded = MemoryInjectionPolicy.disabledFileNames().sorted()
+            let excluded = MemoryInjectionPolicy.disabledFileNames(sessionId: memoryScopeID).sorted()
             guard !excluded.isEmpty else { return base }
             return base
                 + "\n- The user has switched off injection for: " + excluded.joined(separator: ", ")
@@ -519,9 +519,8 @@ extension AIChatViewModel {
                 + "Despite any earlier mentions in this prompt:\n"
                 + "- GLOBAL.md and daily logs have NOT been injected — you do not have access to past memories.\n"
                 + "- The memory_get and memory_write tools are NOT registered — do not attempt to call them; they will not appear in your tool list.\n"
-                + "- If the user asks you to recall memories, save a memory, or wonders why earlier memories aren't visible, tell them memory is currently disabled for this session and they can re-enable it via the /memory slash command or in Settings.\n"
-                + "- This toggle is per-session. Other sessions may still have memory enabled.\n"
-                + "- SOUL.md (your persona / identity) is unaffected and remains active above."
+                + "- Do not read or write the memory files by other means. If asked, explain that both Settings → Memory and the session preference must be on.\n"
+                + "- Persona settings are independent of the memory switch."
         }
     }
 

@@ -29,7 +29,43 @@ let uiContracts = [
     "guard saveDraft() else { return }", "next.drafts.removeValue(forKey: deleting)"
 ]
 for marker in uiContracts { precondition(view.contains(marker), "UI contract missing: \(marker)") }
-precondition(promptSource.contains("helperIdentitySection : SystemPromptBuilder.identitySection()"))
+precondition(promptSource.contains("helperIdentitySection : SystemPromptBuilder.identitySection(includePrimaryBody: sessionSoulEnabled)"))
+// R19.8 source wiring: changing policy during a tool turn must affect the
+// next dispatch and invalidate a stale keep-alive snapshot. These checks
+// complement the SQLite/defaults behavior exercised by R198MemoryScopeTests.
+let loop = try source("Agent/Chat/AIChatViewModel+AgentLoop.swift")
+let keepAlive = try source("Agent/Background/CacheKeepAliveManager.swift")
+let persistence = try source("Agent/Chat/AIChatViewModel+Persistence.swift")
+let firstRequest = section(loop, "if !memoryPreferenceReady, let sid = sessionId, !isHelper", "var tools = makeAgentTools()")
+precondition(firstRequest.contains("await memorySaveTask?.value") &&
+             firstRequest.contains("await ChatStore.shared.getMemoryEnabled(sessionId: sid)") &&
+             firstRequest.contains("if revision == memoryPreferenceRevision { memoryEnabled = preference }"))
+precondition(loop.contains("var promptMemoryKey = systemPromptFreezeKey"))
+precondition(promptSource.contains("MemoryInjectionPolicy.signature(sessionId: memoryScopeID)"))
+let beforeDispatch = section(loop, "let currentMemoryKey = systemPromptFreezeKey",
+                             "let dispatchInputTokens = recordContextDispatch(history: contextHistory, model: activeModel)")
+let refreshSteps = [
+    "if promptMemoryKey != currentMemoryKey {", "promptMemoryKey = currentMemoryKey",
+    "systemPromptStable = stableSystemPrompt", "userSystemPrompt = baseSystemPrompt + Self.modelPromptFragments(activeModel)",
+    "+ memoryStatusFragment + webSearchStatusFragment(currentEntryId: activeEntryId)",
+    "if !tools.isEmpty { tools = makeAgentTools() }",
+    "contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)"
+]
+var stepStart = beforeDispatch.startIndex
+for step in refreshSteps {
+    guard let hit = beforeDispatch.range(of: step, range: stepStart..<beforeDispatch.endIndex) else {
+        fatalError("Memory refresh before dispatch missing or out of order: \(step)")
+    }
+    stepStart = hit.upperBound
+}
+let snapshotPolicy = section(loop, "keepAliveSystemPrompt = userSystemPrompt", "keepAliveTools = tools")
+precondition(snapshotPolicy.contains("keepAliveMemoryKey = promptMemoryKey"))
+let warmup = section(keepAlive, "private func sendWarmup(", "let provider = vm.makeAnthropicProviderForWarmup()")
+precondition(warmup.contains("guard vm.sessionId == sessionId, let key = vm.keepAliveMemoryKey,") &&
+             warmup.contains("key == vm.systemPromptFreezeKey else { return }"))
+let reminder = section(persistence, "func personaReminderText() -> String {", "return \"<system-reminder>")
+precondition(reminder.contains("memoryEnabled && Self.loadGlobalMemoryFragment(sessionId: memoryScopeID)") &&
+             reminder.contains("!isHelper && sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()"))
 precondition(exporter.contains("SoulPersonalityLibrary.backupData()"))
 precondition(exporter.contains("library.write(to: dst.appendingPathComponent(SoulPersonalityLibrary.backupName)"))
 let snapshot = section(importer, "func snapshotForRollback", "func rollback")
@@ -253,6 +289,19 @@ enum SoulStore {
         let closeCount = system.components(separatedBy: "</ops-notes>").count - 1
         promptCheck("personality wrappers stay balanced", openCount >= 1 && openCount == closeCount)
         promptCheck("single-file SOUL.md primary remains unchanged", SoulStore.primary?.body == "Legacy voice")
+        // Use a distinct body: Repeat.md above intentionally mirrors the old primary.
+        SoulStore.primary = SoulFile(body: "Primary-only voice")
+        let sessionOff = SystemPromptBuilder.identitySection(includePrimaryBody: false)
+        promptCheck("session excludes only the primary body", !sessionOff.contains("Primary-only voice")
+                    && sessionOff.contains("Second voice") && sessionOff.contains("You are Ada"))
+        let sessionOn = SystemPromptBuilder.identitySection(includePrimaryBody: true)
+        promptCheck("another session still includes primary", sessionOn.contains("Primary-only voice"))
+        var primaryOff = active
+        primaryOff.primaryEnabled = false
+        try primaryOff.save(replacing: try L.load())
+        let libraryOff = SystemPromptBuilder.identitySection(includePrimaryBody: true)
+        promptCheck("session cannot enable a library-disabled primary", !libraryOff.contains("Primary-only voice")
+                    && libraryOff.contains("Second voice"))
         print("SoulRestoreTests passed")
     }
 }

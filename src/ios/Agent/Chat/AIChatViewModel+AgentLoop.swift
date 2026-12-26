@@ -230,6 +230,13 @@ extension AIChatViewModel {
         userAskDeferredThisRun = userAskDecision.deferred
         userAskAskedThisRun = false  // [T-user-ask-fallback]
         logger.info("[UserAsk] exposure=\(userAskDecision.exposed) deferred=\(userAskDecision.deferred) reason=\(userAskDecision.reason)")
+        if !memoryPreferenceReady, let sid = sessionId, !isHelper {
+            let revision = memoryPreferenceRevision
+            await memorySaveTask?.value
+            let preference = await ChatStore.shared.getMemoryEnabled(sessionId: sid)
+            guard sessionId == sid, !Task.isCancelled else { throw CancellationError() }
+            if revision == memoryPreferenceRevision { memoryEnabled = preference }
+        }
         var tools = makeAgentTools()
         var helperWrapUpInjected = false
         // [T-user-ask-fallback] The text-ask nudge was sent in this run (once).
@@ -246,7 +253,8 @@ extension AIChatViewModel {
         // static half first, is what `userSystemPrompt` carries — that is the
         // single string the flat providers (OpenAI / DeepSeek / Gemini /
         // Antigravity / Responses) and ContextSizeMeter take, unchanged.
-        let systemPromptStable = stableSystemPrompt
+        var promptMemoryKey = systemPromptFreezeKey
+        var systemPromptStable = stableSystemPrompt
         var userSystemPrompt = baseSystemPrompt
         // `var` for [T-ios-switch-model-next-request]: a mid-turn model switch
         // replaces it so the next request carries the new model's limits.
@@ -1044,6 +1052,17 @@ extension AIChatViewModel {
             // provider's count for it can calibrate the meter, and size
             // `max_tokens` from it. Taken before the image budget, like every
             // other measurement, so estimate and calibration stay comparable.
+            // A long tool turn can outlive the user's memory selection. Refresh
+            // both prompt halves and schemas before the next model iteration.
+            let currentMemoryKey = systemPromptFreezeKey
+            if promptMemoryKey != currentMemoryKey {
+                promptMemoryKey = currentMemoryKey
+                systemPromptStable = stableSystemPrompt
+                userSystemPrompt = baseSystemPrompt + Self.modelPromptFragments(activeModel)
+                    + memoryStatusFragment + webSearchStatusFragment(currentEntryId: activeEntryId)
+                if !tools.isEmpty { tools = makeAgentTools() }
+                contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)
+            }
             let dispatchInputTokens = recordContextDispatch(history: contextHistory, model: activeModel)
             logger.info("[CtxMeter] dispatch model=\(activeModel.id) estimate=\(self.lastDispatchEstimate) ratio=\(String(format: "%.3f", self.lastDispatchRatio)) predicted=\(dispatchInputTokens) maxTokens=\(self.dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens))")
             contextHistory = applyRequestImageBudget(contextHistory)
@@ -1773,6 +1792,7 @@ extension AIChatViewModel {
             if provider is AnthropicAgentProvider, let sid = sessionId {
                 keepAliveHistory = effectiveAgentHistory()
                 keepAliveSystemPrompt = userSystemPrompt
+                keepAliveMemoryKey = promptMemoryKey
                 keepAliveTools = tools
                 keepAliveEntry = ProviderConfigStore.shared.entry(for: activeEntryId ?? "")
                 logger.info("🔥 cache keep-alive: snapshot updated — session=\(sid.prefix(8)) history=\(self.agentHistory.count) tools=\(tools.count) sysPromptLen=\(userSystemPrompt.count) enhancedCache=\(self.enhancedCacheEnabled) cacheRead=\(turnUsage.cacheReadTokens) cacheCreate=\(turnUsage.cacheCreationTokens)")

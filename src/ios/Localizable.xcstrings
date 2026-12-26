@@ -296051,228 +296051,276 @@
         }
       }
     },
+    "memory_session_enabled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use Memory in This Session" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "本会话使用记忆" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "在此工作階段使用記憶" } }
+      }
+    },
+    "memory_session_scope" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "This setting applies only to this session. It does not change other sessions or memory files." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "仅影响本会话，不改动其他会话或记忆文件。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "僅影響此工作階段，不會變更其他工作階段或記憶檔案。" } }
+      }
+    },
+    "memory_global_off" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Memory is turned off for all sessions in Settings. Your preference for this session has been saved." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "记忆已在设置中全局关闭，已保留本会话偏好。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "已在「設定」中關閉所有工作階段的記憶，並保留此工作階段的偏好設定。" } }
+      }
+    },
+    "memory_session_reset" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reset File Switches to Global Settings" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "文件开关恢复跟随全局" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "檔案開關恢復跟隨全域設定" } }
+      }
+    },
+    "memory_session_files_footer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "File switches only control which files memory uses for prompts and retrieval in this session. They do not change file contents or restrict manual file operations. Files disabled on this device cannot be enabled here." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "文件开关仅影响本会话的提示词和记忆检索，不改动文件内容。设备上已停用的文件不能在本会话中启用。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "檔案開關僅影響此工作階段的提示詞和記憶檢索，不會變更檔案內容。已在此裝置停用的檔案無法在此工作階段啟用。" } }
+      }
+    },
+    "memory_session_soul_footer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "The SOUL.md personality text is independent of the global memory switch. Both the personality setting and this session’s file switch must be on to use it. Turning it off here does not change the name or response style." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "SOUL.md 人格正文独立于记忆总开关，仅在人格设置和本会话的文件开关都开启时使用。在此关闭它不影响名称和回应风格。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "SOUL.md 人格正文獨立於記憶總開關，僅在人格設定與此工作階段的檔案開關都開啟時使用。在此關閉它不影響名稱和回應風格。" } }
+      }
+    },
     "settings_memory_global_enabled" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Speicher für neue Sitzungen aktivieren"
+            "value" : "Globaler Schalter für Erinnerungen"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enable Memory for New Sessions"
+            "value" : "Global Memory Switch"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Activar memoria para nuevas sesiones"
+            "value" : "Interruptor global de memoria"
           }
         },
         "fil" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I-enable ang Memory para sa Bagong Session"
+            "value" : "Pangkalahatang switch ng memorya"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Activer la mémoire pour les nouvelles sessions"
+            "value" : "Interrupteur général de la mémoire"
           }
         },
         "hr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Omogući memoriju za nove sesije"
+            "value" : "Glavni prekidač memorije"
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktifkan Memory untuk Sesi Baru"
+            "value" : "Sakelar memori global"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新しいセッションでメモリを有効にする"
+            "value" : "メモリの全体設定"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "새 세션에서 메모리 사용"
+            "value" : "전체 메모리 설정"
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktifkan Memory untuk Sesi Baharu"
+            "value" : "Suis utama memori"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Włącz pamięć dla nowych sesji"
+            "value" : "Główny przełącznik pamięci"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ativar memória para novas sessões"
+            "value" : "Controle global da memória"
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Activează memoria pentru sesiuni noi"
+            "value" : "Comutator global pentru memorie"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Включить память для новых сессий"
+            "value" : "Общий переключатель памяти"
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "เปิดใช้ Memory สำหรับเซสชันใหม่"
+            "value" : "สวิตช์หลักของหน่วยความจำ"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Yeni Oturumlar İçin Belleği Etkinleştir"
+            "value" : "Genel bellek anahtarı"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新会话默认启用记忆"
+            "value" : "记忆总开关"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新工作階段預設啟用記憶"
+            "value" : "記憶總開關"
           }
         }
       }
     },
     "settings_memory_global_enabled_footer" : {
-      "extractionState" : "stale",
+      "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wenn deaktiviert, überspringen neue Sitzungen standardmäßig GLOBAL.md und tägliche Erinnerungen. Bestehende Sitzungen behalten ihre eigene Einstellung."
+            "value" : "Ist dieser Schalter aus, werden in keiner Sitzung Erinnerungen automatisch eingefügt. Die Speicherwerkzeuge können keine Erinnerungen lesen oder schreiben. Sitzungseinstellungen und Daten bleiben erhalten. Für den Persönlichkeitstext in SOUL.md gelten separat die Persönlichkeitseinstellung und der Dateischalter der jeweiligen Sitzung."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "When off, new sessions skip GLOBAL.md and daily memory by default. Existing sessions keep their own setting."
+            "value" : "Turning this off stops automatic memory injection and disables memory tools for reading and writing in all sessions. This affects only memory, not manual file operations. Session preferences and memory data are preserved. The SOUL.md personality text is controlled separately by the personality setting and each session’s file switch."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cuando está desactivado, las sesiones nuevas omiten GLOBAL.md y la memoria diaria de forma predeterminada. Las sesiones existentes conservan su propia configuración."
+            "value" : "Al desactivarlo, ninguna sesión incorpora recuerdos automáticamente ni puede leerlos o escribirlos con las herramientas de memoria. Se conservan las preferencias de cada sesión y los datos de memoria. El texto de personalidad de SOUL.md se controla por separado mediante el ajuste de personalidad y el interruptor del archivo en cada sesión."
           }
         },
         "fil" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kapag naka-off, nilalaktawan ng mga bagong session ang GLOBAL.md at ang daily memory bilang default. Pinapanatili ng mga umiiral na session ang sarili nilang setting."
+            "value" : "Kapag naka-off, hindi awtomatikong idinaragdag ang memorya sa anumang session at hindi ito mababasa o masusulatan ng mga tool sa memorya. Mananatili ang mga kagustuhan ng bawat session at ang data ng memorya. Hiwalay na kinokontrol ang teksto ng personalidad sa SOUL.md ng setting ng personalidad at ng switch ng file sa bawat session."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Désactivé : les nouvelles sessions ignorent GLOBAL.md et la mémoire quotidienne par défaut. Les sessions existantes conservent leur propre réglage."
+            "value" : "Si vous désactivez cette option, aucune session n’intègre automatiquement les souvenirs et les outils de mémoire ne peuvent plus les lire ni les écrire. Les préférences de chaque session et les données sont conservées. Le texte de personnalité de SOUL.md dépend séparément du réglage de personnalité et de l’activation du fichier dans chaque session."
           }
         },
         "hr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kada je isključeno, nove sesije prema zadanom preskaču GLOBAL.md i dnevnu memoriju. Postojeće sesije zadržavaju vlastitu postavku."
+            "value" : "Kad je prekidač isključen, ni u jednoj sesiji memorija se ne dodaje automatski, a alati za memoriju ne mogu čitati ni zapisivati podatke. Postavke sesija i sadržaj memorije ostaju sačuvani. Tekst osobnosti u datoteci SOUL.md zasebno određuju postavka osobnosti i prekidač datoteke u svakoj sesiji."
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Saat nonaktif, sesi baru melewati GLOBAL.md dan memory harian secara default. Sesi yang sudah ada mempertahankan pengaturannya sendiri."
+            "value" : "Jika dinonaktifkan, semua sesi berhenti menyertakan memori secara otomatis dan alat memori tidak dapat membaca atau menulis memori. Preferensi tiap sesi dan data memori tetap tersimpan. Teks kepribadian di SOUL.md diatur secara terpisah oleh pengaturan kepribadian dan sakelar file di setiap sesi."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "オフにすると、新しいセッションは既定で GLOBAL.md と日次メモリをスキップします。既存セッションの設定は維持されます。"
+            "value" : "オフにすると、すべてのセッションでメモリの自動挿入とメモリツールによる読み書きが停止します。各セッションの設定とメモリのデータは保持されます。SOUL.md の人格テキストは、人格設定と各セッションのファイルスイッチで個別に制御されます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "꺼두면 새 세션은 기본적으로 GLOBAL.md와 일일 메모리를 건너뜁니다. 기존 세션은 각자의 설정을 유지합니다."
+            "value" : "끄면 모든 세션에서 메모리가 자동으로 삽입되지 않으며 메모리 도구로 메모리를 읽거나 쓸 수 없습니다. 세션별 설정과 메모리 데이터는 유지됩니다. SOUL.md의 성격 본문은 성격 설정과 각 세션의 파일 스위치로 별도 관리됩니다."
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apabila dimatikan, sesi baharu melangkau GLOBAL.md dan memory harian secara lalai. Sesi sedia ada mengekalkan tetapannya sendiri."
+            "value" : "Apabila dimatikan, memori tidak disertakan secara automatik dalam mana-mana sesi dan alat memori tidak boleh membaca atau menulis memori. Keutamaan setiap sesi dan data memori dikekalkan. Teks personaliti dalam SOUL.md dikawal secara berasingan oleh tetapan personaliti dan suis fail dalam setiap sesi."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Gdy wyłączone, nowe sesje domyślnie pomijają GLOBAL.md i pamięć dzienną. Istniejące sesje zachowują własne ustawienie."
+            "value" : "Po wyłączeniu tej opcji żadna sesja nie dołącza automatycznie treści pamięci, a narzędzia pamięci nie mogą jej odczytywać ani zapisywać. Preferencje sesji i dane pamięci pozostają zachowane. Tekst osobowości z SOUL.md jest kontrolowany oddzielnie przez ustawienie osobowości i przełącznik pliku w każdej sesji."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quando desativado, as novas sessões ignoram o GLOBAL.md e a memória diária por padrão. As sessões existentes mantêm o próprio ajuste."
+            "value" : "Ao desativar esta opção, nenhuma sessão inclui memórias automaticamente e as ferramentas de memória não podem ler nem gravar memórias. As preferências de cada sessão e os dados da memória são preservados. O texto de personalidade de SOUL.md é controlado separadamente pela configuração de personalidade e pelo controle do arquivo em cada sessão."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Când e dezactivat, sesiunile noi sar implicit peste GLOBAL.md și memoria zilnică. Sesiunile existente își păstrează propria setare."
+            "value" : "Când opțiunea este dezactivată, memoria nu mai este inclusă automat în nicio sesiune, iar instrumentele de memorie nu mai pot citi sau scrie în memorie. Preferințele fiecărei sesiuni și datele din memorie se păstrează. Textul de personalitate din SOUL.md este controlat separat prin setarea personalității și comutatorul fișierului din fiecare sesiune."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Когда выключено, новые сессии по умолчанию пропускают GLOBAL.md и ежедневную память. Существующие сессии сохраняют собственные настройки."
+            "value" : "При отключении во всех сессиях прекращается автоматическая подстановка данных из памяти. Инструменты памяти не могут читать и записывать данные. Настройки сессий и данные памяти сохраняются. Текст личности из SOUL.md управляется отдельно настройкой личности и переключателем файла в каждой сессии."
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "เมื่อปิด เซสชันใหม่จะข้าม GLOBAL.md และ memory รายวันตามค่าเริ่มต้น เซสชันที่มีอยู่จะคงการตั้งค่าของตัวเองไว้"
+            "value" : "เมื่อปิด ทุกเซสชันจะหยุดเพิ่มข้อมูลจากหน่วยความจำโดยอัตโนมัติ และเครื่องมือหน่วยความจำจะอ่านหรือเขียนข้อมูลไม่ได้ ระบบจะเก็บการตั้งค่าของแต่ละเซสชันและข้อมูลหน่วยความจำไว้ ข้อความบุคลิกใน SOUL.md ควบคุมแยกด้วยการตั้งค่าบุคลิกและสวิตช์ไฟล์ของแต่ละเซสชัน"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kapalıyken yeni oturumlar varsayılan olarak GLOBAL.md ve günlük belleği atlar. Mevcut oturumlar kendi ayarını korur."
+            "value" : "Kapalıyken hiçbir oturuma otomatik olarak bellek içeriği eklenmez ve bellek araçları bellekte okuma ya da yazma yapamaz. Oturum tercihleri ve bellek verileri korunur. SOUL.md kişilik metni, kişilik ayarı ve her oturumun kendi dosya anahtarıyla ayrı olarak yönetilir."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭后所有新会话默认不使用记忆（不注入 GLOBAL.md 与每日记忆）。已存在的会话保留各自的设置。"
+            "value" : "关闭后，所有会话都停止自动注入记忆，也不能通过记忆工具读写记忆。此开关仅控制记忆功能，不限制手动操作文件。各会话的偏好和记忆数据会保留。SOUL.md 人格正文由人格设置和各会话的文件开关单独控制。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "關閉後所有新工作階段預設不使用記憶（不注入 GLOBAL.md 與每日記憶）。已存在的工作階段保留各自的設定。"
+            "value" : "關閉後，所有工作階段都會停止自動注入記憶，也無法透過記憶工具讀寫記憶。此開關僅控制記憶功能，不限制手動操作檔案。各工作階段的偏好設定和記憶資料會保留。SOUL.md 人格正文由人格設定與各工作階段的檔案開關單獨控制。"
           }
         }
       }

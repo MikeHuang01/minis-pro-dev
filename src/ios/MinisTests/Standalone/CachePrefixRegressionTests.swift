@@ -440,8 +440,8 @@ let agentLoopSource = sourceFile("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let dynamicPromptSource = sourceFile("Agent/Chat/AIChatViewModel+SystemPrompt.swift")
 if let baseIdx = agentLoopSource.range(of: "var userSystemPrompt = baseSystemPrompt"),
    let buildIdx = dynamicPromptSource.range(of: "func buildDynamicPrompt() -> String"),
-   let memoryIdx = dynamicPromptSource.range(of: "Self.loadGlobalMemoryFragment()"),
-   let dailyIdx = dynamicPromptSource.range(of: "Self.loadRecentDailyMemoryFragment()"),
+   let memoryIdx = dynamicPromptSource.range(of: "Self.loadGlobalMemoryFragment(sessionId: memoryScopeID)"),
+   let dailyIdx = dynamicPromptSource.range(of: "Self.loadRecentDailyMemoryFragment(sessionId: memoryScopeID)"),
    let statusIdx = agentLoopSource.range(of: "userSystemPrompt += memoryStatusFragment") {
     // [T-sysprompt-split] [T-memory-per-file-injection] The r4 layout: the
     // memory snapshot is loaded inside `buildDynamicPrompt()` (the frozen
@@ -453,15 +453,15 @@ if let baseIdx = agentLoopSource.range(of: "var userSystemPrompt = baseSystemPro
           dynamicPromptSource.contains("stableSystemPrompt + \"\\n\\n\" + frozenDynamicPrompt"))
     check("product: the memory-status footer comes after baseSystemPrompt in the loop",
           baseIdx.lowerBound < statusIdx.lowerBound)
-    check("product: a switched-off file is skipped before the global fragment is built",
-          dynamicPromptSource.contains("if memoryEnabled {") && dynamicPromptSource.contains("MemoryInjectionPolicy.signature()"))
+    check("product: dynamic memory injection and frozen cache key use the session scope",
+          dynamicPromptSource.contains("if memoryEnabled {") && dynamicPromptSource.contains("MemoryInjectionPolicy.signature(sessionId: memoryScopeID)"))
 } else {
     check("product: memory prompt-assembly anchors found", false)
 }
 checkEq("product: both loop sites (run + fallback) append the memory-status footer",
         occurrences(of: "userSystemPrompt += memoryStatusFragment", in: agentLoopSource), 2)
 checkEq("product: the dynamic half reads GLOBAL.md exactly once (per-file gate inside the loader)",
-        occurrences(of: "Self.loadGlobalMemoryFragment()", in: dynamicPromptSource), 1)
+        occurrences(of: "Self.loadGlobalMemoryFragment(sessionId: memoryScopeID)", in: dynamicPromptSource), 1)
 
 // MARK: - [3] the clock crossing an hour
 //

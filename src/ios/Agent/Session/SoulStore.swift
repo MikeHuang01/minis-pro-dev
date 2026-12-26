@@ -1359,7 +1359,7 @@ enum SystemPromptBuilder {
 
     /// Missing library = existing single-file install. If an existing library
     /// cannot be decoded, don't silently turn a disabled SOUL.md back on.
-    static func identitySection() -> String {
+    static func identitySection(includePrimaryBody: Bool = true) -> String {
         let file = SoulStore.load()
         let name: String = {
             let n = (file?.metadata.name ?? SoulMetadata.default.name)
@@ -1401,7 +1401,7 @@ enum SystemPromptBuilder {
 
         let documents: [SoulPersonalityLibrary.Document]
         do {
-            documents = try SoulPersonalityLibrary.load().documents(primaryBody: file?.body ?? "")
+            documents = try SoulPersonalityLibrary.load().documents(primaryBody: includePrimaryBody ? (file?.body ?? "") : "")
         } catch {
             logger.warning("[Soul] Could not read personality settings; skipping personality files.")
             documents = []

@@ -1,5 +1,12 @@
 import Foundation
 
+enum MemoryAccessPolicy {
+    static func isEnabled(sessionEnabled: Bool, defaults: UserDefaults = .standard) -> Bool {
+        sessionEnabled && ((defaults.object(forKey: "memory.global.enabled") as? Bool) ?? true)
+    }
+    static var globalEnabled: Bool { isEnabled(sessionEnabled: true) }
+}
+
 // MARK: - Per-file memory injection policy
 
 /// [T-memory-per-file-injection] Which memory files the user allows to be
@@ -10,8 +17,7 @@ import Foundation
 /// contents are never touched: switching a file off only skips it when the
 /// prompt is assembled, and it can be switched back on at any time.
 ///
-/// Device-wide on purpose: the memories are shared by every conversation, so
-/// "don't inject this project's log again" must also hold for the next chat.
+/// Settings owns the existing device exclusions. A chat may only narrow them.
 enum MemoryInjectionPolicy {
     static let disabledFilesDefaultsKey = "memory.injection.disabledFiles"
     static let didChangeNotification = Notification.Name("com.minis.memoryInjectionPolicyDidChange")
@@ -22,20 +28,27 @@ enum MemoryInjectionPolicy {
 
     /// File names the user has switched off. Absent key = none off (the
     /// pre-existing behaviour for every existing install).
-    static func disabledFileNames(defaults: UserDefaults = .standard) -> Set<String> {
-        Set(defaults.stringArray(forKey: disabledFilesDefaultsKey) ?? [])
+    private static func key(_ id: String) -> String { disabledFilesDefaultsKey + ".session." + id }
+
+    static func disabledFileNames(sessionId: String? = nil, defaults: UserDefaults = .standard) -> Set<String> {
+        var names = Set(defaults.stringArray(forKey: disabledFilesDefaultsKey) ?? [])
+        if let sessionId, !sessionId.isEmpty {
+            names.formUnion(defaults.stringArray(forKey: key(sessionId)) ?? [])
+        }
+        return names
     }
 
-    static func isInjectionEnabled(_ fileName: String, defaults: UserDefaults = .standard) -> Bool {
-        !disabledFileNames(defaults: defaults).contains(fileName)
+    static func isInjectionEnabled(_ fileName: String, sessionId: String? = nil, defaults: UserDefaults = .standard) -> Bool {
+        !disabledFileNames(sessionId: sessionId, defaults: defaults).contains(fileName)
     }
 
     /// SOUL.md has its own switch in `SoulPersonalityLibrary`; this store only
     /// governs GLOBAL.md and the date-named daily logs.
     @discardableResult
-    static func setInjectionEnabled(_ enabled: Bool, fileName: String, defaults: UserDefaults = .standard) -> Bool {
-        guard !fileName.isEmpty, fileName != soulFileName else { return false }
-        var disabled = disabledFileNames(defaults: defaults)
+    static func setInjectionEnabled(_ enabled: Bool, fileName: String, sessionId: String? = nil, defaults: UserDefaults = .standard) -> Bool {
+        guard !fileName.isEmpty, sessionId != "", sessionId != nil || fileName != soulFileName else { return false }
+        let storageKey = sessionId.map { key($0) } ?? disabledFilesDefaultsKey
+        var disabled = Set(defaults.stringArray(forKey: storageKey) ?? [])
         let changed: Bool
         if enabled {
             changed = disabled.remove(fileName) != nil
@@ -43,15 +56,30 @@ enum MemoryInjectionPolicy {
             changed = disabled.insert(fileName).inserted
         }
         guard changed else { return true }
-        defaults.set(disabled.sorted(), forKey: disabledFilesDefaultsKey)
+        if disabled.isEmpty { defaults.removeObject(forKey: storageKey) }
+        else { defaults.set(disabled.sorted(), forKey: storageKey) }
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
         return true
     }
 
+    static func resetSessionOverrides(sessionId: String, defaults: UserDefaults = .standard) {
+        guard !sessionId.isEmpty, defaults.object(forKey: key(sessionId)) != nil else { return }
+        defaults.removeObject(forKey: key(sessionId))
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+    }
+
+    static func moveDraftOverrides(from draftID: String, to sessionID: String, defaults: UserDefaults = .standard) {
+        guard draftID.hasPrefix("draft:"), !sessionID.isEmpty, draftID != sessionID,
+              let saved = defaults.stringArray(forKey: key(draftID)) else { return }
+        let current = Set(defaults.stringArray(forKey: key(sessionID)) ?? [])
+        defaults.set(current.union(saved).sorted(), forKey: key(sessionID))
+        defaults.removeObject(forKey: key(draftID))
+    }
+
     /// Short stable tag folded into the frozen-prompt key so flipping a switch
     /// rebuilds the dynamic half on the very next request.
-    static func signature(defaults: UserDefaults = .standard) -> String {
-        let names = disabledFileNames(defaults: defaults).sorted()
+    static func signature(sessionId: String? = nil, defaults: UserDefaults = .standard) -> String {
+        let names = disabledFileNames(sessionId: sessionId, defaults: defaults).sorted()
         return names.isEmpty ? "all" : names.joined(separator: ",")
     }
 
@@ -78,9 +106,12 @@ enum MemoryInjectionPolicy {
                                    directory: URL = AIChatViewModel.minisMemoryPersistentDir,
                                    lookbackDays: Int = dailyLookbackDays,
                                    limit: Int = maxInjectedDailyLogs,
+                                   sessionId: String? = nil,
+                                   includeExcluded: Bool = true,
                                    defaults: UserDefaults = .standard) -> [DailyLogCandidate] {
+        guard MemoryAccessPolicy.isEnabled(sessionEnabled: true, defaults: defaults) else { return [] }
         let fm = FileManager.default
-        let disabled = disabledFileNames(defaults: defaults)
+        let disabled = disabledFileNames(sessionId: sessionId, defaults: defaults)
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd"
@@ -92,7 +123,7 @@ enum MemoryInjectionPolicy {
             let dateStr = fmt.string(from: date)
             let fileName = "\(dateStr).md"
             let fileURL = directory.appendingPathComponent(fileName)
-            if fm.fileExists(atPath: fileURL.path),
+            if (includeExcluded || !disabled.contains(fileName)), fm.fileExists(atPath: fileURL.path),
                let content = try? String(contentsOf: fileURL, encoding: .utf8),
                !content.isEmpty {
                 let enabled = !disabled.contains(fileName)
@@ -106,6 +137,7 @@ enum MemoryInjectionPolicy {
                     lineCount: content.components(separatedBy: "\n").count,
                     isEnabled: enabled,
                     isInjected: injected))
+                if !includeExcluded, injectedCount >= limit { break }
             }
             dayOffset += 1
         }
@@ -120,11 +152,12 @@ extension AIChatViewModel {
     // MARK: - Memory Tools
 
     /// Load full global memory content for system prompt injection.
-    nonisolated static func loadGlobalMemoryFragment() -> String? {
+    nonisolated static func loadGlobalMemoryFragment(sessionId: String? = nil) -> String? {
         // [T-memory-per-file-injection] Switched off in "Memories in Session":
         // GLOBAL.md must not reach the prompt at all. This runs on every build
         // from disk, so re-enabling takes effect on the next request.
-        guard MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName) else { return nil }
+        guard MemoryAccessPolicy.globalEnabled,
+              MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: sessionId) else { return nil }
         let globalFile = minisMemoryPersistentDir.appendingPathComponent("GLOBAL.md")
         guard FileManager.default.fileExists(atPath: globalFile.path),
               let content = try? String(contentsOf: globalFile, encoding: .utf8),
@@ -134,11 +167,11 @@ extension AIChatViewModel {
     }
 
     /// Load the 3 most recent daily memory logs that have content, for system prompt injection (first 200 lines each).
-    nonisolated static func loadRecentDailyMemoryFragment() -> String? {
+    nonisolated static func loadRecentDailyMemoryFragment(sessionId: String? = nil) -> String? {
         // [T-memory-per-file-injection] Only the logs the policy marks as
         // injected are read here; a switched-off log is never placed in the
         // prompt, and the next enabled older log fills its slot.
-        let candidates = MemoryInjectionPolicy.dailyLogCandidates().filter { $0.isInjected }
+        let candidates = MemoryInjectionPolicy.dailyLogCandidates(sessionId: sessionId, includeExcluded: false).filter { $0.isInjected }
         guard !candidates.isEmpty else { return nil }
         var fragments: [String] = []
         for candidate in candidates {
@@ -167,7 +200,7 @@ extension AIChatViewModel {
     /// folder goes through the FileDeletionGuard confirmation first.
     func executeMemoryWrite(from json: String) async -> FileToolResult {
         guard memoryEnabled else {
-            return FileToolResult(output: "Memory saving is disabled for this session. Use /memory to re-enable.", success: false)
+            return FileToolResult(output: "Memory is disabled. Check Settings → Memory and this chat's /memory preference.", success: false)
         }
         guard let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -190,16 +223,7 @@ extension AIChatViewModel {
         let timestamp = timeFmt.string(from: Date())
         let entry = "<!-- \(timestamp) -->\n\(content)\n\n"
 
-        // Prepend to existing file
-        var existing = ""
-        if fm.fileExists(atPath: fileURL.path) {
-            existing = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
-        }
-
-        let newContent = entry + existing
-        guard let writeData = newContent.data(using: .utf8) else {
-            return FileToolResult(output: "Error: Content is not valid UTF-8", success: false)
-        }
+        let scopeID = memoryScopeID
 
         // [R19.5 FileGuard] memory_write writes today's log through FileManager
         // (outside iSH fakefs). If the log already exists, the memory folder is
@@ -216,7 +240,13 @@ extension AIChatViewModel {
             return FileToolResult(output: fileGuardRefusal, success: false)
         }
 
+        guard !Task.isCancelled, memoryEnabled, memoryScopeID == scopeID else {
+            return FileToolResult(output: "Memory write canceled or disabled.", success: false)
+        }
         do {
+            // Re-read only after approval; another chat may have appended meanwhile.
+            var writeData = Data(entry.utf8)
+            if fm.fileExists(atPath: fileURL.path) { writeData.append(try Data(contentsOf: fileURL)) }
             try writeData.write(to: fileURL)
         } catch {
             return FileToolResult(output: "Error writing memory: \(error.localizedDescription)", success: false)
@@ -249,7 +279,7 @@ extension AIChatViewModel {
         // RPC, future caller), refuse with a clear message that mirrors
         // executeMemoryWrite's guard above.
         guard memoryEnabled else {
-            return FileToolResult(output: "Memory is disabled for this session. Use /memory to re-enable, or open Settings to change the default.", success: false)
+            return FileToolResult(output: "Memory is disabled. Check Settings → Memory and this chat's /memory preference.", success: false)
         }
         let dict: [String: Any]
         if let data = json.data(using: .utf8),
@@ -272,7 +302,8 @@ extension AIChatViewModel {
         var globalEmpty = false
         // [T-memory-per-file-injection] Switched-off files are not silently
         // recalled through the search tool either.
-        if scope == "all" && MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName) {
+        let excluded = MemoryInjectionPolicy.disabledFileNames(sessionId: memoryScopeID)
+        if scope == "all" && !excluded.contains(MemoryInjectionPolicy.globalFileName) {
             let globalFile = memDir.appendingPathComponent("GLOBAL.md")
             if fm.fileExists(atPath: globalFile.path) {
                 let content = (try? String(contentsOf: globalFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -292,7 +323,8 @@ extension AIChatViewModel {
                 .filter {
                     $0.pathExtension == "md"
                         && $0.lastPathComponent != "GLOBAL.md"
-                        && MemoryInjectionPolicy.isInjectionEnabled($0.lastPathComponent)
+                        && $0.lastPathComponent != MemoryInjectionPolicy.soulFileName
+                        && !excluded.contains($0.lastPathComponent)
                 }
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
             for file in sorted {

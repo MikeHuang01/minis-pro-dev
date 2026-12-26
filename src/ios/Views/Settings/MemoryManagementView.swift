@@ -11,12 +11,9 @@ struct MemoryManagementView: View {
     @State private var memoryFiles: [MemoryFileItem] = []
     @State private var forceSyncToast: String?
     @AppStorage("cloudSync.v2.enabled") private var iCloudSyncEnabled: Bool = false
-    /// [T-memory-global-toggle-settings-ui-ios] Global default for whether
-    /// a NEW session starts with memory enabled. Default true preserves
-    /// today's behavior. Already-created sessions keep their own per-
-    /// session memoryEnabled value (toggled via the /memory slash command)
-    /// and are not affected when this global is changed.
+    /// Device-wide gate. It does not rewrite any stored chat preference.
     @AppStorage("memory.global.enabled") private var memoryGlobalEnabled: Bool = true
+    @State private var excludedFiles = MemoryInjectionPolicy.disabledFileNames()
 
     var body: some View {
         List {
@@ -27,10 +24,11 @@ struct MemoryManagementView: View {
             }
 
             ForEach(memoryFiles) { file in
-                NavigationLink {
-                    MemoryFileEditView(fileName: file.name, isGlobal: file.isGlobal)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    NavigationLink {
+                        MemoryFileEditView(fileName: file.name, isGlobal: file.isGlobal)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text(file.name)
                                 .font(.body)
@@ -50,6 +48,18 @@ struct MemoryManagementView: View {
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
                         }
+                        }
+                    }
+                    if file.name != MemoryInjectionPolicy.soulFileName {
+                        Toggle(AppLocalized("Inject into system prompt"), isOn: Binding(
+                            get: { !excludedFiles.contains(file.name) },
+                            set: { on in
+                                MemoryInjectionPolicy.setInjectionEnabled(on, fileName: file.name)
+                                excludedFiles = MemoryInjectionPolicy.disabledFileNames()
+                            }))
+                            .labelsHidden().fixedSize()
+                            .disabled(!memoryGlobalEnabled)
+                            .accessibilityLabel(Text(file.name))
                     }
                 }
             }
@@ -95,7 +105,10 @@ struct MemoryManagementView: View {
             }
         }, alignment: .top)
         .animation(.spring(response: 0.3), value: forceSyncToast)
-        .onAppear { loadFiles() }
+        .onAppear {
+            excludedFiles = MemoryInjectionPolicy.disabledFileNames()
+            loadFiles()
+        }
         // Refresh when an inbound iCloud merge / memory_write tool / another
         // view writes a memory file. Cheap operation (directory list +
         // per-file mtime/size attrs), safe to run on every notification.

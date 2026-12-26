@@ -1431,8 +1431,38 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var pendingSendIsFromComposer = false
     /// When true, skip the needsCompactBeforeSend check (used after compactAndSend to avoid loop).
     var skipCompactCheck = false
-    /// When false, memory_write tool calls are skipped (returns "Memory disabled") in this session.
-    @Published var memoryEnabled = true
+    // Raw preference and effective access are deliberately separate. A VM
+    // assigned an existing id must not inject before its row has loaded.
+    @Published var sessionMemoryEnabled = true
+    var memoryPreferenceOwner: String?
+    var memoryPreferenceRevision: UInt = 0
+    var memorySaveTask: Task<Void, Never>?
+    private let fallbackMemoryDraftID = UUID().uuidString
+    var draftMemoryScope: String { "draft:" + (draftId.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackMemoryDraftID) }
+    var memoryScopeID: String { helperConfig?.parentSessionId ?? sessionId ?? draftMemoryScope }
+    var memoryPreferenceReady: Bool { sessionId == memoryPreferenceOwner }
+    var memoryEnabled: Bool {
+        get { !isHelper && memoryPreferenceReady && MemoryAccessPolicy.isEnabled(sessionEnabled: sessionMemoryEnabled) }
+        set {
+            memoryPreferenceOwner = sessionId
+            sessionMemoryEnabled = newValue
+        }
+    }
+    var sessionSoulEnabled: Bool {
+        MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.soulFileName, sessionId: memoryScopeID)
+    }
+    func setSessionMemoryEnabled(_ enabled: Bool) {
+        guard MemoryAccessPolicy.globalEnabled, memoryPreferenceReady, sessionMemoryEnabled != enabled else { return }
+        memoryPreferenceRevision &+= 1
+        sessionMemoryEnabled = enabled
+        resetFrozenDynamicPrompt()
+        guard let sid = sessionId else { return }
+        let previous = memorySaveTask
+        memorySaveTask = Task {
+            await previous?.value
+            await ChatStore.shared.setMemoryEnabled(sessionId: sid, enabled: enabled)
+        }
+    }
 
     // MARK: - Session Stats
     /// Accumulated streaming duration (seconds) for output token speed calculation.
@@ -1660,6 +1690,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // 上一会话的首 Token 读数不能跟着过去。草稿升级为正式会话
             // （nil → 新 id）是同一轮请求的延续，保留正在测量/已测到的值。
             if let oldValue, oldValue != sessionId {
+                memoryPreferenceOwner = nil
+                memoryPreferenceRevision &+= 1
+                if sessionId == nil { sessionMemoryEnabled = true }
                 sessionGeneration &+= 1
                 resetFirstTokenLatency()
                 sessionCompactionCount = 0
@@ -1769,6 +1802,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Updated each iteration so the manager can replay the same prefix.
     var keepAliveHistory: [AgentMessage] = []
     var keepAliveSystemPrompt: String?
+    var keepAliveMemoryKey: String?
     var keepAliveTools: [AgentToolDefinition] = []
     /// [T-cache-warmup-thinking] Thinking level and max_tokens of the last real
     /// request. A warm-up has to carry the SAME thinking configuration:

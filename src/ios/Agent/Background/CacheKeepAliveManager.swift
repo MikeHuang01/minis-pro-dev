@@ -126,6 +126,8 @@ final class CacheKeepAliveManager {
     // MARK: - Warmup Request
 
     private func sendWarmup(sessionId: String, vm: AIChatViewModel) async {
+        guard vm.sessionId == sessionId, let key = vm.keepAliveMemoryKey,
+              key == vm.systemPromptFreezeKey else { return }
         guard let provider = vm.makeAnthropicProviderForWarmup() else {
             logger.warning("🔥 cache keep-alive: failed to create Anthropic provider session=\(sessionId.prefix(8))")
             return

@@ -342,6 +342,25 @@ extension AIChatViewModel {
             propertyOrdering: ["tool_title", "todos"]
         ))
 
+        // [R19.7 BOT-OFFICIAL] Official provider definitions may declare
+        // deny-only capabilities (for example ChatOnly.tools.web_search).
+        // Apply them to the concrete model that will receive this request,
+        // after all switch-based gating above. A definition can only remove a
+        // tool, never enable one the user turned off.
+        if let entry = resolveCurrentEntry(),
+           let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId) {
+            let caps = ProviderDefinitionRuntime.shared.effectiveCapabilityOverrides(
+                forProvider: instance.id, modelId: entry.model.id)
+            if caps.disablesAllTools {
+                tools.removeAll()
+            } else if !caps.disabledTools.isEmpty || caps.imageInputDenied {
+                tools.removeAll { definition in
+                    caps.disabledTools.contains(definition.name)
+                        || (caps.imageInputDenied && definition.name == "read_image")
+                }
+            }
+        }
+
         return tools
     }
 

@@ -3181,6 +3181,28 @@ final class ProviderConfigStore: ObservableObject {
         logger.info("[ModelList] \(caller): instance=\(instance.label) starting fetch")
         let outcome: ModelRefreshOutcome
         do {
+            // [R19.7 BOT-OFFICIAL] Run official `async models(ctx)` definitions
+            // off the main actor before refreshing the vendor catalog. The
+            // runtime caches the last successful result; botModels(for:) then
+            // includes it and reconcileDefinitionModels materialises ordinary
+            // ModelEntry rows (which replaceEntries preserves as definition
+            // models). A throwing definition keeps its previous cached list.
+            let providerId = instance.id
+            let dynamicError: String?
+            do {
+                _ = try await Task.detached(priority: .utility) {
+                    try ProviderDefinitionRuntime.shared.fetchDynamicModels(providerId: providerId)
+                }.value
+                dynamicError = nil
+            } catch {
+                dynamicError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+            if let dynamicError {
+                logger.warning("[ModelList] definition models() failed instance=\(instance.label): \(dynamicError)")
+            }
+            if self.reconcileDefinitionModels(for: instance.id, persist: true) {
+                self.objectWillChange.send()
+            }
             let result = try await Self.fetchModelsWithFallback(instance, forceRefresh: true)
             // A disabled/deleted instance or rotated config must not be
             // resurrected by a late response. Never mutate entries on failure.

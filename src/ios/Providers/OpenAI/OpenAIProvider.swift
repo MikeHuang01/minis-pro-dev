@@ -662,6 +662,21 @@ final class OpenAIProvider: LLMProvider {
             stream: false
         )
 
+        // [R19.7 BOT-OFFICIAL] A linked definition extending `Provider` may
+        // answer `async *send(req, ctx)` itself. In that case no vendor HTTP
+        // request is made; the yielded OpenAI-Chat chunks are folded into the
+        // same LLMResponse callers already consume. Relay base classes
+        // (`OpenAIProvider` etc.) do not declare `send`, so they keep the
+        // existing app-sends-request path below.
+        if let providerId = providerInstanceId,
+           let custom = try ProviderDefinitionRuntime.shared.sendViaDefinition(
+               providerId: providerId, request: request, model: model.id) {
+            guard useChat, custom.format == "openai-chat" else {
+                throw LLMError.providerError(message: "Definition \(custom.definitionName) answers with format '\(custom.format)'. Custom send is currently supported by this build only for openai-chat Provider definitions.")
+            }
+            return try aggregateCustomBotSend(custom)
+        }
+
         // R19 E3: a non-streaming LLM call is a real heavy network request.
         // Only the connect + response body (the actual request) holds the
         // shared `.network` lease; token fetches happen in buildRequest above.
@@ -735,6 +750,18 @@ final class OpenAIProvider: LLMProvider {
             maxTokens: maxTokens,
             stream: true
         )
+
+        // [R19.7 BOT-OFFICIAL] Same self-answered definition path as
+        // sendMessage, exposed as the existing stream chunk enum so the Agent
+        // loop receives produced text/finish/usage without any network call.
+        if let providerId = providerInstanceId,
+           let custom = try ProviderDefinitionRuntime.shared.sendViaDefinition(
+               providerId: providerId, request: request, model: model.id) {
+            guard useChat, custom.format == "openai-chat" else {
+                throw LLMError.providerError(message: "Definition \(custom.definitionName) answers with format '\(custom.format)'. Custom send is currently supported by this build only for openai-chat Provider definitions.")
+            }
+            return customBotStream(custom)
+        }
 
         // [T-ios-stream-connection-reuse] Own session for this stream; see
         // `makeStreamingSession()`. Invalidated on every exit path below so the
@@ -1601,6 +1628,70 @@ final class OpenAIProvider: LLMProvider {
     }
 
     // MARK: - Response Parsing (non-streaming)
+
+    /// [R19.7 BOT-OFFICIAL] Fold the OpenAI-Chat chunks yielded by a custom
+    /// `Provider.send` definition into the non-streaming response shape.
+    /// Only text/usage/finish are mapped; silently dropping tool calls would
+    /// make the app lie to the model, so they raise a precise error instead.
+    private func aggregateCustomBotSend(_ custom: ProviderDefinitionRuntime.BotSendResult) throws -> LLMResponse {
+        var text = ""
+        var stopReason: String?
+        var usage: LLMUsage?
+        for chunk in custom.chunks {
+            guard let event = chunk.anyValue as? [String: Any] else { continue }
+            if let u = event["usage"] as? [String: Any] {
+                usage = parseChatCompletionsUsage(u)
+            }
+            guard let choices = event["choices"] as? [[String: Any]], let first = choices.first else { continue }
+            if let delta = first["delta"] as? [String: Any] {
+                if delta["tool_calls"] != nil || delta["function_call"] != nil {
+                    throw LLMError.providerError(message: "Definition \(custom.definitionName) returned tool calls, which custom send does not support yet. Remove tools for this request or use a relay definition that lets the app send the request.")
+                }
+                if let part = delta["content"] as? String { text += part }
+            } else if let message = first["message"] as? [String: Any] {
+                if let part = message["content"] as? String { text += part }
+            }
+            if let finish = first["finish_reason"] as? String, !finish.isEmpty {
+                stopReason = finish
+            }
+        }
+        return LLMResponse(text: text, stopReason: stopReason ?? "stop", usage: usage)
+    }
+
+    /// Streaming counterpart of `aggregateCustomBotSend`.
+    private func customBotStream(_ custom: ProviderDefinitionRuntime.BotSendResult) -> AsyncThrowingStream<LLMStreamChunk, Error> {
+        AsyncThrowingStream { continuation in
+            do {
+                continuation.yield(.started)
+                var stopReason: String?
+                for chunk in custom.chunks {
+                    guard let event = chunk.anyValue as? [String: Any] else { continue }
+                    if let u = event["usage"] as? [String: Any] {
+                        continuation.yield(.usage(parseChatCompletionsUsage(u)))
+                    }
+                    guard let choices = event["choices"] as? [[String: Any]], let first = choices.first else { continue }
+                    if let delta = first["delta"] as? [String: Any] {
+                        if delta["tool_calls"] != nil || delta["function_call"] != nil {
+                            throw LLMError.providerError(message: "Definition \(custom.definitionName) returned tool calls, which custom send does not support yet. Remove tools for this request or use a relay definition that lets the app send the request.")
+                        }
+                        if let part = delta["content"] as? String, !part.isEmpty {
+                            continuation.yield(.text(part))
+                        }
+                    } else if let message = first["message"] as? [String: Any],
+                              let part = message["content"] as? String, !part.isEmpty {
+                        continuation.yield(.text(part))
+                    }
+                    if let finish = first["finish_reason"] as? String, !finish.isEmpty {
+                        stopReason = finish
+                    }
+                }
+                continuation.yield(.finished(stopReason: stopReason ?? "stop"))
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: mapError(error))
+            }
+        }
+    }
 
     private func parseChatCompletionsResult(_ json: [String: Any]) -> LLMResponse {
         let choices = json["choices"] as? [[String: Any]] ?? []

@@ -52,6 +52,28 @@ struct R197ProviderDefinitionAlignmentTests {
             check("catalog covers en/zh-Hans/zh-Hant: \(key)", ["en", "zh-Hans", "zh-Hant"].allSatisfy { locales[$0] != nil })
         }
 
+        // R19.7 official definition APIs must have real production consumers,
+        // not only runtime definitions and standalone harness coverage.
+        let storeSource = try String(contentsOf: ios.appendingPathComponent("Providers/ProviderConfigStore.swift"), encoding: .utf8)
+        let openAISource = try String(contentsOf: ios.appendingPathComponent("Providers/OpenAI/OpenAIProvider.swift"), encoding: .utf8)
+        let toolsSource = try String(contentsOf: ios.appendingPathComponent("Agent/Chat/AIChatViewModel+ToolDefinitions.swift"), encoding: .utf8)
+        let runtimeSource = try String(contentsOf: ios.appendingPathComponent("Providers/ProviderDefinitionRuntime.swift"), encoding: .utf8)
+        check("official async models(ctx) is consumed by provider model refresh",
+              storeSource.contains("fetchDynamicModels(providerId: providerId)")
+              && runtimeSource.contains("storeDynamicModels(results.flatMap(\\.models), providerId: providerId)")
+              && runtimeSource.contains("cachedDynamicModels(providerId: providerId)"))
+        check("official Provider.send is routed from both OpenAI send and stream paths",
+              openAISource.components(separatedBy: "sendViaDefinition(").count - 1 >= 2
+              && openAISource.contains("aggregateCustomBotSend(custom)")
+              && openAISource.contains("customBotStream(custom)")
+              && openAISource.contains("return try aggregateCustomBotSend(custom)")
+              && openAISource.contains("return customBotStream(custom)"))
+        check("official deny-only capabilities gate the concrete request's tool schema",
+              toolsSource.contains("effectiveCapabilityOverrides(")
+              && toolsSource.contains("caps.disablesAllTools")
+              && toolsSource.contains("caps.disabledTools.contains(definition.name)")
+              && runtimeSource.contains("out[\"*\"] = classWide"))
+
         if !failures.isEmpty {
             print("R197ProviderDefinitionAlignmentTests failed: \(failures.count)")
             exit(1)

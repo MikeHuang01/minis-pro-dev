@@ -50,6 +50,12 @@ final class ProviderDefinitionRuntime {
     private let saveQueue = DispatchQueue(label: "app.minis.provider-definitions.save", qos: .utility)
     private let defaultsKey = "modelProviderDefinitions.records.v1"
     private let enabledKey = "modelProviderDefinitions.enabled"
+    /// [R19.7 BOT-OFFICIAL] Last successful async `models(ctx)` result per
+    /// provider instance. Static `models = [...]` stays in the definition
+    /// record; this cache lets `reconcileDefinitionModels` keep the models
+    /// returned by a network-backed definition across launches and only
+    /// replace them after the next successful refresh.
+    private let dynamicModelsCacheKey = "modelProviderDefinitions.dynamicModels.v1"
     private let logLimit = 120
     private let maxSourceBytes = 1_000_000
     fileprivate let hookTimeoutSeconds: TimeInterval = 2.0
@@ -87,6 +93,17 @@ final class ProviderDefinitionRuntime {
         var botModels: [BotModel]?
         var botRules: [BotRule]?
         var botMethods: [String]?
+        // [R19.7 BOT-OFFICIAL] Official static declaration surface.
+        // `botFormat` is the chunk format a self-answering `Provider` yields
+        // (openai-chat / openai-responses / anthropic / gemini); `botCapabilities`
+        // is the raw `static capabilities` object (declarative: it may only take
+        // a capability away, never add one). All optional so older state.json
+        // decodes unchanged.
+        var botFormat: String?
+        var botCapabilities: BotValue?
+        var botHasSend: Bool?
+        var botHasModelsMethod: Bool?
+        var botHasAuth: Bool?
     }
 
     // MARK: - Bot Definition Data Model (R19.6)
@@ -204,6 +221,46 @@ final class ProviderDefinitionRuntime {
         var supportsReasoning: Bool?
         var supportsVision: Bool?
         var provider: String?
+        /// [R19.7 BOT-OFFICIAL] Raw per-model `capabilities` object. Declarative
+        /// only; merged over the class-level `static capabilities` when read.
+        var capabilities: BotValue?
+    }
+
+    /// [R19.7 BOT-OFFICIAL] Capability downgrade for one model, derived from a
+    /// definition's `static capabilities` (class-level) and the model's own
+    /// `capabilities`. A definition may only *take a capability away* — the app
+    /// never enables something the provider did not declare — so this is a
+    /// deny-list, not a feature toggle.
+    struct BotCapabilityOverrides: Equatable, Sendable {
+        /// Tools that must not be offered (official example: `tools.web_search`).
+        var disabledTools: Set<String> = []
+        /// True when *all* tools are refused (`tools: false`).
+        var disablesAllTools: Bool = false
+        /// User-facing reason shown when a denied tool is requested.
+        var reasons: [String: String] = [:]
+        var imageInputDenied: Bool = false
+        var imageOutputDenied: Bool = false
+        var thinkingDenied: Bool = false
+
+        var isEmpty: Bool {
+            disabledTools.isEmpty && !disablesAllTools && !imageInputDenied
+                && !imageOutputDenied && !thinkingDenied
+        }
+
+        /// Human-readable `notAvailable` lines (localized reason the model and
+        /// the user see), one per denied capability.
+        func notAvailableLines() -> [String] {
+            var lines: [String] = []
+            for tool in disabledTools.sorted() {
+                let reason = reasons[tool] ?? ""
+                lines.append(reason.isEmpty ? "\(tool)" : "\(tool): \(reason)")
+            }
+            if disablesAllTools { lines.append("tools") }
+            if imageInputDenied { lines.append("imageInput") }
+            if imageOutputDenied { lines.append("imageOutput") }
+            if thinkingDenied { lines.append("thinking") }
+            return lines
+        }
     }
 
     /// Declarative request rule from `rules = [...]`. Coexists with flat hooks.
@@ -211,21 +268,26 @@ final class ProviderDefinitionRuntime {
     ///   `providerId` (string/array), `url` (glob), `method` (string/array),
     ///   `stream` (bool), `headers` (name→glob), `body` (dotted path→value/glob).
     ///   All present keys must match; an absent/empty `when` matches everything.
+    ///   [R19.7 BOT-OFFICIAL] also `hasTools`, `hasImages`, `isAgentLoop`
+    ///   (bools), `thinking` (string/array), and `config.<field>` (value/glob).
     /// - `default`: body fields applied only when missing/null in the JSON body.
     /// - `set`: body fields always overwritten (dotted paths supported).
     /// - `remove`: dotted body paths deleted.
+    /// - `rename`: `{oldPath: newPath}` — value moved, old path removed. Applied
+    ///   after `set`/`default` and before `remove`; a missing old path is a no-op.
     /// - `headers`: header name → string value, or null to remove the header.
     /// - `stop`: true stops evaluating later rules of the same definition.
     struct BotRule: Codable, Equatable, Sendable {
         var when: BotValue?
         var defaults: [String: BotValue]?
         var set: [String: BotValue]?
+        var rename: [String: String]?
         var remove: [String]?
         var headers: [String: BotValue]?
         var stop: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case when, defaults = "default", set, remove, headers, stop
+            case when, defaults = "default", set, rename, remove, headers, stop
         }
     }
     struct Entry: Codable, Identifiable, Equatable, Sendable {
@@ -429,7 +491,148 @@ final class ProviderDefinitionRuntime {
                 result.append(model)
             }
         }
+        if !active.isEmpty {
+            for model in cachedDynamicModels(providerId: providerId) where seen.insert(model.id).inserted {
+                result.append(model)
+            }
+        }
         return result
+    }
+
+    private func cachedDynamicModels(providerId: String) -> [BotModel] {
+        guard let data = UserDefaults.standard.data(forKey: dynamicModelsCacheKey),
+              let cache = try? JSONDecoder().decode([String: [BotModel]].self, from: data) else {
+            return []
+        }
+        return cache[providerId] ?? []
+    }
+
+    private func storeDynamicModels(_ models: [BotModel], providerId: String) {
+        let defaults = UserDefaults.standard
+        var cache: [String: [BotModel]] = [:]
+        if let data = defaults.data(forKey: dynamicModelsCacheKey),
+           let decoded = try? JSONDecoder().decode([String: [BotModel]].self, from: data) {
+            cache = decoded
+        }
+        cache[providerId] = models
+        if let data = try? JSONEncoder().encode(cache) {
+            defaults.set(data, forKey: dynamicModelsCacheKey)
+        }
+    }
+
+    // MARK: - [R19.7 BOT-OFFICIAL] Capability downgrades
+
+    /// Effective capability overrides for one definition+model. Merges the
+    /// class-level `static capabilities` with the model's own `capabilities`
+    /// (model entries win). Never enables a capability — only denies.
+    func capabilityOverrides(for definition: Definition, model: BotModel?) -> BotCapabilityOverrides {
+        let classCaps = definition.botCapabilities
+            ?? sourceText(for: definition).flatMap { Self.extractBotMetadata(from: $0)?.capabilities }
+        var overrides = Self.parseCapabilities(classCaps)
+        if let modelCaps = model?.capabilities {
+            let merged = Self.parseCapabilities(modelCaps)
+            overrides = Self.mergeCapabilities(base: overrides, extra: merged)
+        }
+        return overrides
+    }
+
+    /// Aggregate capability overrides for every enabled definition linked to a
+    /// provider, unioned by model id (a model is denied if any linked definition
+    /// denies it). Used by the model picker / tool registration to stop offering
+    /// a tool the provider cannot answer.
+    func capabilityOverrides(for providerId: String) -> [String: BotCapabilityOverrides] {
+        let active = activeState(providerId: providerId).definitions
+        var out: [String: BotCapabilityOverrides] = [:]
+        var classWide = BotCapabilityOverrides()
+        for definition in active {
+            let models = definition.botModels ?? sourceText(for: definition)
+                .flatMap { Self.extractBotMetadata(from: $0)?.models } ?? []
+            // Class-level caps apply to every model this definition serves.
+            let classOverrides = capabilityOverrides(for: definition, model: nil)
+            classWide = Self.mergeCapabilities(base: classWide, extra: classOverrides)
+            for model in models {
+                let perModel = Self.mergeCapabilities(base: classOverrides,
+                                                      extra: Self.parseCapabilities(model.capabilities))
+                out[model.id] = Self.mergeCapabilities(base: out[model.id] ?? BotCapabilityOverrides(),
+                                                       extra: perModel)
+            }
+        }
+        if classWide != BotCapabilityOverrides() { out["*"] = classWide }
+        return out
+    }
+
+    /// Effective deny-only capabilities for the concrete model a provider
+    /// request is about to send. Class-level capabilities apply even when a
+    /// definition's `models(ctx)` list is dynamic and therefore not present in
+    /// the persisted definition record.
+    func effectiveCapabilityOverrides(forProvider providerId: String, modelId: String?) -> BotCapabilityOverrides {
+        let all = capabilityOverrides(for: providerId)
+        var result = all["*"] ?? BotCapabilityOverrides()
+        if let modelId, let perModel = all[modelId] {
+            result = Self.mergeCapabilities(base: result, extra: perModel)
+        }
+        return result
+    }
+
+    /// Parses a `capabilities` object value into deny-only overrides.
+    static func parseCapabilities(_ value: BotValue?) -> BotCapabilityOverrides {
+        var overrides = BotCapabilityOverrides()
+        guard let object = value?.objectValue else { return overrides }
+        func reason(_ v: BotValue?) -> String? {
+            if case .object(let o)? = v { return o["reason"]?.stringValue }
+            return nil
+        }
+        for (key, entry) in object {
+            switch key {
+            case "tools":
+                if case .bool(false) = entry { overrides.disablesAllTools = true }
+                else if case .bool(true) = entry { /* tools allowed */ }
+                else if let tools = entry.objectValue {
+                    for (tool, spec) in tools {
+                        switch spec {
+                        case .bool(false):
+                            overrides.disabledTools.insert(tool)
+                        case .bool(true):
+                            break
+                        case .object:
+                            overrides.disabledTools.insert(tool)
+                            if let r = reason(spec) { overrides.reasons[tool] = r }
+                        default:
+                            break
+                        }
+                    }
+                }
+            case "imageInput":
+                if Self.denies(entry) { overrides.imageInputDenied = true }
+            case "imageOutput":
+                if Self.denies(entry) { overrides.imageOutputDenied = true }
+            case "thinking":
+                if Self.denies(entry) { overrides.thinkingDenied = true }
+            default:
+                break
+            }
+        }
+        return overrides
+    }
+
+    private static func denies(_ entry: BotValue) -> Bool {
+        switch entry {
+        case .bool(false): return true
+        case .object: return true   // an object carries a reason ⇒ denied
+        default: return false
+        }
+    }
+
+    static func mergeCapabilities(base: BotCapabilityOverrides,
+                                  extra: BotCapabilityOverrides) -> BotCapabilityOverrides {
+        var out = base
+        out.disabledTools.formUnion(extra.disabledTools)
+        out.disablesAllTools = base.disablesAllTools || extra.disablesAllTools
+        out.reasons.merge(extra.reasons) { _, new in new }
+        out.imageInputDenied = base.imageInputDenied || extra.imageInputDenied
+        out.imageOutputDenied = base.imageOutputDenied || extra.imageOutputDenied
+        out.thinkingDenied = base.thinkingDenied || extra.thinkingDenied
+        return out
     }
 
     /// Models declared by one installed definition (all records, regardless
@@ -439,6 +642,93 @@ final class ProviderDefinitionRuntime {
         if let models = definition.botModels { return models }
         guard let source = sourceText(for: definition) else { return [] }
         return Self.extractBotMetadata(from: source)?.models ?? []
+    }
+
+    // MARK: - [R19.7 BOT-OFFICIAL] Dynamic models() and Provider.send()
+
+    /// Result of running a definition's own `models(ctx)`.
+    struct DynamicModelsResult {
+        var models: [BotModel]
+        var definitionName: String
+    }
+
+    /// Runs `async models(ctx)` for every enabled definition linked to
+    /// `providerId` and merges the results (declaration order, de-duped by id).
+    /// Definitions without a `models` method contribute nothing here — their
+    /// static `models` data is already surfaced by `botModels(for:)`.
+    /// Throws when a definition's models() fails, so a provider whose model
+    /// list cannot be resolved is visible instead of silently empty.
+    func fetchDynamicModels(providerId: String) throws -> [DynamicModelsResult] {
+        guard isEnabled else { return [] }
+        let active = activeState(providerId: providerId).definitions
+        guard !active.isEmpty else { return [] }
+        var results: [DynamicModelsResult] = []
+        var seen = Set<String>()
+        let overallDeadline = Date().addingTimeInterval(chainTimeoutSeconds)
+        for definition in active {
+            let deadline = min(overallDeadline, Date().addingTimeInterval(hookTimeoutSeconds))
+            guard deadline.timeIntervalSinceNow > 0.05 else {
+                throw Self.timeoutError("models \(definition.name)")
+            }
+            guard let source = try loadSource(for: definition, providerId: providerId) else { continue }
+            let executor = DefinitionJSExecutor(definition: definition, source: source,
+                                                fetchHandler: fetchHandler,
+                                                startupTimeout: max(0.05, deadline.timeIntervalSinceNow))
+            defer { executor.close() }
+            try executor.start(timeout: max(0.05, deadline.timeIntervalSinceNow))
+            guard let models = try executor.performModels(providerId: providerId, deadline: deadline) else { continue }
+            var fresh: [BotModel] = []
+            for model in models where seen.insert(model.id).inserted { fresh.append(model) }
+            if !fresh.isEmpty {
+                results.append(DynamicModelsResult(models: fresh, definitionName: definition.name))
+            }
+        }
+        // Only a successful pass reaches here; failed throws above keep the
+        // previous known-good list. Definitions without models(ctx) produce an
+        // empty list and clear stale dynamic entries for this provider.
+        storeDynamicModels(results.flatMap(\.models), providerId: providerId)
+        return results
+    }
+
+    /// A self-answered response: the definition produced the complete payload
+    /// in its declared `static format` instead of the app calling the provider.
+    struct BotSendResult {
+        var format: String
+        /// One entry per yielded chunk; for a non-streaming answer exactly one
+        /// entry holds the complete response object.
+        var chunks: [BotValue]
+        var definitionName: String
+    }
+
+    /// Runs a definition's own `async *send(req, ctx)`. Returns nil when the
+    /// linked definition does not implement `send` (the app then performs its
+    /// normal HTTP request). Only the first definition with `send` answers.
+    func sendViaDefinition(providerId: String, request: URLRequest,
+                           model: String?) throws -> BotSendResult? {
+        guard isEnabled else { return nil }
+        let active = activeState(providerId: providerId).definitions
+        guard !active.isEmpty else { return nil }
+        let overallDeadline = Date().addingTimeInterval(chainTimeoutSeconds)
+        for definition in active {
+            guard let source = try loadSource(for: definition, providerId: providerId) else { continue }
+            let crop = Self.extractBotMetadata(from: source)
+            let hasSend = definition.botHasSend ?? crop?.hasSend ?? false
+            guard hasSend else { continue }
+            let deadline = min(overallDeadline, Date().addingTimeInterval(hookTimeoutSeconds))
+            guard deadline.timeIntervalSinceNow > 0.05 else {
+                throw Self.timeoutError("send \(definition.name)")
+            }
+            let executor = DefinitionJSExecutor(definition: definition, source: source,
+                                                fetchHandler: fetchHandler,
+                                                startupTimeout: max(0.05, deadline.timeIntervalSinceNow))
+            defer { executor.close() }
+            try executor.start(timeout: max(0.05, deadline.timeIntervalSinceNow))
+            guard let result = try executor.performSend(request: request, providerId: providerId,
+                                                       model: model, deadline: deadline) else { continue }
+            return BotSendResult(format: result.format, chunks: result.chunks,
+                                 definitionName: definition.name)
+        }
+        return nil
     }
 
     /// Reads the installed script text for a definition (nil when the record is
@@ -553,7 +843,10 @@ final class ProviderDefinitionRuntime {
                                 botFieldsSummary: bot?.fieldsSummary,
                                 botModelsSummary: bot?.modelsSummary, botRulesCount: bot?.rulesCount,
                                 botFields: bot?.fields, botModels: bot?.models,
-                                botRules: bot?.rules, botMethods: bot?.methods)
+                                botRules: bot?.rules, botMethods: bot?.methods,
+                                botFormat: bot?.format, botCapabilities: bot?.capabilities,
+                                botHasSend: bot?.hasSend, botHasModelsMethod: bot?.hasModelsMethod,
+                                botHasAuth: bot?.hasAuth)
         lock.lock(); defer { lock.unlock() }
         loadLocked()
         state.definitions.removeAll { $0.id == id }
@@ -603,6 +896,11 @@ final class ProviderDefinitionRuntime {
         let models: [BotModel]
         let rules: [BotRule]
         let methods: [String]
+        let format: String?
+        let capabilities: BotValue?
+        let hasSend: Bool
+        let hasModelsMethod: Bool
+        let hasAuth: Bool
     }
 
     private static func extractBotMetadata(from source: String) -> BotMetadata? {
@@ -634,6 +932,13 @@ final class ProviderDefinitionRuntime {
             let fields = Self.parseBotFields(fieldsValue)
             let models = Self.parseBotModels(modelsValue)
             let rules = Self.parseBotRules(rulesValue)
+            // [R19.7 BOT-OFFICIAL] Static declaration surface. `format` and
+            // `capabilities` are literal-only (same static contract as
+            // fields/models/rules); method presence is detected from the class
+            // body so the UI can state whether the file answers requests itself.
+            let formatValue = Self.extractBotScalar(in: body, propertyPattern: #"static\s+format\s*=\s*"#)
+            let capabilitiesValue = Self.extractBotValue(in: body, propertyPattern: #"static\s+capabilities\s*=\s*\{"#)
+            let methods = Self.extractHookNames(from: body)
             return BotMetadata(
                 className: className,
                 baseClass: base,
@@ -647,22 +952,55 @@ final class ProviderDefinitionRuntime {
                 fields: fields,
                 models: models,
                 rules: rules,
-                methods: Self.extractHookNames(from: body)
+                methods: methods,
+                format: formatValue,
+                capabilities: capabilitiesValue,
+                hasSend: Self.containsMethod(named: "send", in: body),
+                hasModelsMethod: Self.containsMethod(named: "models", in: body),
+                hasAuth: Self.containsMethod(named: "auth", in: body)
             )
         }
         return nil
     }
 
-    private static func extractHookNames(from body: String) -> [String] {
-        let hooks = ["headers", "onRequest", "onResponse", "onStreamEvent"]
+    /// True when `body` declares `name(...)` as a method (async/generator
+    /// modifiers allowed). Used for `send`/`models`/`auth` presence checks.
+    private static func containsMethod(named name: String, in body: String) -> Bool {
+        let pattern = #"(?m)^\s*(?:static\s+)?(?:async\s+)?(?:\*\s*)?"# + NSRegularExpression.escapedPattern(for: name)
+            + #"\s*\([^)]*\)\s*\{"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        return regex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: (body as NSString).length)) != nil
+    }
+
+    /// Reads a single literal scalar (`'openai-chat'`, `1`, `true`) declared
+    /// with `static <name> =`. Returns nil for computed expressions.
+    private static func extractBotScalar(in body: String, propertyPattern: String) -> String? {
         guard let regex = try? NSRegularExpression(
-            pattern: #"(?m)^\s*(?:async\s+)?(headers|onRequest|onResponse|onStreamEvent)\s*\([^)]*\)\s*\{"#) else { return [] }
+            pattern: propertyPattern + #"\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?|true|false)"#) else { return nil }
+        let ns = body as NSString
+        guard let match = regex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let raw = ns.substring(with: match.range(at: 1))
+        if raw.hasPrefix("'") || raw.hasPrefix("\"") { return Self.jsUnescape(raw) }
+        return raw
+    }
+
+    /// [R19.7 BOT-OFFICIAL] Method names that count as instance hooks. Includes
+    /// the R19.5 flat hooks, the R19.6 Bot hooks and the official transform/
+    /// send/models/auth methods, so the inspector does not hide capabilities.
+    private static let knownBotMethods: Set<String> = [
+        "headers", "onRequest", "onResponse", "onStreamEvent",
+        "url", "params", "messages", "tools", "system", "auth", "send", "models"
+    ]
+
+    private static func extractHookNames(from body: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?m)^\s*(?:static\s+)?(?:async\s+)?(\*\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{"#) else { return [] }
         let ns = body as NSString
         var found = Set<String>()
         var ordered: [String] = []
         for match in regex.matches(in: body, options: [], range: NSRange(location: 0, length: ns.length)) {
-            let name = ns.substring(with: match.range(at: 1))
-            if hooks.contains(name), found.insert(name).inserted { ordered.append(name) }
+            let name = ns.substring(with: match.range(at: 2))
+            if knownBotMethods.contains(name), found.insert(name).inserted { ordered.append(name) }
         }
         return ordered
     }
@@ -954,13 +1292,21 @@ final class ProviderDefinitionRuntime {
             rule.when = o["when"]
             rule.defaults = (o["default"] ?? o["defaults"])?.objectValue
             rule.set = (o["set"] ?? o["body"] ?? o["apply"])?.objectValue
+            if let rename = o["rename"]?.objectValue {
+                var paths: [String: String] = [:]
+                for (from, to) in rename {
+                    if let target = to.stringValue, !target.isEmpty { paths[from] = target }
+                }
+                if !paths.isEmpty { rule.rename = paths }
+            }
             if let remove = o["remove"]?.arrayValue {
                 let paths = remove.compactMap { $0.stringValue }
                 if !paths.isEmpty { rule.remove = paths }
             }
             rule.headers = (o["headers"] ?? o["header"])?.objectValue
             rule.stop = o["stop"]?.boolValue
-            let hasAction = rule.defaults != nil || rule.set != nil || rule.remove != nil || rule.headers != nil
+            let hasAction = rule.defaults != nil || rule.set != nil || rule.rename != nil
+                || rule.remove != nil || rule.headers != nil
             if hasAction { rules.append(rule) }
         }
         return rules
@@ -1578,6 +1924,15 @@ final class ProviderDefinitionRuntime {
         let line: String?
         let invoked: Bool
     }
+    /// [R19.7 BOT-OFFICIAL] `models(ctx)` outcome; nil models = no method.
+    private struct ModelsHookResult {
+        let models: [BotModel]?
+    }
+    /// [R19.7 BOT-OFFICIAL] `send(req, ctx)` outcome; nil = no send method.
+    private struct SendHookResult {
+        let format: String
+        let chunks: [BotValue]
+    }
     private struct HookCall<T> {
         let value: T
         let consoleMessages: [String]
@@ -1613,6 +1968,8 @@ final class ProviderDefinitionRuntime {
         private let botConfig: [String: Any]
         private let botFields: [BotField]
         private let botRules: [BotRule]
+        private let botModelsForContext: [BotModel]
+        private let botFormat: String?
         private var botProviderInstance: JSValue?
         private var botInstanceError: String?
         private var botInstanceTimedOut = false
@@ -1637,6 +1994,8 @@ final class ProviderDefinitionRuntime {
             let fields = definition.botFields ?? extracted?.fields ?? []
             self.botFields = fields
             self.botRules = definition.botRules ?? extracted?.rules ?? []
+            self.botModelsForContext = definition.botModels ?? extracted?.models ?? []
+            self.botFormat = definition.botFormat ?? extracted?.format
             self.botConfig = ProviderDefinitionRuntime.botConfig(for: definition, fields: fields)
             self.callDeadline = Date().addingTimeInterval(max(0.05, startupTimeout))
             let thread = Thread { [weak self] in
@@ -1707,6 +2066,45 @@ final class ProviderDefinitionRuntime {
                 return self.nativeFetch(urlString: urlString, optionsJSON: optionsJSON)
             }
             ctx.setObject(fetchBlock, forKeyedSubscript: "__minisPdFetchNative" as NSString)
+            // [R19.7 BOT-OFFICIAL] host.* bridges. Keys are scoped per provider
+            // so two providers cannot read each other's stored state.
+            let storeGetBlock: @convention(block) (String) -> String? = { [weak self] key in
+                self?.nativeStoreGet(key: key)
+            }
+            ctx.setObject(storeGetBlock, forKeyedSubscript: "__minisPdStoreGet" as NSString)
+            let storeSetBlock: @convention(block) (String, String) -> Void = { [weak self] key, value in
+                self?.nativeStoreSet(key: key, value: value)
+            }
+            ctx.setObject(storeSetBlock, forKeyedSubscript: "__minisPdStoreSet" as NSString)
+            let storeDeleteBlock: @convention(block) (String) -> Void = { [weak self] key in
+                self?.nativeStoreDelete(key: key)
+            }
+            ctx.setObject(storeDeleteBlock, forKeyedSubscript: "__minisPdStoreDelete" as NSString)
+            let sleepBlock: @convention(block) (Double) -> Void = { ms in
+                // Only ever used inside host.sleep(); bounded by the same hook
+                // deadline as any other work so a definition cannot stall a turn.
+                Thread.sleep(forTimeInterval: max(0, min(2.0, ms / 1000.0)))
+            }
+            ctx.setObject(sleepBlock, forKeyedSubscript: "__minisPdSleepNative" as NSString)
+            let uuidBlock: @convention(block) () -> String = { UUID().uuidString.lowercased() }
+            ctx.setObject(uuidBlock, forKeyedSubscript: "__minisPdUuidNative" as NSString)
+            let sha256Block: @convention(block) (String) -> String = { DefinitionJSExecutor.sha256Hex($0) }
+            ctx.setObject(sha256Block, forKeyedSubscript: "__minisPdSha256Native" as NSString)
+            let hmacBlock: @convention(block) (String, String) -> String = { data, key in
+                DefinitionJSExecutor.hmacSHA256Hex(data: data, key: key)
+            }
+            ctx.setObject(hmacBlock, forKeyedSubscript: "__minisPdHmacSha256Native" as NSString)
+            let base64EncodeBlock: @convention(block) (String) -> String = { Data($0.utf8).base64EncodedString() }
+            ctx.setObject(base64EncodeBlock, forKeyedSubscript: "__minisPdBase64EncodeNative" as NSString)
+            let base64DecodeBlock: @convention(block) (String) -> String = { encoded in
+                guard let data = Data(base64Encoded: encoded) else { return "" }
+                return String(decoding: data, as: UTF8.self)
+            }
+            ctx.setObject(base64DecodeBlock, forKeyedSubscript: "__minisPdBase64DecodeNative" as NSString)
+            let supportsBlock: @convention(block) (String) -> Bool = { name in
+                DefinitionJSExecutor.hostSupports(name)
+            }
+            ctx.setObject(supportsBlock, forKeyedSubscript: "__minisPdSupportsNative" as NSString)
             let localizeBlock: @convention(block) (String) -> String = { key in pdLocalized(key) }
             ctx.setObject(localizeBlock, forKeyedSubscript: "__minisPdLocalizeNative" as NSString)
 
@@ -1849,6 +2247,107 @@ final class ProviderDefinitionRuntime {
             }
         }
 
+        /// [R19.7 BOT-OFFICIAL] `async models(ctx)`. Returns nil when the class
+        /// has no models method (no dynamic list, static `models` still apply).
+        func performModels(providerId: String, deadline: Date) throws -> [BotModel]? {
+            let call = try perform(deadline: deadline) { context, _ -> ModelsHookResult in
+                guard let helper = context.objectForKeyedSubscript("__minisPdCallModels"),
+                      !helper.isUndefined, !helper.isNull else { return ModelsHookResult(models: nil) }
+                let ctxInfo: [String: Any] = ["config": self.botConfig, "isAgentLoop": true,
+                                              "signal": ["aborted": false]]
+                self.jsException = nil
+                self.timedOut = false
+                self.settled = nil
+                guard let promise = helper.call(withArguments: [Self.jsonString(ctxInfo)]),
+                      !promise.isNull, !promise.isUndefined else {
+                    if let err = self.jsException {
+                        throw Self.hookError(from: err, stage: "models", code: 4)
+                    }
+                    return ModelsHookResult(models: nil)
+                }
+                let payload = try self.awaitPromise(promise, context: context, stage: "models", errorCode: 4)
+                guard let data = payload.data(using: .utf8),
+                      let raw = try? JSONSerialization.jsonObject(with: data) else {
+                    return ModelsHookResult(models: nil)
+                }
+                if raw is NSNull { return ModelsHookResult(models: nil) }
+                return ModelsHookResult(models: Self.parseDynamicModels(raw))
+            }
+            return call.value.models
+        }
+
+        /// [R19.7 BOT-OFFICIAL] `async *send(req, ctx)`. Returns the declared
+        /// chunk format plus every yielded chunk (a non-streaming answer is a
+        /// single chunk). Nil when the class has no send method.
+        func performSend(request: URLRequest, providerId: String,
+                         model: String?, deadline: Date) throws -> (format: String, chunks: [BotValue])? {
+            let call = try perform(deadline: deadline) { context, _ -> SendHookResult? in
+                guard let instance = self.botProviderInstance, instance.isObject,
+                      let helper = context.objectForKeyedSubscript("__minisPdCallSend"),
+                      !helper.isUndefined, !helper.isNull else { return nil }
+                let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                var requestInfo: [String: Any] = [
+                    "url": request.url?.absoluteString ?? "",
+                    "method": request.httpMethod ?? "POST",
+                    "headers": request.allHTTPHeaderFields ?? [:],
+                    "body": body,
+                ]
+                if let model { requestInfo["model"] = model }
+                let ctxInfo = self.officialContext(request: request, providerId: providerId)
+                self.jsException = nil
+                self.timedOut = false
+                self.settled = nil
+                guard let promise = helper.call(withArguments: [Self.jsonString(requestInfo), Self.jsonString(ctxInfo)]),
+                      !promise.isNull, !promise.isUndefined else {
+                    if let err = self.jsException {
+                        throw Self.hookError(from: err, stage: "send", code: 4)
+                    }
+                    return nil
+                }
+                let payload = try self.awaitPromise(promise, context: context, stage: "send", errorCode: 4)
+                guard let data = payload.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: data) else { return nil }
+                let format = self.botFormat ?? "openai-chat"
+                if let array = parsed as? [Any] {
+                    let chunks = array.compactMap { BotValue.from($0) }
+                    return SendHookResult(format: format, chunks: chunks)
+                }
+                if parsed is NSNull { return nil }
+                if let one = BotValue.from(parsed) { return SendHookResult(format: format, chunks: [one]) }
+                return nil
+            }
+            guard let value = call.value else { return nil }
+            return (value.format, value.chunks)
+        }
+
+        /// Normalizes a JS `models(ctx)` return into BotModel entries. Accepts
+        /// either a bare array or `{ models: [...] }` and both the official
+        /// `context` and app-internal `contextWindow` spellings.
+        private static func parseDynamicModels(_ raw: Any) -> [BotModel] {
+            let items: [Any]
+            if let array = raw as? [Any] { items = array }
+            else if let dict = raw as? [String: Any], let array = dict["models"] as? [Any] { items = array }
+            else { return [] }
+            var seen = Set<String>()
+            var out: [BotModel] = []
+            for item in items {
+                guard let dict = item as? [String: Any],
+                      let id = (dict["id"] ?? dict["model"]) as? String,
+                      !id.isEmpty, seen.insert(id).inserted else { continue }
+                var model = BotModel(id: id)
+                model.name = (dict["name"] ?? dict["displayName"]) as? String
+                if let n = (dict["context"] ?? dict["contextWindow"] ?? dict["context_length"]) as? NSNumber {
+                    model.contextWindow = n.intValue
+                }
+                if let n = (dict["maxOutputTokens"] ?? dict["max_output_tokens"]) as? NSNumber {
+                    model.maxOutputTokens = n.intValue
+                }
+                if let caps = dict["capabilities"] { model.capabilities = BotValue.from(caps) }
+                out.append(model)
+            }
+            return out
+        }
+
         private func runRequestHook(context: JSContext, hooks: JSValue, request: URLRequest,
                                     providerId: String) throws -> RequestHookResult {
             var updated = request
@@ -1891,7 +2390,68 @@ final class ProviderDefinitionRuntime {
                 updated.allHTTPHeaderFields = botHeaders
                 invoked = true
             }
+            // 5. [R19.7 BOT-OFFICIAL] Documented transform methods:
+            //    url/params/messages/tools/system/headers/auth. Runs after the
+            //    legacy hooks so an official file and an R19.5 file that happen
+            //    to declare both still compose deterministically.
+            if let applied = try applyOfficialInstanceMethods(context: context, request: updated, providerId: providerId) {
+                updated = applied.request
+                if applied.invoked { invoked = true }
+            }
             return RequestHookResult(request: updated, invoked: invoked)
+        }
+
+        /// Runs the official instance transform surface over the request and
+        /// returns the rewritten request plus whether any method existed.
+        /// Errors/timeouts abort (throw semantics), never silently skipped.
+        private func applyOfficialInstanceMethods(context: JSContext, request: URLRequest,
+                                                  providerId: String) throws -> (request: URLRequest, invoked: Bool)? {
+            guard let instance = botProviderInstance, instance.isObject, !instance.isUndefined, !instance.isNull else {
+                return nil
+            }
+            let methods = ["url", "params", "messages", "tools", "system", "headers", "auth"]
+            let present = methods.filter { name in
+                guard let fn = instance.forProperty(name) else { return false }
+                return !fn.isUndefined && !fn.isNull
+            }
+            guard !present.isEmpty else { return nil }
+            guard let helper = context.objectForKeyedSubscript("__minisPdCallApply"),
+                  !helper.isUndefined, !helper.isNull else { return nil }
+            var requestInfo: [String: Any] = [
+                "url": request.url?.absoluteString ?? "",
+                "method": request.httpMethod ?? "GET",
+                "headers": request.allHTTPHeaderFields ?? [:],
+                "body": request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? "",
+            ]
+            let model = Self.requestModel(request)
+            if let model { requestInfo["model"] = model }
+            let ctxInfo = officialContext(request: request, providerId: providerId)
+            jsException = nil
+            timedOut = false
+            settled = nil
+            let promise = helper.call(withArguments: [Self.jsonString(requestInfo), Self.jsonString(ctxInfo)])
+            guard let promise else {
+                if let err = jsException { throw Self.hookError(from: err, stage: "provider methods", code: 4) }
+                return nil
+            }
+            let payload = try awaitPromise(promise, context: context, stage: "provider methods", errorCode: 4)
+            guard let object = Self.parseDictionary(payload) else {
+                throw Self.invalidReturn("provider methods", code: 8)
+            }
+            var updated = request
+            if let urlString = object["url"] as? String, let parsed = URL(string: urlString), parsed.scheme != nil {
+                updated.url = parsed
+            }
+            if let headers = object["headers"] as? [String: Any] {
+                var out: [String: String] = [:]
+                for (key, value) in headers {
+                    if let string = value as? String { out[key] = string }
+                    else if let number = value as? NSNumber { out[key] = number.stringValue }
+                }
+                updated.allHTTPHeaderFields = out
+            }
+            if let body = object["body"] as? String { updated.httpBody = Data(body.utf8) }
+            return (updated, true)
         }
 
         private func flatRequestPayload(_ request: URLRequest, providerId: String, includeConfig: Bool = false) -> [String: Any] {
@@ -1925,6 +2485,45 @@ final class ProviderDefinitionRuntime {
                 ctx["request"] = requestInfo
                 ctx["model"] = model
             }
+            return ctx
+        }
+
+        /// [R19.7 BOT-OFFICIAL] The documented `ctx` shape:
+        /// `config`, `model` `{id,name,context}`, `signal`, `thinking`,
+        /// `sessionId`, `isAgentLoop`, `hasTools`, `hasImages`, `messageCount`.
+        /// Values the app cannot know for a given call are omitted deliberately
+        /// (never invented) so a definition's own `if` guards behave honestly.
+        private func officialContext(request: URLRequest, providerId: String) -> [String: Any] {
+            var ctx: [String: Any] = ["config": botConfig]
+            var bodyObject: [String: Any]?
+            if let data = request.httpBody, let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                bodyObject = parsed
+            }
+            if let modelId = bodyObject?["model"] as? String {
+                var modelInfo: [String: Any] = ["id": modelId, "name": modelId]
+                if let declared = botModelsForContext.first(where: { $0.id == modelId }) {
+                    if let name = declared.name { modelInfo["name"] = name }
+                    if let context = declared.contextWindow { modelInfo["context"] = context }
+                }
+                ctx["model"] = modelInfo
+            }
+            if let tools = bodyObject?["tools"] as? [Any] {
+                ctx["hasTools"] = !tools.isEmpty
+            }
+            // hasImages is only asserted when a multimodal message is actually
+            // present; leaving it absent lets a `when.hasImages:false` rule read
+            // through to the definition's own guards rather than mis-firing.
+            if Self.requestHasImages(bodyObject) { ctx["hasImages"] = true }
+            if let messages = bodyObject?["messages"] as? [Any] {
+                ctx["messageCount"] = messages.count
+            } else if let input = bodyObject?["input"] as? [Any] {
+                ctx["messageCount"] = input.count
+            }
+            // A definition runs inside the agent loop by construction.
+            ctx["isAgentLoop"] = true
+            // `signal` is a placeholder object: the worker deadline is the real
+            // cancellation mechanism, and host.fetch applies it via nativeFetch.
+            ctx["signal"] = ["aborted": false, "reason": NSNull()]
             return ctx
         }
 
@@ -2146,7 +2745,8 @@ final class ProviderDefinitionRuntime {
             for rule in rules {
                 let model = bodyObject?["model"] as? String
                 guard Self.ruleMatches(rule.when, model: model, request: request,
-                                       headers: headers, body: bodyObject, providerId: providerId) else { continue }
+                                       headers: headers, body: bodyObject, providerId: providerId,
+                                       config: botConfig, hasImages: Self.requestHasImages(bodyObject)) else { continue }
                 if bodyIsJSON {
                     if var body = bodyObject {
                         var mutated = false
@@ -2159,6 +2759,16 @@ final class ProviderDefinitionRuntime {
                         if let defaults = rule.defaults {
                             for (path, value) in defaults where !Self.hasPath(body, path: path) || Self.isNullAtPath(body, path: path) {
                                 Self.setPath(&body, path: path, value: value.anyValue)
+                                mutated = true
+                            }
+                        }
+                        // [R19.7 BOT-OFFICIAL] rename: move value to its new path.
+                        // Official example: rename { max_tokens: 'max_completion_tokens' }.
+                        if let rename = rule.rename {
+                            for (from, to) in rename {
+                                guard let value = Self.valueAtPath(body, path: from) else { continue }
+                                Self.setPath(&body, path: to, value: value)
+                                _ = Self.removePath(&body, path: from)
                                 mutated = true
                             }
                         }
@@ -2207,11 +2817,24 @@ final class ProviderDefinitionRuntime {
             return bodyChanged || headersChanged
         }
 
+        /// [R19.7 BOT-OFFICIAL] `when` evaluation. Supported keys:
+        /// `model` (glob/array), `providerId`, `url` (glob), `method`, `stream`,
+        /// `headers` (name→glob), `body` (dotted path→value/glob), and the
+        /// official additions `hasTools` (bool; request carries a non-empty
+        /// `tools`), `hasImages` (bool; any message content part is an image),
+        /// `isAgentLoop` (bool), `thinking` (string/array) and `config.<field>`
+        /// (value/glob compared against the effective definition config).
+        /// Unknown keys are ignored for forward compatibility.
         private static func ruleMatches(_ when: BotValue?, model: String?, request: URLRequest,
                                         headers: [String: String], body: [String: Any]?,
-                                        providerId: String) -> Bool {
+                                        providerId: String, config: [String: Any],
+                                        hasImages: Bool) -> Bool {
             guard let when else { return true }
             guard let cond = when.objectValue, !cond.isEmpty else { return true }
+            let hasTools: Bool = {
+                guard let tools = body?["tools"] as? [Any] else { return false }
+                return !tools.isEmpty
+            }()
             for (key, expected) in cond {
                 switch key.lowercased() {
                 case "model":
@@ -2236,9 +2859,26 @@ final class ProviderDefinitionRuntime {
                     for (path, pattern) in wanted {
                         guard let actual = valueAtPath(body, path: path), valueMatches(pattern, actual) else { return false }
                     }
+                case "hastools":
+                    guard let want = expected.boolValue, want == hasTools else { return false }
+                case "hasimages":
+                    guard let want = expected.boolValue, want == hasImages else { return false }
+                case "isagentloop":
+                    // A definition only ever runs inside the agent loop, so the
+                    // honest value here is true; expose it for rule symmetry.
+                    guard let want = expected.boolValue, want == true else { return false }
+                case "thinking":
+                    // Thinking level is not carried on the HTTP request; a rule
+                    // that requires a specific level cannot be proven, so it does
+                    // not match rather than matching everything.
+                    if case .null = expected { continue }
+                    return false
                 default:
+                    if key.lowercased().hasPrefix("config.") {
+                        let field = String(key.dropFirst("config.".count))
+                        guard let actual = config[field], valueMatches(expected, actual) else { return false }
+                    }
                     // Unknown condition keys are ignored for forward compatibility.
-                    break
                 }
             }
             return true
@@ -2276,6 +2916,34 @@ final class ProviderDefinitionRuntime {
             default:
                 return false
             }
+        }
+
+        /// [R19.7 BOT-OFFICIAL] `when.hasImages`: true when any message content
+        /// is a multimodal part array containing an image part (OpenAI/Anthropic
+        /// `{type:"image"}` or `{type:"image_url"}`), or a bare image URL field.
+        private static func requestHasImages(_ body: [String: Any]?) -> Bool {
+            guard let body else { return false }
+            func partIsImage(_ part: Any) -> Bool {
+                guard let dict = part as? [String: Any] else { return false }
+                if let type = dict["type"] as? String {
+                    let t = type.lowercased()
+                    if t == "image" || t == "image_url" || t == "input_image" { return true }
+                }
+                if dict["image_url"] != nil || dict["image"] != nil { return true }
+                return false
+            }
+            func contentHasImage(_ content: Any?) -> Bool {
+                if let parts = content as? [Any] { return parts.contains(where: partIsImage) }
+                return false
+            }
+            if let messages = body["messages"] as? [[String: Any]] {
+                for message in messages where contentHasImage(message["content"]) { return true }
+            }
+            // OpenAI Responses shape: `input` may be an array of items.
+            if let input = body["input"] as? [[String: Any]] {
+                for item in input where contentHasImage(item["content"]) { return true }
+            }
+            return false
         }
 
         private static func globMatch(_ pattern: String, _ text: String, caseInsensitive: Bool = true) -> Bool {
@@ -2386,6 +3054,90 @@ final class ProviderDefinitionRuntime {
             }
             if result.payload == "null" { return nil }
             return result.payload
+        }
+
+        /// [R19.7 BOT-OFFICIAL] Awaits a JS promise while pumping the JSContext
+        /// run loop. Mirrors `callHook`'s settle/deadline semantics so async
+        /// instance methods and `send()` generators cannot hang a worker.
+        private func awaitPromise(_ promise: JSValue, context: JSContext,
+                                  stage: String, errorCode: Int) throws -> String {
+            context.setObject(promise, forKeyedSubscript: "__minisPdRawResult" as NSString)
+            _ = context.evaluateScript("__minisPdStartHook(__minisPdRawResult);")
+            if timedOut { throw ProviderDefinitionRuntime.timeoutError(stage) }
+            if let err = jsException {
+                throw Self.hookError(from: err, stage: stage, code: errorCode)
+            }
+            while settled == nil {
+                if Date() >= callDeadline {
+                    throw ProviderDefinitionRuntime.timeoutError(stage)
+                }
+                _ = context.evaluateScript("void 0")
+                if timedOut { throw ProviderDefinitionRuntime.timeoutError(stage) }
+                if let err = jsException {
+                    throw Self.hookError(from: err, stage: stage, code: errorCode)
+                }
+                if settled == nil { Thread.sleep(forTimeInterval: 0.001) }
+            }
+            let result = settled!
+            settled = nil
+            if timedOut { throw ProviderDefinitionRuntime.timeoutError(stage) }
+            if result.status == "err" {
+                throw Self.hookError(from: result.payload, stage: stage, code: errorCode)
+            }
+            return result.payload
+        }
+
+        // MARK: - [R19.7 BOT-OFFICIAL] host.* bridges
+
+        /// Per-provider scratch store key. Values survive process restarts
+        /// (UserDefaults) but are namespaced by provider *and* definition so
+        /// two installed files cannot observe each other.
+        private func storeKey(_ key: String) -> String {
+            "modelProviderDefinition.store.\(definition.id).\(key)"
+        }
+
+        private func nativeStoreGet(key: String) -> String? {
+            let value = UserDefaults.standard.string(forKey: storeKey(key))
+            guard let value, value.utf8.count <= 65_536 else { return nil }
+            return value
+        }
+
+        private func nativeStoreSet(key: String, value: String) {
+            // Official limit is 64 KB in total for one provider's store; enforce
+            // per entry so a runaway script cannot grow UserDefaults unbounded.
+            guard value.utf8.count <= 65_536 else { return }
+            UserDefaults.standard.set(value, forKey: storeKey(key))
+        }
+
+        private func nativeStoreDelete(key: String) {
+            UserDefaults.standard.removeObject(forKey: storeKey(key))
+        }
+
+        /// `host.supports(name)`: only capabilities this app genuinely provides
+        /// return true. Deliberately excludes `browser` and any unimplemented
+        /// host API so a definition takes its documented fallback path.
+        static func hostSupports(_ name: String) -> Bool {
+            switch name {
+            case "host.fetch", "host.store", "host.sleep", "host.uuid", "host.now",
+                 "host.crypto", "host.crypto.sha256", "host.crypto.hmacSHA256",
+                 "host.base64", "host.base64.encode", "host.base64.decode",
+                 "console.log", "signal", "models", "send":
+                return true
+            case "browser", "host.browser", "require", "import", "websocket", "files":
+                return false
+            default:
+                return false
+            }
+        }
+
+        static func sha256Hex(_ text: String) -> String {
+            SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+
+        static func hmacSHA256Hex(data: String, key: String) -> String {
+            let symmetric = SymmetricKey(data: Data(key.utf8))
+            let mac = HMAC<SHA256>.authenticationCode(for: Data(data.utf8), using: symmetric)
+            return mac.map { String(format: "%02x", $0) }.joined()
         }
 
         private func nativeFetch(urlString: String, optionsJSON: String) -> NSDictionary {
@@ -2503,6 +3255,15 @@ final class ProviderDefinitionRuntime {
 
     // MARK: - JS Preamble & Loop Instrumentation
 
+    /// [R19.7 BOT-OFFICIAL] Preamble defining the official Minis Bot provider
+    /// definition surface (`Provider` / `OpenAIProvider` /
+    /// `OpenAIResponsesProvider` / `AnthropicProvider` / `GeminiProvider`,
+    /// `registerProvider`, `ProviderError`, `host.*`) alongside the R19.5
+    /// self-defined contract (`onRequest` / `onResponse` / `onStreamEvent` /
+    /// global `fetch`), which is kept unchanged for already-installed files.
+    ///
+    /// The native side injects `__minisPd*` blocks before this script runs. No
+    /// definition code executes here; declarations only.
     private static let jsPreamble = #"""
     var __minisPdNativeDateNow = Date.now;
     function __minisPdTick() {
@@ -2520,38 +3281,34 @@ final class ProviderDefinitionRuntime {
     try { Function.prototype.constructor = __minisPdBlockedDynamicCode; } catch (e) {}
     try { Object.defineProperty(Object.getPrototypeOf(async function(){}), "constructor", {value: __minisPdBlockedDynamicCode, writable: false, configurable: false}); } catch (e) {}
     try { Object.defineProperty(Object.getPrototypeOf(function*(){}), "constructor", {value: __minisPdBlockedDynamicCode, writable: false, configurable: false}); } catch (e) {}
-    // [R19.5 BOT-SHIM / R19.6 BOT-ENGINE] Minis Bot class-style definition
-    // base symbols. The constructor stores the effective config so subclasses
-    // can read `this.config` as well as the `ctx.config` hook argument.
-    function __MinisProviderBase(config) { this.config = (config && typeof config === "object") ? config : {}; }
-    var OpenAIResponsesProvider = __MinisProviderBase;
-    var OpenAIProvider = __MinisProviderBase;
-    var OpenAICompatibleProvider = __MinisProviderBase;
-    var AnthropicProvider = __MinisProviderBase;
-    var GeminiProvider = __MinisProviderBase;
-    var __minisPdActiveProviderClass = null;
-    var __minisPdBotInstance = null;
-    var __minisPdBotInstanceError = null;
-    function registerProvider(cls) {
-      if (typeof cls === "function" && !__minisPdActiveProviderClass) {
-        __minisPdActiveProviderClass = cls;
-      }
+
+    // [R19.7 BOT-OFFICIAL] Base classes. A definition extends one of these and
+    // calls registerProvider(X). The constructor receives the effective config
+    // so subclasses may read `this.config` as well as `ctx.config`.
+    class Provider {
+      constructor(config) { this.config = (config && typeof config === "object") ? config : {}; }
     }
-    function __minisPdCallBotHeaders(headersJson, ctxJson) {
-      var instance = __minisPdBotInstance;
-      if (!instance || typeof instance.headers !== "function") return null;
-      var headers = JSON.parse(String(headersJson));
-      var ctx = JSON.parse(String(ctxJson));
-      var result = instance.headers(headers, ctx);
-      var out = (result === undefined || result === null) ? headers : result;
-      var s = JSON.stringify(out === undefined ? null : out);
-      return typeof s === "string" ? s : "null";
+    class OpenAIProvider extends Provider {}
+    class OpenAIResponsesProvider extends Provider {}
+    class AnthropicProvider extends Provider {}
+    class GeminiProvider extends Provider {}
+    var OpenAICompatibleProvider = OpenAIProvider;
+
+    // [R19.7 BOT-OFFICIAL] `new ProviderError({ status, body })` is how a
+    // definition reports an HTTP failure to the app.
+    function ProviderError(info) {
+      var m = (info && typeof info === "object") ? info : { message: String(info == null ? "" : info) };
+      this.name = "ProviderError";
+      this.message = m.message || ("provider error" + (m.status != null ? " " + m.status : ""));
+      this.status = m.status;
+      this.body = m.body;
+      this.reason = m.reason;
+      this.stack = (new Error(this.message)).stack;
     }
-    var console = {
-      log: function(x) { __minisPdNativeLog(String(x)); },
-      warn: function(x) { __minisPdNativeLog(String(x)); },
-      error: function(x) { __minisPdNativeLog(String(x)); }
-    };
+    ProviderError.prototype = Object.create(Error.prototype);
+    ProviderError.prototype.constructor = ProviderError;
+
+    // [R19.5 legacy] Raw fetch response: text()/json() are functions.
     function __minisPdMakeResponse(raw) {
       if (!raw || raw.error) {
         throw new Error(raw && raw.error ? String(raw.error) : __minisPdLocalizeNative("fetch failed"));
@@ -2579,6 +3336,286 @@ final class ProviderDefinitionRuntime {
         return Promise.reject(e);
       }
     }
+
+    // [R19.7 BOT-OFFICIAL] host.fetch response: `status`/`ok`/`headers`/
+    // `text`/`json` are properties (not functions); `lines()`/`events()`/
+    // `readText()` return promises/async iterators, as the official recipe
+    // documents. `json` is lazily parsed so a malformed body rejects only when
+    // accessed, matching a JSON getter on a Response-like object.
+    function __minisPdRawResponse(raw) {
+      if (!raw || raw.error) {
+        throw new Error(raw && raw.error ? String(raw.error) : __minisPdLocalizeNative("fetch failed"));
+      }
+      var body = raw.body == null ? "" : String(raw.body);
+      var resp = {
+        ok: !!raw.ok,
+        status: Number(raw.status || 0),
+        statusText: String(raw.statusText || ""),
+        url: String(raw.url || ""),
+        headers: raw.headers || {},
+        text: body,
+        readText: function() { return Promise.resolve(body); },
+        lines: function() {
+          return (async function*() {
+            var arr = body.split(/\r?\n/);
+            for (var i = 0; i < arr.length; i++) { yield arr[i]; }
+          })();
+        },
+        events: function() {
+          return (async function*() {
+            var blocks = body.split(/\r?\n\r?\n/);
+            for (var i = 0; i < blocks.length; i++) {
+              var block = blocks[i];
+              if (!block) continue;
+              var ev = { data: "", event: "message", id: null, retry: null };
+              var ls = block.split(/\r?\n/);
+              for (var j = 0; j < ls.length; j++) {
+                var line = ls[j];
+                if (!line || line.charAt(0) === ":") continue;
+                var idx = line.indexOf(":");
+                var field = idx < 0 ? line : line.slice(0, idx);
+                var val = idx < 0 ? "" : line.slice(idx + 1);
+                if (val.charAt(0) === " ") val = val.slice(1);
+                if (field === "data") ev.data = ev.data ? (ev.data + "\n" + val) : val;
+                else if (field === "event") ev.event = val;
+                else if (field === "id") ev.id = val;
+                else if (field === "retry") ev.retry = Number(val);
+              }
+              yield ev;
+            }
+          })();
+        }
+      };
+      Object.defineProperty(resp, "json", {
+        get: function() { return JSON.parse(body); },
+        enumerable: true
+      });
+      return resp;
+    }
+    // [R19.7 BOT-OFFICIAL] The documented host surface. Anything the app does
+    // not implement must fail loudly (see `host.supports`) rather than pretend
+    // to work.
+    var host = {
+      fetch: function(url, options) {
+        try {
+          var opts = (options === undefined || options === null) ? {} : options;
+          var raw = __minisPdFetchNative(String(url), JSON.stringify(opts));
+          return Promise.resolve(__minisPdRawResponse(raw));
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      },
+      store: {
+        get: function(key) {
+          var s = __minisPdStoreGet(String(key));
+          if (s === null || s === undefined) return undefined;
+          try { return JSON.parse(String(s)); } catch (e) { return String(s); }
+        },
+        set: function(key, value) {
+          var s;
+          try { s = JSON.stringify(value === undefined ? null : value); } catch (e) { s = String(value); }
+          __minisPdStoreSet(String(key), s === undefined ? "null" : s);
+        },
+        remove: function(key) { __minisPdStoreDelete(String(key)); },
+        "delete": function(key) { __minisPdStoreDelete(String(key)); }
+      },
+      sleep: function(ms) { __minisPdSleepNative(Number(ms) || 0); return Promise.resolve(); },
+      uuid: function() { return String(__minisPdUuidNative()); },
+      now: function() { return __minisPdNativeDateNow(); },
+      crypto: {
+        sha256: function(data) { return String(__minisPdSha256Native(String(data))); },
+        hmacSHA256: function(data, key) { return String(__minisPdHmacSha256Native(String(data), String(key))); }
+      },
+      base64: {
+        encode: function(data) { return String(__minisPdBase64EncodeNative(String(data))); },
+        decode: function(data) { return String(__minisPdBase64DecodeNative(String(data))); }
+      },
+      supports: function(name) { return !!__minisPdSupportsNative(String(name)); }
+    };
+
+    // [R19.7 BOT-OFFICIAL] ctx normalization: the recipe's `ctx.config`,
+    // `ctx.model`, `ctx.signal`, `ctx.thinking`, `ctx.sessionId`,
+    // `ctx.isAgentLoop`, `ctx.hasTools`, `ctx.hasImages`, `ctx.messageCount`.
+    // A definition must always receive an object even when the app has only
+    // part of the context (e.g. a models() call before any chat request).
+    function __minisPdMakeCtx(raw) {
+      var ctx = (raw && typeof raw === "object") ? raw : {};
+      if (!ctx.config || typeof ctx.config !== "object") ctx.config = {};
+      if (!ctx.signal) {
+        ctx.signal = { aborted: false, reason: null,
+                       addEventListener: function() {}, removeEventListener: function() {},
+                       throwIfAborted: function() {} };
+      }
+      return ctx;
+    }
+
+    var __minisPdActiveProviderClass = null;
+    var __minisPdBotInstance = null;
+    var __minisPdBotInstanceError = null;
+    var __minisPdBotRegisteredCount = 0;
+    function registerProvider(cls) {
+      if (typeof cls === "function") {
+        __minisPdBotRegisteredCount++;
+        if (!__minisPdActiveProviderClass) { __minisPdActiveProviderClass = cls; }
+      }
+    }
+
+    // [R19.5/R19.6 legacy] headers(headers, ctx) shim used by the flat-hook
+    // path; now also awaits a promise returned by a definition.
+    function __minisPdCallBotHeaders(headersJson, ctxJson) {
+      var instance = __minisPdBotInstance;
+      if (!instance || typeof instance.headers !== "function") return null;
+      var headers = JSON.parse(String(headersJson));
+      var ctx = __minisPdMakeCtx(JSON.parse(String(ctxJson)));
+      try {
+        var result = instance.headers(headers, ctx);
+        if (result && typeof result.then === "function") {
+          return result.then(function(r) {
+            var out = (r === undefined || r === null) ? headers : r;
+            var s = JSON.stringify(out === undefined ? null : out);
+            return typeof s === "string" ? s : "null";
+          });
+        }
+        var out2 = (result === undefined || result === null) ? headers : result;
+        var s2 = JSON.stringify(out2 === undefined ? null : out2);
+        return typeof s2 === "string" ? s2 : "null";
+      } catch (e) { return Promise.reject(e); }
+    }
+
+    // [R19.7 BOT-OFFICIAL] Instance transform methods. Each receives the
+    // current value and ctx and returns the new value (or a promise). The
+    // app calls them before sending: url → params/messages/tools/system →
+    // headers → auth, then sends. `req.body` may be a JSON object (openai
+    // formats) or a plain string (anthropic/gemini); only object bodies have
+    // their partitions replaced.
+    async function __minisPdApplyInstanceMethods(requestJson, ctxJson) {
+      var inst = __minisPdBotInstance;
+      var req = JSON.parse(String(requestJson));
+      var ctx = __minisPdMakeCtx(JSON.parse(String(ctxJson)));
+      if (!inst) return req;
+      function has(name) { return !!inst[name] && typeof inst[name] === "function"; }
+      if (has("url")) {
+        var u = await inst.url(req.url, ctx);
+        if (typeof u === "string" && u) req.url = u;
+      }
+      var bodyObj = null;
+      try { bodyObj = (req.body && String(req.body).length) ? JSON.parse(req.body) : null; } catch (e) { bodyObj = null; }
+      if (bodyObj && typeof bodyObj === "object" && !Array.isArray(bodyObj)) {
+        var params = {};
+        var hasMessages = Object.prototype.hasOwnProperty.call(bodyObj, "messages");
+        var hasTools = Object.prototype.hasOwnProperty.call(bodyObj, "tools");
+        var hasSystem = Object.prototype.hasOwnProperty.call(bodyObj, "system");
+        var messages = bodyObj.messages;
+        var tools = bodyObj.tools;
+        var system = bodyObj.system;
+        for (var k in bodyObj) {
+          if (k === "messages" || k === "tools") continue;
+          params[k] = bodyObj[k];
+        }
+        if (has("params")) {
+          var np = await inst.params(params, ctx);
+          if (np && typeof np === "object") params = np;
+        }
+        if (has("messages") && hasMessages) {
+          var nm = await inst.messages(messages, ctx);
+          if (nm !== undefined) messages = nm;
+        }
+        if (has("tools") && hasTools) {
+          var nt = await inst.tools(tools, ctx);
+          if (nt !== undefined) tools = nt;
+        }
+        if (has("system") && hasSystem) {
+          var ns = await inst.system(system, ctx);
+          if (ns !== undefined) system = ns;
+        }
+        var rebuilt = {};
+        for (var pk in params) rebuilt[pk] = params[pk];
+        if (hasMessages) rebuilt.messages = messages;
+        if (hasTools) rebuilt.tools = tools;
+        if (hasSystem) rebuilt.system = system;
+        req.body = JSON.stringify(rebuilt);
+      }
+      if (has("headers")) {
+        var h = await inst.headers(req.headers || {}, ctx);
+        if (h && typeof h === "object") req.headers = h;
+      }
+      var authData = inst.auth;
+      if (typeof authData === "function") {
+        var a = await authData.call(inst, ctx);
+        if (a && typeof a === "object") {
+          if (a.headers && typeof a.headers === "object") {
+            for (var hk in a.headers) req.headers[hk] = a.headers[hk];
+          }
+          if (a.query && typeof a.query === "object") {
+            var qs = [];
+            for (var qk in a.query) {
+              qs.push(encodeURIComponent(qk) + "=" + encodeURIComponent(a.query[qk]));
+            }
+            if (qs.length) { req.url = req.url + (req.url.indexOf("?") >= 0 ? "&" : "?") + qs.join("&"); }
+          }
+          if (a.expiresAt !== undefined) req.authExpiresAt = a.expiresAt;
+        }
+      } else if (authData && typeof authData === "object" && authData.header) {
+        var keyField = authData.field || "apiKey";
+        if (ctx.config && ctx.config[keyField] != null) {
+          req.headers[authData.header] = String(ctx.config[keyField]);
+        }
+      }
+      return req;
+    }
+    function __minisPdCallApply(requestJson, ctxJson) {
+      try { return __minisPdApplyInstanceMethods(requestJson, ctxJson); }
+      catch (e) { return Promise.reject(e); }
+    }
+
+    // [R19.7 BOT-OFFICIAL] `async models(ctx)` returns the model list the app
+    // offers for this provider. `null` means "not implemented" (the caller
+    // falls back to the static `models` data).
+    function __minisPdCallModels(ctxJson) {
+      try {
+        var inst = __minisPdBotInstance;
+        if (!inst || typeof inst.models !== "function") return null;
+        var ctx = __minisPdMakeCtx(JSON.parse(String(ctxJson)));
+        var r = inst.models(ctx);
+        return (r && typeof r.then === "function") ? r : Promise.resolve(r);
+      } catch (e) { return Promise.reject(e); }
+    }
+    // [R19.7 BOT-OFFICIAL] `async *send(req, ctx)` may answer the request
+    // itself, yielding chunks in the class's `static format`. A generator is
+    // drained into an array; a plain value is a complete (non-streaming) answer.
+    function __minisPdCallSend(reqJson, ctxJson) {
+      try {
+        var inst = __minisPdBotInstance;
+        if (!inst || typeof inst.send !== "function") return null;
+        var req = JSON.parse(String(reqJson));
+        var ctx = __minisPdMakeCtx(JSON.parse(String(ctxJson)));
+        var r = inst.send(req, ctx);
+        if (r && typeof r[Symbol.asyncIterator] === "function") {
+          return (async function() {
+            var out = [];
+            var it = r[Symbol.asyncIterator]();
+            while (true) {
+              var step = await it.next();
+              if (step.done) {
+                // `req.body.stream === false`: the recipe says to yield one
+                // complete response; also accept `return {...}` for robustness.
+                if (out.length === 0 && step.value !== undefined && step.value !== null) {
+                  out.push(step.value);
+                }
+                break;
+              }
+              out.push(step.value);
+            }
+            return out;
+          })();
+        }
+        if (r && typeof r.then === "function") {
+          return r.then(function(v) { return (v === undefined ? null : v); });
+        }
+        return Promise.resolve(r === undefined ? null : r);
+      } catch (e) { return Promise.reject(e); }
+    }
+
     function __minisPdStartHook(value) {
       function serialize(v) {
         try {
@@ -2605,6 +3642,11 @@ final class ProviderDefinitionRuntime {
         __minisPdSettle("err", String(e));
       }
     }
+    var console = {
+      log: function(x) { __minisPdNativeLog(String(x)); },
+      warn: function(x) { __minisPdNativeLog(String(x)); },
+      error: function(x) { __minisPdNativeLog(String(x)); }
+    };
     """#
 
     private static func isJSIdentStart(_ c: Character) -> Bool {

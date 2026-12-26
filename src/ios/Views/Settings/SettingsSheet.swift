@@ -387,9 +387,8 @@ struct SettingsSheet: View {
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var providersSection: some View {
-        Section {
+    private var providersSection: AnyView {
+        AnyView(Section {
             settingsNavigationRow(.providers, id: "settings.providers") {
                 if #available(iOS 26, *) {
                     Label { Text("Manage Providers") } icon: { SettingsRowIcon(symbol: "key.fill", size: 10.5, color: Color(UIColor.systemIndigo)) }
@@ -407,14 +406,13 @@ struct SettingsSheet: View {
             Text("LLM Providers")
         } footer: {
             Text("Configure which models the agent uses, manage API keys & OAuth for each provider, and create model groups for fallback or load balancing.")
-        }
+        })
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var appearanceSection: some View {
-        Section(header: Text("Appearance")) {
+    private var appearanceSection: AnyView {
+        AnyView(Section(header: Text("Appearance")) {
             settingsNavigationRow(.appearance, id: "settings.appearance") {
                 Label {
                     Text("Appearance")
@@ -422,14 +420,13 @@ struct SettingsSheet: View {
                     SettingsRowIcon(symbol: "paintbrush.fill", size: 10.5, color: Color(UIColor.systemIndigo))
                 }
             }
-        }
+        })
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var agentSection: some View {
-        Section(header: Text("Agent Runtime")) {
+    private var agentSection: AnyView {
+        AnyView(Section(header: Text("Agent Runtime")) {
             // [T-tools-granular-switches] First row: per-tool switches.
             settingsNavigationRow(.tools, id: "settings.agent.tools") {
                 Label {
@@ -517,14 +514,13 @@ struct SettingsSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-        }
+        })
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var storageSection: some View {
-        Section(header: Text("Storage")) {
+    private var storageSection: AnyView {
+        AnyView(Section(header: Text("Storage")) {
             settingsNavigationRow(.storage, id: "settings.storage") {
                 Label {
                     Text("Storage")
@@ -574,7 +570,7 @@ struct SettingsSheet: View {
                     SettingsRowIcon(symbol: "trash.slash", size: 10.5, color: .red)
                 }
             }
-        }
+        })
     }
 
     /// [T-net-ios-phase2] Built-in Tailscale + proxies.
@@ -583,9 +579,8 @@ struct SettingsSheet: View {
     /// values Rootfs Management edits). Local Discovery is one switch, not a
     /// page. Rows use the same typed path as every other Settings row so the
     /// iOS 14/15 fallback stack and the native NavigationStack behave alike.
-    @ViewBuilder
-    private var networkSection: some View {
-        Section(header: Text("Network")) {
+    private var networkSection: AnyView {
+        AnyView(Section(header: Text("Network")) {
             settingsNavigationRow(.network, id: "settings.network.routing") {
                 Label {
                     Text("Network Routing")
@@ -617,14 +612,13 @@ struct SettingsSheet: View {
             // [FEAT-261019-10] minis-bonjour on/off (default on); independent
             // of Network Routing.
             LocalDiscoveryToggle()
-        }
+        })
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var permissionsSection: some View {
-        Section(header: Text("Permissions")) {
+    private var permissionsSection: AnyView {
+        AnyView(Section(header: Text("Permissions")) {
             settingsNavigationRow(.permissions, id: "settings.permissions") {
                 Label {
                     Text("Permissions")
@@ -643,14 +637,13 @@ struct SettingsSheet: View {
                     }
                 }
             }
-        }
+        })
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var logsSection: some View {
-        Section(header: Text("Logs")) {
+    private var logsSection: AnyView {
+        AnyView(Section(header: Text("Logs")) {
             settingsNavigationRow(.logs, id: "settings.logs") {
                 Label {
                     Text("Logs")
@@ -658,14 +651,13 @@ struct SettingsSheet: View {
                     SettingsRowIcon(symbol: "doc.text", size: 10.5, color: .gray)
                 }
             }
-        }
+        })
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
     /// be one expression, and iOS 26/27 spent the watchdog budget building it.
-    @ViewBuilder
-    private var aboutSection: some View {
-        Section(header: Text("About")) {
+    private var aboutSection: AnyView {
+        AnyView(Section(header: Text("About")) {
             settingsNavigationRow(.about, id: "settings.about") {
                 Label {
                     Text("About Minis")
@@ -681,7 +673,7 @@ struct SettingsSheet: View {
                 }
             })
             aboutFeedbackRow
-        }
+        })
     }
 
     /// The feedback button and its dialog are built behind their own AnyView

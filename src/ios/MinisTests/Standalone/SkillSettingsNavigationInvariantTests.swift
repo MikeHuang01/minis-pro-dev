@@ -28,15 +28,15 @@ let skills = source("Views/Skills/SkillsManagementView.swift")
 let compatUI = source("Shared/Compat14/Compat14UI.swift")
 
 print("[1] Shared typed-path root row contract")
-let agentSection = section(settings, from: "private var agentSection: some View {", to: "private var storageSection: some View {") ?? ""
+let agentSection = section(settings, from: "private var agentSection: AnyView {", to: "private var storageSection: AnyView {") ?? ""
 let rootSections = [
-    section(settings, from: "private var providersSection: some View {", to: "private var appearanceSection: some View {") ?? "",
-    section(settings, from: "private var appearanceSection: some View {", to: "private var agentSection: some View {") ?? "",
+    section(settings, from: "private var providersSection: AnyView {", to: "private var appearanceSection: AnyView {") ?? "",
+    section(settings, from: "private var appearanceSection: AnyView {", to: "private var agentSection: AnyView {") ?? "",
     agentSection,
-    section(settings, from: "private var storageSection: some View {", to: "private var permissionsSection: some View {") ?? "",
-    section(settings, from: "private var permissionsSection: some View {", to: "private var logsSection: some View {") ?? "",
-    section(settings, from: "private var logsSection: some View {", to: "private var aboutSection: some View {") ?? "",
-    section(settings, from: "private var aboutSection: some View {", to: "private func applyPendingDeepLink() {") ?? "",
+    section(settings, from: "private var storageSection: AnyView {", to: "private var permissionsSection: AnyView {") ?? "",
+    section(settings, from: "private var permissionsSection: AnyView {", to: "private var logsSection: AnyView {") ?? "",
+    section(settings, from: "private var logsSection: AnyView {", to: "private var aboutSection: AnyView {") ?? "",
+    section(settings, from: "private var aboutSection: AnyView {", to: "private func applyPendingDeepLink() {") ?? "",
 ].joined(separator: "\n")
 let stableAgentIDs = [
     "settings.agent.tools", "settings.agent.subagents", "settings.agent.skills",
@@ -86,7 +86,7 @@ check("the new Background row follows Skills, preserving existing row positions"
       skillsID != nil && addedBackgroundID != nil && skillsID!.lowerBound < addedBackgroundID!.lowerBound)
 
 print("\n[2] Path append, highlight and disclosure invariants")
-let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: some View {") ?? ""
+let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: AnyView {") ?? ""
 let appendAction = section(settings, from: "private func appendSettingsDestination(", to: "private func resetSettingsPath()") ?? ""
 check("R19.6 iOS16 crash fix: shared row is a value-driven NavigationLink with a full-width target and stable accessibility id",
       sharedRow.contains("NavigationLink(value: destination)")
@@ -115,7 +115,9 @@ check("R19.7 iOS16 crash fix: every large settings builder returns AnyView at a 
       && sharedRow.contains("AnyView(NavigationLink(value: destination) {")
       && settings.contains("private var aboutFeedbackRow: AnyView")
       && settings.contains("let button = AnyView(")
-      && settings.contains("let decoratedRoot = AnyView(root)"))
+      && settings.contains("let decoratedRoot = AnyView(root)")
+      && settings.components(separatedBy: "Section: AnyView {").count - 1 == 8
+      && settings.contains("AnyView(Section(header: Text(\"About\")) {"))
 check("R19.6 the definitions manager is a SettingsDestination value route and every pushed page reports its response",
       settings.contains("case providerDefinitions")
       && destinationSwitch.contains("case .providerDefinitions:\n            return settingsPage(ProviderDefinitionViews())")

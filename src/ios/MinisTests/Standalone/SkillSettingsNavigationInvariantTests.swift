@@ -25,6 +25,7 @@ func check(_ label: String, _ condition: Bool) {
 
 let settings = source("Views/Settings/SettingsSheet.swift")
 let skills = source("Views/Skills/SkillsManagementView.swift")
+let compatUI = source("Shared/Compat14/Compat14UI.swift")
 
 print("[1] Shared typed-path root row contract")
 let agentSection = section(settings, from: "private var agentSection: some View {", to: "private var storageSection: some View {") ?? ""
@@ -93,14 +94,30 @@ check("R19.6 iOS16 crash fix: shared row is a value-driven NavigationLink with a
       && sharedRow.contains(".frame(maxWidth: .infinity, alignment: .leading)")
       && sharedRow.contains(".contentShape(Rectangle())")
       && sharedRow.contains(".accessibilityIdentifier(id)"))
-check("R19.6 iOS16 crash fix: settings navigation is the proven R19.5 typed Compat14PathStack, no erased path or closure-generic root destination",
+check("R19.7 iOS16 crash fix: typed route values survive while Compat14PathStack erases its view builders",
       settings.contains("@State private var navPath: [SettingsDestination] = []")
       && settings.contains("Compat14PathStack(path: $navPath) {")
       && !settings.contains("NavigationPath()")
-      && !settings.contains("NavigationLink {\n            settingsDestination(destination)"))
+      && !settings.contains("NavigationLink {\n            settingsDestination(destination)")
+      && compatUI.contains("struct Compat14PathStack<Element: Hashable>: View")
+      && compatUI.contains("private let content: () -> AnyView")
+      && compatUI.contains("private let destination: (Element) -> AnyView")
+      && compatUI.contains("self.destination = { AnyView(destination($0)) }"))
+let destinationReturn = section(settings,
+                                from: "fileprivate func settingsDestination(_ dest: SettingsDestination)",
+                                to: "private func pushSettings(_ destination: SettingsDestination)") ?? ""
+check("R19.7 iOS16 crash fix: every large settings builder returns AnyView at a small boundary",
+      destinationReturn.contains("-> AnyView {")
+      && !destinationReturn.contains("-> some View")
+      && destinationReturn.contains("private func settingsPage<Page: View>(_ page: Page) -> AnyView")
+      && destinationReturn.contains("AnyView(page.settingsNavigationResponse())")
+      && sharedRow.contains(") -> AnyView {")
+      && sharedRow.contains("AnyView(NavigationLink(value: destination) {")
+      && settings.contains("private var aboutFeedbackRow: AnyView")
+      && settings.contains("let button = AnyView("))
 check("R19.6 the definitions manager is a SettingsDestination value route and every pushed page reports its response",
       settings.contains("case providerDefinitions")
-      && destinationSwitch.contains("case .providerDefinitions:\n                ProviderDefinitionViews()")
+      && destinationSwitch.contains("case .providerDefinitions:\n            return settingsPage(ProviderDefinitionViews())")
       && settings.contains(".settingsNavigationResponse()"))
 check("all Settings path appends are centralized through a disabled-animation transaction",
       appendAction.contains("Transaction(animation: nil)")
@@ -148,10 +165,10 @@ check("the visible Skills row keeps its label/icon and uses the stable identity"
       && skillRow.contains("SettingsRowIcon(symbol: \"puzzlepiece.extension\"")
       && agentSection.contains("id: \"settings.agent.skills\""))
 check("the .skills Settings destination builds SkillsManagementView",
-      destination.contains("case .skills:\n                SkillsManagementView { skillId in")
+      destination.contains("case .skills:\n            return settingsPage(SkillsManagementView { skillId in")
       && destination.contains("pushSettings(.skillDetail(id: skillId))"))
 check("skill detail is a route in the same Settings navigation host",
-      destination.contains("case .skillDetail(let skillId):\n                SkillDetailView(skillId: skillId)")
+      destination.contains("case .skillDetail(let skillId):\n            return settingsPage(SkillDetailView(skillId: skillId)")
       && destination.contains("withTransaction(transaction) { navPath.removeLast() }"))
 check("a Skills deep link appends SettingsDestination.skills",
       pendingRoute.contains("case .skills:\n            appendSettingsDestination(.skills)"))

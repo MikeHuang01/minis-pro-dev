@@ -78,11 +78,14 @@ struct SettingsSheet: View {
     /// being laid out. Reads go through the singleton; the one event we actually
     /// care about is subscribed below.
     private var deepLink: DeepLinkCoordinator { DeepLinkCoordinator.shared }
-    /// R19.6 crash fix (device iOS 16.0.2 `.ips`): back to the proven R19.5
-    /// typed `[SettingsDestination]` + `Compat14PathStack`. The definitions
-    /// manager is now a case of this same enum, so no second value type is
-    /// needed. Root rows are value links too — no giant closure Destination
-    /// generic for Swift's runtime to demangle recursively on iOS 16.
+    /// R19.7 crash fix (both device iOS 16.0.2 crash logs): keep the typed
+    /// route values, but erase every large SwiftUI builder at a small boundary.
+    /// Throwing away the erased NavigationPath or switching the root rows back
+    /// to value links did not remove the real problem: `settingsDestination`
+    /// still returned a 40-way nested `_ConditionalContent`, and the root List
+    /// still built multi-row deeply-modified `TupleView` metadata eagerly.
+    /// `Compat14PathStack`, each root section, each row, and `settingsDestination`
+    /// now hand SwiftUI AnyView so metadata decoding never walks that giant tree.
     @State private var navPath: [SettingsDestination] = []
     @State private var showFeedbackDialog = false
     /// [T-ios26-settings-hang] Present-time probe: `init` runs when the sheet
@@ -240,105 +243,106 @@ struct SettingsSheet: View {
     }
 
 
-    /// Settings push destination, resolved once by the root
-    /// `navigationDestination(for:)` on the `NavigationPath` stack (the same
-    /// shape as the official Bot settings).
-    @ViewBuilder
-    fileprivate func settingsDestination(_ dest: SettingsDestination) -> some View {
-        Group {
-            switch dest {
-            case .providers:
-                ProviderInstancesView()
-            case .providerDefinitions:
-                ProviderDefinitionViews()
-            case .providerDetail(let id):
-                ProviderInstanceDetailView(instanceId: id)
-            case .modelGroups:
-                ModelGroupsView()
-            case .modelGroupDetail(let id):
-                ModelGroupDetailView(groupId: id)
-            case .usage:
-                UsageStatsView()
-            case .skills:
-                SkillsManagementView { skillId in
-                    pushSettings(.skillDetail(id: skillId))
-                }
-            case .skillDetail(let skillId):
-                SkillDetailView(skillId: skillId) {
-                    guard !navPath.isEmpty else { return }
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { navPath.removeLast() }
-                }
-            case .soul:
-                SoulSettingsView()
-            case .tools:
-                ToolsSettingsView()
-            case .subAgents:
-                HelperSettingsView()
-            case .modelOptimization:
-                ModelOptimizationSettingsView()
-            case .memory:
-                MemoryManagementView()
-            case .storage:
-                StorageManagementView()
-            case .mountedFolders:
-                MountedFoldersSettingsView()
-            case .sharedFolders:
-                SharedFoldersSettingsView()
-            case .logs:
-                // Pull a one-shot tab hint from the deep link router
-                // (e.g. `?tab=config-audit`). LogManagementView clears
-                // its local state independently; the published value
-                // here is consumed once and reset to nil.
+    /// A pushed page answers the row tap, releasing any held settings-button
+    /// fill. The explicit AnyView return is essential: a `@ViewBuilder` switch
+    /// over all routes becomes one deeply nested `_ConditionalContent` generic.
+    private func settingsPage<Page: View>(_ page: Page) -> AnyView {
+        AnyView(page.settingsNavigationResponse())
+    }
+
+    /// Settings push destination. Keep one non-@ViewBuilder switch whose
+    /// branches return independent, type-erased pages. Do not collapse this
+    /// back into `some View` or wrap the switch in Group: either recreates the
+    /// recursive generic metadata that overflowed the iOS 16 stack.
+    fileprivate func settingsDestination(_ dest: SettingsDestination) -> AnyView {
+        switch dest {
+        case .providers:
+            return settingsPage(ProviderInstancesView())
+        case .providerDefinitions:
+            return settingsPage(ProviderDefinitionViews())
+        case .providerDetail(let id):
+            return settingsPage(ProviderInstanceDetailView(instanceId: id))
+        case .modelGroups:
+            return settingsPage(ModelGroupsView())
+        case .modelGroupDetail(let id):
+            return settingsPage(ModelGroupDetailView(groupId: id))
+        case .usage:
+            return settingsPage(UsageStatsView())
+        case .skills:
+            return settingsPage(SkillsManagementView { skillId in
+                pushSettings(.skillDetail(id: skillId))
+            })
+        case .skillDetail(let skillId):
+            return settingsPage(SkillDetailView(skillId: skillId) {
+                guard !navPath.isEmpty else { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { navPath.removeLast() }
+            })
+        case .soul:
+            return settingsPage(SoulSettingsView())
+        case .tools:
+            return settingsPage(ToolsSettingsView())
+        case .subAgents:
+            return settingsPage(HelperSettingsView())
+        case .modelOptimization:
+            return settingsPage(ModelOptimizationSettingsView())
+        case .memory:
+            return settingsPage(MemoryManagementView())
+        case .storage:
+            return settingsPage(StorageManagementView())
+        case .mountedFolders:
+            return settingsPage(MountedFoldersSettingsView())
+        case .sharedFolders:
+            return settingsPage(SharedFoldersSettingsView())
+        case .logs:
+            // Pull a one-shot tab hint from the deep link router
+            // (e.g. `?tab=config-audit`). LogManagementView clears its local
+            // state independently; the published value is consumed once.
+            return settingsPage(
                 LogManagementView(initialTab: deepLink.pendingLogsTab ?? "logs")
                     .onAppear { deepLink.pendingLogsTab = nil }
-            // [T-ios-network-section] Settings › Network. Runtime is NetworkHub;
-            // the three rows are pages of the one upstream NetworkSettingsView.
-            case .network:
-                NetworkSettingsView(page: .routing)
-            case .tailscale:
-                NetworkSettingsView(page: .tailscale)
-            case .proxies:
-                NetworkSettingsView(page: .proxies)
-            case .proxyDetail(let proxyId):
-                NetworkSettingsView(page: .proxies, initialEditProxyId: proxyId)
-            case .containerDns:
-                ContainerDnsSettingsView()
-            case .appearance:
-                AppearanceSettingsView()
-            case .background:
-                EnhancedBackgroundSettingsView()
-            case .about:
-                AboutView()
-            case .environments:
-                EnvironmentVariablesView()
-            case .permissions:
-                OffloadPermissionSettingsView()
-            case .faceIDProtection:
-                FaceIDProtectionSettingsView()
-            case .backupAndRestore:
-                BackupAndRestoreView()
-            case .fileDeletionProtection:
-                FileGuardSettingsView()
-            case .cloudSync:
-                if #available(iOS 17.0, *) {
-                    CloudSyncSettingsV2View()
-                } else {
-                    EmptyView()
-                }
-            // [T-mcp-oauth-deeplink] Detail = the list view told to open
-            // the server's edit sheet on appear; a deleted/unknown server
-            // just lands on the list (no crash, sensible fallback).
-            case .mcpIntegrations:
-                MCPIntegrationsView()
-            case .mcpServerDetail(let serverId):
-                MCPIntegrationsView(initialEditServerId: serverId)
+            )
+        // [T-ios-network-section] Settings › Network. Runtime is NetworkHub;
+        // the three rows are pages of the one upstream NetworkSettingsView.
+        case .network:
+            return settingsPage(NetworkSettingsView(page: .routing))
+        case .tailscale:
+            return settingsPage(NetworkSettingsView(page: .tailscale))
+        case .proxies:
+            return settingsPage(NetworkSettingsView(page: .proxies))
+        case .proxyDetail(let proxyId):
+            return settingsPage(NetworkSettingsView(page: .proxies, initialEditProxyId: proxyId))
+        case .containerDns:
+            return settingsPage(ContainerDnsSettingsView())
+        case .appearance:
+            return settingsPage(AppearanceSettingsView())
+        case .background:
+            return settingsPage(EnhancedBackgroundSettingsView())
+        case .about:
+            return settingsPage(AboutView())
+        case .environments:
+            return settingsPage(EnvironmentVariablesView())
+        case .permissions:
+            return settingsPage(OffloadPermissionSettingsView())
+        case .faceIDProtection:
+            return settingsPage(FaceIDProtectionSettingsView())
+        case .backupAndRestore:
+            return settingsPage(BackupAndRestoreView())
+        case .fileDeletionProtection:
+            return settingsPage(FileGuardSettingsView())
+        case .cloudSync:
+            if #available(iOS 17.0, *) {
+                return settingsPage(CloudSyncSettingsV2View())
             }
+            return AnyView(EmptyView())
+        // [T-mcp-oauth-deeplink] Detail opens the server's edit sheet on
+        // appear; a deleted/unknown server lands on the list as before.
+        case .mcpIntegrations:
+            return settingsPage(MCPIntegrationsView())
+        case .mcpServerDetail(let serverId):
+            return settingsPage(MCPIntegrationsView(initialEditServerId: serverId))
         }
-        // R19.6: the pushed page answered the row tap — release any held
-        // `SettingsNavigationButtonStyle` fill on the page underneath.
-        .settingsNavigationResponse()
     }
 
     /// Deep links and page-level programmatic pushes append a typed value to
@@ -380,8 +384,8 @@ struct SettingsSheet: View {
         _ destination: SettingsDestination,
         id: String,
         @ViewBuilder label: () -> Label
-    ) -> some View {
-        NavigationLink(value: destination) {
+    ) -> AnyView {
+        AnyView(NavigationLink(value: destination) {
             label()
                 .font(.body)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -389,7 +393,7 @@ struct SettingsSheet: View {
         }
         .foregroundColor(.primary)
         .accessibilityIdentifier(id)
-        .id(id)
+        .id(id))
     }
 
     /// Split out of `body` — [T-ios26-settings-hang] the whole sheet used to
@@ -680,13 +684,24 @@ struct SettingsSheet: View {
                     SettingsRowIcon(symbol: "info", size: 10.5, color: Color(UIColor.systemIndigo))
                 }
             }
-            Link(destination: URL(string: "https://openminis.github.io/privacy-policy.html")!) {
+            AnyView(Link(destination: URL(string: "https://openminis.github.io/privacy-policy.html")!) {
                 Label {
                     Text("Privacy Policy")
                 } icon: {
                     SettingsRowIcon(symbol: "hand.raised", size: 10.5, color: Color(UIColor.systemTeal))
                 }
-            }
+            })
+            aboutFeedbackRow
+        }
+    }
+
+    /// The feedback button and its dialog are built behind their own AnyView
+    /// boundary. Previously this row's confirmationDialog modifiers were
+    /// flattened into the about Section's TupleView; together with the seven
+    /// root sections that produced generic metadata deep enough to overflow
+    /// the 1 MiB main-thread stack on iOS 16 during sheet presentation.
+    private var aboutFeedbackRow: AnyView {
+        let button = AnyView(
             Button {
                 showFeedbackDialog = true
             } label: {
@@ -697,25 +712,23 @@ struct SettingsSheet: View {
                 }
             }
             .foregroundColor(.primary)
+        )
+        return AnyView(
+            button
             .compatConfirmationDialog("Feedback", isPresented: $showFeedbackDialog, titleVisibility: .visible) {
-
                 CompatAlertAction("Report a Bug (GitHub)") {
                     if let url = Self.makeBugReportURL() { UIApplication.shared.open(url) }
-
                 }
                 CompatAlertAction("Feedback (Telegram)") {
                     if let url = URL(string: "https://t.me/+2NzhOJuzRyI1YmM1") { UIApplication.shared.open(url) }
-
                 }
                 CompatAlertAction("Feedback (Email)") {
                     if let url = Self.makeFeedbackEmailURL() { UIApplication.shared.open(url) }
-
                 }
                 CompatAlertAction("Cancel", role: .cancel) {
-
                 }
             }
-        }
+        )
     }
 
 

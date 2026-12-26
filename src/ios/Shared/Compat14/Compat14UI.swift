@@ -357,20 +357,26 @@ extension View {
 
 // MARK: - Programmatic (path-driven) navigation — iOS 16
 //
-// The path element type is generic, so call sites keep their concrete element
-// (`String` session ids in ContentView, `SettingsDestination` in the settings
-// sheet) and no `AnyHashable` erasure is needed.
-struct Compat14PathStack<Element: Hashable, Content: View, Destination: View>: View {
+// The path element stays concrete (`String` session ids in ContentView,
+// `SettingsDestination` in the settings sheet) so programmatic navigation
+// remains type-safe. View construction is erased to AnyView at this boundary:
+// SwiftUI's NavigationStack otherwise records the builder's full concrete
+// return type in its generic metadata. On iOS 16, a large conditional/switch
+// destination tree made Swift's runtime recurse while decoding that metadata
+// and overflowed the main-thread stack when opening Settings.
+struct Compat14PathStack<Element: Hashable>: View {
     @Binding private var path: [Element]
-    private let content: () -> Content
-    private let destination: (Element) -> Destination
+    private let content: () -> AnyView
+    private let destination: (Element) -> AnyView
 
-    init(path: Binding<[Element]>,
-         @ViewBuilder content: @escaping () -> Content,
-         @ViewBuilder destination: @escaping (Element) -> Destination) {
+    init<Content: View, Destination: View>(
+        path: Binding<[Element]>,
+        @ViewBuilder content: @escaping () -> Content,
+        @ViewBuilder destination: @escaping (Element) -> Destination
+    ) {
         self._path = path
-        self.content = content
-        self.destination = destination
+        self.content = { AnyView(content()) }
+        self.destination = { AnyView(destination($0)) }
     }
 
     var body: some View {

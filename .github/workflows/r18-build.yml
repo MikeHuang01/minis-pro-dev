@@ -104,7 +104,8 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 18;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 19;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'MARKETING_VERSION = 1.10.5;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes
@@ -289,6 +290,15 @@ jobs:
           echo "== tail =="
           tail -n 60 xcodebuild.log || true
           exit $status
+
+      - name: Guard iOS 16 Settings metadata depth
+        run: |
+          set -e
+          mkdir -p out
+          DSYM="build/Minis.xcarchive/dSYMs/Minis.app.dSYM/Contents/Resources/DWARF/Minis"
+          test -f "$DSYM"
+          python3 scripts/r197_settings_metadata_gate.py "$DSYM" \
+            --max-bytes 800 --json-out out/r197-settings-metadata-gate.json
 
       - name: Report cache sizes
         if: always()
@@ -537,11 +547,11 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.10.4 --expected-build 18 --expected-min-ios 16.0 \
+            --expected-version 1.10.5 --expected-build 19 --expected-min-ios 16.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
           {
-            echo '### Minis Pro R19.6 1.10.4 (18) candidate'
+            echo '### Minis Pro R19.7 1.10.5 (19) candidate'
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -580,7 +590,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.10.4', 'build': '18', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.10.5', 'build': '19', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),
@@ -605,6 +615,7 @@ jobs:
             out/package-audit.json
             out/package-report.json
             out/build-metadata.json
+            out/r197-settings-metadata-gate.json
             out/toolchain.txt
             out/go-version.txt
             out/aojit-input.json

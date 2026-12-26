@@ -1068,8 +1068,23 @@ do {
     let direct = pickerFunction("entryRow(")
     let button = pickerFunction("selectionButton<")
     let quick = pickerFunction("quickTestButton(")
+    // The indentation belongs to the selection button; the fill must wrap the
+    // complete stack, including the independently actionable quota and test.
+    let memberControls = """
+        HStack(spacing: 0) {
+            selectionButton(entry, group: parentGroup, selected: isActive, disabled: disabled) {
+                memberLabel(entry, isActive: isActive, disabled: disabled)
+            }
+            .padding(.leading, 30)
+            if !isSystem { memberQuota(entry) }
+            quickTestButton(entry)
+                .padding(.trailing, 10)
+        }
+        .modifier(SelectionRowFill())
+        .listRowInsets(EdgeInsets())
+"""
     check("picker: member selection closes before the independent quota and quick test controls",
-          member.contains("selectionButton(entry, group: parentGroup, selected: isActive, disabled: disabled) {\n                memberLabel(entry, isActive: isActive, disabled: disabled)\n            }\n            if !isSystem { memberQuota(entry) }\n            quickTestButton(entry)")
+          member.contains(memberControls)
           && pickerFunction("memberQuota(").contains("ModelQuotaMemberPill(instanceId: entry.providerInstanceId,"))
     check("picker: direct selection and quick test are sibling buttons with explicit styles",
           direct.contains("selectionButton(entry, group: nil, selected: isSelected, disabled: disabled) {\n                entryLabel(entry, traits: traits, isSelected: isSelected, disabled: disabled)\n            }\n            quickTestButton(entry)")

@@ -77,7 +77,19 @@ def footer_old(n, trailing=0):
 
 
 def footer_new(n, trailing=0):
-    return n                              # one forward scan for the id
+    """One backward scan from the end until the last assistant row.
+
+    Only this extra scan is counted. The per-row `id == lastId` comparison is
+    part of the row loop both before and after, so charging all N rows here
+    would compare different units.
+    """
+    roles = [i % 2 == 1 for i in range(n - trailing)] + [False] * trailing
+    visits = 0
+    for i in range(n - 1, -1, -1):
+        visits += 1
+        if roles[i]:
+            break
+    return visits
 
 
 def seed_old(n):
@@ -149,14 +161,14 @@ print("    at 60 body passes/s that is %d visits/s before vs ~0 after"
       % (per_pass_before * 60))
 print()
 
-print("B. footer last(where:) per message (baseline: no trailing non-assistant rows)")
+print("B. footer last(where:) per message: extra scan visits only")
 for n in (200, 600, 2000):
-    print("   n=%d: %d -> %d visits (%.1fx fewer redundant scans)"
+    print("   n=%d, no trailing rows: %d -> %d visits (%.1fx fewer extra scans)"
           % (n, footer_old(n), footer_new(n), footer_old(n) / footer_new(n)))
 print("   with 40 trailing queued/systemInfo rows (a long project session):")
 for n in (200, 600, 2000):
     o, w = footer_old(n, 40), footer_new(n, 40)
-    print("   n=%d: %d -> %d units (%.1fx)" % (n, o, w, o / w))
+    print("   n=%d: %d -> %d visits (%.1fx fewer extra scans)" % (n, o, w, o / w))
 print()
 
 # --- C. seed scan ----------------------------------------------------------

@@ -257,18 +257,24 @@ func footerOld(_ n: Int, trailing: Int) -> Int {
     return c.units
 }
 func footerNew(_ n: Int, trailing: Int) -> Int {
-    // One forward scan resolves the id; the per-row comparison is O(1).
-    _ = Array(repeating: false, count: trailing)
-    var units = 0
-    for _ in 0..<n { units += 1 }
-    return units
+    // One backward scan resolves the last assistant id. Count only this extra
+    // scan: the per-row id comparison belongs to the existing display loop on
+    // BOTH sides and is not part of this before/after delta.
+    let roles: [Bool] = (0..<(n - trailing)).map { $0 % 2 == 1 }
+        + Array(repeating: false, count: trailing)
+    var visits = 0
+    for i in stride(from: n - 1, through: 0, by: -1) {
+        visits += 1
+        if roles[i] { break }
+    }
+    return visits
 }
 let nMsg = 600
-check("B footer pre-fix is bounded by O(n × trailing), post-fix is linear",
+check("B footer extra scan falls from O(n × trailing) to O(trailing), same per-row work",
       footerOld(nMsg, trailing: 40) > 10 * footerNew(nMsg, trailing: 40),
       "old=\(footerOld(nMsg, trailing: 40)) new=\(footerNew(nMsg, trailing: 40))")
-check("B honest baseline: with no trailing rows the win is redundant-scan only, not quadratic",
-      footerOld(nMsg, trailing: 0) <= footerNew(nMsg, trailing: 0),
+check("B honest baseline: with no trailing rows old was O(n) redundant scans; new is one visit",
+      footerOld(nMsg, trailing: 0) > footerNew(nMsg, trailing: 0),
       "old=\(footerOld(nMsg, trailing: 0)) new=\(footerNew(nMsg, trailing: 0))")
 
 // C: pre-fix — every user row linearly searches all messages by id.
@@ -287,5 +293,5 @@ check("C seed pre-fix is quadratic, post-fix is linear",
 
 print("R197ChatPerformanceTests: \(checks) checks, failures=\(failures)")
 print("quantified: tool-preview block visits \(totalBlocks)×\(passCount)=\(beforeVisits) → \(memoCounter.visits) (\(Int(speedup))× fewer)")
-print("quantified: footer scan units \(footerOld(nMsg, trailing: 40)) → \(footerNew(nMsg, trailing: 40)) (40 trailing rows); seed scan units \(seedOld(nMsg)) → \(seedNew(nMsg))")
+print("quantified: footer extra scan visits \(footerOld(nMsg, trailing: 40)) → \(footerNew(nMsg, trailing: 40)) (40 trailing rows); seed scan units \(seedOld(nMsg)) → \(seedNew(nMsg))")
 exit(failures == 0 ? 0 : 1)

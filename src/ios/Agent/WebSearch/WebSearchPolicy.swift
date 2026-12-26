@@ -17,13 +17,17 @@ enum WebSearchPolicy {
     // MARK: - Adapter names
 
     /// Adapters that talk to a model provider's own server-side search tool.
-    static let nativeAdapters: Set<String> = ["anthropic", "openaiResponses", "openaiChat", "gemini"]
+    static let nativeAdapters: Set<String> = ["anthropic", "openaiResponses", "openaiChat", "gemini", "openRouter", "xAI"]
     /// Standalone public-web search APIs (Tavily / Brave / Exa).
     static let independentAdapters: Set<String> = ["tavily", "brave", "exa"]
     /// Every value the Settings picker can write (plus "automatic").
     static let knownOverrides: Set<String> = [
-        "automatic", "anthropic", "openaiResponses", "openaiChat", "gemini", "tavily", "brave", "exa", "off",
+        "automatic", "anthropic", "openaiResponses", "openaiChat", "gemini", "openRouter", "xAI", "tavily", "brave", "exa", "off",
     ]
+
+    static func providerSearchEnabled(explicitValue: Bool?, automaticAdapterAvailable: Bool) -> Bool {
+        explicitValue ?? automaticAdapterAvailable
+    }
 
     // MARK: - Provider address facts
 
@@ -189,9 +193,9 @@ enum WebSearchPolicy {
             guard h == "api.openai.com", signInUsable else { return "off" }
             return modelId.lowercased().contains("search") ? "openaiChat" : "off"
         case "openRouter":
-            return h == "openrouter.ai" ? "openaiChat" : "off"
+            return h == "openrouter.ai" ? "openRouter" : "off"
         case "xAI":
-            return h == "api.x.ai" ? "openaiChat" : "off"
+            return h == "api.x.ai" ? "xAI" : "off"
         default:
             return "off"
         }
@@ -211,6 +215,19 @@ enum WebSearchPolicy {
                                     hasManualToken: hasManualToken)
         }
         return override
+    }
+
+    /// Explicit dialect-specific adapters are only routable on their matching
+    /// official host. Relays remain eligible for the generic OpenAI adapters.
+    static func explicitAdapterMismatchMessage(adapter: String, providerType: String, customBase: String?) -> String? {
+        guard adapter == "openRouter" || adapter == "xAI" else { return nil }
+        let base = trimSlash(customBase ?? "").isEmpty ? defaultBase(providerType: providerType) : trimSlash(customBase ?? "")
+        let expectedProvider = adapter == "openRouter" ? "openRouter" : "xAI"
+        let expectedHost = adapter == "openRouter" ? "openrouter.ai" : "api.x.ai"
+        guard providerType == expectedProvider, host(base) == expectedHost else {
+            return "The \(adapter) Web Search adapter requires the official \(expectedHost) endpoint."
+        }
+        return nil
     }
 
     /// The adapter's `web_search_options` / `search_parameters` dialect is
@@ -297,6 +314,8 @@ enum WebSearchPolicy {
         case "openaiResponses": return "OpenAI Responses"
         case "openaiChat": return "OpenAI Chat"
         case "gemini": return "Gemini"
+        case "openRouter": return "OpenRouter (web plugin)"
+        case "xAI": return "xAI (web_search)"
         default: return adapter
         }
     }
@@ -311,6 +330,9 @@ enum WebSearchPolicy {
     static func nativeAdapterMismatchMessage(adapter: String,
                                              providerType: String,
                                              customBase: String?) -> String? {
+        if adapter == "openRouter" || adapter == "xAI" {
+            return explicitAdapterMismatchMessage(adapter: adapter, providerType: providerType, customBase: customBase)
+        }
         guard nativeAdapters.contains(adapter) else { return nil }
         let custom = trimSlash(customBase ?? "")
         let base: String
@@ -406,6 +428,7 @@ enum WebSearchPolicy {
         case "anthropic": return parseAnthropic(data)
         case "openaiResponses": return parseOpenAIResponses(data)
         case "openaiChat": return parseOpenAIChat(data)
+        case "openRouter", "xAI": return parseOpenAIChat(data)
         case "gemini": return parseGemini(data)
         default: return ParsedNative(text: "", sources: [])
         }

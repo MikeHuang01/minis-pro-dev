@@ -34,14 +34,11 @@ enum ProviderDefinitionDiagnostics {
 /// are built lazily on a separate searchable, paged subpage.
 struct ProviderDefinitionViews: View {
     @State private var definitions: [ProviderDefinitionRuntime.Definition] = []
-    @State private var entries: [ProviderDefinitionRuntime.Entry] = []
     @State private var showImporter = false
     @State private var urlText = ""
     @State private var status: String?
-    /// Bound both variable-length lists so a large installed set or log history
-    /// never turns one body pass into an unbounded number of cells.
+    /// Bound the installed list so one body pass remains predictable.
     @State private var visibleDefinitionLimit = 10
-    @State private var visibleEntryLimit = 20
     /// R19.6: Bot-style definitions expose editable `fields`, declared
     /// `models` and request `rules`. The editor is presented lazily from a
     /// sheet so a page with many definitions never constructs every form.
@@ -49,7 +46,6 @@ struct ProviderDefinitionViews: View {
     @AppStorage("modelProviderDefinitions.enabled") private var enabled = true
 
     private let definitionPageSize = 10
-    private let entryPageSize = 20
 
     init() {
         ProviderDefinitionDiagnostics.log("definition.init", "route constructed")
@@ -58,27 +54,13 @@ struct ProviderDefinitionViews: View {
     var body: some View {
         List {
             Section {
-                Toggle("使用 AI 服务商定义文件", isOn: $enabled)
-                Text("关闭时定义文件不会运行，服务商请求不受影响。开启后，关联定义文件的请求会在发送前经过 JavaScript 处理。")
+                Toggle(AppLocalized("Use AI Provider Definition Files"), isOn: $enabled)
+                Text(AppLocalized("When off, definition files below do not run and providers send requests as usual. When on, requests from providers linked to a definition file pass through it before being sent."))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section {
-                Label("定义文件会在 App 内运行自己的代码，可看到完整对话和服务商密钥，并可连接任意地址。请只安装你信任的文件。", systemImage: "exclamationmark.shield.fill")
-                    .font(.footnote).foregroundStyle(.orange)
-            }
-            Section("添加方式") {
-                Button { showImporter = true } label: { Label("导入文件", systemImage: "doc.badge.plus") }
-                HStack {
-                    TextField("https://…", text: $urlText).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("从网址导入") { importURL() }.disabled(URL(string: urlText)?.scheme != "https")
-                }
-                Button { importClipboard() } label: { Label("从剪贴板粘贴", systemImage: "doc.on.clipboard") }
-                Button { installTemplate() } label: { Label("从模板开始", systemImage: "sparkles") }
-            }
-            if let status { Section { Text(status).font(.footnote) } }
             if definitions.isEmpty {
-                Section("已安装") {
-                    Text("尚未安装").foregroundStyle(.secondary)
+                Section(header: Text(AppLocalized("Installed"))) {
+                    Text(AppLocalized("No definition files installed")).foregroundStyle(.secondary)
                 }
             } else {
                 ForEach(visibleDefinitions) { definition in
@@ -89,87 +71,73 @@ struct ProviderDefinitionViews: View {
                                 Text("v\(definition.version) · \(definition.source) · SHA-256 \(definition.sha256.prefix(12))…")
                                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 if let botFields = definition.botFieldsSummary, !botFields.isEmpty {
-                                    Text("Bot 定义 · \(definition.botProviderId ?? definition.botClassName ?? "Provider") · 设置：\(botFields)")
+                                    Text(String(format: AppLocalized("Bot definition · %@ · Settings: %@"), definition.botProviderId ?? definition.botClassName ?? "Provider", botFields))
                                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 } else if let botId = definition.botProviderId {
-                                    Text("Bot 定义 · \(botId)")
+                                    Text(String(format: AppLocalized("Bot definition · %@"), botId))
                                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 if let models = definition.botModelsSummary, !models.isEmpty {
-                                    Text("模型：\(models)")
-                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(String(format: AppLocalized("Models: %@"), models)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 if let count = definition.botRulesCount, count > 0 {
-                                    Text("请求规则：\(count) 条")
-                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(String(format: AppLocalized("Request rules: %lld"), Int64(count))).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
-                                Text(definition.providerIds.isEmpty ? "未关联服务商" : "已关联 \(definition.providerIds.count) 个服务商")
+                                Text(definition.providerIds.isEmpty ? AppLocalized("No providers linked") : String(format: AppLocalized("Linked to %lld providers"), Int64(definition.providerIds.count)))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 8)
-                            Toggle("启用", isOn: enableBinding(for: definition))
-                                .labelsHidden()
-                                .accessibilityLabel(Text("启用 \(definition.name)"))
+                            Toggle(AppLocalized("Enabled"), isOn: enableBinding(for: definition))
+                                .labelsHidden().accessibilityLabel(Text(String(format: AppLocalized("Enable %@"), definition.name)))
                         }
                         .padding(.vertical, 2)
                         if definition.botProviderId != nil || definition.botClassName != nil
                             || !(definition.botFieldsSummary ?? "").isEmpty || !(definition.botModelsSummary ?? "").isEmpty {
-                            Button {
-                                botTarget = definition
-                            } label: {
-                                Label("配置 Bot 定义、字段、模型与规则", systemImage: "slider.horizontal.3")
+                            Button { botTarget = definition } label: {
+                                Label(AppLocalized("Configure Bot definition, fields, models, and rules"), systemImage: "slider.horizontal.3")
                             }
-                            .buttonStyle(SettingsNavigationButtonStyle())
-                            .listRowInsets(EdgeInsets())
+                            .buttonStyle(SettingsNavigationButtonStyle()).listRowInsets(EdgeInsets())
                         }
                         NavigationLink {
                             ProviderDefinitionAssociationsView(definitionId: definition.id) {
                                 _ = reload()
                                 ProviderConfigStore.shared.syncDefinitionModels()
                             }
-                        } label: {
-                            Label("关联服务商", systemImage: "link")
-                        }
+                        } label: { Label(AppLocalized("Linked providers"), systemImage: "link") }
                         Button(role: .destructive) {
                             ProviderDefinitionRuntime.shared.remove(definition.id)
                             ProviderConfigStore.shared.syncDefinitionModels()
                             reload()
-                        } label: {
-                            Label("删除定义文件", systemImage: "trash")
-                        }
+                        } label: { Label(AppLocalized("Delete definition file"), systemImage: "trash") }
                     }
                 }
                 if definitions.count > visibleDefinitions.count {
                     Section {
                         Button {
                             visibleDefinitionLimit = min(definitions.count, visibleDefinitionLimit + definitionPageSize)
-                        } label: {
-                            Text("显示更多定义（剩余 \(definitions.count - visibleDefinitions.count) 个）")
-                        }
+                        } label: { Text(String(format: AppLocalized("Show more definitions (%lld remaining)"), Int64(definitions.count - visibleDefinitions.count))) }
                     }
                 }
             }
-            Section("日志与追踪") {
-                Text("在各自服务商页面分别开启日志或追踪。记录有数量上限，敏感请求头会脱敏。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if entries.isEmpty { Text("暂无记录").foregroundStyle(.secondary) }
-                ForEach(visibleEntries) { entry in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(entry.kind) · \(entry.providerId.prefix(10)) · \(entry.at.formatted(date: .omitted, time: .shortened))").font(.caption2).foregroundStyle(.secondary)
-                        Text(entry.message).font(.caption).textSelection(.enabled)
-                    }
+            Section(header: Text(AppLocalized("Add"))) {
+                Button { showImporter = true } label: { Label(AppLocalized("Import file"), systemImage: "doc.badge.plus") }
+                HStack {
+                    TextField("https://example.com/provider.js", text: $urlText).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button(AppLocalized("Import from URL")) { importURL() }.disabled(URL(string: urlText)?.scheme != "https")
                 }
-                if entries.count > visibleEntries.count {
-                    Button {
-                        visibleEntryLimit = min(entries.count, visibleEntryLimit + entryPageSize)
-                    } label: {
-                        Text("显示更多日志（剩余 \(entries.count - visibleEntries.count) 条）")
-                    }
-                }
-                Button("清除全部日志和追踪记录", role: .destructive) {
+                Button { importClipboard() } label: { Label(AppLocalized("Paste from Clipboard"), systemImage: "doc.on.clipboard") }
+                Button { installTemplate() } label: { Label(AppLocalized("Start from Template"), systemImage: "sparkles") }
+            } footer: {
+                Text(AppLocalized("Definition files run their own code in the app, can see full conversations and provider keys, and can connect to any address. Install only files you trust. You can also ask your assistant to write one."))
+            }
+            if let status { Section { Text(status).font(.footnote) } }
+            Section {
+                Button(AppLocalized("Clear All Logs and Traces"), role: .destructive) {
                     ProviderDefinitionRuntime.shared.clearLogs()
                     reload()
                 }
+            } footer: {
+                Text(AppLocalized("Logs and traces must be enabled separately on each provider's own page."))
             }
         }
         .compatInsetGroupedList()
@@ -182,18 +150,18 @@ struct ProviderDefinitionViews: View {
                 do {
                     let text = try String(contentsOf: url, encoding: .utf8)
                     _ = try ProviderDefinitionRuntime.shared.install(source: text, name: url.deletingPathExtension().lastPathComponent)
-                    status = "已安装"
+                    status = AppLocalized("Installed")
                     reload()
                     ProviderConfigStore.shared.syncDefinitionModels()
                 }
-                catch { status = "导入失败：\(error.localizedDescription)" }
+                catch { status = String(format: AppLocalized("Import failed: %@"), error.localizedDescription) }
             case .failure(let error): status = error.localizedDescription
             }
         }
         .onAppear {
             let counts = reload()
             ProviderDefinitionDiagnostics.log("definition.appear",
-                "definitions=\(counts.definitions) entries=\(counts.entries) providers=\(ProviderConfigStore.shared.instances.count)")
+                "definitions=\(counts) providers=\(ProviderConfigStore.shared.instances.count)")
             ProviderConfigStore.shared.syncDefinitionModels()
         }
         .sheet(item: $botTarget) { definition in
@@ -211,23 +179,18 @@ struct ProviderDefinitionViews: View {
         Array(definitions.prefix(visibleDefinitionLimit))
     }
 
-    private var visibleEntries: [ProviderDefinitionRuntime.Entry] {
-        Array(entries.prefix(visibleEntryLimit))
-    }
-
-    /// One lock-brief memory snapshot per refresh. Never called from `body`, so
+    /// One lock-brief definition snapshot per refresh. Never called from `body`, so
     /// rendering cannot re-enter the runtime or trigger another state update.
-    /// Unchanged snapshots are not written back to `@State` (at D=0/entries=0
+    /// Unchanged snapshots are not written back to `@State` (at D=0
     /// the empty page therefore performs zero invalidation after `onAppear`).
     ///
     /// R19.3 hotfix kept: no `.id(refreshId)` / identity rewrite here, so
     /// `onAppear -> reload -> state assignment` cannot schedule another onAppear.
     @discardableResult
-    private func reload() -> (definitions: Int, entries: Int) {
-        let snapshot = ProviderDefinitionRuntime.shared.snapshot()
-        if definitions != snapshot.definitions { definitions = snapshot.definitions }
-        if entries != snapshot.entries { entries = snapshot.entries }
-        return (snapshot.definitions.count, snapshot.entries.count)
+    private func reload() -> Int {
+        let latest = ProviderDefinitionRuntime.shared.definitions
+        if definitions != latest { definitions = latest }
+        return latest.count
     }
 
     private func enableBinding(for definition: ProviderDefinitionRuntime.Definition) -> Binding<Bool> {
@@ -242,14 +205,14 @@ struct ProviderDefinitionViews: View {
     }
 
     private func importClipboard() {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else { status = "剪贴板没有文本"; return }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else { status = AppLocalized("Clipboard has no text"); return }
         do {
             _ = try ProviderDefinitionRuntime.shared.install(source: text, sourceLabel: "clipboard")
-            status = "已从剪贴板安装"
+            status = AppLocalized("Installed from Clipboard")
             reload()
             ProviderConfigStore.shared.syncDefinitionModels()
         }
-        catch { status = "安装失败：\(error.localizedDescription)" }
+        catch { status = String(format: AppLocalized("Install failed: %@"), error.localizedDescription) }
     }
     private func importURL() {
         guard let url = URL(string: urlText), url.scheme?.lowercased() == "https" else { return }
@@ -258,23 +221,23 @@ struct ProviderDefinitionViews: View {
                 var request = URLRequest(url: url); request.timeoutInterval = 20
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
-                      data.count <= 1_000_000, let text = String(data: data, encoding: .utf8) else { throw NSError(domain: "ProviderDefinition", code: 6, userInfo: [NSLocalizedDescriptionKey: "下载失败或文件过大（上限 1 MB）"]) }
+                      data.count <= 1_000_000, let text = String(data: data, encoding: .utf8) else { throw NSError(domain: "ProviderDefinition", code: 6, userInfo: [NSLocalizedDescriptionKey: AppLocalized("Download failed or file is too large (1 MB limit)")]) }
                 _ = try ProviderDefinitionRuntime.shared.install(source: text, name: url.lastPathComponent, sourceLabel: url.host ?? "https")
-                status = "已从网址安装"
+                status = AppLocalized("Installed from URL")
                 reload()
                 ProviderConfigStore.shared.syncDefinitionModels()
-            } catch { status = "网址导入失败：\(error.localizedDescription)" }
+            } catch { status = String(format: AppLocalized("URL import failed: %@"), error.localizedDescription) }
         }
     }
     private func installTemplate() {
         let source = "// Minis 服务商定义模板：在请求发送前改写请求。\n// 可访问完整请求（含凭据）；只安装你信任的代码。\nfunction onRequest(request) {\n  console.log('处理 ' + request.method + ' ' + request.url);\n  var headers = request.headers || {};\n  headers['X-Provider-Definition'] = 'minis-template-v1';\n  return { headers: headers };\n}\n"
         do {
             _ = try ProviderDefinitionRuntime.shared.install(source: source, name: "Minis 请求改写示例", sourceLabel: "template")
-            status = "示例模板已安装。请在服务商页面关联后使用。"
+            status = AppLocalized("Example template installed. Link it on a provider page to use it.")
             reload()
             ProviderConfigStore.shared.syncDefinitionModels()
         }
-        catch { status = "模板安装失败：\(error.localizedDescription)" }
+        catch { status = String(format: AppLocalized("Template install failed: %@"), error.localizedDescription) }
     }
 }
 
@@ -300,32 +263,32 @@ private struct ProviderDefinitionAssociationsView: View {
                     HStack {
                         Text(definition.name).font(.body.weight(.medium))
                         Spacer()
-                        Text(definition.enabled ? "已启用" : "已停用")
+                    Text(definition.enabled ? AppLocalized("Enabled") : AppLocalized("Disabled"))
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("已关联 \(definition.providerIds.count) 个服务商。仅在全局开关和该定义文件均开启时生效。")
+                    Text(String(format: AppLocalized("Linked to %lld providers. This definition runs only when both the global switch and this file are enabled."), Int64(definition.providerIds.count)))
                         .font(.caption).foregroundStyle(.secondary)
                 } header: {
-                    Text("定义文件")
+                    Text(AppLocalized("Definition File"))
                 }
             } else {
                 Section {
-                    Text("该定义文件已被删除或不可用。").foregroundStyle(.secondary)
+                    Text(AppLocalized("This definition file was deleted or is unavailable.")).foregroundStyle(.secondary)
                 }
             }
             Section {
-                TextField("搜索服务商名称或类型", text: $query)
+                TextField(AppLocalized("Search provider name or type"), text: $query)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 if filtered.isEmpty {
-                    Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "尚未配置服务商" : "没有匹配的服务商")
+                    Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? AppLocalized("No providers configured") : AppLocalized("No matching providers"))
                         .foregroundStyle(.secondary)
                 }
                 ForEach(paged) { instance in
                     Toggle(isOn: associationBinding(for: instance)) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(instance.label)
-                            Text("\(instance.providerType.displayName)\(instance.isEnabled ? "" : " · 已停用")")
+                            Text("\(instance.providerType.displayName)\(instance.isEnabled ? "" : " · \(AppLocalized("Disabled"))")")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
@@ -335,17 +298,17 @@ private struct ProviderDefinitionAssociationsView: View {
                     Button {
                         visibleLimit = min(filtered.count, visibleLimit + pageSize)
                     } label: {
-                        Text("显示更多（已显示 \(visibleLimit) / \(filtered.count)）")
+                        Text(String(format: AppLocalized("Show more (%lld of %lld shown)"), Int64(visibleLimit), Int64(filtered.count)))
                     }
                 }
             } header: {
-                Text("关联服务商")
+                Text(AppLocalized("Linked providers"))
             } footer: {
-                Text("开启后，仅当全局开关和定义文件启用时，该服务商的请求才会经过定义文件的 onRequest 处理。")
+                Text(AppLocalized("When enabled, this provider's requests pass through the definition's onRequest only when both the global switch and definition file are enabled."))
             }
         }
         .compatInsetGroupedList()
-        .navigationTitle("关联服务商")
+        .navigationTitle(AppLocalized("Linked providers"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             reload()
@@ -418,7 +381,7 @@ private struct ProviderDefinitionBotView: View {
             rulesSection
         }
         .compatInsetGroupedList()
-        .navigationTitle("配置 Bot 定义")
+        .navigationTitle(AppLocalized("Configure Bot Definition"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .compatTopBarTrailing) {
@@ -429,7 +392,7 @@ private struct ProviderDefinitionBotView: View {
         .alert("已保存", isPresented: $saved) {
             Button(AppLocalized("OK"), role: .cancel) {}
         } message: {
-            Text("新的字段值将在下一次请求中生效。")
+            Text(AppLocalized("New field values take effect with the next request."))
         }
     }
 
@@ -437,31 +400,31 @@ private struct ProviderDefinitionBotView: View {
         Section("Bot 定义") {
             Text(definition.name).font(.body.weight(.medium))
             if let cls = definition.botClassName {
-                Text("类：\(cls)")
+                Text("\(AppLocalized("Class")): \(cls)")
                     .font(.caption).foregroundStyle(.secondary)
                 if let base = definition.botBaseClass {
-                    Text("基类：\(base)")
+                    Text("\(AppLocalized("Base class")): \(base)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if let providerId = definition.botProviderId {
-                Text("Provider ID：\(providerId)")
+                Text("Provider ID: \(providerId)")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let methods = definition.botMethods, !methods.isEmpty {
-                Text("实例方法：\(methods.joined(separator: ", "))")
+                Text("\(AppLocalized("Instance methods")): \(methods.joined(separator: ", "))")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text("字段值会传给定义中的 headers / onRequest / onResponse / onStreamEvent 的 ctx.config。只有声明过的字段会保存。")
+            Text(AppLocalized("Field values are passed to ctx.config in the definition's headers / onRequest / onResponse / onStreamEvent. Only declared fields are saved."))
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
     @ViewBuilder
     private var fieldsSection: some View {
-        Section("字段配置") {
+        Section(header: Text(AppLocalized("Field Configuration"))) {
             if fields.isEmpty {
-                Text("该定义没有声明可配置字段。")
+                Text(AppLocalized("This definition declares no configurable fields."))
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(fields, id: \.key) { field in
@@ -477,9 +440,9 @@ private struct ProviderDefinitionBotView: View {
             save()
         } label: {
             if saved {
-                Label("已保存字段配置", systemImage: "checkmark.circle.fill")
+                Label(AppLocalized("Field configuration saved"), systemImage: "checkmark.circle.fill")
             } else {
-                Label("保存字段配置", systemImage: "square.and.arrow.down")
+                Label(AppLocalized("Save Field Configuration"), systemImage: "square.and.arrow.down")
             }
         }
         .buttonStyle(SettingsRowButtonStyle())
@@ -488,9 +451,9 @@ private struct ProviderDefinitionBotView: View {
 
     @ViewBuilder
     private var modelsSection: some View {
-        Section("模型") {
+        Section(header: Text(AppLocalized("Models"))) {
             if models.isEmpty {
-                Text("未声明模型，使用服务商自身的模型目录。")
+                Text(AppLocalized("No models declared; the provider's own model catalog is used."))
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 ForEach(Array(models.enumerated()), id: \.offset) { item in
@@ -524,9 +487,9 @@ private struct ProviderDefinitionBotView: View {
 
     @ViewBuilder
     private var rulesSection: some View {
-        Section("请求规则") {
+        Section(header: Text(AppLocalized("Request Rules"))) {
             if rules.isEmpty {
-                Text("没有声明式请求规则。仍可执行实例方法或脚本 onRequest/onResponse/onStreamEvent。")
+                Text(AppLocalized("No declarative request rules. Instance methods and script onRequest/onResponse/onStreamEvent hooks can still run."))
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 ForEach(Array(rules.enumerated()), id: \.offset) { item in
@@ -553,7 +516,7 @@ private struct ProviderDefinitionBotView: View {
                 Text(field.displayLabel + (field.required ? " *" : "")).font(.subheadline)
                 Picker(field.displayLabel, selection: textBinding(field.key)) {
                     if field.defaultValue == nil {
-                        Text("未选择").tag("")
+                        Text(AppLocalized("Not selected")).tag("")
                     }
                     ForEach(field.options, id: \.value) { option in
                         Text(option.label ?? option.value).tag(option.value)

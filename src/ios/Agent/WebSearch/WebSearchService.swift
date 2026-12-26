@@ -6,6 +6,7 @@ enum WebSearchSettings {
     static let providerKey = "webSearch.api.provider"
     static let sourceKey = "chat.tools.webSearchSource"
     static let overridePrefix = "webSearch.adapterOverride."
+    static let providerEnabledPrefix = "webSearch.providerEnabled."
     private static let keychainInstance = "web-search-global"
     private static let keychainAccount = "web-search-api-key"
     /// Keychain account for a bearer token pasted via "Configure Manually"
@@ -26,19 +27,57 @@ enum WebSearchSettings {
     static func adapterOverride(providerId: String) -> String {
         UserDefaults.standard.string(forKey: overridePrefix + providerId) ?? "automatic"
     }
+    /// Provider-level opt-out. A missing value follows the pre-existing
+    /// automatic adapter result (unsupported providers default off).
+    @MainActor static func isProviderEnabled(providerId: String) -> Bool {
+        let explicit = UserDefaults.standard.object(forKey: providerEnabledPrefix + providerId).map { _ in
+            UserDefaults.standard.bool(forKey: providerEnabledPrefix + providerId)
+        }
+        return WebSearchPolicy.providerSearchEnabled(explicitValue: explicit,
+                                                      automaticAdapterAvailable: defaultProviderEnabled(providerId: providerId))
+    }
+    @MainActor static func defaultProviderEnabled(providerId: String) -> Bool {
+        guard let instance = ProviderConfigStore.shared.instance(for: providerId) else { return false }
+        let modelId = ProviderConfigStore.shared.entries(for: providerId).first?.model.id
+        let adapter = WebSearchService.resolvedAdapter(override: adapterOverride(providerId: providerId), instance: instance, modelId: modelId)
+        return adapter != "off" && adapterUsableWithoutProviderGate(adapter, instance: instance)
+    }
+    @MainActor private static func adapterUsableWithoutProviderGate(_ adapter: String, instance: ProviderInstance) -> Bool {
+        if WebSearchPolicy.independentAdapters.contains(adapter) { return isConfigured }
+        guard WebSearchPolicy.nativeAdapters.contains(adapter),
+              WebSearchPolicy.explicitAdapterMismatchMessage(adapter: adapter,
+                                                             providerType: instance.providerType.rawValue,
+                                                             customBase: instance.effectiveCustomBaseURL) == nil else { return false }
+        if instance.providerType == .openRouter,
+           (ProviderKeychainHelper.loadAPIKey(instanceId: instance.id) ?? "").isEmpty,
+           !instance.allowsEmptyAPIKey { return false }
+        return true
+    }
+    @MainActor static func isAdapterRoutable(override: String, instance: ProviderInstance, modelId: String?) -> Bool {
+        let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: modelId)
+        guard adapter != "off", !adapter.isEmpty else { return false }
+        return adapterUsableWithoutProviderGate(adapter, instance: instance)
+    }
+    @MainActor static func setProviderEnabled(_ enabled: Bool, providerId: String) {
+        UserDefaults.standard.set(enabled, forKey: providerEnabledPrefix + providerId)
+    }
     @MainActor static var anyNativeAdapterAvailable: Bool {
-        if isConfigured { return true }
         let store = ProviderConfigStore.shared
         // Any configured model whose provider resolves to a usable native
         // adapter (explicit override, or an address/sign-in-aware Automatic).
         if store.config.modelEntries.contains(where: { entry in
-            guard let instance = store.instance(for: entry.providerInstanceId), instance.isEnabled else { return false }
+            guard let instance = store.instance(for: entry.providerInstanceId), instance.isEnabled,
+                  isProviderEnabled(providerId: instance.id) else { return false }
+            let resolved = WebSearchService.resolvedAdapter(override: adapterOverride(providerId: instance.id), instance: instance, modelId: entry.model.id)
+            guard WebSearchPolicy.nativeAdapters.contains(resolved) else { return false }
             return isAdapterUsable(override: adapterOverride(providerId: instance.id), instance: instance, modelId: entry.model.id)
         }) { return true }
         // Fallback for an enabled provider with no model entry yet (explicit
         // override only: Automatic needs a concrete model id).
         return store.config.instances.contains { instance in
-            guard instance.isEnabled else { return false }
+            guard instance.isEnabled, isProviderEnabled(providerId: instance.id) else { return false }
+            let resolved = WebSearchService.resolvedAdapter(override: adapterOverride(providerId: instance.id), instance: instance, modelId: nil)
+            guard WebSearchPolicy.nativeAdapters.contains(resolved) else { return false }
             return isAdapterUsable(override: adapterOverride(providerId: instance.id), instance: instance, modelId: nil)
         }
     }
@@ -51,14 +90,14 @@ enum WebSearchSettings {
             return group.memberEntryIds.contains { id in
                 guard let entry = store.entry(for: id),
                       let instance = store.instance(for: entry.providerInstanceId),
-                      instance.isEnabled else { return false }
+                      instance.isEnabled, isProviderEnabled(providerId: instance.id) else { return false }
                 return isAdapterUsable(override: adapterOverride(providerId: instance.id),
                                        instance: instance, modelId: entry.model.id)
             }
         }
         guard let entry = currentEntryId.flatMap({ store.entry(for: $0) }),
               let instance = store.instance(for: entry.providerInstanceId),
-              instance.isEnabled else { return false }
+              instance.isEnabled, isProviderEnabled(providerId: instance.id) else { return false }
         return isAdapterUsable(override: adapterOverride(providerId: instance.id),
                                instance: instance, modelId: entry.model.id)
     }
@@ -68,18 +107,8 @@ enum WebSearchSettings {
     /// override to a native adapter is still offered so the request can report
     /// a precise error if that endpoint refuses it.
     @MainActor static func isAdapterUsable(override: String, instance: ProviderInstance, modelId: String?) -> Bool {
-        let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: modelId)
-        if adapter == "off" || adapter.isEmpty { return false }
-        if WebSearchPolicy.independentAdapters.contains(adapter) { return isConfigured }
-        guard WebSearchPolicy.nativeAdapters.contains(adapter) else { return false }
-        // OpenRouter OAuth stores an exchanged API key separately; without it
-        // native search would be advertised but fail during credential resolution.
-        if instance.providerType == .openRouter,
-           (ProviderKeychainHelper.loadAPIKey(instanceId: instance.id) ?? "").isEmpty,
-           !instance.allowsEmptyAPIKey {
-            return false
-        }
-        return true
+        guard isProviderEnabled(providerId: instance.id) else { return false }
+        return isAdapterRoutable(override: override, instance: instance, modelId: modelId)
     }
 
     enum Provider: String, CaseIterable, Identifiable {
@@ -211,6 +240,11 @@ enum WebSearchService {
             guard instance.isEnabled else { errors.append("\(instance.label): provider disabled"); continue }
             let override = WebSearchSettings.adapterOverride(providerId: instance.id)
             let adapter = resolvedAdapter(override: override, instance: instance, modelId: entry.model.id)
+            guard WebSearchSettings.isProviderEnabled(providerId: instance.id) else {
+                if follow { return Result(output: unavailableText, success: false) }
+                errors.append("\(instance.label): provider web search disabled")
+                continue
+            }
             if adapter == "off" || adapter.isEmpty {
                 if follow { return Result(output: unavailableText, success: false) }
                 errors.append("\(instance.label): adapter off")
@@ -472,6 +506,11 @@ enum WebSearchService {
                                                                        customBase: customBase) {
             throw NativeSearchError(message: mismatch)
         }
+        if let mismatch = WebSearchPolicy.explicitAdapterMismatchMessage(adapter: adapter,
+                                                                          providerType: providerType.rawValue,
+                                                                          customBase: customBase) {
+            throw NativeSearchError(message: mismatch)
+        }
         let credential = try await resolveCredential(instance: instance, providerType: providerType)
         let secrets = credential.token.isEmpty ? [] : [credential.token]
 
@@ -479,7 +518,7 @@ enum WebSearchService {
         switch adapter {
         case "anthropic":
             urlString = WebSearchPolicy.anthropicMessagesURL(customBase: customBase, appendV1Suffix: instance.appendV1Suffix)
-        case "openaiResponses", "openaiChat":
+        case "openaiResponses", "openaiChat", "openRouter", "xAI":
             guard let url = WebSearchPolicy.openAIURL(providerType: providerType.rawValue,
                                                       customBase: customBase,
                                                       appendV1Suffix: instance.appendV1Suffix,
@@ -548,9 +587,9 @@ enum WebSearchService {
                 "tools": [["type": "web_search"]],
                 "max_output_tokens": 1800,
             ]
-        case "openaiChat":
+        case "openaiChat", "openRouter", "xAI":
             applyOpenAIAuth(&request, instance: instance, credential: credential)
-            let dialect = WebSearchPolicy.chatDialect(providerType: providerType.rawValue, customBase: customBase)
+            let dialect = adapter == "openRouter" ? "openrouter" : (adapter == "xAI" ? "xai" : WebSearchPolicy.chatDialect(providerType: providerType.rawValue, customBase: customBase))
             body = [
                 "model": modelId,
                 "messages": [["role": "user", "content": query]],

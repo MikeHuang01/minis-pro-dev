@@ -36,6 +36,7 @@ struct ProviderInstanceDetailView: View {
     @State private var editingModelEntry: ModelEntry?
     @State private var pendingDeleteModelEntry: ModelEntry?
     @State private var showKeyRevealed = false
+    @State private var webSearchRefresh = false
 
     private var instance: ProviderInstance? {
         store.instance(for: instanceId)
@@ -245,24 +246,10 @@ struct ProviderInstanceDetailView: View {
             // (ProviderNetworkRouteSection lives in Agent/Network/NetworkSettingsView.swift.)
             ProviderNetworkRouteSection(instanceId: instance.id)
 
-            Section {
-                let runtime = ProviderDefinitionRuntime.shared
-                let associated = runtime.definitions.filter { $0.providerIds.contains(instance.id) }
-                if associated.isEmpty {
-                    NavigationLink("管理定义文件", value: SettingsDestination.providerDefinitions)
-                } else {
-                    ForEach(associated) { definition in
-                        HStack { Text(definition.name); Spacer(); Text("已关联").foregroundColor(.secondary).font(.caption) }
-                    }
-                    NavigationLink("管理定义文件", value: SettingsDestination.providerDefinitions)
-                }
-                Toggle("记录定义文件日志", isOn: Binding(get: { runtime.isLogging(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, logs: $0) }))
-                Toggle("记录定义文件追踪", isOn: Binding(get: { runtime.isTracing(providerId: instance.id) }, set: { runtime.setLogging(providerId: instance.id, trace: $0) }))
-            } header: {
-                Text(AppLocalized("AI 服务商定义文件"))
-            } footer: {
-                Text(AppLocalized("定义文件仅在全局开关开启且已关联时运行。它可读取此服务商的 API 凭据。"))
-            }
+            providerDefinitionSection(instance)
+
+            // MARK: Provider Web Search
+            providerWebSearchSection(instance)
 
             // [T-mimo-shadow-voice] These LLM-config fields are gated by their own
             // providerType/capability checks (supportsCustomUserAgent, API-format
@@ -498,6 +485,132 @@ struct ProviderInstanceDetailView: View {
                     .foregroundColor(.secondary)
                     .compatDetents([.medium])
             }
+        }
+    }
+
+    @ViewBuilder
+    private func providerDefinitionSection(_ instance: ProviderInstance) -> some View {
+        let runtime = ProviderDefinitionRuntime.shared
+        let definitions = runtime.definitions
+        let associated = definitions.first { $0.providerIds.contains(instance.id) }
+        Section {
+            Picker(AppLocalized("Definition File"), selection: Binding(
+                get: { ProviderDefinitionRuntime.shared.definitions.first(where: { $0.providerIds.contains(instance.id) })?.id ?? "" },
+                set: { selectedId in
+                    let runtime = ProviderDefinitionRuntime.shared
+                    for definition in runtime.definitions where definition.providerIds.contains(instance.id) {
+                        runtime.setAssociated(definition.id, providerId: instance.id, associated: false)
+                    }
+                    if !selectedId.isEmpty {
+                        runtime.setAssociated(selectedId, providerId: instance.id, associated: true)
+                    }
+                }
+            )) {
+                Text(AppLocalized("None")).tag("")
+                ForEach(definitions) { definition in
+                    Text(definition.name).tag(definition.id)
+                }
+            }
+            Toggle(AppLocalized("Log Provider Definition"), isOn: Binding(
+                get: { runtime.isLogging(providerId: instance.id) },
+                set: { runtime.setLogging(providerId: instance.id, logs: $0) }
+            ))
+            Toggle(AppLocalized("Trace Provider Definition"), isOn: Binding(
+                get: { runtime.isTracing(providerId: instance.id) },
+                set: { runtime.setLogging(providerId: instance.id, trace: $0) }
+            ))
+        } header: {
+            Text(AppLocalized("AI 服务商定义文件"))
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let associated {
+                    Text(String(format: AppLocalized("Associated definition file: %@. It runs when the global definition-file switch is on and can read this provider's credentials."), associated.name))
+                } else {
+                    Text(AppLocalized("Installed definition files do not apply to this provider. Add one in AI Providers > AI Provider Definition Files."))
+                }
+            }
+            NavigationLink(AppLocalized("Manage Definition Files"), value: SettingsDestination.providerDefinitions)
+                .font(.caption)
+        }
+    }
+
+    @ViewBuilder
+    private func providerWebSearchSection(_ instance: ProviderInstance) -> some View {
+        let _ = webSearchRefresh
+        let override = WebSearchSettings.adapterOverride(providerId: instance.id)
+        let modelId = store.entries(for: instance.id).first?.model.id
+        let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: modelId)
+        let adapterAvailable = WebSearchSettings.isAdapterUsable(override: override, instance: instance, modelId: modelId)
+        let enabled = WebSearchSettings.isProviderEnabled(providerId: instance.id)
+        Section {
+            Toggle(AppLocalized("Web Search"), isOn: Binding(
+                get: { WebSearchSettings.isProviderEnabled(providerId: instance.id) },
+                set: { value in
+                    WebSearchSettings.setProviderEnabled(value, providerId: instance.id)
+                    webSearchRefresh.toggle()
+                }
+            ))
+            Picker(AppLocalized("Search Adapter"), selection: Binding(
+                get: { WebSearchSettings.adapterOverride(providerId: instance.id) },
+                set: { value in
+                    UserDefaults.standard.set(value, forKey: WebSearchSettings.overridePrefix + instance.id)
+                    if value == "off" {
+                        WebSearchSettings.setProviderEnabled(false, providerId: instance.id)
+                    } else if value == "automatic" || value.isEmpty {
+                        WebSearchSettings.setProviderEnabled(WebSearchSettings.defaultProviderEnabled(providerId: instance.id), providerId: instance.id)
+                    } else {
+                        WebSearchSettings.setProviderEnabled(true, providerId: instance.id)
+                    }
+                    webSearchRefresh.toggle()
+                }
+            )) {
+                Text(override == "automatic" || override.isEmpty
+                     ? (adapterAvailable ? AppLocalized("Automatic") : AppLocalized("Automatic (none)"))
+                     : AppLocalized("Automatic")).tag("automatic")
+                Text("Anthropic (web_search_20250305)").tag("anthropic")
+                Text("OpenAI Responses (web_search)").tag("openaiResponses")
+                Text("OpenAI Chat (web_search_options)").tag("openaiChat")
+                Text("OpenRouter (web plugin)").tag("openRouter")
+                Text("xAI (web_search)").tag("xAI")
+                Text("Gemini (googleSearch)").tag("gemini")
+                Text("Tavily").tag("tavily")
+                Text("Brave Search").tag("brave")
+                Text("Exa").tag("exa")
+                Text(AppLocalized("Off")).tag("off")
+            }
+            Text(webSearchStatus(adapter: adapter, override: override, available: adapterAvailable, enabled: enabled))
+                .font(.caption)
+                .foregroundColor(enabled && !adapterAvailable ? .orange : .secondary)
+        } header: {
+            Text(AppLocalized("Web Search"))
+        } footer: {
+            Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; choose another for a relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
+        }
+    }
+
+    private func webSearchStatus(adapter: String, override: String, available: Bool, enabled: Bool) -> String {
+        guard enabled else { return AppLocalized("Web Search is disabled for this provider.") }
+        if override == "off" { return AppLocalized("Off") }
+        if override == "automatic" || override.isEmpty {
+            guard available else { return AppLocalized("Automatic (none)") }
+            return String(format: AppLocalized("Automatic — available adapter: %@"), webSearchAdapterTitle(adapter))
+        }
+        guard available else { return AppLocalized("No usable web search adapter is available for this provider.") }
+        return String(format: AppLocalized("Available adapter: %@"), webSearchAdapterTitle(adapter))
+    }
+
+    private func webSearchAdapterTitle(_ adapter: String) -> String {
+        switch adapter {
+        case "anthropic": return "Anthropic (web_search_20250305)"
+        case "openaiResponses": return "OpenAI Responses (web_search)"
+        case "openaiChat": return "OpenAI Chat (web_search_options)"
+        case "openRouter": return "OpenRouter (web plugin)"
+        case "xAI": return "xAI (web_search)"
+        case "gemini": return "Gemini (googleSearch)"
+        case "tavily": return "Tavily"
+        case "brave": return "Brave Search"
+        case "exa": return "Exa"
+        default: return adapter
         }
     }
 

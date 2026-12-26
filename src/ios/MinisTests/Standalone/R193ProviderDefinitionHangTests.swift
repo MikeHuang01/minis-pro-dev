@@ -59,11 +59,11 @@ check("definition page has no identity churn in its refresh path",
 check("main page still refreshes on appear via one memory snapshot",
       view.contains("let counts = reload()")
       && view.contains("let snapshot = ProviderDefinitionRuntime.shared.snapshot()")
-      && view.contains("definitions = snapshot.definitions")
-      && view.contains("entries = snapshot.entries"))
+      && view.contains("if definitions != snapshot.definitions { definitions = snapshot.definitions }")
+      && view.contains("return (snapshot.definitions.count, snapshot.entries.count)"))
 check("refresh is idempotent: unchanged empty snapshots do not invalidate state",
       view.contains("if definitions != snapshot.definitions { definitions = snapshot.definitions }")
-      && view.contains("if entries != snapshot.entries { entries = snapshot.entries }")
+      && !view.contains("@State private var entries")
       && !view.contains("reload(); reload()") && !view.contains("onChange(of: definitions)"))
 check("main page does not observe ProviderConfigStore or expand instances inline",
       !mainView.isEmpty && !mainView.contains("@ObservedObject")
@@ -74,7 +74,7 @@ check("association manager is separate, searchable and paged",
       && view.contains("localizedCaseInsensitiveContains")
       && view.contains("Array(filtered.prefix(visibleLimit))")
       && view.contains("Array(definitions.prefix(visibleDefinitionLimit))")
-      && view.contains("Array(entries.prefix(visibleEntryLimit))"))
+      && !view.contains("visibleEntryLimit"))
 check("lifecycle diagnostics are rate-limited milestone logs, never per-body",
       view.contains("enum ProviderDefinitionDiagnostics")
       && view.contains("minimumInterval")
@@ -159,7 +159,7 @@ check("Bot class-style shims, metadata extraction and headers/config bridge exis
       && runtime.contains("static func botConfig(for definition: Definition)")
       && runtime.contains("func runBotHeaders(context: JSContext")
       && runtime.contains("botFieldsSummary: bot?.fieldsSummary")
-      && view.contains("Bot 定义 ·"))
+      && view.contains("Bot definition · %@ · Settings: %@"))
 check("log redaction covers token/secret headers and sensitive URL query values",
       runtime.contains("static func isSensitiveHeaderName")
       && runtime.contains("\"token\", \"secret\", \"password\"")

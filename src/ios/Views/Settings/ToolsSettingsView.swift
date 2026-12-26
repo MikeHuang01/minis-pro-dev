@@ -799,6 +799,8 @@ struct WebSearchSettingsView: View {
                         Text("Anthropic (web_search_20250305)").tag("anthropic")
                         Text("OpenAI Responses (web_search)").tag("openaiResponses")
                         Text("OpenAI Chat (web_search_options)").tag("openaiChat")
+                        Text("OpenRouter (web plugin)").tag("openRouter")
+                        Text("xAI (web_search)").tag("xAI")
                         Text("Gemini (googleSearch)").tag("gemini")
                         Text("Tavily").tag("tavily")
                         Text("Brave Search").tag("brave")

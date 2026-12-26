@@ -282,6 +282,13 @@ for name in R194EnvExportTests R194MinisDevScanCacheTests R194DebtGuardTests R19
   fi
 done
 
+# R19.7: Bot-alignment contracts and chat hot-path regression harnesses.
+for name in R197ProviderDefinitionAlignmentTests R197ProviderWebSearchTests R197ChatPerformanceTests; do
+  if [ -f "src/ios/MinisTests/Standalone/${name}.swift" ]; then
+    run_swift "$name"
+  fi
+done
+
 # R19.4 P2: compile the shipping display-history policy with its bounded
 # first-screen harness (same pattern as R18DisplayHistoryPolicyTests).
 if [ -f src/ios/MinisTests/Standalone/R194DisplayP2FirstScreenTests.swift ]; then

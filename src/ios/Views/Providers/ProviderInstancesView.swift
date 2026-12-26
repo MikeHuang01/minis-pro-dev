@@ -19,6 +19,7 @@ struct ProviderInstancesView: View {
     @State private var showImportResult = false
     @State private var forceSyncToast: String?
     @AppStorage("cloudSync.v2.enabled") private var iCloudSyncEnabled: Bool = false
+    @AppStorage("modelProviderDefinitions.enabled") private var providerDefinitionsEnabled: Bool = true
     /// [T-provider-group-swipe-actions] Swipe-to-edit target. Value-driven so
     /// the swipe opens the SAME detail screen the row's NavigationLink does,
     /// rather than a second editor that could drift from it.
@@ -120,7 +121,12 @@ struct ProviderInstancesView: View {
             }
             Section {
                 NavigationLink(value: SettingsDestination.providerDefinitions) {
-                    Label("AI 服务商定义文件", systemImage: "curlybraces")
+                    HStack {
+                        Label(AppLocalized("AI Provider Definition Files"), systemImage: "curlybraces")
+                        Spacer()
+                        Text(providerDefinitionsEnabled ? AppLocalized("On") : AppLocalized("Off"))
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
             }
         }

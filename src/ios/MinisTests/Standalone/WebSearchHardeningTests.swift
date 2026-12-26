@@ -101,10 +101,10 @@ eq("gemini official", auto("gemini", nil), "gemini")
 eq("gemini relay is off", auto("gemini", "https://relay.example/v1beta"), "off")
 eq("Gemini OAuth is off", auto("gemini", nil, "oauth"), "off")
 eq("Gemini OAuth manual token", auto("gemini", nil, "oauth", manual: true), "gemini")
-eq("openRouter official auto", auto("openRouter", nil, "apiKey", "openai/gpt-4o"), "openaiChat")
-eq("openRouter OAuth stores api key -> auto", auto("openRouter", nil, "oauth", "openai/gpt-4o"), "openaiChat")
+eq("openRouter official auto uses web plugin alias", auto("openRouter", nil, "apiKey", "openai/gpt-4o"), "openRouter")
+eq("openRouter OAuth stores api key -> auto", auto("openRouter", nil, "oauth", "openai/gpt-4o"), "openRouter")
 eq("openRouter relay off", auto("openRouter", "https://relay.example"), "off")
-eq("xAI official auto", auto("xAI", nil, "apiKey", "grok-4"), "openaiChat")
+eq("xAI official auto uses web_search alias", auto("xAI", nil, "apiKey", "grok-4"), "xAI")
 eq("xAI relay off", auto("xAI", "https://relay.example"), "off")
 eq("kimiCode is off (no native tool)", auto("kimiCode", nil), "off")
 eq("copilot is off", auto("githubCopilot", nil), "off")
@@ -112,6 +112,17 @@ eq("antigravity is off", auto("antigravity", nil, "oauth"), "off")
 eq("explicit override survives automatic off", WebSearchPolicy.resolvedAdapter(override: "tavily", providerType: "openAI", customBase: "https://api.deepseek.com", credentialType: "apiKey", modelId: "deepseek-v4-pro"), "tavily")
 eq("off override wins", WebSearchPolicy.resolvedAdapter(override: "off", providerType: "anthropic", customBase: nil, credentialType: "apiKey", modelId: "claude"), "off")
 eq("empty override means automatic", WebSearchPolicy.resolvedAdapter(override: "", providerType: "anthropic", customBase: nil, credentialType: "apiKey", modelId: "claude"), "anthropic")
+check("known override set contains distinct vendor aliases", WebSearchPolicy.knownOverrides.contains("openRouter") && WebSearchPolicy.knownOverrides.contains("xAI"))
+check("provider search defaults follow automatic availability and explicit value wins",
+      !WebSearchPolicy.providerSearchEnabled(explicitValue: nil, automaticAdapterAvailable: false)
+      && WebSearchPolicy.providerSearchEnabled(explicitValue: nil, automaticAdapterAvailable: true)
+      && WebSearchPolicy.providerSearchEnabled(explicitValue: true, automaticAdapterAvailable: false)
+      && !WebSearchPolicy.providerSearchEnabled(explicitValue: false, automaticAdapterAvailable: true))
+check("vendor aliases only route to matching official endpoint",
+      WebSearchPolicy.explicitAdapterMismatchMessage(adapter: "openRouter", providerType: "openRouter", customBase: nil) == nil
+      && WebSearchPolicy.explicitAdapterMismatchMessage(adapter: "xAI", providerType: "xAI", customBase: nil) == nil
+      && WebSearchPolicy.explicitAdapterMismatchMessage(adapter: "openRouter", providerType: "xAI", customBase: nil) != nil
+      && WebSearchPolicy.explicitAdapterMismatchMessage(adapter: "xAI", providerType: "openAI", customBase: "https://relay.example") != nil)
 
 // MARK: 5. Chat dialect / token field / header filtering
 eq("openrouter dialect", WebSearchPolicy.chatDialect(providerType: "openRouter", customBase: nil), "openrouter")
@@ -176,8 +187,8 @@ check("mismatch: all automatic native choices pass",
       && auto("gemini", nil) == "gemini" && mismatch("gemini", "gemini") == nil
       && auto("openAIResponses", nil) == "openaiResponses" && mismatch("openaiResponses", "openAIResponses") == nil
       && auto("openAI", nil, "apiKey", "gpt-4o-search-preview") == "openaiChat" && mismatch("openaiChat", "openAI") == nil
-      && auto("openRouter", nil, "apiKey", "openai/gpt-4o") == "openaiChat" && mismatch("openaiChat", "openRouter") == nil
-      && auto("xAI", nil) == "openaiChat" && mismatch("openaiChat", "xAI") == nil)
+       && auto("openRouter", nil, "apiKey", "openai/gpt-4o") == "openRouter" && mismatch("openRouter", "openRouter") == nil
+       && auto("xAI", nil) == "xAI" && mismatch("xAI", "xAI") == nil)
 
 let betaBody: (String) -> Data = { message in
     jsonData("{\"error\":{\"message\":\"\(message)\"}}")
@@ -345,6 +356,9 @@ check("gemini avoids double v1beta via policy", service.contains("WebSearchPolic
 check("azure api-key header path present", service.contains("request.setValue(credential.token, forHTTPHeaderField: \"api-key\")"))
 check("openrouter web plugin body present", service.contains("body[\"plugins\"]") && service.contains("\"max_results\": count"))
 check("xai live search body present", service.contains("body[\"search_parameters\"]") && service.contains("return_citations"))
+check("distinct OpenRouter/xAI adapter aliases route through actual dialect bodies", service.contains("case \"openaiChat\", \"openRouter\", \"xAI\":") && policy.contains("case \"openRouter\", \"xAI\": return parseOpenAIChat(data)"))
+check("per-provider disable gates availability and execution", service.contains("providerEnabledPrefix = \"webSearch.providerEnabled.\"") && service.contains("isProviderEnabled(providerId: instance.id)") && service.contains("provider web search disabled"))
+check("legacy missing provider preference follows automatic adapter", service.contains("automaticAdapterAvailable: defaultProviderEnabled(providerId: providerId)"))
 check("custom UA applied only via supportsCustomUserAgent", service.contains("instance.supportsCustomUserAgent") && service.contains("effectiveCustomUserAgent"))
 check("per-model custom headers applied", service.contains("WebSearchPolicy.filteredCustomHeaders(entry.overrides.customHeaders)"))
 check("reasoning/thinking text is not required", service.contains("WebSearchPolicy.formatNative(parsed)"))

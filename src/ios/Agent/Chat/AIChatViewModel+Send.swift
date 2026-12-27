@@ -879,7 +879,7 @@ extension AIChatViewModel {
         if lastMsg.role != .assistant {
             guard lastMsg.role == .user else {
                 errorMessage = AppLocalized("This interrupted conversation cannot be resumed from its current message.")
-                logger.warning("[Resume] unsupported transcript tail role=\(lastMsg.role.rawValue) task=\(self.sessionId.map { String($0.prefix(8)) } ?? "none")")
+                logger.warning("[Resume] unsupported transcript tail task=\(self.sessionId.map { String($0.prefix(8)) } ?? "none")")
                 return
             }
             resumeUnansweredUserTurn()

@@ -211,23 +211,25 @@ check("detail inherits the native Back button; only confirmed deletion explicitl
       && detail.contains("store.deleteSkill(skillId)\n                presentationMode.wrappedValue.dismiss()"))
 check("localized detail labels do not rely on CompatLabeledContent translating strings",
       ["Version", "Last Modified", "Source"].allSatisfy { detail.contains("CompatLabeledContent(AppLocalized(\"\($0)\")") })
-let badges = section(skills, from: "private func importSourceBadge(", to: "private struct SkillRowPressed:") ?? ""
+let sourceBadges = section(skills, from: "private func importSourceBadge(", to: "/// Classifies the skill's function") ?? ""
+let functionBadge = section(skills, from: "private func skillFunctionBadge(", to: "private struct SkillRowPressed:") ?? ""
 check("badges preserve source provenance and never infer built-in status from the name",
-       badges.contains("switch source") && badges.contains("case .session:") && !badges.contains("skill.name")
-       && badges.contains("resolve(\"doc.text\")") && badges.contains("resolve(\"doc\")")
-       && badges.contains("resolve(\"shippingbox\")") && badges.contains("resolve(\"link\")")
-       && !badges.contains("bubble.left"))
+       sourceBadges.contains("switch source") && sourceBadges.contains("case .session:")
+       && !sourceBadges.contains("skill.name") && !sourceBadges.contains("skill.description")
+       && sourceBadges.contains("resolve(\"doc.text\")") && sourceBadges.contains("resolve(\"doc\")")
+       && sourceBadges.contains("resolve(\"shippingbox\")") && sourceBadges.contains("resolve(\"link\")")
+       && !sourceBadges.contains("bubble.left")
+       && functionBadge.contains("importSourceBadge(skill.importSource)"))
 check("skill function badge is separate from source provenance and classifies common document skills",
       row.contains("skillFunctionBadge(for: skill)")
       && !row.contains("importSourceBadge(skill.importSource)")
-      && skills.contains("private func skillFunctionBadge(for skill: Skill)")
-      && skills.contains("identity.contains(\"skill-creator\")")
-      && skills.contains("CompatSymbol.resolve(\"cube\")")
-      && skills.contains("identity.contains(\"pptx\")")
-      && skills.contains("identity.contains(\"docx\")")
-      && skills.contains("identity.contains(\"pdf\")")
-      && skills.contains("identity.contains(\"spreadsheet\")")
-      && skills.contains("importSourceBadge(skill.importSource)"))
+      && !functionBadge.isEmpty
+      && functionBadge.contains("identity.contains(\"skill-creator\")")
+      && functionBadge.contains("CompatSymbol.resolve(\"cube\")")
+      && functionBadge.contains("identity.contains(\"pptx\")")
+      && functionBadge.contains("identity.contains(\"docx\")")
+      && functionBadge.contains("identity.contains(\"pdf\")")
+      && functionBadge.contains("identity.contains(\"spreadsheet\")"))
 
 if failures > 0 {
     print("R15SkillsFreezeTests FAILED (\(failures))")

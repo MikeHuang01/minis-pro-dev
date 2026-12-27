@@ -247,15 +247,30 @@ check("name / version / description are NOT accepted as built-in proof",
        && !originLogic.contains("skill.description")
        && !originLogic.contains("skill.name")
        && !skills.contains("bundledBotDescriptionPrefix"))
+// Scope the "no disk read" half to the matcher itself: SkillStore.swift
+// legitimately uses FileManager / contentsOfFile elsewhere (snapshot reads,
+// disk scans), so a whole-file ban was testing the wrong thing.
+let bodyMatcher = section(skillStore, from: "nonisolated static func matchesShippedSkillCreatorBody(",
+                          to: "// MARK: - One-time Migration") ?? ""
+check("the shipped-body matcher source was found", !bodyMatcher.isEmpty)
 check("body match compares in-memory state against the shipped body, never a disk read",
        skillStore.contains("nonisolated static func matchesShippedSkillCreatorBody(_ skill: Skill) -> Bool")
        && skillStore.contains("nonisolated private static let shippedSkillCreatorBody: String =\n        parse(skillMD: skillCreatorContent).body")
-       && skillStore.contains("let shipped = Self.shippedSkillCreatorBody")
-       && skillStore.contains("guard skill.body.utf8.count == shipped.utf8.count else { return false }")
-       && skillStore.contains("return skill.body == shipped")
-       && !skillStore.contains("FileManager")
-       && !skillStore.contains("contentsOfFile")
-       && !skillStore.contains("Data(contentsOf:"))
+       && bodyMatcher.contains("let shipped = Self.shippedSkillCreatorBody")
+       && bodyMatcher.contains("guard skill.body.utf8.count == shipped.utf8.count else { return false }")
+       && bodyMatcher.contains("return skill.body == shipped")
+       // Only the in-memory body is compared; metadata text can never stand in.
+       && bodyMatcher.contains("skill.body")
+       && !bodyMatcher.contains("skill.name")
+       && !bodyMatcher.contains("skill.version")
+       && !bodyMatcher.contains("skill.description")
+       // No filesystem / bundle access inside the matcher or the cached
+       // shipped-body initializer it reads.
+       && !bodyMatcher.contains("FileManager")
+       && !bodyMatcher.contains("contentsOfFile")
+       && !bodyMatcher.contains("Data(contentsOf:")
+       && !bodyMatcher.contains("readSkillContent")
+       && !bodyMatcher.contains("Bundle"))
 check("the shipped body is parsed ONCE, not per row / per scroll tick",
        // exactly one definition of the cached shipped body
        skillStore.components(separatedBy: "shippedSkillCreatorBody: String =").count - 1 == 1

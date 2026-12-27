@@ -24,10 +24,10 @@ let tools = readIOS("Views/Settings/ToolsSettingsView.swift")
 check("Search API Settings no longer uses NavigationLink inside the Form",
       !tools.contains("NavigationLink {\n                    WebSearchSettingsView()")
       && !tools.contains("NavigationLink {\n                    WebSearchSettingsView()"))
-check("Search API Settings row is a Button opening a lazy sheet",
+check("Search API Settings row is a Button opening a lazy sheet and resyncs availability on dismiss",
       tools.contains("@State private var showWebSearchSettings = false")
       && tools.contains("showWebSearchSettings = true")
-      && tools.contains(".sheet(isPresented: $showWebSearchSettings)")
+      && tools.contains(".sheet(isPresented: $showWebSearchSettings, onDismiss: refreshWebSearchSourceStatus)")
       && tools.contains("CompatNavigationStack {\n                WebSearchSettingsView(onSourceChange: refreshWebSearchSourceStatus)"))
 check("WebSearchSettingsView receives a Done toolbar button",
       tools.contains("struct WebSearchSettingsView: View {")

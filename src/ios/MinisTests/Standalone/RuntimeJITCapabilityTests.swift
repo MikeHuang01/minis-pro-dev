@@ -11,9 +11,10 @@
 //       alone never grants JIT;
 //   [2] the wiring — the Settings section writes the SAME key the kernel reads
 //       at boot, and nothing anywhere gains an `aojitEnabled` write, so runtime
-//       JIT stays independent of AOJIT; two pages host that one section (the
-//       Rootfs page, where the VM lives, and Settings › Tools), and neither of
-//       them adds a second copy of the state;
+//       JIT stays independent of AOJIT; the Rootfs page remains the sole host
+//       of the full section, while Tools keeps its acceleration picker and a
+//       compact read-only region meter bound to that same key (no second copy
+//       of the switch or gating state);
 //   [3] the build facts behind the reasons — the TrollStore entitlements do
 //       carry dynamic-codesigning, while the iOS 15+ TIPA signature strips it,
 //       which is exactly why "iOS 26+ needs a debugger" is a true statement and
@@ -184,9 +185,12 @@ check("the reason text is where the signature is mentioned",
       capability.contains("if facts.isTrollStore || facts.isJailbroken || (facts.platformApplication && facts.noSandbox)"))
 check("the section explains its independence from AOJIT in the UI",
       section.contains("Runtime JIT is independent of AOJIT"))
-check("runtime JIT is no longer duplicated in Settings › Tools",
+check("full Runtime JIT card stays out of Settings › Tools; Tools keeps only the compact meter",
       settingsTools.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 0
-      && settingsTools.contains("Text(AppLocalized(\"Linux Acceleration\"))\n            } footer: {\n                Text(accelFooter)\n            }"))
+      && settingsTools.contains("if accelMode == LinuxAcceleration.jit {")
+      && settingsTools.components(separatedBy: "RuntimeJITRegionUsageView()").count - 1 == 1
+      && settingsTools.contains("} footer: {\n                VStack(alignment: .leading, spacing: 4) {\n                    Text(accelFooter)")
+      && settingsTools.contains("Text(String(format: AppLocalized(\"Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately.\"), jitRegionMB))"))
 check("the section reuses the existing attach sheet instead of a second flow",
       section.contains("JITSetupSheet(attached: $debuggerAttached)"))
 check("the section does not claim platform-application is sufficient",
@@ -218,11 +222,23 @@ check("the Rootfs entry is gated like AOJIT's and owns no state of its own",
       rootfsPage.contains("if viewModel.isInstalled {\n                RuntimeJITSettingsSection()\n            }")
       && !rootfsPage.contains("LinuxAcceleration")
       && !rootfsPage.contains("agent.linux.acceleration.mode"))
-check("Rootfs remains the sole Runtime JIT section host",
+let regionMeter = between(section, "struct RuntimeJITRegionUsageView: View {", "private struct RuntimeJITProbeSnapshot")
+let regionMeterCode = code(regionMeter)
+check("Rootfs remains the sole full Runtime JIT card host; Tools' compact meter shares the mode key without a second switch",
       settingsTools.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 0
+      && rootfsPage.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 1
       && !rootfsPage.contains("RuntimeJITSettingsSection(mode:")
       && !settingsTools.contains("RuntimeJITSettingsSection(mode:")
-      && section.components(separatedBy: "@AppStorage(LinuxAcceleration.modeKey)").count - 1 == 1)
+      && rootfsPage.contains("if viewModel.isInstalled {\n                RuntimeJITSettingsSection()\n            }")
+      && !rootfsPage.contains("RuntimeJITRegionUsageView()")
+      && section.components(separatedBy: "struct RuntimeJITSettingsSection: View {").count - 1 == 1
+      && section.components(separatedBy: "struct RuntimeJITRegionUsageView: View {").count - 1 == 1
+      && section.components(separatedBy: "@AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized").count - 1 == 2
+      && !regionMeter.isEmpty
+      && regionMeterCode.contains("@AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized")
+      && !regionMeterCode.contains("Toggle(")
+      && !regionMeterCode.contains("JITSetupSheet(")
+      && !regionMeterCode.contains("mode = "))
 check("every writer of the mode reads the same key, so the pages cannot disagree",
       // The raw literal lives in exactly one place — LinuxAcceleration.modeKey —
       // and both switches (the Rootfs page's section and Tools' picker) reach it
@@ -285,8 +301,8 @@ check("the footer status detail covers active, pending, unavailable and disabled
 // (Rootfs page, dark) reads "Runtime JIT" with a toggle and a "status" line
 // underneath. So the catalog values are back to the full name in all three
 // shipped languages. Still a TEXT change only: the key stays "Runtime JIT"
-// (both hosts — Rootfs and Tools — keep rendering the same section) and no
-// capability logic moves.
+// (Rootfs keeps the full section; Tools keeps its picker and compact live
+// meter on the same mode key) and no capability logic moves.
 let catalogData = try? Data(contentsOf: root.appendingPathComponent("Localizable.xcstrings"))
 let catalog = (try? JSONSerialization.jsonObject(with: catalogData ?? Data())) as? [String: Any] ?? [:]
 func localized(_ key: String, _ language: String) -> String? {

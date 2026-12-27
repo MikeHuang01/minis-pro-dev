@@ -47,19 +47,32 @@ chk("AOT direct links beyond b range are left unlinked",
 chk("picker exposes 16...256, default 192",
     '@AppStorage("agent.jit.regionMB") private var jitRegionMB: Int = 192' in settings
     and 'Stepper(value: $jitRegionMB, in: 16...256, step: 16)' in settings)
+chk("Tools hosts the compact live meter without duplicating the full Runtime JIT section",
+    'RuntimeJITRegionUsageView()' in settings
+    and 'RuntimeJITSettingsSection()' not in settings
+    and 'if accelMode == LinuxAcceleration.jit {' in settings
+    and 'JITSetupSheet(attached: $jitDebugger)' in settings)
 chk("runtime JIT card reports real use and full fallback",
     'ISHKernel.jitRuntimeStatusReport()' in runtime_section
-    and 'RuntimeJITCapability.RegionUsage.parse(snapshot.runtimeReport)' in runtime_section
-    and 'only blocks compiled from now on fall back to the gadget engine' in runtime_section
-    and 'never reclaimed or enlarged' in runtime_section
+    and 'RuntimeJITCapability.RegionUsage.parse(report)' in runtime_section
+    and 'value.capacityMB > 0' in runtime_section
+    and 'A code-block allocation failed and that block fell back to the gadget engine.' in runtime_section
+    and 'Exact usage is not reported after this marker' in runtime_section
+    and 'if usage.isFull {' in runtime_section
+    and 'if usage.isFull {\n                            Text(AppLocalized("A code-block allocation failed' in runtime_section
+    and 'let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)' in runtime_section
     and 'static let defaultRegionMB = 192' in capability
     and 'static let maxRegionMB = 256' in capability)
 b = between(kernel, 'if (!ish_os_enforces_txm() && [self jitSelfMapAvailable]) {', 'return YES;')
 chk("selfmap passes size", 'ish_jit_set_region_size((size_t) mb << 20)' in b)
 chk("weak import", 'ish_jit_set_region_size(size_t bytes) __attribute__((weak_import))' in kernel)
 chk("footer retired literal gone", '32 MB covers most sessions' not in settings)
-chk("footer new sentence", 'The code region uses the size set above' in settings)
-chk("picker restart note", 'Applied when Minis next launches' in settings)
+chk("footer reports the configured size as next-launch only",
+    'Next-launch setting: %d MB.' in settings and 'Current process usage is shown above separately.' in settings)
+chk("footer distinguishes next-launch setting from live usage",
+    'Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately.' in settings)
+chk("footer retains default and maximum region guidance",
+    '192 MB default, 256 MB maximum' in settings)
 chk("single mb decl", kernel.count('NSInteger mb = [[NSUserDefaults standardUserDefaults] integerForKey:@"agent.jit.regionMB"];') == 1)
 
 def balance(s):

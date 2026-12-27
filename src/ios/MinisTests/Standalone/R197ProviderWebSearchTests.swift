@@ -114,10 +114,16 @@ check("response idle timeout keeps native group header and secondary value tint"
 let manager = readIOS("Views/Providers/ProviderDefinitionViews.swift")
 let availability = service.components(separatedBy: "enum WebSearchService {").first ?? ""
 check("detail readiness and native requests share the full endpoint mismatch policy",
-      availability.contains("WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter")
+      availability.contains("guard WebSearchPolicy.nativeAdapters.contains(adapter),\n              WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter,")
+      && availability.contains("providerType: instance.providerType.rawValue")
+      && availability.contains("customBase: instance.effectiveCustomBaseURL) == nil else { return false }")
       && !availability.contains("WebSearchPolicy.explicitAdapterMismatchMessage(")
-      && service.components(separatedBy: "WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter").count == 2
-      && policy.contains("return explicitAdapterMismatchMessage(adapter: adapter"))
+      && service.components(separatedBy: "WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter").count - 1 == 2
+      && service.contains("if let mismatch = WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter,")
+      && service.contains("throw NativeSearchError(message: mismatch)")
+      && policy.contains("if adapter == \"openRouter\" || adapter == \"xAI\" {")
+      && policy.contains("return explicitAdapterMismatchMessage(adapter: adapter, providerType: providerType, customBase: customBase)")
+      && policy.contains("guard nativeAdapters.contains(adapter) else { return nil }"))
 check("master switch syncs model visibility, help outside switch row",
       manager.contains(".onChange(of: enabled) { _ in\n                        ProviderConfigStore.shared.syncDefinitionModels()")
       && manager.contains("} footer: {\n                Text(AppLocalized(\"When off, definition files below"))

@@ -264,8 +264,22 @@ check("the composer reports its undebounced height, on-screen samples only",
       inputBar.contains("if onscreen {\n                    latestInputBarFrameH = newH\n                    composerLiveHeight.report(newH)\n                }"))
 check("the chat's list gets the live height; the debounce itself is untouched",
       messagesArea.contains("composerLiveHeight: composerLiveHeight")
-      && inputBar.contains("try? await Task.sleep(for: .milliseconds(380))")
-      && inputBar.contains("inputBarHeight = committed"))
+      // The debounce sleeps through the iOS 16-compatible helper: the async
+      // `Task.sleep(for:)` overload is not available on the 16.0 floor, so the
+      // shipped implementation uses `Task.compat14Sleep(milliseconds:)`.
+      && inputBar.contains("try? await Task.compat14Sleep(milliseconds: 380)")
+      && !inputBar.contains("Task.sleep(for: .milliseconds(380))")
+      // The debounce is still re-armed only after cancelling the previous timer
+      // and commits the LATEST on-screen height, not the one that armed it.
+      && inputBar.contains("inputBarHeightDebounce?.cancel()\n                let voiceAtCapture = voiceInputActive\n                inputBarHeightDebounce = Task { @MainActor in")
+      && inputBar.contains("let committed = latestInputBarFrameH > 0 ? latestInputBarFrameH : newH")
+      && inputBar.contains("inputBarHeight = committed")
+      // The settle-confirm backstop still corrects a commit that caught an
+      // animation-tail frame, after the shorter 320ms beat.
+      && inputBar.contains("try? await Task.compat14Sleep(milliseconds: 320)")
+      && inputBar.contains("if settled > 0, abs(settled - committed) > 0.5 {\n                        inputBarHeight = settled")
+      && inputBar.range(of: "try? await Task.compat14Sleep(milliseconds: 380)")!.lowerBound
+          < inputBar.range(of: "inputBarHeight = committed")!.lowerBound)
 
 print(failures == 0 ? "\n✅ ALL PASSED" : "\n❌ \(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

@@ -1,6 +1,546 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "The interrupted task produced no new content. Tap Resume to try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The interrupted task produced no new content. Tap Resume to try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未收到新的回答，原内容已保留。可点「继续」再试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未收到新的回覆，原內容已保留。可點「繼續」再試。"
+          }
+        }
+      }
+    },
+    "Retry this text-only response without repeating tools": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry this text-only response without repeating tools"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新生成这段纯文字回答，不重复之前的工具操作"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新產生這段純文字回覆，不重複先前的工具操作"
+          }
+        }
+      }
+    },
+    "Estimated Current Context": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimated Current Context"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前上下文（估算）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前上下文（估算）"
+          }
+        }
+      }
+    },
+    "Latest Reported Context": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest Reported Context"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近一次上报的上下文"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近一次回報的上下文"
+          }
+        }
+      }
+    },
+    "Only reported usage is included; visible assistant output without usage is unknown, not zero.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only reported usage is included; visible assistant output without usage is unknown, not zero."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅统计已上报的用量。部分回答缺少用量，未知不代表免费。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅統計已回報的用量。部分回覆缺少用量，未知不代表免費。"
+          }
+        }
+      }
+    },
+    "Estimated interactions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimated interactions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交互次数（估算）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "互動次數（估算）"
+          }
+        }
+      }
+    },
+    "Estimate based on assistant messages and tool blocks; not provider request count.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimate based on assistant messages and tool blocks; not provider request count."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按助手消息和工具等内容块估算，不代表实际请求次数。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按助理訊息與工具等內容區塊估算，不代表實際請求次數。"
+          }
+        }
+      }
+    },
+    "Model attribution is incomplete for a provider-specific price; cost is unknown, not zero.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model attribution is incomplete for a provider-specific price; cost is unknown, not zero."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认全部用量对应的模型和服务商，暂不估算费用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法確認全部用量對應的模型與服務商，暫不估算費用。"
+          }
+        }
+      }
+    },
+    "Session spans models or has conflicting model attribution; cost is unknown, not priced using the current model.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session spans models or has conflicting model attribution; cost is unknown, not priced using the current model."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上报的模型不一致，不能按当前模型估算整段会话费用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回報的模型不一致，無法依目前模型估算整段對話費用。"
+          }
+        }
+      }
+    },
+    "The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为此供应商回答 web_search 工具的搜索适配器。「自动」会根据供应商的协议、地址和登录方式选择；中转服务可手动指定，也可以关闭。总开关在「可用工具」。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為此供應商回應 web_search 工具的搜尋轉接器。「自動」依協定、位址和登入方式選擇；中轉服務可手動指定，也可關閉。總開關位於「可用工具」。"
+          }
+        }
+      }
+    },
+    "%@ per 1M tokens": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ per 1M tokens"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ / 100 万 Token"
+          }
+        }
+      }
+    },
+    "JIT runtime": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT runtime"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 运行状态"
+          }
+        }
+      }
+    },
+    "JIT support": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT support"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 支持"
+          }
+        }
+      }
+    },
+    "Off · gadget engine": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off · gadget engine"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未启用 · gadget"
+          }
+        }
+      }
+    },
+    "Off · AOT only": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off · AOT only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未启用 · 仅 AOT"
+          }
+        }
+      }
+    },
+    "JIT · partial fallback": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT · partial fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分回退"
+          }
+        }
+      }
+    },
+    "Not allocated": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not allocated"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未分配"
+          }
+        }
+      }
+    },
+    "Waiting for Linux": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Linux"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待 Linux 启动"
+          }
+        }
+      }
+    },
+    "%.1f / %d MB · %.0f%%": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%.1f / %d MB · %.0f%%"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%.1f / %d MB · %.0f%%"
+          }
+        }
+      }
+    },
+    "A code block fell back to the gadget engine. Exact usage is unavailable until restart.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A code block fell back to the gadget engine. Exact usage is unavailable until restart."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有代码块因分配失败改用 gadget 执行。重启前无法获知准确用量。"
+          }
+        }
+      }
+    },
+    "JIT translates Linux code at runtime. The selected mode takes effect at Linux startup.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT translates Linux code at runtime. The selected mode takes effect at Linux startup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 在运行时翻译 Linux 代码。上方显示当前进程的实际状态。"
+          }
+        }
+      }
+    },
+    "Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码区默认 192 MB，最大 256 MB，分配后不会扩容。更改设置后，待任务结束再重启应用。"
+          }
+        }
+      }
+    },
+    "This provider is disabled.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {"stringUnit": {"state": "translated", "value": "This provider is disabled."}},
+        "zh-Hans": {"stringUnit": {"state": "translated", "value": "此服务商已停用。"}}
+      }
+    },
+    "Configure the independent Search API and its key in Agent Tools.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {"stringUnit": {"state": "translated", "value": "Configure the independent Search API and its key in Agent Tools."}},
+        "zh-Hans": {"stringUnit": {"state": "translated", "value": "请先在「可用工具」中配置独立搜索 API 和密钥。"}}
+      }
+    },
+    "No automatic match for this configuration. Check the model and credentials or choose a Search API.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {"stringUnit": {"state": "translated", "value": "No automatic match for this configuration. Check the model and credentials or choose a Search API."}},
+        "zh-Hans": {"stringUnit": {"state": "translated", "value": "当前配置未自动匹配，可检查模型及凭据，或选用独立搜索 API。"}}
+      }
+    },
+    "Automatic checks the protocol, address, model and sign-in. Relays can use a compatible adapter. The global switch is in Agent Tools.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic checks the protocol, address, model and sign-in. Relays can use a compatible adapter. The global switch is in Agent Tools."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动匹配依据协议、地址、模型和登录方式。中转可手选适配器，总开关在「可用工具」。"
+          }
+        }
+      }
+    },
+    "These capabilities are detected, not granted here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These capabilities are detected, not granted here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里显示系统探测结果，不能授予额外权限。"
+          }
+        }
+      }
+    },
+    "memory_session_helper_unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory settings cannot be changed in helper sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子代理会话不能更改记忆设置。"
+          }
+        }
+      }
+    },
+    "memory_session_daily_limit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the 3 most recent enabled daily logs are injected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只注入最近 3 篇已启用的每日记录。"
+          }
+        }
+      }
+    },
+    "memory_session_off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory is off for this session only. Other sessions and files are unchanged."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅本会话关闭了记忆，其他会话和记忆文件不受影响。"
+          }
+        }
+      }
+    },
     "%d MB capacity · allocation failed": {
       "extractionState": "manual",
       "localizations": {
@@ -1557,7 +2097,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未找到自动网页搜索适配器：OpenAI Responses 官方端点搭配 Codex 登录不支持此路径。改用 API Key 或兼容的自定义端点后，结果可能不同。"
+            "value": "Codex 登录的 OpenAI 官方 Responses 接口不支持此搜索方式。可改用 API Key 或兼容地址。"
           }
         }
       }
@@ -1574,7 +2114,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此端点和登录方式没有可用的自动网页搜索适配器。Claude 订阅登录在此处不能使用 Anthropic 网页搜索；改用 Anthropic API Key 或兼容的自定义端点后，结果可能不同。"
+            "value": "Claude 订阅登录无法在此使用 Anthropic 网页搜索。可改用 API Key 或兼容地址。"
           }
         }
       }
@@ -1591,7 +2131,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此供应商协议、API 地址和登录方式没有可用的自动网页搜索适配器。兼容的自定义端点或手动选择的搜索 API 可能可用。"
+            "value": "未找到可用的自动适配器，可选择独立搜索 API。"
           }
         }
       }
@@ -1625,7 +2165,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "“自动”只会为已识别的官方 API 地址和受支持的登录方式选择搜索适配器。此实例的地址或登录方式不匹配；如果是兼容的中转服务，请手动选择其支持的适配器。"
+            "value": "当前地址或登录方式不支持自动选择官方搜索适配器。"
           }
         }
       }

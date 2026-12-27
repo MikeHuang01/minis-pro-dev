@@ -86,6 +86,22 @@ struct BridgedAssistantFooterV3: View {
             || showsHiddenThinking || showsBackgroundTasks || showsTurnDiff || showsReplyActions
     }
 
+    /// Regeneration is limited to a text answer (possibly with reasoning),
+    /// never an interrupted turn containing executed tools.
+    static func canSafelyRetryPlainReply(_ message: ChatMessage) -> Bool {
+        guard message.role == .assistant, !message.blocks.isEmpty else { return false }
+        return message.blocks.allSatisfy { block in
+                switch block.kind {
+                case .text, .thinking: return true
+                default: return false
+                }
+            }
+            && message.blocks.contains { block in
+                if case .text = block.kind { return block.content.contains { !$0.isWhitespace } }
+                return false
+            }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Typing indicator — "request out, nothing back yet", evaluated per
@@ -340,6 +356,21 @@ struct BridgedAssistantFooterV3: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(AppLocalized("Resume"))
                 .accessibilityHint(AppLocalized("Continue the interrupted response"))
+            }
+            if Self.canSafelyRetryPlainReply(message), let onRetry = bridge.onRetry {
+                Button(action: onRetry) {
+                    HStack(spacing: 4) {
+                        Image(systemName: CompatSymbol.resolve("arrow.clockwise")).font(.caption.weight(.semibold))
+                        Text(AppLocalized("Retry")).font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(ChatColors.primaryText)
+                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .background(ChatColors.primaryText.opacity(0.15)).clipShape(Capsule())
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(AppLocalized("Retry"))
+                .accessibilityHint(AppLocalized("Retry this text-only response without repeating tools"))
             }
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)

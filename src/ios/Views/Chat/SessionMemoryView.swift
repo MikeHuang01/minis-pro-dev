@@ -12,12 +12,31 @@ struct SessionMemoryView: View {
     @AppStorage("memory.global.enabled") private var masterEnabled = true
     @Environment(\.presentationMode) private var presentationMode
     /// [T-memory-per-file-injection] Bumped whenever a per-file switch changes
-    /// (here, in another view, or from a settings reset) so `autoInjected`
+    /// (here, in another view, or from a settings reset) so the background scan
     /// re-reads the persisted policy and files.
     @State private var refreshToken = 0
 
+    private struct FileRequest: Equatable, Sendable {
+        let scope: String
+        let memory: Bool
+        let soul: Bool
+        let revision: Int
+    }
+    @State private var snapshot: (request: FileRequest, rows: [AutoItem])?
+    private var fileRequest: FileRequest {
+        FileRequest(scope: vm.memoryScopeID, memory: masterEnabled && vm.memoryEnabled,
+                    soul: !vm.isHelper && vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt(),
+                    revision: refreshToken)
+    }
+
     var body: some View {
-        CompatNavigationStack {
+        let request = fileRequest
+        let activity = toolMemories
+        // Keep the same rows mounted across file-only refreshes. Never show
+        // another session's snapshot or a row hidden by a gate change.
+        let reusable = snapshot?.request.scope == request.scope && snapshot?.request.memory == request.memory && snapshot?.request.soul == request.soul
+        let rows = reusable ? (snapshot?.rows ?? []) : []
+        return CompatNavigationStack {
             List {
                 Section {
                     Toggle(AppLocalized("memory_session_enabled"), isOn: Binding(
@@ -26,32 +45,11 @@ struct SessionMemoryView: View {
                     ))
                     .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)
                 } footer: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(AppLocalized(masterEnabled ? "memory_session_scope" : "memory_global_off"))
-                        // [T-memory-reset-link-footer] The reset used to be a
-                        // full-width blue Button row above the explanation — a
-                        // primary action visually louder than the switches it
-                        // restores. It belongs with its explanation: small,
-                        // secondary, still tappable (44pt hit target) and
-                        // announced as a button to VoiceOver.
-                        Button {
-                            MemoryInjectionPolicy.resetSessionOverrides(sessionId: vm.memoryScopeID)
-                            vm.resetFrozenDynamicPrompt()
-                        } label: {
-                            Text(AppLocalized("memory_session_reset"))
-                                .font(.caption)
-                                .foregroundColor(.accentColor)
-                                .frame(minHeight: 44, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(vm.isHelper)
-                        .accessibilityAddTraits(.isButton)
-                    }
+                    Text(sessionStatusText)
                 }
                 // Section 1: Auto-injected memories
                 Section {
-                    ForEach(autoInjected, id: \.fileName) { item in
+                    ForEach(rows, id: \.fileName) { item in
                         HStack(spacing: 8) {
                             NavigationLink {
                                 MemoryContentView(title: item.name, content: item.content, fileURL: item.fileURL)
@@ -74,14 +72,14 @@ struct SessionMemoryView: View {
                         Text(AppLocalized("Loaded into system prompt at the start of each agent turn."))
                         Text(AppLocalized("memory_session_files_footer"))
                         Text(AppLocalized("memory_session_soul_footer"))
-                        Text(AppLocalized("Only the 3 most recent enabled daily logs are injected. Turning off SOUL.md stops its personality text; the assistant's name and response style still apply."))
+                        Text(AppLocalized("memory_session_daily_limit"))
                     }
                 }
 
                 // Section 2: Tool-recalled memories
-                if !toolMemories.isEmpty {
+                if !activity.isEmpty {
                     Section {
-                        ForEach(toolMemories) { item in
+                        ForEach(activity) { item in
                             NavigationLink {
                                 if item.isWrite {
                                     MemoryWriteDetailView(item: item)
@@ -101,7 +99,21 @@ struct SessionMemoryView: View {
             }
             .navigationTitle(LKey("Memories in Session"))
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { refreshToken &+= 1 }
+            // File IO and the 30-day walk never run in body or on a streaming redraw.
+            .task(id: request) {
+                let scan = Task.detached(priority: .utility) { Self.loadRows(request) }
+                let loadedRows = await withTaskCancellationHandler {
+                    await scan.value
+                } onCancel: { scan.cancel() }
+                guard !Task.isCancelled, request == fileRequest else { return }
+                snapshot = (request, loadedRows)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                refreshToken &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                refreshToken &+= 1
+            }
             .onReceive(NotificationCenter.default.publisher(for: MemoryInjectionPolicy.didChangeNotification)) { _ in
                 refreshToken &+= 1
             }
@@ -109,11 +121,64 @@ struct SessionMemoryView: View {
                 refreshToken &+= 1
             }
             .toolbar {
-                ToolbarItem(placement: .compatTopBarTrailing) {
+                ToolbarItemGroup(placement: .compatTopBarTrailing) {
+                    if canResetSessionFiles {
+                        let scope = vm.memoryScopeID
+                        Menu {
+                            Button {
+                                guard scope == vm.memoryScopeID else { return }
+                                resetSessionFiles()
+                            } label: {
+                                Label(AppLocalized("memory_session_reset"),
+                                      systemImage: CompatSymbol.resolve("arrow.uturn.backward"))
+                            }
+                        } label: {
+                            Image(systemName: CompatSymbol.resolve("ellipsis.circle"))
+                        }
+                        .accessibilityLabel(Text(AppLocalized("More")))
+                    }
                     Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
                 }
             }
         }
+    }
+
+    // MARK: - Status and reset
+
+    /// Report the effective state without losing the saved preference when the
+    /// master switch masks it, and without blaming the user for a helper or a
+    /// session whose preference has not finished loading.
+    private var sessionStatusText: String {
+        if vm.isHelper {
+            return AppLocalized("memory_session_helper_unavailable")
+        }
+        if !vm.memoryPreferenceReady {
+            return AppLocalized("Loading…")
+        }
+        if !masterEnabled {
+            return AppLocalized("memory_global_off")
+        }
+        if !vm.sessionMemoryEnabled {
+            return AppLocalized("memory_session_off")
+        }
+        return AppLocalized("memory_session_scope")
+    }
+
+    private var hasSessionFileOverrides: Bool {
+        MemoryInjectionPolicy.hasSessionOverrides(sessionId: vm.memoryScopeID)
+    }
+
+    /// A helper may not change memory, and no menu is needed when there is
+    /// nothing to restore. The master and session switches do not gate this:
+    /// restoring file choices was allowed while either was off.
+    private var canResetSessionFiles: Bool {
+        !vm.isHelper && vm.memoryPreferenceReady && hasSessionFileOverrides
+    }
+
+    private func resetSessionFiles() {
+        guard canResetSessionFiles else { return }
+        MemoryInjectionPolicy.resetSessionOverrides(sessionId: vm.memoryScopeID)
+        vm.resetFrozenDynamicPrompt()
     }
 
     // MARK: - Row
@@ -139,11 +204,11 @@ struct SessionMemoryView: View {
 
     // MARK: - Auto-injected
 
-    private enum AutoKind {
+    private enum AutoKind: Sendable {
         case soul, global, daily
     }
 
-    private struct AutoItem {
+    private struct AutoItem: Sendable {
         let fileName: String
         let kind: AutoKind
         let name: String
@@ -152,13 +217,17 @@ struct SessionMemoryView: View {
         let content: String
         let fileURL: URL?
         let hasContent: Bool
-        /// The user's switch for this file.
+        /// The state shown on this file's switch. SOUL.md includes the global
+        /// personality gate; memory files are only listed while memory is usable.
         let isEnabled: Bool
         /// True when the file will actually be in the next built prompt
         /// (enabled + non-empty +, for daily logs, inside the 3-log budget).
         let isInjected: Bool
     }
 
+    /// Whether the user may change this file's session switch. Check device
+    /// gates only: the session's own exclusion is the value being edited and
+    /// must not disable its switch, or an excluded file could not be restored.
     private func deviceAllows(_ item: AutoItem) -> Bool {
         guard !vm.isHelper else { return false }
         switch item.kind {
@@ -176,8 +245,8 @@ struct SessionMemoryView: View {
         })
     }
 
-    private var autoInjected: [AutoItem] {
-        _ = refreshToken
+    nonisolated private static func loadRows(_ request: FileRequest) -> [AutoItem] {
+        guard !Task.isCancelled else { return [] }
         var items: [AutoItem] = []
         let fm = FileManager.default
         let memDir = AIChatViewModel.minisMemoryPersistentDir
@@ -191,11 +260,11 @@ struct SessionMemoryView: View {
         // previously only surfaced GLOBAL.md + daily logs, so users had
         // no way to confirm SOUL.md was reaching the model.
         let soulURL = memDir.appendingPathComponent("SOUL.md")
-        let soulEnabled = vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()
+        let soulEnabled = request.soul
         if fm.fileExists(atPath: soulURL.path),
            let content = try? String(contentsOf: soulURL, encoding: .utf8),
            !content.isEmpty {
-            let lineCount = content.components(separatedBy: "\n").count
+            let lineCount = content.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
             items.append(AutoItem(
                 fileName: MemoryInjectionPolicy.soulFileName,
                 kind: .soul,
@@ -219,13 +288,13 @@ struct SessionMemoryView: View {
         }
 
         // GLOBAL.md
-        guard masterEnabled, vm.memoryEnabled else { return items }
+        guard request.memory, !Task.isCancelled else { return items }
         let globalURL = memDir.appendingPathComponent("GLOBAL.md")
-        let globalEnabled = MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: vm.memoryScopeID)
+        let globalEnabled = MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: request.scope)
         if fm.fileExists(atPath: globalURL.path),
            let content = try? String(contentsOf: globalURL, encoding: .utf8),
            !content.isEmpty {
-            let lineCount = content.components(separatedBy: "\n").count
+            let lineCount = content.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
             items.append(AutoItem(
                 fileName: MemoryInjectionPolicy.globalFileName,
                 kind: .global,
@@ -253,7 +322,7 @@ struct SessionMemoryView: View {
         // on). `isInjected` comes from the same policy the prompt loader uses:
         // the first 3 ENABLED logs are injected, the rest are visible but
         // marked as over the limit.
-        for candidate in MemoryInjectionPolicy.dailyLogCandidates(sessionId: vm.memoryScopeID) {
+        for candidate in MemoryInjectionPolicy.dailyLogCandidates(sessionId: request.scope) {
             let detail: String
             if !candidate.isEnabled {
                 detail = offDetail
@@ -299,7 +368,7 @@ struct SessionMemoryView: View {
     // MARK: - Tool memories
 
     struct ToolMemoryItem: Identifiable {
-        let id = UUID()
+        let id: UUID
         let title: String
         let detail: String
         /// The tool result output (what the tool returned to the agent).
@@ -355,6 +424,7 @@ struct SessionMemoryView: View {
                 }
 
                 items.append(ToolMemoryItem(
+                    id: block.id,
                     title: summary,
                     detail: detail,
                     content: block.content,
@@ -432,6 +502,7 @@ private struct MemoryContentView: View {
         guard let url = fileURL else { return }
         do {
             try editedContent.write(to: url, atomically: true, encoding: .utf8)
+            NotificationCenter.default.post(name: MemoryInjectionPolicy.didChangeNotification, object: nil)
             // SOUL.md needs the same side effects SoulStore.save() does:
             // refresh the in-memory metadata cache (so the chat header /
             // SystemPromptBuilder pick up the new identity) and mark it
@@ -608,6 +679,7 @@ private struct MemoryWriteDetailView: View {
                     let replacement = newContent.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n"
                     let newFileContent = nsContent.replacingCharacters(in: bodyRange, with: replacement)
                     if let _ = try? newFileContent.write(to: fileURL, atomically: true, encoding: .utf8) {
+                        NotificationCenter.default.post(name: MemoryInjectionPolicy.didChangeNotification, object: nil)
                         return dateStr
                     }
                 }
@@ -623,7 +695,9 @@ private struct MemoryWriteDetailView: View {
         guard let written = item.writtenContent else {
             return AppLocalized("No written content to revoke.")
         }
-        return MemoryWriteRevoker.revoke(writtenContent: written)
+        let result = MemoryWriteRevoker.revoke(writtenContent: written)
+        NotificationCenter.default.post(name: MemoryInjectionPolicy.didChangeNotification, object: nil)
+        return result
     }
 }
 

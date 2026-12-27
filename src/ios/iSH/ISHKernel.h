@@ -231,10 +231,20 @@ typedef NSString * _Nullable (^ISHPathReverseHandler)(NSString *hostPath);
 /// `secondsInBackground`. Lock-free; values are the last 100 ms tick's.
 - (NSDictionary<NSString *, id> *)backgroundCPUGovernorStatus;
 
-/// [T-crash-breadcrumbs] Guest load for the periodic resource sample: live
-/// guest processes (-1 when the process table was busy - never waits for it)
-/// and guest anonymous memory in bytes. Cheap enough for every 15 s.
+/// [T-crash-breadcrumbs] Legacy guest task-slot count for diagnostics (-1 when
+/// the process table was busy - never waits for it), and guest anonymous memory
+/// in bytes. Counts every occupied pid slot, including zombies and threads.
 - (void)getGuestProcessCount:(int *)processCount anonBytes:(int64_t *)anonBytes;
+
+/// [T-ish-guest-task-breakdown] One non-blocking walk of the process table:
+/// active = live thread-group leaders, zombies = unreaped zombie leaders,
+/// others = remaining task slots (guest threads, or leaders mid-exit).
+/// Each count is -1 when the table is busy, 0 when not booted. `gp` from the
+/// legacy method is active + zombies + others. Keeps `anonBytes` as before.
+- (void)getGuestProcessBreakdown:(int *)activeProcesses
+                          zombies:(int *)zombieProcesses
+                           others:(int *)otherTasks
+                        anonBytes:(int64_t *)anonBytes;
 
 @end
 

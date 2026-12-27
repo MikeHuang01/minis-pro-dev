@@ -152,7 +152,13 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            if scrollView.contentOffset.y <= 24,
+            // Start one bounded, cursor-based read slightly before a fast
+            // upward scroll hits the oldest loaded row. No cell prefetch or
+            // extra work during normal tail-follow and programmatic scrolls.
+            let approachingHistory = (scrollView.isDragging || scrollView.isDecelerating)
+                && scrollView.contentOffset.y < lastDidScrollOffsetY
+            let historyThreshold: CGFloat = approachingHistory ? max(24, min(320, scrollView.bounds.height * 0.4)) : 24
+            if scrollView.contentOffset.y <= historyThreshold,
                let vm, displayHistoryPagePlan != nil, !vm.isLoadingSession,
                !displayHistoryPageLoadInFlight, !displayHistoryExhausted {
                 // R19.2 P2: load the page ABOVE the rendered window from SQLite.
@@ -443,8 +449,8 @@ extension CollectionViewMessageListV3.Coordinator {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         let resolved = await ChatStore.shared.displayCursor(sessionId: sid, sortOrder: firstSort)
-                        guard self.displayHistoryPageLoadGeneration == generation,
-                              self.vm?.sessionId == sid else {
+                        guard self.displayHistoryPageLoadGeneration == generation else { return }
+                        guard self.vm === vm, vm.sessionId == sid else {
                             self.displayHistoryPageLoadInFlight = false
                             return
                         }
@@ -469,8 +475,8 @@ extension CollectionViewMessageListV3.Coordinator {
                 guard let self else { return }
                 let loaded = await vm.loadOlderDisplayPageFromDB(before: cursor)
                 // Identity checks BEFORE any mutation.
-                guard self.displayHistoryPageLoadGeneration == generation,
-                      self.vm === vm,
+                guard self.displayHistoryPageLoadGeneration == generation else { return }
+                guard self.vm === vm,
                       vm.sessionId != nil else {
                     self.displayHistoryPageLoadInFlight = false
                     return

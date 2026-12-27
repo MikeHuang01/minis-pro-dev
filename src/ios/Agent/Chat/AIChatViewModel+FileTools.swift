@@ -560,10 +560,13 @@ extension AIChatViewModel {
         // value on every path; the catch below may assign it conditionally.
         var fileData = Data()
         do {
-            fileData = try await FileToolIO.run("Reading \(path)", url: hostURL) { try FileToolIO.readData(hostURL, cancellation: $0) }
+            fileData = try await FileToolIO.run("Reading \(path)", exclusive: true, url: hostURL) { try FileToolIO.readData(hostURL, cancellation: $0) }
         } catch let ioError as FileToolIO.IOError {
             AppLogger(category: "FileTool").warning("[FileTool] read failed path=\(path): \(ioError)")
             return FileToolResult(output: "Error reading \(path): \(ioError)", success: false)
+        } catch is CancellationError {
+            // A stopped task must not fall through to the hybrid app retry.
+            throw CancellationError()
         } catch {
             // [T-device-shell] Hybrid: a stat() can succeed where the sandbox
             // refuses open(). Retry once through the app environment and label
@@ -918,14 +921,19 @@ extension AIChatViewModel {
         // [T-system-write-backup] Keep the original before changing a device file.
         // [T-turn-checkpoints] …and the workspace version for /undo.
         let checkpointSid = sessionId
-        let backupNote: String? = (try? await FileToolIO.run("Backing up \(path)", url: hostURL) { _ in
-            if let checkpointSid { TurnCheckpointStore.capture(hostURL, sessionId: checkpointSid) }
-            return SystemWriteBackup.backupBeforeWrite(hostURL, tool: "file_write")
-        }) ?? nil
+        let backupNote: String?
         do {
-            try await FileToolIO.run("Writing \(path)", writes: true, url: hostURL) {
+            // [R19.8 file-edit-concurrency] The backup and the write are one
+            // exclusive unit for this target. Another file tool call (any
+            // session, any batch) cannot write between the backup and the
+            // actual overwrite/append; different files still run in parallel.
+            backupNote = try await FileToolIO.run("Writing \(path)", writes: true, exclusive: true, url: hostURL) { cancellation in
+                if let checkpointSid { TurnCheckpointStore.capture(hostURL, sessionId: checkpointSid) }
+                let note = SystemWriteBackup.backupBeforeWrite(hostURL, tool: "file_write")
+                if cancellation.isCancelled { throw CancellationError() }
                 try FileToolIO.writeData(contentData, to: hostURL, append: appendMode,
-                                         createDirs: createDirs && !isDeviceTarget, cancellation: $0)
+                                         createDirs: createDirs && !isDeviceTarget, cancellation: cancellation)
+                return note
             }
             #if DEBUG
             print("[FileWrite] \(appendMode ? "APPENDED" : "WROTE") \(contentData.count) bytes to \(hostURL.path)")
@@ -933,6 +941,9 @@ extension AIChatViewModel {
         } catch let ioError as FileToolIO.IOError {
             AppLogger(category: "FileTool").warning("[FileTool] write failed path=\(path): \(ioError)")
             return FileToolResult(output: "Error writing \(path): \(ioError)", success: false)
+        } catch is CancellationError {
+            AppLogger(category: "FileTool").warning("[FileTool] write cancelled path=\(path)")
+            throw CancellationError()
         } catch {
             #if DEBUG
             print("[FileWrite] ✗ WRITE ERROR path=\(path) url=\(hostURL.path) err=\(error.localizedDescription)")
@@ -1068,7 +1079,7 @@ extension AIChatViewModel {
         // uses the same matcher/coordination as FileToolIO.editFile, off the
         // main thread and with the same timeout.
         do {
-            let preflightFailure: String? = try await FileToolIO.run("Checking \(path)", url: hostURL) { cancellation in
+            let preflightFailure: String? = try await FileToolIO.run("Checking \(path)", exclusive: true, url: hostURL) { cancellation in
                 try FileToolIO.preflightEdit(hostURL, path: path, oldString: oldString, newString: newString,
                                              replaceAll: replaceAll, cancellation: cancellation)
             }
@@ -1078,6 +1089,8 @@ extension AIChatViewModel {
         } catch let ioError as FileToolIO.IOError {
             AppLogger(category: "FileTool").warning("[FileTool] edit preflight failed path=\(path): \(ioError)")
             return FileToolResult(output: "Error editing \(path): \(ioError)", success: false)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             return FileToolResult(output: "Error editing \(path): \(error.localizedDescription)", success: false)
         }
@@ -1099,22 +1112,31 @@ extension AIChatViewModel {
         // unchanged into FileToolIO.applyEdit.
         // [T-system-write-backup] Keep the original before changing a device file.
         let editCheckpointSid = sessionId
-        let editBackupNote: String? = (try? await FileToolIO.run("Backing up \(path)", url: hostURL) { _ in
-            if let editCheckpointSid { TurnCheckpointStore.capture(hostURL, sessionId: editCheckpointSid) }
-            return SystemWriteBackup.backupBeforeWrite(hostURL, tool: "file_edit")
-        }) ?? nil
-        let outcome: FileToolIO.EditOutcome
+        let editRun: (backupNote: String?, outcome: FileToolIO.EditOutcome)
         do {
-            outcome = try await FileToolIO.run("Editing \(path)", writes: true, url: hostURL) {
-                try FileToolIO.editFile(hostURL, path: path, oldString: oldString, newString: newString,
-                                        replaceAll: replaceAll, cancellation: $0)
+            // [R19.8 file-edit-concurrency] One worker owns the target from
+            // the backup through the final read-match-write. The actual edit
+            // re-reads the latest bytes inside that lease; it never writes
+            // back a copy read before another same-file edit committed.
+            editRun = try await FileToolIO.run("Editing \(path)", writes: true, exclusive: true, url: hostURL) { cancellation in
+                if let editCheckpointSid { TurnCheckpointStore.capture(hostURL, sessionId: editCheckpointSid) }
+                let backupNote = SystemWriteBackup.backupBeforeWrite(hostURL, tool: "file_edit")
+                if cancellation.isCancelled { throw CancellationError() }
+                let outcome = try FileToolIO.editFile(hostURL, path: path, oldString: oldString, newString: newString,
+                                                      replaceAll: replaceAll, cancellation: cancellation)
+                return (backupNote, outcome)
             }
         } catch let ioError as FileToolIO.IOError {
             AppLogger(category: "FileTool").warning("[FileTool] edit failed path=\(path): \(ioError)")
             return FileToolResult(output: "Error editing \(path): \(ioError)", success: false)
+        } catch is CancellationError {
+            AppLogger(category: "FileTool").warning("[FileTool] edit cancelled path=\(path)")
+            throw CancellationError()
         } catch {
             return FileToolResult(output: "Error editing \(path): \(error.localizedDescription)", success: false)
         }
+        let editBackupNote = editRun.backupNote
+        let outcome = editRun.outcome
         guard case let .edited(replacementCount, bytes, fuzzyNote) = outcome else {
             if case let .failed(message) = outcome {
                 return FileToolResult(output: message, success: false)

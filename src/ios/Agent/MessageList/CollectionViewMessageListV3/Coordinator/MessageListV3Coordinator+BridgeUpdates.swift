@@ -127,6 +127,26 @@ extension CollectionViewMessageListV3.Coordinator {
             } else if !vm.isProcessing && !vm.isCompacting {
                 if message.role == .user {
                     bridge.onRetry = { retryMsg?(message.id) }
+                } else if isLast, bridge.canResume, message.error == nil {
+                    // A stopped partial answer is already committed. Re-run the
+                    // immediately preceding user turn, rather than appending a
+                    // second answer after the preserved text as retry() would.
+                    bridge.onRetry = nil
+                    if let retryMsg, messages.count >= 2,
+                       BridgedAssistantFooterV3.canSafelyRetryPlainReply(message) {
+                        let question = messages[messages.count - 2]
+                        if question.role == .user, !question.isQueued, !question.isCompactedHistory,
+                           !question.awaitingHistoryEntry {
+                            let questionID = question.id, responseID = message.id
+                            bridge.onRetry = { [weak vm] in
+                                guard let vm, !vm.isProcessing, !vm.isCompacting, vm.canResume,
+                                      vm.messages.last?.id == responseID,
+                                      vm.messages.dropLast().last?.id == questionID,
+                                      vm.sessionId.map({ UserAskCenter.shared.hasPendingAsk(inSession: $0) }) != true else { return }
+                                retryMsg(questionID)
+                            }
+                        }
+                    }
                 } else if isLast {
                     bridge.onRetry = { retryLast?() }
                 } else {
@@ -158,10 +178,29 @@ extension CollectionViewMessageListV3.Coordinator {
             let afterShape = FooterHeightShape(bridge: bridge, message: message)
             lastFooterShapeByMessage[message.id] = afterShape
             if !isInitialBridgeSetup, afterShape != beforeShape {
+                let shouldFollowFooterRelayout = isLast && scrollMode == .autoScrolling
                 invalidateFooterHeightCaches(messageId: message.id)
                 // [T-interrupt-banner-gap] The spacing above the footer depends
                 // on the same shape, so it must follow the flip too.
                 refreshFooterHug(messageId: message.id, message: message, in: messages)
+                // Footer state is published before UIKit has finished applying
+                // the newly measured height. The contentSize observer usually
+                // catches growth, but can run before the invalidated footer has
+                // settled; a next-runloop correction keeps the live tail pinned
+                // without pulling a reader back from history.
+                if shouldFollowFooterRelayout {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.scrollMode == .autoScrolling,
+                              let cv = self.viewController?.collectionView,
+                              !cv.isTracking, !cv.isDragging, !cv.isDecelerating else { return }
+                        cv.layoutIfNeeded()
+                        let maxOffset = max(-cv.adjustedContentInset.top,
+                            cv.contentSize.height - cv.bounds.height + cv.adjustedContentInset.bottom)
+                        if abs(cv.contentOffset.y - maxOffset) > 0.5 {
+                            cv.contentOffset.y = maxOffset
+                        }
+                    }
+                }
                 AppLogger(category: "BottomGapDiag").info(
                     "[BottomGapDiag][footer-shape] msg=\(message.id.uuidString.prefix(8)) changed "
                     + "active=\(beforeShape.isActiveMessage)→\(afterShape.isActiveMessage) "
@@ -195,6 +234,7 @@ extension CollectionViewMessageListV3.Coordinator {
             let showsHiddenThinking: Bool
             let showsTurnDiff: Bool
             let showsReplyActions: Bool
+            let canSafelyRetryPlainReply: Bool
 
             init(bridge: CellStateBridgeV2, message: ChatMessage) {
                 isActiveMessage = bridge.isActiveMessage
@@ -208,6 +248,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 showsHiddenThinking = FooterExtras.showsHiddenThinking(message: message, bridge: bridge)
                 showsTurnDiff = TurnDiff.showsSummary(message, isActive: bridge.isActiveMessage)
                 showsReplyActions = FooterExtras.showsReplyActions(message: message, isActive: bridge.isActiveMessage)
+                canSafelyRetryPlainReply = bridge.canResume && bridge.onRetry != nil && BridgedAssistantFooterV3.canSafelyRetryPlainReply(message)
             }
         }
 

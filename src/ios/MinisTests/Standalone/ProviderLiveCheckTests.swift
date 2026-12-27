@@ -338,10 +338,10 @@ check("the reason goes on the existing fallback trail",
 check("exhaustion uses the existing groupExhaustedError with the trail",
       groupFn.contains("throw groupExhaustedError(\n                        fallbackTrail: fallbackReasons,"))
 check("moving on rebuilds the provider and the model-specific prompt fragments, like the error fallbacks",
-      groupFn.contains("currentProvider = await makeAgentProvider(for: nextEntry)\n                    var rebuiltPrompt = baseSystemPrompt")
-      && groupFn.components(separatedBy: "nextEntry.model.capabilityPromptFragment").count - 1 == 4)
+      groupFn.contains("currentProvider = await makeAgentProvider(for: nextEntry)\n                    (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry")
+      && groupFn.components(separatedBy: "reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)").count - 1 == 4)
 check("the walk records each member it moves to (triedEntries)",
-      groupFn.contains("tried: triedEntries)") && groupFn.contains("triedEntries.insert(nextEntryId)\n                    currentEntryId = nextEntryId\n                    currentProvider = await makeAgentProvider(for: nextEntry)\n                    var rebuiltPrompt"))
+      groupFn.contains("tried: triedEntries)") && groupFn.contains("triedEntries.insert(nextEntryId)\n                    currentEntryId = nextEntryId\n                    currentProvider = await makeAgentProvider(for: nextEntry)\n                    (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry"))
 if let checkR = retryFn.range(of: "if let hit = providerProblem(forEntryId: checkedEntryId)"),
    let sendR = retryFn.range(of: "try await currentProvider.streamAgentMessage(") {
     check("streamWithAutoRetry checks before each attempt's request", checkR.lowerBound < sendR.lowerBound)
@@ -350,8 +350,8 @@ if let checkR = retryFn.range(of: "if let hit = providerProblem(forEntryId: chec
 }
 check("the retry ladder follows a model switch made during its countdown", retryFn.contains("checkedEntryId = entry.id"))
 check("every caller of the retry ladder says which entry its provider is for",
-      (fallback + loop).components(separatedBy: "entryId: currentEntryId\n").count - 1 == 1
-      && loop.components(separatedBy: "entryId: activeEntryId\n").count - 1 == 2)
+      (fallback + loop).components(separatedBy: "entryId: &currentEntryId\n").count - 1 == 1
+      && loop.components(separatedBy: "entryId: &activeEntryId\n").count - 1 == 2)
 check("the empty-reply reminder goes through the group path when its provider went away",
       loop.contains("if providerProblem(forEntryId: activeEntryId) != nil {")
       && loop.contains("reminderStream = try await streamWithGroupFallback("))

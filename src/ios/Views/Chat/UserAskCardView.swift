@@ -1292,6 +1292,7 @@ enum UserAskInputPresenter {
     static func present(kind: UserAskInputKind, ask: PendingAsk, index: Int) {
         UserAskCenter.shared.noteInteraction(requestId: ask.requestId)
         guard let top = topViewController() else { return }
+        guard ask.answers.indices.contains(index), ask.questions.indices.contains(index) else { return }
         let a = ask.answers[index]
         let initial: String
         switch kind {
@@ -1331,14 +1332,17 @@ enum UserAskInputPresenter {
     }
 
     private static func save(kind: UserAskInputKind, requestId: String, index: Int, text: String, commit: Bool) {
-        guard var a = UserAskCenter.shared.asks[requestId]?.answers[index] else { return }
+        guard let pending = UserAskCenter.shared.asks[requestId], pending.state == .pending,
+              pending.currentIndex == index, pending.answers.indices.contains(index),
+              pending.questions.indices.contains(index) else { return }
+        var a = pending.answers[index]
         let t = String(text.prefix(UserAskParser.maxInputLength))
         switch kind {
         case .other:
             a.otherText = t
             if commit, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // Last action wins: typing an answer replaces a picked option.
-                if UserAskCenter.shared.asks[requestId]?.questions[index].multiSelect != true { a.selected = [] }
+                if !pending.questions[index].multiSelect { a.selected = [] }
                 a.delegated = false
             }
         case .note, .denyReason:
@@ -1356,6 +1360,117 @@ enum UserAskInputPresenter {
     }
 }
 
+// BEGIN UserAskCommittedText
+/// An IME pre-edit is owned by the keyboard, not by the draft or its length cap.
+enum UserAskCommittedText {
+    static func value(_ proposed: String, marked: Bool, limit: Int) -> String? {
+        guard !marked else { return nil }
+        return String(proposed.prefix(limit))
+    }
+}
+// END UserAskCommittedText
+
+/// Keep a single UIKit text storage through question updates, timer ticks and
+/// SwiftUI re-renders. Only a committed edit can update the answer draft.
+private struct UserAskAnswerEditor: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var focused: Bool
+    @Binding var composing: Bool
+    let fontSize: CGFloat
+    let title: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.backgroundColor = .clear
+        view.textColor = .label
+        view.font = .systemFont(ofSize: fontSize)
+        view.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        view.textContainer.lineFragmentPadding = 0
+        view.text = text
+        view.accessibilityLabel = title
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        guard view.markedTextRange == nil else { return }
+        if view.font?.pointSize != fontSize { view.font = .systemFont(ofSize: fontSize) }
+        // Only seeding the field or mirroring dictation writes from SwiftUI.
+        // A stale render must never replace typing, selection or the undo stack.
+        if !view.isFirstResponder, view.text != text {
+            view.text = text
+            view.selectedRange = NSRange(location: text.utf16.count, length: 0)
+            view.scrollRangeToVisible(view.selectedRange)
+        }
+        guard focused != coordinator.wantsFocus else { return }
+        coordinator.wantsFocus = focused
+        DispatchQueue.main.async { [weak view, weak coordinator] in
+            guard let view, let coordinator, view.window != nil else { return }
+            if coordinator.wantsFocus {
+                if !view.isFirstResponder { view.becomeFirstResponder() }
+            } else if view.isFirstResponder { view.resignFirstResponder() }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0, let font = uiView.font else { return nil }
+        let inset = uiView.textContainerInset.top + uiView.textContainerInset.bottom
+        let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: width, height: ceil(min(max(height, 3 * font.lineHeight + inset), 8 * font.lineHeight + inset)))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: UserAskAnswerEditor
+        var wantsFocus = false
+        private var selectionCheckPending = false
+        init(_ parent: UserAskAnswerEditor) { self.parent = parent }
+
+        func textViewDidBeginEditing(_ view: UITextView) {
+            wantsFocus = true
+            if !parent.focused { parent.focused = true }
+        }
+
+        func textViewDidEndEditing(_ view: UITextView) {
+            wantsFocus = false
+            if parent.focused { parent.focused = false }
+            publish(view)
+        }
+
+        func textViewDidChange(_ view: UITextView) { publish(view) }
+
+        func textViewDidChangeSelection(_ view: UITextView) {
+            // Some keyboards unmark an unchanged candidate without another
+            // didChange. Wait for UIKit to finish the selection transaction.
+            guard parent.composing, view.markedTextRange == nil, !selectionCheckPending else { return }
+            selectionCheckPending = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.selectionCheckPending = false
+                if self.parent.composing { self.publish(view) }
+            }
+        }
+
+        private func publish(_ view: UITextView) {
+            guard let value = UserAskCommittedText.value(view.text ?? "", marked: view.markedTextRange != nil,
+                                                         limit: UserAskParser.maxInputLength) else {
+                if !parent.composing { parent.composing = true }
+                return
+            }
+            if parent.composing { parent.composing = false }
+            if value != view.text {
+                let caret = min(view.selectedRange.location, value.utf16.count)
+                view.text = value
+                view.selectedRange = NSRange(location: caret, length: 0)
+            }
+            if parent.text != value { parent.text = value }
+        }
+    }
+}
+
 private struct UserAskInputSheet: View {
     let kind: UserAskInputKind
     let requestId: String
@@ -1367,6 +1482,8 @@ private struct UserAskInputSheet: View {
     let onCancel: () -> Void
     @State private var text = ""
     @State var focused: Bool = false
+    @State private var composing = false
+    @State private var seeded = false
     @ObservedObject private var center = UserAskCenter.shared
     @ObservedObject private var fonts = FontSettings.shared
     private var t: UserAskTypography { .current }
@@ -1396,15 +1513,12 @@ private struct UserAskInputSheet: View {
                 // editing with the keyboard. Grows with the text between 3 and 8
                 // lines, then scrolls. One hairline frame: a TextEditor in a
                 // filled box read as a thick double frame in dark mode.
-                TextField("", text: $text)
-                    .lineLimit(8)
-                    .font(.system(size: t.question))
-                    .compat14Focused($focused)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                UserAskAnswerEditor(text: $text, focused: $focused, composing: $composing,
+                                    fontSize: t.question, title: title)
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .stroke(Color(UIColor.separator), lineWidth: 0.5)
+                            .allowsHitTesting(false)
                     )
                     .allowsHitTesting(!voiceActive)
                     .compatOverlay {
@@ -1430,6 +1544,7 @@ private struct UserAskInputSheet: View {
                               systemImage: CompatSymbol.resolve(voiceActive ? "keyboard" : "mic.fill"))
                     }
                     .buttonStyle(Compat14BorderedButtonStyle())
+                    .disabled(composing)
                     Spacer()
                     Text("\(text.count)/\(UserAskParser.maxInputLength)")
                         .font(.caption)
@@ -1460,15 +1575,32 @@ private struct UserAskInputSheet: View {
             // dark follow the system colour).
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(UIColor.systemBackground).ignoresSafeArea())
-            .onChange(of: text) { t in onChange(t) }
+            .onChange(of: text) { value in
+                guard !closing else { return }
+                let bounded = String(value.prefix(UserAskParser.maxInputLength))
+                if bounded != value { text = bounded; return }
+                onChange(value)
+            }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(AppLocalized("Cancel")) { leaveVoice(); onCancel() } }
-                ToolbarItem(placement: .confirmationAction) { Button(AppLocalized("Done")) { leaveVoice(); onDone(text) } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(AppLocalized("Cancel")) { closing = true; leaveVoice(); onCancel() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AppLocalized("Done")) {
+                        guard !closing, !composing else { return }
+                        closing = true
+                        leaveVoice()
+                        onDone(text)
+                    }
+                    .disabled(composing || closing)
+                }
             }
         }
         .onAppear {
+            guard !seeded else { return }
+            seeded = true
             text = initial
             focused = true
         }

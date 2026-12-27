@@ -246,7 +246,7 @@ check("every send opens the window (the force-scroll signal)",
 check("the base inset has the absorbed part taken out, and the committed height is noted first",
       representable.contains("coord.composerShrink.noteCommitted(inputBarHeight)")
       && representable.contains("let floatingBarClearance = floatingBarHeight > 0\n            ? floatingBarHeight + Self.floatingBarShadowBleed\n            : 0")
-      && representable.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 8 - coord.composerShrink.absorbed")
+      && representable.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 24 - coord.composerShrink.absorbed")
       && representable.range(of: "coord.composerShrink.noteCommitted(inputBarHeight)")!.lowerBound
           < representable.range(of: "let bottomPad: CGFloat = inputBarHeight + floatingBarClearance")!.lowerBound)
 check("a composer that grows back is given its space at once",

@@ -470,6 +470,7 @@ struct ToolsSettingsView: View {
     /// jailbreak below iOS 26). nil until probed in onAppear.
     @State private var jitSelfMap: Bool? = nil
     @State private var showJITSetup = false
+    @State private var showDeviceCapabilities = false
     /// Only the lightweight route is stored here. The destination view is
     /// created by the sheet builder after the user taps one of its rows.
     @State private var runtimeDestination: RuntimeEnvironmentDestination?
@@ -498,11 +499,7 @@ struct ToolsSettingsView: View {
 
     var body: some View {
         Form {
-            // [T-linux-acceleration] Three mutually exclusive modes, exactly as
-            // asked: stock upstream behaviour, the ARM64 JIT translator, or the
-            // request/UX optimisation set. JIT is separated from the
-            // optimisation bundle on purpose — mixing them makes an A/B
-            // measurement meaningless.
+            // Engine preference is independent of model optimization and live JIT state.
             Section {
                 Picker(selection: $accelMode) {
                     Text(AppLocalized("Source Default")).tag(LinuxAcceleration.source)
@@ -517,21 +514,12 @@ struct ToolsSettingsView: View {
                 if accelMode == LinuxAcceleration.jit {
                     Stepper(value: $jitRegionMB, in: 16...256, step: 16) {
                         HStack {
-                            Text(AppLocalized("Code Region"))
+                            Text(AppLocalized("Next launch"))
                             Spacer()
                             Text("\(jitRegionMB) MB").foregroundColor(.secondary)
                         }
                     }
-                    // [T-jit-region-size] The region is a fixed bump allocator:
-                    // say so, and say the change only lands on the next launch,
-                    // so the number here is not mistaken for a live value.
-                    HStack {
-                        Text(AppLocalized("JIT Status"))
-                        Spacer()
-                        Text(jitStatusText)
-                            .foregroundColor(jitReady ? Color.green : Color.secondary)
-                    }
-                    if !jitReady {
+                    if !jitReady && jitDebugger != nil && jitSelfMap != nil {
                         Button {
                             showJITSetup = true
                         } label: {
@@ -540,7 +528,14 @@ struct ToolsSettingsView: View {
                         .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
-                    RuntimeJITRegionUsageView()
+                }
+                RuntimeJITRegionUsageView()
+                DisclosureGroup(isExpanded: $showDeviceCapabilities) {
+                    if showDeviceCapabilities {
+                        LinuxDeviceCapabilities(jitSupport: jitStatusText, refreshSupport: refreshJITSupport)
+                    }
+                } label: {
+                    Text(AppLocalized("Device Capabilities"))
                 }
             } header: {
                 Text(AppLocalized("Linux Acceleration"))
@@ -548,11 +543,10 @@ struct ToolsSettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(accelFooter)
                     if accelMode == LinuxAcceleration.jit {
-                    Text(String(format: AppLocalized("Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately."), jitRegionMB))
-                    Text(AppLocalized("For heavy Python, Node and package builds: 192 MB default, 256 MB maximum. Physical memory grows only as translated code is written."))
+                        Text(AppLocalized("Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process."))
+                    }
                 }
-                }
-            .font(.caption2)
+                .font(.footnote)
                 .foregroundColor(.secondary)
             }
 
@@ -719,8 +713,7 @@ struct ToolsSettingsView: View {
             refreshWebSearchSourceStatus()
             // Probe once per appearance: the probe is a real `brk` and has no
             // business running on every redraw.
-            jitDebugger = ISHKernel.jitDebuggerAttached()
-            jitSelfMap = ISHKernel.jitSelfMapAvailable()
+            refreshJITSupport()
             // [T-device-shell] Clamp a stored device/hybrid choice that this
             // device cannot honour (restored backup, or a build without the
             // markers) so the visible picker and the router always agree.
@@ -745,7 +738,7 @@ struct ToolsSettingsView: View {
                 showJITSetup = true
             }
         }
-        .sheet(isPresented: $showJITSetup) {
+        .sheet(isPresented: $showJITSetup, onDismiss: refreshJITSupport) {
             JITSetupSheet(attached: $jitDebugger).settingsNavigationResponse()
         }
         .sheet(item: $runtimeDestination) { destination in
@@ -920,6 +913,11 @@ struct ToolsSettingsView: View {
     /// or the process may map executable memory itself.
     private var jitReady: Bool { jitDebugger == true || jitSelfMap == true }
 
+    private func refreshJITSupport() {
+        jitDebugger = ISHKernel.jitDebuggerAttached()
+        jitSelfMap = ISHKernel.jitSelfMapAvailable()
+    }
+
     private var jitStatusText: String {
         if jitDebugger == nil && jitSelfMap == nil { return "—" }
         if jitDebugger == true { return AppLocalized("Debugger Attached") }
@@ -930,12 +928,7 @@ struct ToolsSettingsView: View {
     private var accelFooter: String {
         switch accelMode {
         case LinuxAcceleration.jit:
-            // [T-jit-region-size] Honest, route-shaped copy. The retired text
-            // promised a fixed small default while the picker offered 16–112 MB
-            // and the region is fixed at launch. Say what each route actually
-            // is, that the chosen size is used at launch, and that a restart is
-            // required — do not repeat one fixed number here.
-            return AppLocalized("Runs the ARM64 translator instead of the gadget dispatcher. Below iOS 26 a TrollStore or jailbroken device takes the self-mapped route; on iOS 26/27 only an attached debugger (StikDebug) or a platform binary can grant executable memory.")
+            return AppLocalized("JIT translates Linux code at runtime. The selected mode takes effect at Linux startup.")
         case LinuxAcceleration.optimized:
             // [T-opt-decouple] This footer used to advertise the request-side
             // optimisation set (byte-stable prefix, 1h tools TTL, batched image
@@ -1182,9 +1175,7 @@ extension AIChatViewModel {
 
 // MARK: - Acceleration modes
 
-/// The three modes the Linux page offers. One setting drives both the engine
-/// (JIT vs stock) and the request/UX optimisation set, so "which mode am I in"
-/// has exactly one answer.
+/// The three Linux engine modes. Model optimization is a separate preference.
 enum LinuxAcceleration {
     static let modeKey = "agent.linux.acceleration.mode"
     static let source = "source"

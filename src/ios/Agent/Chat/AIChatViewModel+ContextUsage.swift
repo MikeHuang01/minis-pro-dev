@@ -22,7 +22,9 @@ import os.log
 private let logger = AppLogger(category: "AIChatVM")
 
 extension AIChatViewModel {
-    /// Session-level token totals.
+    /// Session-level token totals plus an estimated interaction count.
+    /// `loopCount` is a UI proxy based on assistant messages and tool blocks;
+    /// it is not a count of provider/API requests.
     var sessionTokenStats: (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, context: Int, loopCount: Int) {
         var context = 0
         var toolCalls = 0
@@ -70,6 +72,9 @@ extension AIChatViewModel {
         let assistantCount = messages.filter({ $0.role == .assistant }).count
         return (sessionInputTokens + childInput, sessionOutputTokens + childOutput,
                 sessionCacheReadTokens + childRead, sessionCacheWriteTokens + childWrite,
+                // This is a rough interaction-count proxy, not the number of
+                // provider requests: one assistant response may involve
+                // several API calls, while tool blocks are not requests.
                 context, max(toolCalls, assistantCount))
     }
 

@@ -36,7 +36,7 @@ precondition(promptSource.contains("helperIdentitySection : SystemPromptBuilder.
 let loop = try source("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let keepAlive = try source("Agent/Background/CacheKeepAliveManager.swift")
 let persistence = try source("Agent/Chat/AIChatViewModel+Persistence.swift")
-let firstRequest = section(loop, "if !memoryPreferenceReady, let sid = sessionId, !isHelper", "var tools = makeAgentTools()")
+let firstRequest = section(loop, "if !memoryPreferenceReady, let sid = sessionId, !isHelper", "var tools = makeAgentTools(searchEntryId: activeEntryId)")
 precondition(firstRequest.contains("await memorySaveTask?.value") &&
              firstRequest.contains("await ChatStore.shared.getMemoryEnabled(sessionId: sid)") &&
              firstRequest.contains("if revision == memoryPreferenceRevision { memoryEnabled = preference }"))
@@ -53,7 +53,7 @@ let refreshSteps = [
     "if memoryChanged {", "promptMemoryKey = currentMemoryKey",
     "systemPromptStable = stableSystemPrompt", "userSystemPrompt = baseSystemPrompt + Self.modelPromptFragments(activeModel)",
     "+ memoryStatusFragment + activeWebSearchStatus",
-    "if !tools.isEmpty { tools = makeAgentTools() }",
+    "if !tools.isEmpty { tools = makeAgentTools(searchEntryId: activeEntryId) }",
     "contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)"
 ]
 var stepStart = beforeDispatch.startIndex

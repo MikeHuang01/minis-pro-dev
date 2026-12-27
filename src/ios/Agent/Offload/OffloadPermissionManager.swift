@@ -1589,14 +1589,8 @@ final class OffloadPermissionManager: ObservableObject {
     }
 }
 
-// MARK: - Device capabilities (Settings → Permissions → Section 4)
+// MARK: - Device capabilities shared by Permissions and Linux Acceleration
 
-/// Read-only probe behind the jailbreak-only section of the permissions screen.
-///
-/// The actual host-filesystem / JIT plumbing lands with the device-capability
-/// work (§2.1). Keeping the probe separate means this screen stays honest on a
-/// stock device: the section is not rendered at all unless a jailbreak is
-/// detected.
 @MainActor
 final class PermissionDeviceCapabilities: ObservableObject {
     static let shared = PermissionDeviceCapabilities()
@@ -1609,9 +1603,6 @@ final class PermissionDeviceCapabilities: ObservableObject {
 
     @Published private(set) var isJailbroken: Bool = false
     @Published private(set) var lastProbe: Date?
-    /// [T-device-capabilities-probe] The three rows used to be fixed strings
-    /// ("Read-only" / "Off") whatever the device could do. They are now probed.
-    @Published private(set) var jitAvailable: Bool?
     @Published private(set) var fileAccess: FileAccess = .unknown
     @Published private(set) var rootExecution: Bool?
     @Published private(set) var isProbing = false
@@ -1619,15 +1610,15 @@ final class PermissionDeviceCapabilities: ObservableObject {
     private init() { probe() }
 
     func probe() {
+        guard !isProbing else { return }
         let fm = FileManager.default
         let markers = ["/var/jb", "/usr/libexec/cydia", "/Applications/Cydia.app",
                        "/private/var/lib/dpkg", "/usr/sbin/sshd"]
         let found = markers.contains { fm.fileExists(atPath: $0) }
             || ProcessInfo.processInfo.environment["JB_ROOT"] != nil
-        isJailbroken = found
+        if found { isJailbroken = true }
         lastProbe = Date()
 
-        guard !isProbing else { return }
         isProbing = true
         // Spawning the root probe and the file tests can take a moment; keep
         // them off the main thread (see [T-ios26-settings-hang]).
@@ -1635,22 +1626,17 @@ final class PermissionDeviceCapabilities: ObservableObject {
             let deviceShell = DeviceEnvironmentInfo.shared.supportsDeviceShell
             let access = Self.probeFileAccess()
             let root = deviceShell ? DeviceRootExecution.probe() : false
-            let jit = ISHKernel.jitDebuggerAttached() || ISHKernel.jitSelfMapAvailable()
             Task { @MainActor in
                 let caps = PermissionDeviceCapabilities.shared
                 // TrollStore without jailbreak markers still has these
                 // capabilities, so it shows the section too.
-                caps.isJailbroken = caps.isJailbroken || deviceShell
+                caps.isJailbroken = found || deviceShell
                 caps.fileAccess = access
                 caps.rootExecution = root
-                caps.jitAvailable = jit
                 caps.isProbing = false
             }
         }
     }
-
-    /// The JIT mode is selected AND executable memory is really obtainable.
-    var jitEnabled: Bool { LinuxAcceleration.isJIT && jitAvailable == true }
 
     /// Read: list a directory a sandboxed app cannot see. Write: create and
     /// remove a file there. Runs as the app's own uid (mobile), which is what

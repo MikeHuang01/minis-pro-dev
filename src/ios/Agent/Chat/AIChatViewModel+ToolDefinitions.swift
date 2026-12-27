@@ -20,8 +20,8 @@ extension AIChatViewModel {
     ///
     /// Resolve from the same entry the request uses, and fall back to
     /// `selectedModel` only when that resolution fails.
-    var activeModelHasNativeVision: Bool {
-        let model = resolveCurrentEntry()?.model ?? selectedModel
+    func activeModelHasNativeVision(entryId: String?) -> Bool {
+        let model = entryId.flatMap { ProviderConfigStore.shared.entry(for: $0)?.model } ?? selectedModel
         return model.capabilities.supportedModalities.contains(.imageInput)
     }
 
@@ -32,7 +32,12 @@ extension AIChatViewModel {
     ///   registered tool; `load_tool_docs` uses it to render documentation, so
     ///   the text can never drift from what the alwaysOn path sends. Callers
     ///   on the request path use the default.
-    func makeAgentTools(fullSchemas: Bool = false) -> [AgentToolDefinition] {
+    func makeAgentTools() -> [AgentToolDefinition] {
+        makeAgentTools(searchEntryId: resolveCurrentEntry()?.id)
+    }
+
+    // A running request owns its route, even if the picker changes during a tool batch.
+    func makeAgentTools(searchEntryId: String?, fullSchemas: Bool = false) -> [AgentToolDefinition] {
         // [T-memory-toggle-gates-injection-and-tools-ios] memory_get and
         // memory_write are conditionally registered. When the per-session
         // toggle is off, drop both tool definitions so the LLM never sees
@@ -141,7 +146,7 @@ extension AIChatViewModel {
 
         // Web Search is a local tool: secrets stay in local preferences and are
         // never placed in a provider request. It is absent when the feature is off.
-        if AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: resolveCurrentEntry()?.id) {
+        if AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: searchEntryId) {
             tools.append(AgentToolDefinition(
                 name: "web_search",
                 description: "Search the public web for current information. Return concise findings with source URLs. Use this for recent or externally verifiable facts.",
@@ -188,7 +193,7 @@ extension AIChatViewModel {
         // `isConfigured` is strict (group must resolve AND hold a usable
         // image-capable member), so we never advertise a tool whose non-native
         // path has nothing behind it.
-        let nativeVision = activeModelHasNativeVision
+        let nativeVision = activeModelHasNativeVision(entryId: searchEntryId)
         // Evaluate FIRST, not inside the `||` below: short-circuiting on
         // `nativeVision` would skip the call, and this read is also what keeps
         // `isConfiguredCached` — which the off-main T264 placeholder builder
@@ -347,7 +352,7 @@ extension AIChatViewModel {
         // Apply them to the concrete model that will receive this request,
         // after all switch-based gating above. A definition can only remove a
         // tool, never enable one the user turned off.
-        if let entry = resolveCurrentEntry(),
+        if let searchEntryId, let entry = ProviderConfigStore.shared.entry(for: searchEntryId),
            let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId) {
             let caps = ProviderDefinitionRuntime.shared.effectiveCapabilityOverrides(
                 forProvider: instance.id, modelId: entry.model.id)

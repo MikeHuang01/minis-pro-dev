@@ -1516,6 +1516,35 @@ static struct tty_driver ish_pty_driver = {.ops = &ish_console_ops};
 
 #pragma mark - Process Exit Handler
 
+// [T-ish-guest-task-breakdown] One pid slot is one task, not necessarily one
+// process: CLONE_THREAD children also have slots, and a dead group leader keeps
+// its slot until its parent waits for it. Split those slots without a second
+// scan, changing the table, or reaping anything. Caller holds pids_lock, which
+// also pins task->group and its leader. "others" includes guest threads and a
+// leader between do_exit entry and zombie publication, so the buckets add up
+// to the legacy count of occupied pid slots.
+// BEGIN ish-guest-task-counts
+struct ish_guest_task_counts {
+    int active, zombies, others;
+};
+
+static void ish_count_guest_tasks(struct ish_guest_task_counts *counts) {
+    *counts = (struct ish_guest_task_counts){0};
+    for (int i = 1; i < MAX_PID; i++) {
+        const struct pid *pid = pid_get(i);
+        if (pid == NULL || pid->task == NULL)
+            continue;
+        const struct task *task = pid->task;
+        if (task->zombie)
+            counts->zombies++;
+        else if (task->exiting || task->group == NULL || task->group->leader != task)
+            counts->others++;
+        else
+            counts->active++;
+    }
+}
+// END ish-guest-task-counts
+
 static void handle_process_exit(struct task *task, int code) {
     // Only notify for init (parent == NULL) and direct children of init
     // (parent->parent == NULL). Grandchildren and deeper descendants are
@@ -3136,13 +3165,33 @@ static void gov_tick(void) {
     if (!_isBooted) { *processCount = 0; return; }
     // Same pattern as gov_poke_all_tasks: never block on the process table.
     if (trylock(&pids_lock) != 0) return;
-    int n = 0;
-    for (int i = 1; i < MAX_PID; i++) {
-        struct pid *pid = pid_get(i);
-        if (pid != NULL && pid->task != NULL) n++;
-    }
+    struct ish_guest_task_counts counts;
+    ish_count_guest_tasks(&counts);
     unlock(&pids_lock);
-    *processCount = n;
+    *processCount = counts.active + counts.zombies + counts.others;
+}
+
+- (void)getGuestProcessBreakdown:(int *)activeProcesses
+                          zombies:(int *)zombieProcesses
+                           others:(int *)otherTasks
+                        anonBytes:(int64_t *)anonBytes {
+    if (anonBytes) *anonBytes = (int64_t)atomic_load(&anon_page_count) << PAGE_BITS;
+    if (activeProcesses) *activeProcesses = -1;
+    if (zombieProcesses) *zombieProcesses = -1;
+    if (otherTasks) *otherTasks = -1;
+    if (!_isBooted) {
+        if (activeProcesses) *activeProcesses = 0;
+        if (zombieProcesses) *zombieProcesses = 0;
+        if (otherTasks) *otherTasks = 0;
+        return;
+    }
+    if (trylock(&pids_lock) != 0) return;
+    struct ish_guest_task_counts counts;
+    ish_count_guest_tasks(&counts);
+    unlock(&pids_lock);
+    if (activeProcesses) *activeProcesses = counts.active;
+    if (zombieProcesses) *zombieProcesses = counts.zombies;
+    if (otherTasks) *otherTasks = counts.others;
 }
 
 @end

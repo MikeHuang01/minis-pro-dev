@@ -576,14 +576,9 @@ struct ProviderInstanceDetailView: View {
             Picker(selection: Binding(
                 get: { automatic ? "automatic" : override },
                 set: { value in
-                    UserDefaults.standard.set(value, forKey: WebSearchSettings.overridePrefix + instance.id)
-                    if value == "off" {
-                        WebSearchSettings.setProviderEnabled(false, providerId: instance.id)
-                    } else if value == "automatic" || value.isEmpty {
-                        UserDefaults.standard.removeObject(forKey: WebSearchSettings.providerEnabledPrefix + instance.id)
-                    } else {
-                        WebSearchSettings.setProviderEnabled(true, providerId: instance.id)
-                    }
+                    // Same writer as Search API Settings. Adapter selection must
+                    // not override an explicit provider opt-out or the global gate.
+                    WebSearchSettings.setAdapterOverride(value, providerId: instance.id)
                     webSearchRefresh.toggle()
                 }
             )) {
@@ -612,7 +607,7 @@ struct ProviderInstanceDetailView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(webSearchStatus(instance: instance, adapter: adapter, override: override,
                                      available: adapterAvailable, enabled: enabled))
-                Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks from this instance's API protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
+                Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
             }
         }
     }
@@ -620,17 +615,19 @@ struct ProviderInstanceDetailView: View {
     private func webSearchStatus(instance: ProviderInstance, adapter: String, override: String,
                                  available: Bool, enabled: Bool) -> String {
         if override == "off" { return AppLocalized("Web Search is disabled for this provider.") }
+        guard instance.isEnabled else { return AppLocalized("This provider is disabled.") }
         guard available else {
+            if WebSearchPolicy.independentAdapters.contains(adapter) {
+                return AppLocalized("Configure the independent Search API and its key in Agent Tools.")
+            }
             if override == "automatic" || override.isEmpty {
                 switch instance.providerType {
                 case .openAIResponses where instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil:
                     return AppLocalized("Automatic found no search adapter: the direct OpenAI Responses endpoint with Codex sign-in does not support this route. An API key or a compatible custom endpoint may change the result.")
                 case .anthropic where instance.credentialType == .oauth && !WebSearchService.hasManualOAuthToken(instance: instance):
                     return AppLocalized("Automatic found no search adapter for this endpoint and sign-in. Claude subscription sign-in cannot use Anthropic web search here; an Anthropic API key or a compatible custom endpoint may change the result.")
-                case .openAIResponses, .anthropic, .gemini, .openAI, .openRouter, .xAI:
-                    return AppLocalized("Automatic search is only selected for a recognized official API address and supported sign-in. This instance's address or sign-in did not match; for a compatible relay, choose its supported adapter explicitly.")
                 default:
-                    return AppLocalized("Automatic found no search adapter for this provider protocol, API address and sign-in. A compatible custom endpoint or an explicitly selected Search API may be available.")
+                    return AppLocalized("No automatic match for this configuration. Check the model and credentials or choose a Search API.")
                 }
             }
             return AppLocalized("This adapter is not compatible with this provider's protocol or API address. Choose Automatic or a compatible adapter.")

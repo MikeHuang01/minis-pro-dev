@@ -491,10 +491,9 @@ extension AIChatViewModel {
         sessionCacheReadTokens = 0
         sessionCacheWriteTokens = 0
         sessionCompactionCount = 0
-        // [T-ios-composer-telemetry-ttft] 重新加载/恢复会话时旧的首 Token
-        // 读数已不属于当前显示的历史，和计数器一起清掉，直到本会话再次
-        // 真实测到首输出（它不是持久化数据，不会从数据库恢复）。
+        // Reset the per-turn clock, then restore last valid display samples.
         resetFirstTokenLatency()
+        restoreLatestSessionOutput(sessionId: sessionId)
 
         // R19.5 P2 (lazy model history): loadSession's ONLY job is the bounded
         // first screen + light state. It NEVER calls loadMessages / decodes the

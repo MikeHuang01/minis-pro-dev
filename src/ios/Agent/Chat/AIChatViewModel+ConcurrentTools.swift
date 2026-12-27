@@ -182,6 +182,7 @@ extension AIChatViewModel {
         tu: StreamResult.ToolEntry,
         msgIdx: Int,
         tools: [AgentToolDefinition],
+        searchEntryId: String?,
         batchBudget: BatchImageBudget
     ) async -> ToolExecOutcome {
         let blockIdx = tu.blockIdx
@@ -431,14 +432,31 @@ extension AIChatViewModel {
             }
         }
 
-        // Preflight: reject empty / missing-required-field tool calls.
-        if let preflightError = Self.preflightValidateToolCall(name: tu.name, args: toolArgs, tools: tools) {
+        // The argument validator is silent for unknown names. Check the turn's
+        // tool set separately so a hidden tool can never reach dispatch.
+        let declared = tools.contains(where: { $0.name == tu.name })
+        let validation = declared
+            ? Self.preflightValidateToolCall(name: tu.name, args: toolArgs, tools: tools)
+            : "Unknown tool: this tool was not offered in this turn."
+        if let preflightError = validation {
             let chunkRing = tu.inputChunkRing
             AppLogger(category: "ToolPreflight").warning(
                 "[ToolPreflight] BLOCKED tool=\(tu.name) id=\(tu.id) reason=\"\(preflightError)\" argsKeys=[\(tu.args.keys.sorted().joined(separator: ","))] chunkCount=\(chunkRing.count) lastChunkChars=\(chunkRing.last?.count ?? 0)"
             )
-            let uiMessage = AppLocalized("Blocked invalid tool call")
-            let modelMessage = "Error: Tool call rejected before execution. \(preflightError) The arguments your client sent were empty or missing required fields — re-issue the call with all required parameters filled in. Do not retry with the same empty arguments."
+            // The helper card interprets a plain string as a still-running job.
+            let rejectedHelper = !declared && tu.name == SubAgentDefinition.toolName
+            let uiMessage = rejectedHelper
+                ? Self.jsonString(["ok": false, "status": "rejected", "reason": "tools_disabled",
+                                   "detail": Self.toolsDisabledMessage])
+                : AppLocalized("Blocked invalid tool call")
+            let modelMessage: String
+            if rejectedHelper {
+                modelMessage = uiMessage
+            } else if declared {
+                modelMessage = "Error: Tool call rejected before execution. \(preflightError) Correct the arguments before retrying."
+            } else {
+                modelMessage = "Error: \(preflightError) Nothing was executed. Use only the tools offered for this turn."
+            }
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].content = uiMessage
                 messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: uiMessage)
@@ -488,12 +506,6 @@ extension AIChatViewModel {
             isSubAgent: helperConfig != nil,
             canReachUser: helperConfig == nil && userIsPresent
         )
-        // Only gate tools that are actually declared for this run. An invented
-        // tool name falls through to the dispatcher's "Unknown tool" error —
-        // asking the user to approve a capability that does not exist would be
-        // noise, and MCP/future tools are declared in `tools`, so they are
-        // covered.
-        if tools.contains(where: { $0.name == tu.name }) {
         let permission = await OffloadPermissionManager.shared.evaluate(
             toolName: tu.name, args: toolArgs, context: permissionContext
         )
@@ -524,7 +536,6 @@ extension AIChatViewModel {
                 cancelled: false
             )
         }
-        }
 
         let argsJson: String = {
             if let data = try? JSONSerialization.data(withJSONObject: toolArgs),
@@ -535,6 +546,7 @@ extension AIChatViewModel {
         }()
 
         do {
+        if Task.isCancelled || self.userDidCancel { throw CancellationError() }
         switch tu.name {
         case "web_search":
             guard AgentToolSwitch.webSearch.isEnabled else {
@@ -542,7 +554,7 @@ extension AIChatViewModel {
                 toolSuccess = false
                 break
             }
-            let result = await WebSearchService.search(argsJson: argsJson, currentEntryId: resolveCurrentEntry()?.id,
+            let result = await WebSearchService.search(argsJson: argsJson, currentEntryId: searchEntryId,
                                                        sessionId: sessionId)
             toolOutput = result.output
             toolSuccess = result.success
@@ -1062,7 +1074,7 @@ extension AIChatViewModel {
                 // resolveCurrentEntry) is what made a text-only model fall into
                 // the native pixel branch and get metadata instead of a
                 // description.
-                let nativeVision = self.activeModelHasNativeVision
+                let nativeVision = self.activeModelHasNativeVision(entryId: searchEntryId)
                 if nativeVision {
                     toolImageData = inferenceData
                     toolImageMimeType = inference.mimeType
@@ -1269,7 +1281,7 @@ extension AIChatViewModel {
             // so the docs cannot drift from what alwaysOn would have sent.
             let docName = (toolArgs["name"] as? String) ?? ""
             let doc = ToolDocCatalog.document(named: docName,
-                                               tools: makeAgentTools(fullSchemas: true),
+                                               tools: makeAgentTools(searchEntryId: searchEntryId, fullSchemas: true),
                                                manualSections: cliManualSections)
             toolOutput = doc
             toolSuccess = !doc.hasPrefix("Error:")
@@ -1690,18 +1702,29 @@ extension AIChatViewModel {
 /// [T-batch-read-after-write] Which calls of one tool batch must wait for
 /// which. A reader (`read_image`, `file_read`) waits for every writer
 /// (`shell_execute`, `file_write`, `file_edit`) that precedes it in the
-/// batch, because the model routinely writes a file and reads it in the same
-/// turn. Nothing else is ordered: writers, browser calls, sub agents and
-/// readers with no writer before them still start together.
+/// batch. Direct writes to the same path also keep the model's declared order.
 enum BatchToolOrder {
     static let writers: Set<String> = ["shell_execute", "file_write", "file_edit"]
     static let readers: Set<String> = ["read_image", "file_read"]
+    private static let fileWriters: Set<String> = ["file_write", "file_edit"]
 
-    /// Indices of the writers a call at `index` must wait for (empty when it
-    /// is not a reader, or no writer precedes it).
-    static func writersBefore(index: Int, in names: [String]) -> [Int] {
-        guard names.indices.contains(index), readers.contains(names[index]) else { return [] }
-        return names[..<index].indices.filter { writers.contains(names[$0]) }
+    private static func target(_ path: String?) -> String? {
+        guard let path, !path.isEmpty else { return nil }
+        // Lexical only: never walk a user-supplied path on the main actor.
+        let absolute = path.hasPrefix("/") ? path : "/var/minis/workspace/" + path
+        return URL(fileURLWithPath: absolute).standardizedFileURL.path
+    }
+
+    static func writersBefore(index: Int, in names: [String], paths: [String?] = []) -> [Int] {
+        guard names.indices.contains(index) else { return [] }
+        if readers.contains(names[index]) {
+            return names[..<index].indices.filter { writers.contains(names[$0]) }
+        }
+        guard fileWriters.contains(names[index]), paths.count == names.count,
+              let destination = target(paths[index]) else { return [] }
+        return names[..<index].indices.filter {
+            fileWriters.contains(names[$0]) && target(paths[$0]) == destination
+        }
     }
 }
 // END BatchToolOrder

@@ -50,12 +50,34 @@ check(view.contains("fetchUsageRows(since: UsageAggregator.boundedRangeStart(que
 check(session.contains("Label {") && session.contains("Text(LKey(\"Cache classification\"))")
       && session.contains(".font(.caption2)") && session.contains(".fixedSize(horizontal: false, vertical: true)"),
       "session cache title stays normal size with an aligned wrapping footnote")
+check(session.contains("LKey(\"Estimated Current Context\")")
+      && session.contains("LKey(\"Latest Reported Context\")")
+      && session.contains("vm.contextUsage?.usedTokens ?? 0") && !session.contains("vm.measureOutboundContextTokens()"),
+      "current outbound-context estimate is distinct from latest provider report")
+check(session.contains("vm.displayOutputTokensPerSecond")
+      && session.contains("vm.displayFirstTokenLatency"),
+      "speed section uses latest valid speed and optional first-token sample")
+check(session.contains("LKey(\"Estimated interactions\")")
+      && session.contains("not provider request count"),
+      "loopCount is explicitly presented as an interaction estimate, not request count")
+check(session.contains("hasVisibleAssistantOutputWithoutUsage")
+      && session.contains("Only reported usage is included; visible assistant output without usage is unknown, not zero.")
+      && session.contains("value > 0 ? formatted(value) : (hasUnreportedOutput ? \"—\" : \"0\")")
+      && session.contains("hasVisibleAssistantOutputWithoutUsage\n                        ? nil : cost.cost(prices: prices)"),
+      "unreported visible assistant output does not turn missing token buckets or cost into zero")
+let rates = prices.components(separatedBy: "private struct PriceRatesView: View {").last?.components(separatedBy: "// MARK: - Small rows").first ?? ""
 check(prices.contains("PriceInfoRow(title: LKey(\"Price source\")")
       && prices.contains("Text(LKey(\"Rates\"))")
       && !prices.contains("Text(LKey(\"Rates\"))\n                        .font(.subheadline)")
-      && prices.contains("Text(verbatim: PriceCatalogFormat.quoteLine(resolved.quote))")
-      && prices.contains(".font(.caption)"),
-      "price rate title stays at source-row size with only a small detail")
+      && prices.contains("PriceRatesView(quote: resolved.quote)")
+      && prices.contains("%@ per 1M tokens")
+      && prices.contains("@ScaledMetric(relativeTo: .caption)")
+      && prices.components(separatedBy: "rateCell(title: LKey(").count == 5
+      && prices.contains("PriceCatalogFormat.rateText(value)")
+      && rates.components(separatedBy: ".font(.caption)").count == 2
+      && rates.contains("Text(LKey(\"Rates\"))\n                    .font(.body)")
+      && !rates.contains(".minimumScaleFactor("),
+      "normal heading, one shared caption font for the unit and all four rates")
 
 if failures > 0 { exit(1) }
 print("PASS: UsageViewResponsivenessTests")

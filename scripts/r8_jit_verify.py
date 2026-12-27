@@ -54,12 +54,12 @@ chk("Tools hosts the compact live meter without duplicating the full Runtime JIT
     and 'JITSetupSheet(attached: $jitDebugger)' in settings)
 chk("runtime JIT card reports real use and full fallback",
     'ISHKernel.jitRuntimeStatusReport()' in runtime_section
-    and 'RuntimeJITCapability.RegionUsage.parse(report)' in runtime_section
-    and 'value.capacityMB > 0' in runtime_section
-    and 'A code-block allocation failed and that block fell back to the gadget engine.' in runtime_section
-    and 'Exact usage is not reported after this marker' in runtime_section
+    and 'RegionUsage.parse(report)' in capability
+    and 'value.capacityMB > 0' in capability
+    and 'value.usedMB.isFinite' in capability
+    and 'Exact usage is unavailable until restart.' in runtime_section
     and 'if usage.isFull {' in runtime_section
-    and 'if usage.isFull {\n                            Text(AppLocalized("A code-block allocation failed' in runtime_section
+    and 'ProgressView' not in between(runtime_section, 'if usage.isFull {', '} else {')
     and 'let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)' in runtime_section
     and 'static let defaultRegionMB = 192' in capability
     and 'static let maxRegionMB = 256' in capability)
@@ -67,10 +67,9 @@ b = between(kernel, 'if (!ish_os_enforces_txm() && [self jitSelfMapAvailable]) {
 chk("selfmap passes size", 'ish_jit_set_region_size((size_t) mb << 20)' in b)
 chk("weak import", 'ish_jit_set_region_size(size_t bytes) __attribute__((weak_import))' in kernel)
 chk("footer retired literal gone", '32 MB covers most sessions' not in settings)
-chk("footer reports the configured size as next-launch only",
-    'Next-launch setting: %d MB.' in settings and 'Current process usage is shown above separately.' in settings)
-chk("footer distinguishes next-launch setting from live usage",
-    'Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately.' in settings)
+chk("capacity picker is a next-launch preference, not live usage",
+    'AppLocalized("Next launch")' in settings and 'after restarting the app, not in the current process' in settings
+    and 'jitRegionMB' not in between(runtime_section, 'struct RuntimeJITRegionUsageView:', 'private struct RuntimeJITProbeSnapshot'))
 chk("footer retains default and maximum region guidance",
     '192 MB default, 256 MB maximum' in settings)
 chk("single mb decl", kernel.count('NSInteger mb = [[NSUserDefaults standardUserDefaults] integerForKey:@"agent.jit.regionMB"];') == 1)
@@ -109,6 +108,29 @@ chk("jit.c braces balanced", b2 == 0)
 pk, bk = balance(kernel)
 print("ISHKernel.m paren delta", pk, "brace delta", bk)
 chk("ISHKernel.m paren/brace balanced", pk == 0 and bk == 0)
+
+# Exercise the production parser itself on Swift hosts. No UIKit or simulator needed.
+import shutil, subprocess
+swift = shutil.which('swift')
+if swift:
+    parser = between(capability, 'static let regionStepMB = 16', '    /// How executable memory is obtained.')
+    cases = r'''
+}
+typealias Live = RuntimeJITCapability.LiveState
+let sample = "mode: JIT\ncode region: 7.2 of 256 MB used\n"
+precondition(Live.read(sample, booted: false) == .waiting)
+precondition(Live.read(sample, booted: true) == .active(.init(usedMB: 7.2, capacityMB: 256, isFull: false)))
+precondition(Live.read("mode: off (gadgets only)", booted: true) == .gadgets)
+precondition(Live.read("mode: AOT images only (no executable memory)", booted: true) == .aotOnly)
+precondition(Live.read("mode: JIT, position-independent\ncode region: 192.0 of 192 MB used (full: blocks compiled since run as gadgets)", booted: true) == .active(.init(usedMB: 192, capacityMB: 192, isFull: true)))
+for invalid in ["", "mode: JIT", "mode: JIT\ncode region: 3 of 0 MB used", "mode: JIT\ncode region: nan of 32 MB used", "mode: JIT\ncode region: 33 of 32 MB used", "mode: JIT\ncode region: -1 of 32 MB used"] {
+    precondition(Live.read(invalid, booted: true) == .unknown)
+}
+'''
+    compiled = subprocess.run([swift, '-'], input='import Foundation\nstruct RuntimeJITCapability {\n' + parser + cases, text=True)
+    chk("live JIT production parser samples", compiled.returncode == 0)
+else:
+    print('SKIP live JIT production parser samples: Swift not installed')
 
 print("FAILS", fails)
 sys.exit(1 if fails else 0)

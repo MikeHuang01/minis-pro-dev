@@ -34,6 +34,7 @@ func between(_ s: String, _ a: String, _ b: String) -> String? {
 let coreSrc = source("Agent/Chat/UserAskCore.swift")
 let cardSrc = source("Views/Chat/UserAskCardView.swift")
 guard let core = between(coreSrc, "// BEGIN UserAskCore", "// END UserAskCore"),
+      let committed = between(cardSrc, "// BEGIN UserAskCommittedText", "// END UserAskCommittedText"),
       let close = between(cardSrc, "// BEGIN UserAskInputSheetClose", "// END UserAskInputSheetClose") else {
     print("❌ source blocks not found"); exit(1)
 }
@@ -42,6 +43,17 @@ let harness = #"""
 import Foundation
 var out: [String] = []
 func R(_ k: String, _ v: Any) { out.append("R \(k)=\(v)") }
+var draft = "前文"
+for syllable in ["wo", "wo bu", "wo bu zh", "wo bu zhi dao", "yu an ma"] {
+    if let intermediate = UserAskCommittedText.value(draft + syllable, marked: true, limit: 1000) {
+        draft = intermediate
+    }
+}
+R("composition", draft == "前文")
+R("candidate", UserAskCommittedText.value("前文我不知道源码", marked: false, limit: 1000) == "前文我不知道源码")
+R("deletion", UserAskCommittedText.value("", marked: false, limit: 1000) == "")
+R("grapheme", UserAskCommittedText.value("码👩🏽‍💻字", marked: false, limit: 2) == "码👩🏽‍💻")
+R("boundary", UserAskCommittedText.value(String(repeating: "a", count: 999) + "源码", marked: false, limit: 1000)?.last == "源")
 let req: UserAskRequest = {
     let qs: [[String: Any]] = [
         ["type": "options", "question": "Q1", "options": [["label": "A"], ["label": "B"]]],
@@ -68,7 +80,7 @@ print(out.joined(separator: "\n"))
 
 let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("user-ask-dictation-\(UUID().uuidString)")
 try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-let files = [("Core.swift", "import Foundation\n" + core),
+let files = [("Core.swift", "import Foundation\n" + core + "\n" + committed),
              ("Close.swift", "import Foundation\nenum UserAskInputSheet {\n" + close + "\n}\n"),
              ("main.swift", harness)]
 for (name, text) in files { try? text.write(to: tmp.appendingPathComponent(name), atomically: true, encoding: .utf8) }
@@ -94,6 +106,9 @@ for line in out.split(separator: "\n") where line.hasPrefix("R ") {
 }
 
 print("\n1. The sheet only lives while its question is open")
+for key in ["composition", "candidate", "deletion", "grapheme", "boundary"] {
+    check("committed answer: \(key)", r[key] == "true")
+}
 check("open question at the sheet's index → stays", r["openSameIndex"] == "false")
 check("ask gone (delivered / recovered elsewhere) → closes", r["missing"] == "true")
 check("wizard moved to another question → closes (b)", r["wizardMoved"] == "true" && r["wizardMovedOwnIndex"] == "false")
@@ -122,7 +137,7 @@ if let enter = between(sheet, "private func enterVoice() {", "\n    }\n") {
 }
 // [T-user-ask-dictation-below] The text box stays; the panel sits under the button.
 check("the text box is always there; while dictating it takes no taps or focus",
-      sheet.contains("TextField(\"\", text: $text, axis: .vertical)")
+      sheet.contains("UserAskAnswerEditor(text: $text, focused: $focused, composing: $composing,")
       && !sheet.contains("} else {\n                    // Grows with the text")
       && sheet.contains(".allowsHitTesting(!voiceActive)"))
 check("a double tap on the text box stops dictation and starts editing",
@@ -130,19 +145,27 @@ check("a double tap on the text box stops dictation and starts editing",
       && (between(cardSrc, "private func editFromVoice() {", "\n    }\n") ?? "").contains("leaveVoice()\n        DispatchQueue.main.async { focused = true }"))
 let panelPos = sheet.range(of: "InlineVoiceInputView(viewModel: voiceVM, inputText: $text)")?.lowerBound
 let buttonPos = sheet.range(of: "AppLocalized(\"Stop dictation\")")?.lowerBound
-let fieldPos = sheet.range(of: "TextField(\"\", text: $text, axis: .vertical)")?.lowerBound
+let fieldPos = sheet.range(of: "UserAskAnswerEditor(text: $text,")?.lowerBound
 check("order: text box, then the Dictate / Stop dictation row, then the voice panel",
       fieldPos != nil && buttonPos != nil && panelPos != nil && fieldPos! < buttonPos! && buttonPos! < panelPos!)
 let leave = between(cardSrc, "private func leaveVoice() {", "\n    }\n") ?? ""
 check("leaving voice stops the VAD (keyboard stays down, as in the composer)",
       leave.contains("voiceVM.stopListening()") && !leave.contains("focused = true"))
 check("Cancel / Done / a settled question all leave voice first",
-      sheet.contains("Button(AppLocalized(\"Cancel\")) { leaveVoice(); onCancel() }")
-      && sheet.contains("Button(AppLocalized(\"Done\")) { leaveVoice(); onDone(text) }")
+      sheet.contains("Button(AppLocalized(\"Cancel\")) { closing = true; leaveVoice(); onCancel() }")
+      && sheet.contains("leaveVoice()\n                        onDone(text)")
+      && sheet.contains("guard !closing, !composing else { return }")
       && sheet.contains("closing = true\n            leaveVoice()\n            onCancel()"))
 check("the settled-question close is one-shot", sheet.contains("guard !closing, UserAskInputSheet.shouldClose("))
 check("drafts (incl. dictated text) keep saving: onChange covers both input modes (d)",
-      sheet.contains("            .onChange(of: text) { t in onChange(t) }\n            .navigationTitle(title)"))
+      sheet.contains(".onChange(of: text) { value in") && sheet.contains("onChange(value)"))
+let editor = between(cardSrc, "private struct UserAskAnswerEditor: UIViewRepresentable {", "private struct UserAskInputSheet:") ?? ""
+check("no marked text replacement or feedback through the binding",
+      editor.contains("guard view.markedTextRange == nil else { return }")
+      && editor.contains("if !view.isFirstResponder, view.text != text")
+      && editor.contains("marked: view.markedTextRange != nil")
+      && editor.contains("if parent.text != value { parent.text = value }")
+      && sheet.contains("guard !seeded else { return }"))
 let presenter = between(cardSrc, "enum UserAskInputPresenter {", "\n}\n") ?? ""
 check("the presenter dismisses only its own sheet, at most once",
       presenter.contains("weak var hostRef: UIViewController?")

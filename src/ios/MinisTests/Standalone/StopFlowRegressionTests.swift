@@ -221,7 +221,8 @@ check("un-stopped failures still reach reportTurnFailure (\(failurePaths) paths)
 check("auto-retry success path still resets the attempt counter",
       fb.contains("self.autoRetryAttempt = 0\n                return stream"))
 check("auto-retry still clears the countdown after a completed wait",
-      fb.contains("self.autoRetryCountdown = 0\n                chatMessage?.error = nil\n\n                // Re-read current model binding"))
+      fb.contains("self.autoRetryCountdown = 0\n                chatMessage?.error = nil")
+      && fb.contains("if pendingModelSwitch, let entry = resolveCurrentEntry(), entry.id != checkedEntryId"))
 check("retryable errors still loop, others still throw",
       fb.contains("catch let error as LLMError where error.isRetryable {\n                lastError = error\n                continue"))
 

@@ -237,7 +237,7 @@ extension AIChatViewModel {
             guard sessionId == sid, !Task.isCancelled else { throw CancellationError() }
             if revision == memoryPreferenceRevision { memoryEnabled = preference }
         }
-        var tools = makeAgentTools()
+        var tools = makeAgentTools(searchEntryId: activeEntryId)
         var helperWrapUpInjected = false
         // [T-user-ask-fallback] The text-ask nudge was sent in this run (once).
         var textAskNudgeSent = false
@@ -519,17 +519,16 @@ extension AIChatViewModel {
             // the fallback entry it just moved to).
             if pendingModelSwitch {
                 pendingModelSwitch = false
+                // A retry may already have adopted this entry. The picker can also
+                // move the same member between groups without changing its ID.
+                activeGroupId = nil
+                if let sid = sessionId, let binding = ProviderConfigStore.shared.binding(for: sid),
+                   case .group(let gid, _) = binding.primarySource { activeGroupId = gid }
                 if let newEntry = resolveCurrentEntry(), newEntry.id != activeEntryId {
                     let oldEntryId = activeEntryId
                     let promptModel = ProviderConfigStore.shared.entry(for: activeEntryId ?? "")?.model ?? activeModel
                     provider = await makeAgentProvider(for: newEntry)
                     activeEntryId = newEntry.id
-                    activeGroupId = nil
-                    if let sid = sessionId,
-                       let binding = ProviderConfigStore.shared.binding(for: sid),
-                       case .group(let gid, _) = binding.primarySource {
-                        activeGroupId = gid
-                    }
                     activeModel = newEntry.model
                     // Swap only the model-specific fragments. They always sit
                     // right after the base prompt (both the setup code and the
@@ -970,6 +969,8 @@ extension AIChatViewModel {
             var iterationUsage = TokenUsage()
             AgentRequestTrace.shared.step("streamAgentMessage.call", detail: "maxTokens=\(provider.defaultMaxTokens)")
             #endif
+            let measurementSession = sessionId
+            let measurementGeneration = sessionGeneration
             let iterationStreamStart = Date()
             // [T-ios-composer-telemetry-ttft] 本轮第一条真正要发出的模型请求
             // 在此建立首 Token 计时起点；后续工具迭代复用已有观测器，不改写
@@ -1082,7 +1083,7 @@ extension AIChatViewModel {
                     // suffix: preserve the current prompt and append one status.
                     userSystemPrompt += activeWebSearchStatus
                 }
-                if !tools.isEmpty { tools = makeAgentTools() }
+                if !tools.isEmpty { tools = makeAgentTools(searchEntryId: activeEntryId) }
                 contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)
             }
             let dispatchInputTokens = recordContextDispatch(history: contextHistory, model: activeModel)
@@ -1191,7 +1192,7 @@ extension AIChatViewModel {
                 activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)
                 userSystemPrompt += activeWebSearchStatus
                 webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)
-                if helperConfig == nil && !tools.isEmpty { tools = makeAgentTools() }
+                if helperConfig == nil && !tools.isEmpty { tools = makeAgentTools(searchEntryId: activeEntryId) }
                 fallbackTrigger += 1
                 if !fallbackReasons.isEmpty {
                     // Resync the assistant message index by its stable id before
@@ -1399,6 +1400,7 @@ extension AIChatViewModel {
                         )
                         await applyFallbackSwitch()
                     } else {
+                        let retryStartEntry = activeEntryId
                         reminderStream = try await streamWithAutoRetry(
                             provider: provider,
                             messages: reminderHistory,
@@ -1407,8 +1409,9 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
-                            entryId: activeEntryId
+                            entryId: &activeEntryId
                         )
+                        if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
                     }
                     let reminderResult = try await processStreamEvents(
                         stream: reminderStream,
@@ -1524,6 +1527,7 @@ extension AIChatViewModel {
                     }
                     msgIdx = resynced
                     do {
+                        let retryStartEntry = activeEntryId
                         let retryStream = try await streamWithAutoRetry(
                             provider: provider,
                             messages: applyRequestImageBudget(effectiveAgentHistory()),
@@ -1532,8 +1536,9 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
-                            entryId: activeEntryId
+                            entryId: &activeEntryId
                         )
+                        if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
                         let retryResult = try await processStreamEvents(
                             stream: retryStream,
                             msgIdx: msgIdx,
@@ -1610,6 +1615,7 @@ extension AIChatViewModel {
             // 本轮第一个返回的模型迭代上尝试一次，同轮后续工具迭代既不重置也
             // 不补记、不覆盖（recordFirstTokenLatency 内另有 guard nil）。
             // 取消 / 抛出错误不会走到这里，因此不产生失败样本。
+            let captureFirstToken = awaitingTurnFirstToken
             if awaitingTurnFirstToken {
                 awaitingTurnFirstToken = false
                 if let firstTokenLatency = streamResult.firstTokenLatency {
@@ -1676,6 +1682,14 @@ extension AIChatViewModel {
             if iterationStreamDuration > 0 && iterUsage.outputTokens > 0 {
                 sessionStreamDuration += iterationStreamDuration
                 sessionStreamOutputTokens += iterUsage.outputTokens
+            }
+            if let measurementSession, measurementGeneration == sessionGeneration,
+               !Task.isCancelled, !userDidCancel, !streamResult.isStreamInterrupted,
+               messages.indices.contains(msgIdx), messages[msgIdx].id == runMsgId {
+                let speed: Double? = iterationStreamDuration > 0 && iterUsage.outputTokens > 0
+                    ? Double(iterUsage.outputTokens) / iterationStreamDuration : nil
+                recordLatestSessionOutput(sessionId: measurementSession, speed: speed,
+                                          firstTokenLatency: captureFirstToken ? streamResult.firstTokenLatency : nil)
             }
             #if DEBUG
             iterationUsage = streamResult.iterationUsage
@@ -2205,6 +2219,9 @@ extension AIChatViewModel {
             // with its source index and stitch results back in order after
             // every task completes.
             let toolsSnapshot = tools
+            let searchEntrySnapshot = activeEntryId
+            let batchNames = toolEntries.map(\.name)
+            let batchPaths = toolEntries.map { ($0.args["path"] ?? $0.args["file_path"]) as? String }
             // [T-user-ask] Recovery snapshot for a user_ask in this batch.
             currentBatchAssistantRaw = deferredAssistantRaw
             currentBatchToolUseIds = toolEntries.map(\.id)
@@ -2231,9 +2248,9 @@ extension AIChatViewModel {
                     // 2026-10-06 13:32:04), or read the PREVIOUS version of a
                     // file being regenerated, which models then explained as
                     // an image cache and worked around by renaming files.
-                    // Only reader-after-writer pairs are ordered; everything
-                    // else in the batch still runs concurrently.
-                    let earlierWriters = BatchToolOrder.writersBefore(index: idx, in: toolEntries.map(\.name))
+                    // Preserve ordering of edits to one destination. Other files
+                    // remain concurrent, and the I/O layer protects cross-batch writes.
+                    let earlierWriters = BatchToolOrder.writersBefore(index: idx, in: batchNames, paths: batchPaths)
                     if !earlierWriters.isEmpty {
                         let waitStart = Date()
                         while earlierWriters.contains(where: { outcomesByIndex[$0] == nil }),
@@ -2264,7 +2281,7 @@ extension AIChatViewModel {
                             ?? LongToolMode.backgroundThreshold(for: tu.name) {
                             let toolTask = Task { @MainActor in
                                 await self.executeSingleToolUse(
-                                    tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, batchBudget: imageBudgetActor
+                                    tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor
                                 )
                             }
                             if let finished = await LongToolMode.race(toolTask, seconds: threshold) {
@@ -2278,7 +2295,7 @@ extension AIChatViewModel {
                         if tu.name == "shell_execute" {
                             let toolTask = Task { @MainActor in
                                 await self.executeSingleToolUse(
-                                    tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, batchBudget: imageBudgetActor
+                                    tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor
                                 )
                             }
                             let toolSid = await self.sessionId
@@ -2301,7 +2318,7 @@ extension AIChatViewModel {
                             return (idx, outcome)
                         }
                         let outcome = await self.executeSingleToolUse(
-                            tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, batchBudget: imageBudgetActor
+                            tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor
                         )
                         return (idx, outcome)
                     }

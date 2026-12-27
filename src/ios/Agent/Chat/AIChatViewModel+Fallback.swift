@@ -52,13 +52,15 @@ extension AIChatViewModel {
         maxTokens: Int,
         chatMessage: ChatMessage?,
         delays: [Int]? = nil,
-        entryId: String? = nil
+        entryId: inout String?
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var lastError: Error?
         var currentProvider = initialProvider
         // [T-provider-live-check] The entry `currentProvider` was built for,
         // so each attempt can ask whether its provider instance still exists.
         var checkedEntryId = entryId
+        var requestPrompt = systemPrompt
+        var requestTools = tools
         let retryDelays = delays ?? Self.retryDelays
         for attempt in 0...retryDelays.count {
             if attempt > 0 {
@@ -99,14 +101,12 @@ extension AIChatViewModel {
                 self.autoRetryCountdown = 0
                 chatMessage?.error = nil
 
-                // Re-read current model binding — user may have switched models during countdown
-                if let entry = resolveCurrentEntry() {
-                    let newProvider = await makeAgentProvider(for: entry)
-                    if newProvider.model.id != currentProvider.model.id {
-                        logger.info("🔄 Retry: model changed during countdown \(currentProvider.model.id) → \(newProvider.model.id)")
-                        currentProvider = newProvider
-                        checkedEntryId = entry.id
-                    }
+                // A fallback member may not be persisted yet. Do not silently jump
+                // back to the failed primary or rebuild its provider on every retry.
+                if pendingModelSwitch, let entry = resolveCurrentEntry(), entry.id != checkedEntryId {
+                    currentProvider = await makeAgentProvider(for: entry)
+                    checkedEntryId = entry.id
+                    (requestPrompt, requestTools) = reroutedRequest(entry, base: baseSystemPrompt, tools: tools)
                 }
             }
             do {
@@ -116,7 +116,7 @@ extension AIChatViewModel {
                 // persisted level may exceed what this (possibly re-resolved)
                 // model accepts, and the protocol-extension clamp only knows
                 // the catalog max, not the entry-level override.
-                if let entry = resolveCurrentEntry() {
+                if let id = checkedEntryId, let entry = ProviderConfigStore.shared.entry(for: id) {
                     thinkLvl = min(thinkLvl, entry.effectiveMaxThinkingLevel)
                 }
                 // [T-provider-live-check] This ladder re-sends on ONE provider
@@ -128,6 +128,7 @@ extension AIChatViewModel {
                     logger.error("🔀ROUTE auto-retry: entry=\(checkedEntryId ?? "nil") \(String(describing: hit.problem)) instance=\(hit.identity.instanceId) — not sending")
                     throw LLMError.providerError(message: ProviderAvailabilityRules.message(hit.problem, identity: hit.identity))
                 }
+                try Task.checkCancellation()
                 // [T-sysprompt-split] Hand the split to the provider right
                 // before the request: the provider object may have been rebuilt
                 // during the countdown (model switch), so this cannot be done
@@ -138,14 +139,15 @@ extension AIChatViewModel {
                 self.lastRequestMaxTokens = maxTokens
                 let stream = try await currentProvider.streamAgentMessage(
                     messages: messages,
-                    systemPrompt: systemPrompt,
-                    tools: tools,
+                    systemPrompt: requestPrompt,
+                    tools: requestTools,
                     maxTokens: maxTokens,
                     thinkingLevel: thinkLvl
                 )
                 if attempt > 0 {
                     RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .succeeded, kind: .autoRetry)
                 }
+                entryId = checkedEntryId
                 self.autoRetryAttempt = 0
                 return stream
             } catch let error as LLMError where error.isRetryable {
@@ -187,6 +189,24 @@ extension AIChatViewModel {
 
     // MARK: - Group-Level Fallback
 
+    /// Rebuild before the very first request on the next provider, not just
+    /// after the stream opens. Never grant tools to a text-only closing turn.
+    private func reroutedRequest(_ entry: ModelEntry, base: String, tools: [AgentToolDefinition])
+        -> (String?, [AgentToolDefinition]) {
+        let prompt = base + Self.modelPromptFragments(entry.model) + memoryStatusFragment
+        guard !tools.isEmpty else { return (prompt, []) }
+        // A helper may have a narrower tool set than the main session. Never
+        // recreate a full set for it, even when changing provider.
+        if isHelper {
+            guard tools.contains(where: { $0.name == "web_search" }) else { return (prompt, tools) }
+            let status = webSearchStatusFragment(currentEntryId: entry.id)
+            let available = AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: entry.id)
+            return (prompt + status, available ? tools : tools.filter { $0.name != "web_search" })
+        }
+        let routed = makeAgentTools(searchEntryId: entry.id)
+        return (prompt + webSearchStatusFragment(currentEntryId: entry.id), routed)
+    }
+
     /// Resolve the entry and open a stream. This is the entry point for EVERY
     /// LLM request in the agent loop — it tries the current entry first and
     /// returns its stream on success. The `🔀ROUTE start → success with original
@@ -217,6 +237,7 @@ extension AIChatViewModel {
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var currentProvider = initialProvider
         var currentSystemPrompt = initialSystemPrompt
+        var currentTools = tools
         var currentEntryId = activeEntryId
         var triedEntries: Set<String> = []
         if let eid = currentEntryId { triedEntries.insert(eid) }
@@ -227,6 +248,7 @@ extension AIChatViewModel {
         }
 
         while true {
+            try Task.checkCancellation()
             // [T-provider-live-check] Before EVERY request: is the provider
             // instance this request would go to still there, and enabled?
             //
@@ -283,14 +305,7 @@ extension AIChatViewModel {
                     triedEntries.insert(nextEntryId)
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
-                    var rebuiltPrompt = baseSystemPrompt
-                    if let capFragment = nextEntry.model.capabilityPromptFragment {
-                        rebuiltPrompt += "\n\n" + capFragment
-                    }
-                    if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                        rebuiltPrompt += "\n\n" + behaviorFragment
-                    }
-                    currentSystemPrompt = rebuiltPrompt
+                    (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
                     // Check the member just chosen as well before sending.
                     continue
                 }
@@ -325,7 +340,7 @@ extension AIChatViewModel {
                 let stream = try await currentProvider.streamAgentMessage(
                     messages: messages,
                     systemPrompt: currentSystemPrompt,
-                    tools: tools,
+                    tools: currentTools,
                     maxTokens: maxTok,
                     thinkingLevel: thinkLvl
                 )
@@ -403,16 +418,10 @@ extension AIChatViewModel {
                 currentEntryId = nextEntryId
                 currentProvider = await makeAgentProvider(for: nextEntry)
                 // Rebuild system prompt for the new model's capabilities
-                var rebuiltPrompt = baseSystemPrompt
-                if let capFragment = nextEntry.model.capabilityPromptFragment {
-                    rebuiltPrompt += "\n\n" + capFragment
-                }
-                if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                    rebuiltPrompt += "\n\n" + behaviorFragment
-                }
-                currentSystemPrompt = rebuiltPrompt
+                (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
                 // continue loop — will try next entry immediately
             } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 // Check if group uses "always" fallback strategy — if so, treat all
                 // errors as immediately fallbackable (skip auto-retry on current model).
                 let groupFallbackStrategy = activeGroupId
@@ -451,14 +460,7 @@ extension AIChatViewModel {
                     triedEntries.insert(nextEntryId)
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
-                    var rebuiltPrompt = baseSystemPrompt
-                    if let capFragment = nextEntry.model.capabilityPromptFragment {
-                        rebuiltPrompt += "\n\n" + capFragment
-                    }
-                    if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                        rebuiltPrompt += "\n\n" + behaviorFragment
-                    }
-                    currentSystemPrompt = rebuiltPrompt
+                    (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
                     continue
                 }
 
@@ -492,18 +494,18 @@ extension AIChatViewModel {
                         // ladder, or this path would quietly fall back to one
                         // block for the rest of the turn.
                         systemPromptStable: systemPromptStable,
-                        tools: tools,
+                        tools: currentTools,
                         maxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens),
                         chatMessage: chatMessage,
                         delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
-                        entryId: currentEntryId
+                        entryId: &currentEntryId
                     )
                     // Auto-retry succeeded
                     let prevEntryId = activeEntryId
-                    if currentEntryId != activeEntryId, let currentEntryId,
+                    activeEntryId = currentEntryId
+                    if currentEntryId != prevEntryId, let currentEntryId,
                        let groupId = activeGroupId, let sid = sessionId {
                         logger.info("🔀ROUTE auto-retry success with different entry: \(prevEntryId ?? "nil") → \(currentEntryId)")
-                        activeEntryId = currentEntryId
                         // [T-ios-switch-model-fallback-clobber] See the first success
                         // path: a pending user switch owns the binding.
                         if !pendingModelSwitch {
@@ -520,6 +522,7 @@ extension AIChatViewModel {
                     }
                     return stream
                 } catch {
+                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
                     // Auto-retry exhausted — attempt group fallback
                     logger.error("🔀ROUTE auto-retry exhausted for entry=\(currentEntryId ?? "nil"), attempting group fallback")
                     if let eid = currentEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
@@ -554,14 +557,7 @@ extension AIChatViewModel {
                     triedEntries.insert(nextEntryId)
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
-                    var rebuiltPrompt = baseSystemPrompt
-                    if let capFragment = nextEntry.model.capabilityPromptFragment {
-                        rebuiltPrompt += "\n\n" + capFragment
-                    }
-                    if let behaviorFragment = nextEntry.model.agentBehaviorPromptFragment {
-                        rebuiltPrompt += "\n\n" + behaviorFragment
-                    }
-                    currentSystemPrompt = rebuiltPrompt
+                    (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
                     // continue loop — will try next entry
                 }
             }
@@ -596,25 +592,34 @@ extension AIChatViewModel {
     ) async throws -> StreamResult {
         // Track entries we've gotten empty responses from to avoid infinite loops.
         var emptyResponseEntries: Set<String> = []
+        var attemptProvider = provider
+        var attemptPrompt = systemPrompt
+        var attemptTools = tools
+        var attemptModel = model
 
         while true {
+            let startedOn = activeEntryId
             let fbStream = try await streamWithGroupFallback(
-                provider: provider,
+                provider: attemptProvider,
                 messages: messages,
                 baseSystemPrompt: baseSystemPrompt,
-                systemPrompt: systemPrompt,
+                systemPrompt: attemptPrompt,
                 systemPromptStable: systemPromptStable,
-                tools: tools,
-                model: model,
+                tools: attemptTools,
+                model: attemptModel,
                 lastContextTokens: lastContextTokens,
                 chatMessage: chatMessage,
                 activeGroupId: &activeGroupId,
                 activeEntryId: &activeEntryId
             )
+            if startedOn != activeEntryId, let id = activeEntryId,
+               let served = ProviderConfigStore.shared.entry(for: id) {
+                attemptProvider = await makeAgentProvider(for: served)
+            }
             let result = try await processStreamEvents(
                 stream: fbStream,
                 msgIdx: msgIdx,
-                provider: provider,
+                provider: attemptProvider,
                 firstTokenClock: firstTokenClock
             )
 
@@ -665,19 +670,8 @@ extension AIChatViewModel {
                 AIChatViewModel.clearUncommittedStreamTail(self.messages[msgIdx], committedBlockCount: self.committedBlockCount)
             }
 
-            // Throw a fallbackable error so streamWithGroupFallback skips the
-            // current entry and picks the next one.
-            // We catch it immediately in the next loop iteration.
-            // But wait — streamWithGroupFallback creates its own triedEntries...
-            // We need to make the current entry "fail" from streamWithGroupFallback's
-            // perspective. The simplest way: temporarily disable the entry? No.
-            // Better: just call streamWithGroupFallback again — it starts fresh with
-            // triedEntries = {activeEntryId}. If the activeEntryId hasn't changed,
-            // it will try the same entry again.
-            //
-            // Fix: update activeEntryId to force streamWithGroupFallback to start
-            // from a different entry. We do this by finding the next available entry
-            // ourselves and updating the binding.
+            // Move the request and the provider together. Changing only the ID
+            // would send the next attempt to the previous, empty responder.
             if let gid = activeGroupId, let currentEid = activeEntryId,
                let group = ProviderConfigStore.shared.group(for: gid) {
                 let nextEid = ModelGroupRouter.nextFallback(
@@ -685,6 +679,11 @@ extension AIChatViewModel {
                 )
                 if let nextEid, !emptyResponseEntries.contains(nextEid) {
                     logger.info("🔀ROUTE-CONTENT manually advancing: \(currentEid) → \(nextEid)")
+                    guard let next = ProviderConfigStore.shared.entry(for: nextEid) else { return result }
+                    attemptProvider = await makeAgentProvider(for: next)
+                    try Task.checkCancellation()
+                    attemptModel = next.model
+                    (attemptPrompt, attemptTools) = reroutedRequest(next, base: baseSystemPrompt, tools: tools)
                     activeEntryId = nextEid
                     // [T-ios-switch-model-fallback-clobber] A pending user switch owns
                     // the binding; this path has the widest window (the whole empty

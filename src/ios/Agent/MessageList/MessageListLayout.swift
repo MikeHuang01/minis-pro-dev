@@ -302,16 +302,23 @@ final class MessageListLayout: UICollectionViewLayout {
             height: rect.height + prefetchMargin * 2
         )
 
+        // prepare() builds vertically ordered, non-overlapping frames. Keep
+        // boundary-touching and zero-height rows just like the linear scan,
+        // without walking every previous message on every scroll frame.
+        var lower = 0, upper = itemAttributes.count
+        while lower < upper {
+            let mid = lower + (upper - lower) / 2
+            if itemAttributes[mid].frame.maxY < expandedRect.minY { lower = mid + 1 }
+            else { upper = mid }
+        }
         var result: [UICollectionViewLayoutAttributes] = []
-        for attrs in itemAttributes {
-            if attrs.frame.maxY < expandedRect.minY { continue }
+        for attrs in itemAttributes[lower...] {
             if attrs.frame.minY > expandedRect.maxY { break }
             result.append(attrs)
         }
 
         // [ScrollStall] Sampled rate-limited log. Every 1s we emit one summary
-        // line giving fire count + slowest one. Helps see whether this fn's
-        // O(itemCount) walk is the hitch source on 100+ item sessions.
+        // line giving fire count + slowest one for long scrolling sessions.
         Self.lafeCallCount &+= 1
         let elapsed = (CACurrentMediaTime() - t0) * 1000
         if elapsed > Self.lafeSlowest { Self.lafeSlowest = elapsed }

@@ -44,7 +44,7 @@ struct RuntimeJITCapability: Equatable {
     /// The live code-region numbers libish prints in `/proc/ish/jit` and
     /// `ISHKernel.jitRuntimeStatusReport()`. Used to show the real mapped
     /// capacity and used/full state, never the configured preference alone.
-    struct RegionUsage: Equatable {
+    struct RegionUsage: Equatable, Sendable {
         let usedMB: Double
         let capacityMB: Int
         let isFull: Bool
@@ -65,6 +65,27 @@ struct RuntimeJITCapability: Equatable {
                                    isFull: body.contains("(full:"))
             }
             return nil
+        }
+    }
+
+    /// A selection or a successful capability probe is never proof of execution.
+    enum LiveState: Equatable, Sendable {
+        case waiting, gadgets, aotOnly, unknown
+        case active(RegionUsage)
+
+        static func read(_ report: String, booted: Bool) -> Self {
+            guard booted else { return .waiting }
+            let first = report.prefix(while: { !$0.isNewline })
+            switch String(first) {
+            case "mode: off (gadgets only)": return .gadgets
+            case "mode: AOT images only (no executable memory)": return .aotOnly
+            case "mode: JIT", "mode: JIT, position-independent":
+                guard let value = RegionUsage.parse(report), value.capacityMB > 0,
+                      value.usedMB.isFinite, value.usedMB >= 0,
+                      value.usedMB <= Double(value.capacityMB) else { return .unknown }
+                return .active(value)
+            default: return .unknown
+            }
         }
     }
 

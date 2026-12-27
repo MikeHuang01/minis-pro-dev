@@ -6,16 +6,13 @@ import SwiftUI
 ///   1. a global **approval mode** (Automatic / Manual / Allow All),
 ///   2. per-**action category** overrides (shell, file writes, browser, …),
 ///   3. the existing per-command **privacy** rows for `apple-*`,
-/// plus a read-only device-capabilities block that only appears on a
-/// jailbroken device.
-///
+/// Device probes and the root control live in Tools → Linux Acceleration.
 struct OffloadPermissionSettingsView: View {
     @ObservedObject private var manager = OffloadPermissionManager.shared
     @ObservedObject private var configGate = MinisConfigPermissionStore.shared
     @ObservedObject private var correctionConsent = VoiceCorrectionCollectionConsent.shared
     @ObservedObject private var device = PermissionDeviceCapabilities.shared
     @ObservedObject private var voiceCatalog = BackgroundVoiceCatalog.shared
-    @AppStorage(DeviceRootExecution.enabledKey) private var runAsRoot: Bool = true
     @State private var showClearCorrectionConfirm = false
     @State private var correctionDataCleared = false
     /// [T-r9-background-hang] Drives the lazy, sheet-presented Background page.
@@ -118,10 +115,6 @@ struct OffloadPermissionSettingsView: View {
                 CompatAlertAction(AppLocalized("OK")) {
 
                 }
-            }
-
-            if device.isJailbroken {
-                deviceCapabilitiesSection
             }
         }
         .compatInsetGroupedList()
@@ -230,93 +223,6 @@ struct OffloadPermissionSettingsView: View {
         }
     }
 
-    // MARK: - Section 4: device capabilities (jailbreak only)
-
-    private var deviceCapabilitiesSection: some View {
-        Section {
-            HStack {
-                Text(AppLocalized("JIT Acceleration"))
-                Spacer()
-                Text(jitText)
-                    .foregroundColor(.secondary)
-            }
-            HStack {
-                Text(AppLocalized("System File Access"))
-                Spacer()
-                Text(fileAccessText)
-                    .foregroundColor(.secondary)
-            }
-            HStack {
-                Text(AppLocalized("Root Execution"))
-                Spacer()
-                Text(rootText)
-                    .foregroundColor(.secondary)
-            }
-            // [T-signing-entitlements] What the installer actually kept.
-            HStack(alignment: .top) {
-                Text(AppLocalized("Signature Entitlements"))
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
-                    entitlementLine("platform-application", SigningEntitlements.platformApplication)
-                    entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
-                }
-            }
-            // [T-trollstore-root] Only offered once root was really observed.
-            if device.rootExecution == true {
-                Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
-            }
-            Button {
-                device.probe()
-            } label: {
-                Label(AppLocalized("Probe Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
-            }
-            .buttonStyle(SettingsRowButtonStyle())
-            .listRowInsets(EdgeInsets())
-            .disabled(device.isProbing)
-        } header: {
-            Text(AppLocalized("Device Capabilities"))
-        } footer: {
-            // [T-sandbox-detect] Say why everything reads "Unavailable" when the
-            // install itself is still sandboxed.
-            if DeviceEnvironmentInfo.current.isSandboxed {
-                Text(AppLocalized("Only shown on a Jailbroken device. These capabilities are detected, not granted here.")
-                    + "\n\n"
-                    + AppLocalized("This copy of Minis still runs inside the iOS app sandbox, because its signature carries no system entitlements. Install Minis-TrollStore.tipa with TrollStore (or sign the IPA with Minis-TrollStore.entitlements via ldid) to get system file access, a device shell and root."))
-            } else {
-                Text(AppLocalized("Only shown on a Jailbroken device. These capabilities are detected, not granted here."))
-            }
-        }
-    }
-
-    private func entitlementLine(_ name: String, _ present: Bool) -> some View {
-        Text((present ? "✓ " : "✗ ") + name)
-            .font(.system(.caption, design: .monospaced))
-            .foregroundColor(present ? .green : .red)
-    }
-
-    // [T-device-capabilities-probe] Probed values, "…" while the probe runs.
-    private var jitText: String {
-        guard let available = device.jitAvailable else { return "…" }
-        if !available { return AppLocalized("Unavailable") }
-        return device.jitEnabled ? AppLocalized("Enabled") : AppLocalized("Available")
-    }
-
-    private var fileAccessText: String {
-        switch device.fileAccess {
-        case .unknown: return "…"
-        case .none: return AppLocalized("Unavailable")
-        case .readOnly: return AppLocalized("Read-only")
-        case .readWrite: return AppLocalized("Read & Write")
-        }
-    }
-
-    private var rootText: String {
-        guard let root = device.rootExecution else { return "…" }
-        guard root else { return AppLocalized("Unavailable") }
-        return runAsRoot ? AppLocalized("On") : AppLocalized("Off")
-    }
-
     private var settingsCommands: [OffloadCommandInfo] {
         OffloadPermissionManager.allCommands.filter { $0.showInSettings }
     }
@@ -403,5 +309,92 @@ private struct CategoryPermissionRow: View {
                 Text(level.displayName)
             }
         }
+    }
+}
+
+/// Lazy: no filesystem or root probe just to read the JIT meter.
+struct LinuxDeviceCapabilities: View {
+    let jitSupport: String
+    let refreshSupport: () -> Void
+    @ObservedObject private var device = PermissionDeviceCapabilities.shared
+    @AppStorage(DeviceRootExecution.enabledKey) private var runAsRoot: Bool = true
+
+    var body: some View {
+        HStack {
+            Text(AppLocalized("JIT support"))
+            Spacer()
+            Text(jitSupport).foregroundColor(.secondary).multilineTextAlignment(.trailing)
+        }
+        if device.isJailbroken {
+            HStack {
+                Text(AppLocalized("System File Access"))
+                Spacer()
+                Text(fileAccessText)
+                    .foregroundColor(.secondary)
+            }
+            HStack {
+                Text(AppLocalized("Root Execution"))
+                Spacer()
+                Text(rootText)
+                    .foregroundColor(.secondary)
+            }
+            // [T-signing-entitlements] What the installer actually kept.
+            HStack(alignment: .top) {
+                Text(AppLocalized("Signature Entitlements"))
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
+                    entitlementLine("platform-application", SigningEntitlements.platformApplication)
+                    entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
+                }
+            }
+            // [T-trollstore-root] Only offered once root was really observed.
+            if device.rootExecution == true {
+                Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
+            }
+            Button {
+                device.probe()
+                refreshSupport()
+            } label: {
+                Label(AppLocalized("Probe Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
+            }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
+            .disabled(device.isProbing)
+            Group {
+                // [T-sandbox-detect] Say why everything reads "Unavailable" when the
+                // install itself is still sandboxed.
+                if DeviceEnvironmentInfo.current.isSandboxed {
+                    Text(AppLocalized("These capabilities are detected, not granted here.")
+                        + "\n\n"
+                        + AppLocalized("This copy of Minis still runs inside the iOS app sandbox, because its signature carries no system entitlements. Install Minis-TrollStore.tipa with TrollStore (or sign the IPA with Minis-TrollStore.entitlements via ldid) to get system file access, a device shell and root."))
+                } else {
+                    Text(AppLocalized("These capabilities are detected, not granted here."))
+                }
+            }
+            .font(.footnote)
+            .foregroundColor(.secondary)
+        }
+    }
+
+    private func entitlementLine(_ name: String, _ present: Bool) -> some View {
+        Text((present ? "✓ " : "✗ ") + name)
+            .font(.system(.caption, design: .monospaced))
+            .foregroundColor(present ? .green : .red)
+    }
+
+    private var fileAccessText: String {
+        switch device.fileAccess {
+        case .unknown: return "…"
+        case .none: return AppLocalized("Unavailable")
+        case .readOnly: return AppLocalized("Read-only")
+        case .readWrite: return AppLocalized("Read & Write")
+        }
+    }
+
+    private var rootText: String {
+        guard let root = device.rootExecution else { return "…" }
+        guard root else { return AppLocalized("Unavailable") }
+        return runAsRoot ? AppLocalized("On") : AppLocalized("Off")
     }
 }

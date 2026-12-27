@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 /// [T-filetool-io-offmain] The blocking half of file_read / file_write /
@@ -30,6 +31,15 @@ import Foundation
 ///     log see why instead of a bare "timed out".
 ///   - The file_edit matching and replacement runs here too, so a large file
 ///     no longer costs the main thread its normalization pass.
+///   - [R19.8 file-edit-concurrency] Local file tools that ask for exclusive
+///     access share one process-wide, per-canonical-file FIFO gate. A local
+///     edit keeps the gate for its whole read-match-write, and an append for
+///     its whole read-end/write; two sessions or two batches cannot silently
+///     overwrite each other. Different files are not serialized behind a
+///     global lock; a cloud-backed file still uses NSFileCoordinator inside
+///     this gate, so both layers of coordination are retained.
+///     A timed-out or cancelled waiter never starts its work; an operation
+///     that already started keeps its lease until the worker really returns.
 ///
 /// Foundation only - MinisTests/Standalone/FileToolIOTests.swift compiles this
 /// file as shipped.
@@ -48,6 +58,10 @@ enum FileToolIO {
         /// `cloudState`: the item's iCloud state when the timeout fired (nil
         /// for a file that is not in iCloud).
         case timedOut(operation: String, seconds: Int, mayHaveWritten: Bool, cloudState: String? = nil)
+        /// Another local operation on the same canonical file still owns the
+        /// gate after this call's whole timeout elapsed. This call's work was
+        /// never dispatched, so it cannot have changed anything.
+        case fileBusy(operation: String, seconds: Int)
         /// iCloud reported that it cannot download the item.
         case downloadFailed(reason: String)
 
@@ -58,6 +72,8 @@ enum FileToolIO {
                     ?? " The file may be in iCloud or another file provider that is not responding."
                 return "\(operation) did not finish within \(seconds)s.\(cause)"
                     + (mayHaveWritten ? " The write may still complete; re-read the file before retrying." : " Retry in a moment; do not work from an older copy.")
+            case let .fileBusy(operation, seconds):
+                return "\(operation) timed out after \(seconds)s waiting for another operation on the same file. This operation did not start, so nothing was changed; retry after the other operation finishes."
             case let .downloadFailed(reason):
                 return "the file is in iCloud and iCloud could not download it to this device: \(reason). Nothing was read or written."
             }
@@ -68,7 +84,8 @@ enum FileToolIO {
 
     private static let queue = DispatchQueue(label: "minis.filetool.io", qos: .userInitiated, attributes: .concurrent)
 
-    /// Cancels a pending NSFileCoordinator wait when the runner times out.
+    /// Cancels a pending NSFileCoordinator wait when the runner times out,
+    /// is cancelled, or finishes.
     final class Cancellation: @unchecked Sendable {
         private let lock = NSLock()
         private var coordinator: NSFileCoordinator?
@@ -99,32 +116,374 @@ enum FileToolIO {
         func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
     }
 
+    /// One watchdog for the whole run call (path lookup, gate wait and work).
+    /// The timer captures this small state object weakly; the handler is
+    /// cleared as soon as the call finishes or is aborted, so the timer
+    /// cannot keep a large payload or work closure alive. There is one timer
+    /// for path lookup, gate wait and the actual work, cancelled on every exit.
+    private final class RunClock: @unchecked Sendable {
+        enum AbortReason: Sendable, Equatable { case taskCancelled, timedOut }
+
+        private let lock = NSLock()
+        private var abortReason: AbortReason?
+        private var handler: (@Sendable (AbortReason) -> Void)?
+        private var timer: DispatchSourceTimer?
+
+        init(deadline: DispatchTime) {
+            let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            source.schedule(deadline: deadline)
+            source.setEventHandler { [weak self] in self?.abort(.timedOut) }
+            timer = source
+            source.resume()
+        }
+
+        var reason: AbortReason? {
+            lock.lock(); defer { lock.unlock() }
+            return abortReason
+        }
+
+        /// Install the current phase's abort handler. If the clock already
+        /// fired, do not store it: run it once immediately (never under the
+        /// lock), so a racing `abort` cannot also take and invoke it.
+        func install(_ newHandler: (@Sendable (AbortReason) -> Void)?) {
+            lock.lock()
+            let already = abortReason
+            if already == nil { handler = newHandler } else { handler = nil }
+            lock.unlock()
+            if let already { newHandler?(already) }
+        }
+
+        /// Record the first abort reason and take the current handler. The
+        /// caller runs it outside the lock, so each installed handler is
+        /// called at most once (a later install sees the recorded reason).
+        private func takeHandler(_ reason: AbortReason)
+            -> (handler: (@Sendable (AbortReason) -> Void)?, reason: AbortReason) {
+            lock.lock()
+            if abortReason == nil { abortReason = reason }
+            let reasonToReport = abortReason ?? reason
+            let pending = handler
+            handler = nil
+            lock.unlock()
+            return (pending, reasonToReport)
+        }
+
+        func abort(_ reason: AbortReason) {
+            lock.lock()
+            if abortReason == nil { abortReason = reason }
+            let source = timer
+            timer = nil
+            lock.unlock()
+            source?.cancel()
+            let aborted = takeHandler(reason)
+            aborted.handler?(aborted.reason)
+        }
+
+        /// Task cancellation: remember it, wake a waiter/lookup/work, but keep
+        /// the timer armed until `finish()` so the remaining budget still
+        /// bounds a worker that is already in a blocking call.
+        func cancelByTask() {
+            let aborted = takeHandler(.taskCancelled)
+            aborted.handler?(aborted.reason)
+        }
+
+        /// Idempotent cleanup on every exit path, including cancellation and
+        /// timeout. Cancels an early timer so it is not left queued for 45s.
+        func finish() {
+            lock.lock()
+            handler = nil
+            let source = timer
+            timer = nil
+            lock.unlock()
+            source?.cancel()
+        }
+    }
+
+    // MARK: - Same-file serialization (local files)
+
+    /// One ownership token for a canonical local path. Only the worker that
+    /// actually ran (or skipped, after cancellation) hands it back to the gate.
+    private struct FileLease: Sendable, Equatable {
+        let key: String
+        let owner: UUID
+    }
+
+    /// Process-wide FIFO gate keyed by canonical path. State is guarded by a
+    /// short-held NSLock and continuations are resumed outside it. A waiter is
+    /// removed on timeout/cancellation and is never dispatched afterwards.
+    private final class FileAccessGate: @unchecked Sendable {
+        static let shared = FileAccessGate()
+
+        enum AcquireResult: Sendable {
+            case granted(FileLease)
+            case cancelled
+        }
+
+        private final class Waiter: @unchecked Sendable {
+            let id = UUID()
+            let key: String
+            /// Both fields are read and written only while `lock` is held.
+            var cancelled = false
+            var continuation: CheckedContinuation<AcquireResult, Never>?
+            init(key: String) { self.key = key }
+        }
+
+        private let lock = NSLock()
+        /// key -> owner id of the worker currently allowed to touch that file.
+        private var active: [String: UUID] = [:]
+        /// key -> FIFO of workers that have not been granted ownership yet.
+        private var waiters: [String: [Waiter]] = [:]
+
+        func acquire(_ key: String, clock: RunClock) async -> AcquireResult {
+            let waiter = Waiter(key: key)
+            return await withCheckedContinuation { (cont: CheckedContinuation<AcquireResult, Never>) in
+                lock.lock()
+                if clock.reason != nil || Task.isCancelled {
+                    // Already cancelled or out of time: never enqueue.
+                    lock.unlock()
+                    cont.resume(returning: .cancelled)
+                    return
+                }
+                if active[key] == nil {
+                    active[key] = waiter.id
+                    lock.unlock()
+                    cont.resume(returning: .granted(FileLease(key: key, owner: waiter.id)))
+                    return
+                }
+                waiter.continuation = cont
+                waiters[key, default: []].append(waiter)
+                lock.unlock()
+                // The single run timer reaches this through RunClock.abort.
+                // It only removes this pending waiter; it never touches the
+                // active owner or releases that owner's lease.
+                clock.install { [weak self] _ in self?.cancelWaiter(waiter) }
+            }
+        }
+
+        /// Drop one pending waiter. Its continuation is resumed exactly once
+        /// and only if still pending. An already-granted waiter has no
+        /// continuation here; the caller sees the clock's abort reason after
+        /// acquire returns and releases the granted lease.
+        private func cancelWaiter(_ waiter: Waiter) {
+            lock.lock()
+            waiter.cancelled = true
+            guard let cont = waiter.continuation else {
+                lock.unlock()
+                return
+            }
+            waiter.continuation = nil
+            removeLocked(waiter)
+            lock.unlock()
+            cont.resume(returning: .cancelled)
+        }
+
+        private func removeLocked(_ waiter: Waiter) {
+            guard var list = waiters[waiter.key] else { return }
+            list.removeAll { $0 === waiter }
+            if list.isEmpty { waiters.removeValue(forKey: waiter.key) } else { waiters[waiter.key] = list }
+        }
+
+        /// Release a lease and hand ownership to the next still-pending waiter.
+        /// Releasing an unknown or already-released lease is a no-op.
+        func release(_ lease: FileLease) {
+            lock.lock()
+            guard active[lease.key] == lease.owner else {
+                lock.unlock()
+                return
+            }
+            active.removeValue(forKey: lease.key)
+            var next: Waiter?
+            if var list = waiters[lease.key] {
+                while !list.isEmpty {
+                    let candidate = list.removeFirst()
+                    if candidate.continuation != nil, !candidate.cancelled {
+                        next = candidate
+                        break
+                    }
+                }
+                if list.isEmpty { waiters.removeValue(forKey: lease.key) } else { waiters[lease.key] = list }
+            }
+            if let next, let cont = next.continuation {
+                next.continuation = nil
+                active[lease.key] = next.id
+                lock.unlock()
+                cont.resume(returning: .granted(FileLease(key: lease.key, owner: next.id)))
+            } else {
+                lock.unlock()
+            }
+        }
+    }
+
+    /// Stable gate key for a target path. Walk the components like the
+    /// filesystem does, resolving every symlink (also intermediate, relative
+    /// and dangling ones) before applying `..`; lexical normalization alone
+    /// gets `link/../x` wrong when `link` points at another directory. The
+    /// walk works for not-yet-created files too, because readlink does not
+    /// require the final target to exist. On a case-insensitive volume, fold
+    /// case so differently-cased aliases share one key; keep distinct names
+    /// separate on a case-sensitive volume.
+    static func canonicalAccessPath(for url: URL) -> String {
+        canonicalAccessPath(forPath: url.path)
+    }
+
+    /// The filesystem-aware part of `canonicalAccessPath(for:)`; also used by
+    /// the standalone regression with raw path spellings (symlink + `..`).
+    static func canonicalAccessPath(forPath raw: String) -> String {
+        let fm = FileManager.default
+        var resolved: [String] = []
+        // popLast() consumes the next component; the root is implicit.
+        var pending = raw.split(separator: "/", omittingEmptySubsequences: true).reversed().map(String.init)
+        var followedLinks = 0
+        while let component = pending.popLast() {
+            if component == "." { continue }
+            if component == ".." {
+                if !resolved.isEmpty { resolved.removeLast() }
+                continue
+            }
+            let candidate = "/" + (resolved + [component]).joined(separator: "/")
+            // readlink also succeeds for a dangling link, where fileExists is
+            // false and resolvingSymlinksInPath cannot follow it.
+            if let destination = try? fm.destinationOfSymbolicLink(atPath: candidate) {
+                followedLinks += 1
+                if followedLinks > 64 {
+                    // A symlink loop cannot be opened. Still return a stable
+                    // spelling for it instead of following forever.
+                    resolved.append(component)
+                    resolved.append(contentsOf: pending.reversed())
+                    pending.removeAll()
+                    break
+                }
+                if destination.hasPrefix("/") { resolved.removeAll() }
+                let target = destination.split(separator: "/", omittingEmptySubsequences: true)
+                    .reversed().map(String.init)
+                pending.append(contentsOf: target)
+                continue
+            }
+            resolved.append(component)
+        }
+        var path = "/" + resolved.joined(separator: "/")
+        // The flag belongs to the volume holding the existing prefix. For a
+        // new file that is the deepest existing ancestor.
+        var probe = URL(fileURLWithPath: path)
+        var caseSensitive: Bool?
+        while true {
+            if fm.fileExists(atPath: probe.path) {
+                caseSensitive = (try? probe.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+                    .volumeSupportsCaseSensitiveNames
+                break
+            }
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { break }
+            probe = parent
+        }
+        // Unicode-normalization-insensitive volumes (APFS/HFS+) must map
+        // canonically equivalent spellings to the same key even when the
+        // volume is case-sensitive.
+        path = path.precomposedStringWithCanonicalMapping
+        if caseSensitive == false { path = path.lowercased() }
+        return path
+    }
+
+    /// Resolve the gate key off the caller's executor, within the same overall
+    /// timeout. A path lookup stuck in a provider cannot hold up the caller or
+    /// leave a later worker free to start after this call has already failed.
+    private static func accessKey(for url: URL, clock: RunClock, operation: String, timeout: TimeInterval) async throws -> String {
+        // No captured `once` needed: the weak clock handler and the worker
+        // each retain only their continuation and claim it through Once.
+        let once = Once()
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+            clock.install { reason in
+                guard once.claim() else { return }
+                switch reason {
+                case .taskCancelled:
+                    cont.resume(throwing: CancellationError())
+                case .timedOut:
+                    cont.resume(throwing: IOError.timedOut(operation: operation, seconds: Int(timeout),
+                                                           mayHaveWritten: false))
+                }
+            }
+            queue.async {
+                // Compute the key before competing to resume. If the lookup
+                // blocks past the timeout, the clock has already won and this
+                // late result must not consume the completion claim first.
+                let key = canonicalAccessPath(for: url)
+                guard once.claim() else { return }
+                cont.resume(returning: key)
+            }
+        }
+    }
+
     /// Run blocking file work off the main thread; throw `IOError.timedOut`
     /// if it has not finished after `timeout` seconds.
     ///
     /// `url`: the file the work touches. When it is cloud-backed, a timeout
     /// reports its iCloud state (`cloudState(_:)`).
+    ///
+    /// `exclusive`: serialize local work on `url`'s canonical path across
+    /// tasks, sessions and tool batches. The timeout covers both waiting for
+    /// the gate and the work itself. Waiting is cancellable; a timeout or task
+    /// cancellation after dispatch is returned to the caller promptly, but
+    /// the worker keeps the lease until the blocking work really returns.
+    /// Cloud-backed files keep their existing NSFileCoordinator handling.
     static func run<T: Sendable>(
         _ operation: String,
         timeout: TimeInterval = ioTimeout,
         writes: Bool = false,
+        exclusive: Bool = false,
         url: URL? = nil,
         _ work: @escaping @Sendable (Cancellation) throws -> T
     ) async throws -> T {
-        let once = Once()
-        let cancellation = Cancellation()
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
-            queue.async {
-                let result = Result { try work(cancellation) }
-                if once.claim() { cont.resume(with: result) }
+        let clock = RunClock(deadline: DispatchTime.now() + timeout)
+        defer { clock.finish() }
+        return try await withTaskCancellationHandler {
+            let gate = FileAccessGate.shared
+            var acquired: FileLease?
+            if exclusive, let url {
+                // Resolving symlinks may touch a slow file provider. Keep it
+                // off the caller (often the main actor), like the work itself.
+                let key = try await accessKey(for: url, clock: clock, operation: operation, timeout: timeout)
+                clock.install(nil)
+                switch await gate.acquire(key, clock: clock) {
+                case .cancelled:
+                    if Task.isCancelled || clock.reason == .taskCancelled { throw CancellationError() }
+                    throw IOError.fileBusy(operation: operation, seconds: max(1, Int(timeout.rounded(.up))))
+                case .granted(let lease):
+                    acquired = lease
+                }
+                clock.install(nil)
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-                guard once.claim() else { return }
-                cancellation.cancel()
-                let state = url.flatMap { isCloudBacked($0) ? cloudState($0) : nil }
-                cont.resume(throwing: IOError.timedOut(operation: operation, seconds: Int(timeout),
-                                                       mayHaveWritten: writes, cloudState: state))
+            let lease = acquired
+            if Task.isCancelled || clock.reason != nil {
+                if let lease { gate.release(lease) }
+                if Task.isCancelled || clock.reason == .taskCancelled { throw CancellationError() }
+                throw IOError.fileBusy(operation: operation, seconds: max(1, Int(timeout.rounded(.up))))
             }
+            let once = Once()
+            let cancellation = Cancellation()
+            return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+                queue.async {
+                    // The worker owns the lease, not the awaiting caller. A
+                    // timed-out/cancelled caller has already returned; this
+                    // defer still holds the file until work has exited.
+                    defer { if let lease { gate.release(lease) } }
+                    if cancellation.isCancelled { return }
+                    let result = Result { try work(cancellation) }
+                    if once.claim() { cont.resume(with: result) }
+                }
+                clock.install { reason in
+                    cancellation.cancel()
+                    guard once.claim() else { return }
+                    switch reason {
+                    case .taskCancelled:
+                        cont.resume(throwing: CancellationError())
+                    case .timedOut:
+                        let state = url.flatMap { isCloudBacked($0) ? cloudState($0) : nil }
+                        cont.resume(throwing: IOError.timedOut(operation: operation, seconds: Int(timeout),
+                                                               mayHaveWritten: writes, cloudState: state))
+                    }
+                }
+            }
+        } onCancel: {
+            clock.cancelByTask()
         }
     }
 
@@ -244,16 +603,19 @@ enum FileToolIO {
     /// file_write: write or append `data`, creating the parent directory if
     /// it is missing (or `createDirs` asks for it).
     static func writeData(_ data: Data, to url: URL, append: Bool, createDirs: Bool, cancellation: Cancellation) throws {
+        if cancellation.isCancelled { throw CancellationError() }
         let fm = FileManager.default
         let parent = url.deletingLastPathComponent()
         if createDirs || !fm.fileExists(atPath: parent.path) {
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         }
         try coordinatedWrite(url, cancellation: cancellation) { target in
+            if cancellation.isCancelled { throw CancellationError() }
             if append, fm.fileExists(atPath: target.path) {
                 let handle = try FileHandle(forWritingTo: target)
                 defer { try? handle.close() }
                 try handle.seekToEnd()
+                if cancellation.isCancelled { throw CancellationError() }
                 try handle.write(contentsOf: data)
             } else {
                 try data.write(to: target)
@@ -270,7 +632,8 @@ enum FileToolIO {
 
     /// file_edit: read, replace and write back under one coordinated access,
     /// so the owner app (e.g. Surge editing its own config) cannot write in
-    /// between.
+    /// between. Callers that need cross-session exclusion run this inside
+    /// `run(..., exclusive: true, url: url)`.
     static func editFile(
         _ url: URL, path: String, oldString: String, newString: String, replaceAll: Bool,
         cancellation: Cancellation
@@ -279,11 +642,14 @@ enum FileToolIO {
             return .failed(failure)
         }
         return try coordinatedEdit(url, cancellation: cancellation) { target in
+            if cancellation.isCancelled { throw CancellationError() }
             switch prepareEdit(target, path: path, oldString: oldString, newString: newString,
                                replaceAll: replaceAll) {
             case let .failed(message):
                 return .failed(message)
             case let .ready(writeData, replacements, fuzzyNote):
+                // An edit cancelled before its write must not commit later.
+                if cancellation.isCancelled { throw CancellationError() }
                 do {
                     try writeData.write(to: target)
                 } catch {
@@ -307,6 +673,7 @@ enum FileToolIO {
     ) throws -> String? {
         if let failure = sizeCapFailure(url, path: path) { return failure }
         return try coordinatedEdit(url, cancellation: cancellation) { target in
+            if cancellation.isCancelled { throw CancellationError() }
             switch prepareEdit(target, path: path, oldString: oldString, newString: newString,
                                replaceAll: replaceAll) {
             case let .failed(message):

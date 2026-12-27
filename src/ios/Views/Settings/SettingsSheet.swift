@@ -622,7 +622,7 @@ struct SettingsSheet: View {
     /// page. Rows use the same typed path as every other Settings row so the
     /// iOS 14/15 fallback stack and the native NavigationStack behave alike.
     private var networkSection: AnyView {
-        AnyView(Section(header: Text("Network")) {
+        AnyView(Section(header: Text("Network"), footer: LocalDiscoveryToggle.explanation) {
             settingsNavigationRow(.network, id: "settings.network.routing") {
                 Label {
                     Text("Network Routing")

@@ -190,7 +190,7 @@ check("full Runtime JIT card stays out of Settings › Tools; Tools keeps only t
       && settingsTools.contains("if accelMode == LinuxAcceleration.jit {")
       && settingsTools.components(separatedBy: "RuntimeJITRegionUsageView()").count - 1 == 1
       && settingsTools.contains("} footer: {\n                VStack(alignment: .leading, spacing: 4) {\n                    Text(accelFooter)")
-      && settingsTools.contains("Text(String(format: AppLocalized(\"Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately.\"), jitRegionMB))"))
+       && settingsTools.contains("Text(AppLocalized(\"Next launch\"))"))
 check("the section reuses the existing attach sheet instead of a second flow",
       section.contains("JITSetupSheet(attached: $debuggerAttached)"))
 check("the section does not claim platform-application is sufficient",
@@ -414,39 +414,42 @@ check("the self-map branch hands regionMB to libish before it claims the region"
       selfMapBranch.contains("ish_jit_set_region_size((size_t) mb << 20)"))
 check("the size setter is a weak symbol, so an older libish still links",
       kernel.contains("ish_jit_set_region_size(size_t bytes) __attribute__((weak_import))"))
-check("the Linux acceleration footer preserves no-growth, next-launch, and 192/256 guidance",
-      settingsTools.contains("Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately.")
-      && settingsTools.contains("192 MB default, 256 MB maximum")
-      && section.contains("Current process code region"))
-check("the Tools Linux acceleration section hosts the compact live region meter",
-      settingsTools.contains("RuntimeJITRegionUsageView()")
-      && section.contains("struct RuntimeJITRegionUsageView: View")
-      && section.contains("ISHKernel.jitRuntimeStatusReport()")
-      && section.contains("RuntimeJITCapability.RegionUsage.parse(report)"))
-check("the live meter refreshes only on page appearance/mode or foreground, not polling",
-      section.contains(".task(id: mode) { await refresh() }")
-      && section.contains("willEnterForegroundNotification")
-      && section.contains("Refresh JIT status")
+check("next launch capacity is separate from current reported usage",
+      settingsTools.contains("192 MB default, 256 MB maximum")
+      && settingsTools.contains("after restarting the app, not in the current process")
+      && !regionMeterCode.contains("jitRegionMB"))
+check("the compact meter stays visible even after changing preference",
+      settingsTools.contains("\n                RuntimeJITRegionUsageView()\n                DisclosureGroup")
+      && !regionMeterCode.contains("if mode == LinuxAcceleration.jit")
+      && regionMeterCode.contains("ISHKernel.jitRuntimeStatusReport()")
+      && capability.contains("RegionUsage.parse(report)"))
+check("the live meter refreshes on page appearance/mode or foreground, not polling",
+      regionMeter.contains(".task(id: mode) { await refresh() }")
+      && regionMeter.contains("willEnterForegroundNotification")
+      && regionMeter.contains("Refresh JIT status")
       && !section.contains("Timer.publish") && !section.contains("DispatchSourceTimer"))
-check("the live meter guards invalid capacity and separates unallocated from next-launch value",
-      section.contains("value.capacityMB > 0")
-      && section.contains("Double(usage.capacityMB)")
-      && section.contains("Not allocated in this process")
-      && section.contains("No live region usage is available for this process.")
-      && section.contains("currentProcessRegionCapacityIsZero"))
-check("runtime report path is described without claiming per-instruction execution",
-      section.contains("Runtime JIT report: executable region is available")
-      && section.contains("This is not a per-instruction fallback count")
-      && section.contains("A code-block allocation failed and that block fell back to the gadget engine."))
-check("full marker preserves capacity but suppresses the report's synthetic 100% usage",
-      section.contains("%d MB capacity · allocation failed")
-      && section.contains("A code-block allocation failed and that block fell back to the gadget engine.")
-      && section.contains("Exact usage is not reported after this marker")
-      && section.contains("if usage.isFull {\n                            Text(AppLocalized(\"A code-block allocation failed")
-      && section.contains("} else {\n                            let fraction = min(max(usage.usedMB"))
+check("only a booted kernel with valid region data can report JIT enabled",
+      regionMeter.contains("ISHKernel.shared.isBooted")
+      && capability.contains("value.capacityMB > 0") && capability.contains("value.usedMB.isFinite")
+      && capability.contains("value.usedMB <= Double(value.capacityMB)")
+      && capability.contains("case \"mode: JIT\", \"mode: JIT, position-independent\":")
+      && !regionMeter.contains("jitAvailable"))
+check("waiting, gadget, AOT-only and unreadable reports remain distinct",
+      [".waiting", ".gadgets", ".aotOnly", ".unknown"].allSatisfy { regionMeter.contains($0) })
+let fullBranch = between(regionMeter, "if usage.isFull {", "} else {")
+check("allocation failure preserves capacity but never displays synthetic 100%",
+      fullBranch.contains("%d MB capacity · allocation failed")
+      && fullBranch.contains("Exact usage is unavailable until restart.")
+      && !fullBranch.contains("ProgressView") && !fullBranch.contains("usage.usedMB")
+      && regionMeter.contains("let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)"))
+let permissions = source("Views/Settings/OffloadPermissionSettingsView.swift")
+check("device details are lazy and retain the original root gate, not an inferred JIT state",
+      settingsTools.contains("if showDeviceCapabilities {") && settingsTools.contains("LinuxDeviceCapabilities(jitSupport:")
+      && !permissions.contains("deviceCapabilitiesSection") && !permissions.contains("device.jitEnabled")
+      && permissions.contains("if device.rootExecution == true {") && permissions.contains("DeviceRootExecution.enabledKey"))
 check("RootFS capability card does not duplicate live code-region usage",
       !between(section, "struct RuntimeJITSettingsSection: View", "struct RuntimeJITRegionUsageView: View")
-          .contains("Current process code region")
+          .contains("JIT runtime")
       && !between(section, "struct RuntimeJITSettingsSection: View", "struct RuntimeJITRegionUsageView: View")
           .contains("regionUsage"))
 check("the kernel runtime report is the live source, not the preference value",
@@ -458,24 +461,11 @@ check("the JIT report exposes mode and a sticky full marker, not a live fallback
       && jitRuntimeSource.contains("region_full ? \" (full: blocks compiled since run as gadgets)\" : \"\"")
       && !jitRuntimeSource.contains("fallback_blocks"))
 let regionCopyKeys = [
-    "Current process code region",
-    "%.1f of %d MB",
-    "%.0f%% used",
-    "Not allocated in this process",
-    "Checking…",
-    "Live region status unavailable for this process.",
-    "No live region usage is available for this process.",
-    "%d MB capacity · allocation failed",
-    "A code-block allocation failed and that block fell back to the gadget engine. Exact usage is not reported after this marker; restart Minis for a fresh region.",
-    "Runtime JIT report: off; guest execution uses the gadget engine.",
-    "Runtime JIT report: AOT images only; no runtime code region is installed.",
-    "Runtime JIT report: executable region is available; AOT images may also be used. This is not a per-instruction fallback count.",
-    "JIT mode is reported, but this report has no runtime code-region line.",
-    "Runtime execution path could not be read from this process report.",
-    "Checking runtime execution path…",
-    "Refresh JIT status",
-    "For heavy Python, Node and package builds: 192 MB default, 256 MB maximum. Physical memory grows only as translated code is written.",
-    "Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately.",
+    "JIT runtime", "Code Region", "%.1f / %d MB · %.0f%%", "Not allocated", "Checking…",
+    "%d MB capacity · allocation failed", "Off · gadget engine", "Off · AOT only", "JIT · partial fallback",
+    "Waiting for Linux", "Status unavailable", "Refresh JIT status", "Next launch",
+    "A code block fell back to the gadget engine. Exact usage is unavailable until restart.",
+    "Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process.",
 ]
 check("all live-region labels are explicit localized source keys",
       regionCopyKeys.allSatisfy { key in

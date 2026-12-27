@@ -153,8 +153,9 @@ check("the row shows the not-sent title (with the run count) and the plain-words
       body.contains("UserAskSummary.notSentTitle(count: notSent.role(block.id).count)")
       && body.contains("AppLocalized(\"Details missing; the assistant will retry or ask in text\")"))
 let concurrent = source("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
-let preflight = between(concurrent, "if let preflightError = Self.preflightValidateToolCall", "toolLoopDetector.record") ?? ""
-check("live: preflight marks the block .failed", preflight.contains("toolStatus = .failed(message: uiMessage)"))
+let preflight = between(concurrent, "if let preflightError = validation", "toolLoopDetector.record") ?? ""
+check("live: preflight marks the block .failed and regroups unsent asks",
+      preflight.contains("toolStatus = .failed(message: uiMessage)") && preflight.contains("regroupUserAskNotSent(msgIdx: msgIdx)"))
 let conversion = source("Agent/Chat/RawMessage+Conversion.swift")
 check("reload: a failed stored result maps to .failed",
       conversion.contains("default:          blocks[blockIdx].toolStatus = tr.success ? .success : .failed(message: \"\")"))

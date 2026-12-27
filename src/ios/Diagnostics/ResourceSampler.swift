@@ -6,8 +6,14 @@ import Darwin
 ///   fp   phys_footprint (what jetsam judges), MB
 ///   vm   virtual_size (address space in use, incl. iSH's reservation), MB
 ///   thr  thread count
-///   gp   live iSH guest processes (-1 when the process table was busy)
-///   gmem iSH guest anonymous memory, MB
+///   gp   iSH occupied pid-slot count (legacy gp; includes threads and zombies)
+///        (-1 when the process table was busy)
+///   ga   active guest process leaders (excludes zombies and guest threads)
+///   gz   unreaped zombie guest leaders
+///   go   other guest task slots (guest threads or leaders mid-exit)
+///        gp = ga + gz + go from ONE non-blocking table walk
+///   gmem guest anonymous-page ledger, whole MB (not host footprint; an
+///        exiting task drops its pages before it becomes a zombie)
 /// into the ring and the fixed "res" slot.
 ///
 /// On 2026-10-01 a crash came 11 s after the app returned from 37 s in the
@@ -48,13 +54,21 @@ final class ResourceSampler {
         let vm = Self.vmInfo()
         let threads = Self.threadCount()
         var guestProcs: Int32 = -1
+        var guestActive: Int32 = -1
+        var guestZombies: Int32 = -1
+        var guestOtherTasks: Int32 = -1
         var guestAnon: Int64 = 0
         let kernel = ISHKernel.shared
         if kernel.isBooted {
-            kernel.getGuestProcessCount(&guestProcs, anonBytes: &guestAnon)
+            kernel.getGuestProcessBreakdown(&guestActive, zombies: &guestZombies,
+                                            others: &guestOtherTasks, anonBytes: &guestAnon)
+            if guestActive >= 0 && guestZombies >= 0 && guestOtherTasks >= 0 {
+                guestProcs = guestActive + guestZombies + guestOtherTasks
+            }
         }
         let line = "fp=\(vm.footprint >> 20)MB vm=\(vm.virtual >> 20)MB thr=\(threads) "
-            + "gp=\(guestProcs) gmem=\(guestAnon >> 20)MB why=\(reason)"
+            + "gp=\(guestProcs) ga=\(guestActive) gz=\(guestZombies) go=\(guestOtherTasks) "
+            + "gmem=\(guestAnon >> 20)MB why=\(reason)"
         CrashBreadcrumbs.record("res", detail: line)
         CrashBreadcrumbs.setSlot("res", value: line)
     }

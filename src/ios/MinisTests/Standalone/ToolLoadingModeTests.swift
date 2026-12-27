@@ -121,12 +121,21 @@ check("session freeze reads SessionInferenceConfig", loading.contains("inference
 check("freeze is idempotent", loading.contains("guard frozenMode(for: sessionId) == nil else { return }"))
 check("onDemand slims non-core tools", definitions.contains("tools.map { $0.isCoreTool ? $0 : $0.slimmed() }"))
 check("docs tool is appended only in onDemand", definitions.contains("tools.append(ToolDocCatalog.definition(available: available))"))
-check("documentation path asks for full schemas", definitions.contains("func makeAgentTools(fullSchemas: Bool = false)"))
+check("documentation path asks for full schemas", definitions.contains("func makeAgentTools(searchEntryId: String?, fullSchemas: Bool = false)"))
 check("prompt wrapper applies the mode", prompt.contains("toolLoadingAdjustedPrompt(rawBaseSystemPrompt)"))
 check("raw prompt keeps the manuals", prompt.contains("var rawBaseSystemPrompt: String"))
 check("manual block is delimited", prompt.contains("ToolDocCatalog.manualBeginMarker") && prompt.contains("ToolDocCatalog.manualEndMarker"))
 check("dispatch handles load_tool_docs", concurrent.contains("case ToolDocCatalog.toolName:"))
-check("handler never mutates tools", concurrent.contains("tools: makeAgentTools(fullSchemas: true)"))
+check("undeclared tools stop before approval and dispatch", {
+    guard let declared = concurrent.range(of: "let declared = tools.contains(where: { $0.name == tu.name })"),
+          let rejected = concurrent.range(of: "if let preflightError = validation"),
+          let permission = concurrent.range(of: "let permission = await OffloadPermissionManager.shared.evaluate("),
+          let dispatch = concurrent.range(of: "switch tu.name {", range: permission.upperBound..<concurrent.endIndex) else { return false }
+    return declared.lowerBound < rejected.lowerBound && rejected.lowerBound < permission.lowerBound
+        && concurrent[rejected.upperBound..<permission.lowerBound].contains("return ToolExecOutcome(")
+        && concurrent[permission.upperBound..<dispatch.lowerBound].contains("throw CancellationError()")
+}())
+check("handler never mutates tools", concurrent.contains("tools: makeAgentTools(searchEntryId: searchEntryId, fullSchemas: true)"))
 check("session config stores the freeze", llmTypes.contains("var toolLoadingMode: Int?"))
 check("session creation freezes", persistence.contains("ToolLoadingSettings.freeze(for: sessionId, isHelper: isHelper)"))
 

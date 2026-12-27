@@ -51,8 +51,8 @@ check("WebSearchSettingsView body no longer reads ProviderConfigStore.shared or 
 // MARK: 2. Token Usage sheet: compaction count
 
 let tokenSheet = readIOS("Views/Chat/AIChatView/Sheets/TokenUsageSheet.swift")
-check("Token Usage Agent Loop section keeps Total Loops",
-      tokenSheet.contains("StatRow(label: LKey(\"Total Loops\"), value: \"\\(s.loopCount)\", icon: \"repeat\")"))
+check("Token Usage Agent Loop section keeps Estimated interactions",
+      tokenSheet.contains("StatRow(label: LKey(\"Estimated interactions\"), value: \"\\(s.loopCount)\", icon: \"repeat\")"))
 check("Token Usage Agent Loop section shows Compactions from the session counter",
       tokenSheet.contains("StatRow(label: LKey(\"Compactions\"), value: \"\\(vm.sessionCompactionCount)\"")
       && tokenSheet.contains("icon: \"arrow.down.right.and.arrow.up.left\")")

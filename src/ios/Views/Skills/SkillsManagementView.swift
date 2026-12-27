@@ -139,13 +139,17 @@ struct SkillsManagementView: View {
                         .labelsHidden()
                         // Keep the disclosure chevron visible while allowing
                         // it to open details independently of the Toggle.
-                        Image(systemName: CompatSymbol.resolve("chevron.right"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .frame(width: 16, height: 28)
-                            .contentShape(Rectangle())
-                            .onTapGesture { onOpenSkill?(skill.id) }
-                            .accessibilityHidden(true)
+                        Button {
+                            onOpenSkill?(skill.id)
+                        } label: {
+                            Image(systemName: CompatSymbol.resolve("chevron.right"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressHighlightButtonStyle(shape: RoundedRectangle(cornerRadius: 8)))
+                        .accessibilityHidden(true)
                     }
                     .padding(.trailing, 16)
                     .frame(maxWidth: .infinity, alignment: .leading)

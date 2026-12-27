@@ -63,6 +63,9 @@ for name in \
   ResumeRecoveryTests \
   RetryRecoveryFailureTests \
   SessionMemoryViewLayoutTests \
+  UserAskDictationTests \
+  GuestResourceTests \
+  FileEditConcurrencyTests \
   ChatBottomClearanceTests \
   ComposerShrinkAbsorptionTests \
   StopRetryPreservationTests \

@@ -532,7 +532,13 @@ extension AIChatViewModel {
     }
 
     func webSearchStatusFragment(currentEntryId: String?) -> String {
-        if AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: currentEntryId) {
+        if AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: currentEntryId),
+           let currentEntryId, let entry = ProviderConfigStore.shared.entry(for: currentEntryId) {
+            let caps = ProviderDefinitionRuntime.shared.effectiveCapabilityOverrides(
+                forProvider: entry.providerInstanceId, modelId: entry.model.id)
+            if caps.disablesAllTools || caps.disabledTools.contains("web_search") {
+                return "\n\nWeb Search status: DISABLED by the current model definition. Do not claim you searched the web."
+            }
             return "\n\nWeb Search status: ENABLED. The web_search tool is registered and returns web results; cite the source URLs it returns."
         }
         return "\n\nWeb Search status: DISABLED or not configured. The web_search tool is not registered. Do not claim you searched the web; the user can enable it and configure a Search API in Settings › Agent Tools."
@@ -627,7 +633,7 @@ extension AIChatViewModel {
         if info.isSandboxed {
             lines.append("- IMPORTANT: this install is still inside the iOS app sandbox (signature entitlements: no-sandbox=\(SigningEntitlements.noSandbox), platform-application=\(SigningEntitlements.platformApplication), persona-mgmt=\(SigningEntitlements.personaManagement)). Paths outside the app container fail with EPERM or look missing, device shell spawns are refused and root is unavailable. This is a signing issue, not a hard limit: tell the user to install Minis-TrollStore.tipa through TrollStore. Do not tell them it is impossible.")
         } else {
-            lines.append("- Device commands may run as root when Settings › Permissions › Device Capabilities shows Root Execution available; check with `id`.")
+            lines.append("- Device commands may run as root when Settings › Agent Tools › Linux Acceleration › Device Capabilities shows Root Execution on; check with `id`.")
         }
         // [T-device-workflows] Working habits on a real device.
         lines.append("- Safety net: file_write / file_edit on device paths outside /var/minis first save the original under /var/minis/backups/system/<id>/<path> (the output says so); the user can restore it from Settings › Tools › System Changes. Shell commands get no automatic copy: before changing a system file with a shell command, copy it there yourself (cp -p).")

@@ -260,7 +260,7 @@ check("resolve cache key includes configRevision",
 let prefixBuilders = [
     ("loop setup", vm, "var userSystemPrompt = baseSystemPrompt"),
     ("applyFallbackSwitch", vm, "userSystemPrompt = baseSystemPrompt\n                if let capFragment = newEntry.model.capabilityPromptFragment"),
-    ("streamWithGroupFallback rebuild", fb, "var rebuiltPrompt = baseSystemPrompt\n                if let capFragment = nextEntry.model.capabilityPromptFragment"),
+    ("streamWithGroupFallback rebuild", fb, "let prompt = base + Self.modelPromptFragments(entry.model) + memoryStatusFragment"),
 ]
 for (name, text, marker) in prefixBuilders {
     check("\(name) starts the prompt with base + capability fragment", text.contains(marker))

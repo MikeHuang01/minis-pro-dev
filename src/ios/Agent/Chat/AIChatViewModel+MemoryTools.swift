@@ -62,6 +62,10 @@ enum MemoryInjectionPolicy {
         return true
     }
 
+    static func hasSessionOverrides(sessionId: String, defaults: UserDefaults = .standard) -> Bool {
+        !sessionId.isEmpty && !(defaults.stringArray(forKey: key(sessionId)) ?? []).isEmpty
+    }
+
     static func resetSessionOverrides(sessionId: String, defaults: UserDefaults = .standard) {
         guard !sessionId.isEmpty, defaults.object(forKey: key(sessionId)) != nil else { return }
         defaults.removeObject(forKey: key(sessionId))
@@ -116,10 +120,11 @@ enum MemoryInjectionPolicy {
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd"
         var out: [DailyLogCandidate] = []
+        let calendar = Calendar(identifier: .gregorian)
         var injectedCount = 0
         var dayOffset = 0
         while dayOffset < lookbackDays {
-            let date = now.addingTimeInterval(-Double(dayOffset) * 86400)
+            guard let date = calendar.date(byAdding: .day, value: -dayOffset, to: now) else { break }
             let dateStr = fmt.string(from: date)
             let fileName = "\(dateStr).md"
             let fileURL = directory.appendingPathComponent(fileName)
@@ -134,7 +139,7 @@ enum MemoryInjectionPolicy {
                     dateStr: dateStr,
                     dayOffset: dayOffset,
                     content: content,
-                    lineCount: content.components(separatedBy: "\n").count,
+                    lineCount: content.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 },
                     isEnabled: enabled,
                     isInjected: injected))
                 if !includeExcluded, injectedCount >= limit { break }
@@ -248,6 +253,7 @@ extension AIChatViewModel {
             var writeData = Data(entry.utf8)
             if fm.fileExists(atPath: fileURL.path) { writeData.append(try Data(contentsOf: fileURL)) }
             try writeData.write(to: fileURL)
+            NotificationCenter.default.post(name: MemoryInjectionPolicy.didChangeNotification, object: nil)
         } catch {
             return FileToolResult(output: "Error writing memory: \(error.localizedDescription)", success: false)
         }

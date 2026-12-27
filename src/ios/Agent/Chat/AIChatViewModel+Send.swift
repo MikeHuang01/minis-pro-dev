@@ -529,6 +529,7 @@ extension AIChatViewModel {
 
             // Wait for kernel to finish booting
             while self.kernelStatus == .booting {
+                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
             }
 
@@ -757,6 +758,7 @@ extension AIChatViewModel {
             guard let self else { return }
 
             while self.kernelStatus == .booting {
+                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             if case .failed(let msg) = self.kernelStatus {
@@ -955,6 +957,9 @@ extension AIChatViewModel {
         clearSupersededErrors(reason: "resume", keeping: lastMsg)
         let existingMsgIdx = messages.count - 1
         let existingBlockCount = lastMsg.blocks.count
+        let resumeGeneration = sessionGeneration
+        let resumeMessageId = lastMsg.id
+        let existingBlockContents = lastMsg.blocks.map(\.content)
         isProcessing = true
 
         ensureKernelBooted()
@@ -964,6 +969,7 @@ extension AIChatViewModel {
             guard let self else { return }
 
             while self.kernelStatus == .booting {
+                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             if case .failed(let msg) = self.kernelStatus {
@@ -976,8 +982,16 @@ extension AIChatViewModel {
 
             let resumeSid = self.sessionId ?? "unknown"
             guard let slotLease = await self.acquireSessionSlot(resumeSid) else {
-                // A cancelled/full-slot wait is not a completed resume. Restore
-                // the affordance so the user can explicitly try again.
+                // Stop owns user-requested cancellation, even when it lands
+                // while Resume is waiting for a session slot. Do not resurrect
+                // the Resume affordance or replace Stop's cleanup with an error.
+                if self.userDidCancel {
+                    self.finishStoppedTurn()
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                // A full-slot wait is not a completed resume. Restore the
+                // affordance so the user can explicitly try again.
                 self.canResume = true
                 self.errorMessage = AppLocalized("Could not start the interrupted task. Tap Resume to try again.")
                 return
@@ -986,9 +1000,30 @@ extension AIChatViewModel {
 
             do {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
+                // Some preflight paths in runAgentLoop return normally without
+                // streaming (for example a missing provider). A normal return
+                // with no new content and no explicit terminal error is not a
+                // successful resume: retain the interrupted state and give the
+                // user an actionable explanation instead of silently hiding it.
+                if !Task.isCancelled, !self.userDidCancel, self.sessionGeneration == resumeGeneration,
+                   let tail = self.messages.last, tail.id == resumeMessageId,
+                   tail.blocks.count == existingBlockCount,
+                   tail.blocks.map(\.content) == existingBlockContents,
+                   self.sessionId.map({ UserAskCenter.shared.hasPendingAsk(inSession: $0) }) != true {
+                    self.canResume = true
+                    if tail.error == nil && self.errorMessage == nil {
+                        self.errorMessage = AppLocalized("The interrupted task produced no new content. Tap Resume to try again.")
+                    }
+                }
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (resume)")
-                self.finishStoppedTurn()
+                if !Task.isCancelled, !self.userDidCancel, self.sessionGeneration == resumeGeneration,
+                   self.messages.last?.id == resumeMessageId {
+                    self.canResume = true
+                    self.errorMessage = AppLocalized("The interrupted task produced no new content. Tap Resume to try again.")
+                } else {
+                    self.finishStoppedTurn()
+                }
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop error (resume): \(rawDesc)")
@@ -1098,6 +1133,7 @@ extension AIChatViewModel {
             guard let self else { return }
 
             while self.kernelStatus == .booting {
+                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             if case .failed(let msg) = self.kernelStatus {

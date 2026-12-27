@@ -1490,6 +1490,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// 前被取消/失败、会话重新加载或从未在本 VM 上运行）——遥测条据此省略
     /// “首Token”段，绝不打印 0.0 之类伪造值。
     @Published private(set) var sessionFirstTokenLatency: TimeInterval?
+    /// Most recent valid output-speed sample for the bound session. Kept
+    /// separately from `sessionOutputTokensPerSecond`, which remains the
+    /// lifetime cumulative average used by aggregate statistics.
+    @Published private(set) var displayOutputTokensPerSecond: Double = 0
+    /// Most recent valid first-token latency restored for this session.
+    @Published private(set) var displayFirstTokenLatency: TimeInterval?
     /// Successful, currently persisted compact markers in this session.
     // Internal setter: session-scoped lifecycle updates live in split VM files.
     @Published var sessionCompactionCount: Int = 0
@@ -1695,9 +1701,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 if sessionId == nil { sessionMemoryEnabled = true }
                 sessionGeneration &+= 1
                 resetFirstTokenLatency()
+                sessionStreamDuration = 0
+                sessionStreamOutputTokens = 0
                 sessionCompactionCount = 0
                 pendingMessageSaveFailures.removeAll()
             }
+            if oldValue != sessionId { restoreLatestSessionOutput(sessionId: sessionId) }
         }
     }
 
@@ -2142,4 +2151,79 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         messages.append(msg)
     }
 
+}
+
+/// Latest measured values only. A separate record per session avoids rewriting
+/// the whole catalog and silently evicting older conversations on every turn.
+@MainActor enum LatestSessionOutputTelemetryStore {
+    private static func key(_ id: String) -> String { "session.latestOutputTelemetry.v1." + id }
+
+    static func read(sessionId: String) -> (speed: Double?, firstTokenLatency: Double?)? {
+        guard !sessionId.isEmpty,
+              let record = UserDefaults.standard.dictionary(forKey: key(sessionId)) else { return nil }
+        func positive(_ name: String) -> Double? {
+            guard let value = record[name] as? Double, value.isFinite, value > 0 else { return nil }
+            return value
+        }
+        return (positive("speed"), positive("firstTokenLatency"))
+    }
+
+    static func remove(sessionId: String) {
+        UserDefaults.standard.removeObject(forKey: key(sessionId))
+    }
+
+    static func write(sessionId: String, speed: Double?, firstTokenLatency: TimeInterval?) {
+        guard !sessionId.isEmpty else { return }
+        var record = UserDefaults.standard.dictionary(forKey: key(sessionId)) ?? [:]
+        if let speed, speed.isFinite, speed > 0 { record["speed"] = speed }
+        if let firstTokenLatency, firstTokenLatency.isFinite, firstTokenLatency > 0 {
+            record["firstTokenLatency"] = firstTokenLatency
+        }
+        if !record.isEmpty { UserDefaults.standard.set(record, forKey: key(sessionId)) }
+    }
+}
+
+extension AIChatViewModel {
+    func clearLatestSessionOutput() {
+        if let sessionId { LatestSessionOutputTelemetryStore.remove(sessionId: sessionId) }
+        displayOutputTokensPerSecond = 0
+        displayFirstTokenLatency = nil
+        resetFirstTokenLatency()
+        sessionStreamDuration = 0
+        sessionStreamOutputTokens = 0
+    }
+
+    /// Restore only the requested session's most recent valid display samples.
+    func restoreLatestSessionOutput(sessionId: String?) {
+        guard let sessionId, !sessionId.isEmpty else {
+            displayOutputTokensPerSecond = 0
+            displayFirstTokenLatency = nil
+            return
+        }
+        guard self.sessionId == sessionId else { return }
+        let reading = LatestSessionOutputTelemetryStore.read(sessionId: sessionId)
+        displayOutputTokensPerSecond = reading?.speed ?? 0
+        displayFirstTokenLatency = reading?.firstTokenLatency
+    }
+
+    /// Store the latest valid measurements for a specific session. The
+    /// explicit ID prevents late stream callbacks from leaking across sessions.
+    func recordLatestSessionOutput(
+        sessionId: String,
+        speed: Double?,
+        firstTokenLatency: TimeInterval?
+    ) {
+        guard self.sessionId == sessionId, !sessionId.isEmpty else { return }
+        let validSpeed = speed.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let validLatency = firstTokenLatency.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        guard validSpeed != nil || validLatency != nil else { return }
+
+        if let validSpeed { displayOutputTokensPerSecond = validSpeed }
+        if let validLatency { displayFirstTokenLatency = validLatency }
+        LatestSessionOutputTelemetryStore.write(
+            sessionId: sessionId,
+            speed: validSpeed,
+            firstTokenLatency: validLatency
+        )
+    }
 }

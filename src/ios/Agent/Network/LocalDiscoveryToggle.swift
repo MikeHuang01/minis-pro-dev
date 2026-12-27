@@ -15,16 +15,20 @@ struct LocalDiscoveryToggle: View {
             get: { hub.settings.bonjourEnabled },
             set: { on in hub.update { $0.bonjourEnabled = on } })) {
             Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Local Discovery")
-                    Text("Lets programs in the shell find and reach Bonjour devices nearby (minis-bonjour). Off: they cannot browse, publish or connect.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                Text("Local Discovery")
             } icon: {
+                #if os(macOS)
                 NetworkIcon(symbol: "dot.radiowaves.left.and.right", color: Color(UIColor.systemTeal))
+                #else
+                SettingsRowIcon(symbol: "dot.radiowaves.left.and.right", color: Color(UIColor.systemTeal))
+                #endif
             }
         }
+        .accessibilityHint(Self.explanation)
+    }
+
+    static var explanation: Text {
+        Text("Lets programs in the shell find and reach Bonjour devices nearby (minis-bonjour). Off: they cannot browse, publish or connect.")
     }
 }
 

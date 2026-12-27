@@ -18,7 +18,6 @@ import Combine
 import GameController
 import PhotosUI
 import QuickLook
-import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -46,14 +45,39 @@ struct TokenUsageSheet: View {
                     independentSearchRequests: searchAttribution?.independentRequests)
                 let currentEntry = vm.resolveCurrentEntry()
                 let currentModelId = currentEntry?.model.id
-                let reportedModelIds = Set(vm.messages.compactMap { $0.usage?.calibrationModelId })
-                let sessionModelId = reportedModelIds.count == 1 ? reportedModelIds.first : currentModelId
-                let modelAttributionIsSafe = reportedModelIds.count == 1 && reportedModelIds.first == currentModelId
+                let hasVisibleAssistantOutputWithoutUsage = vm.messages.contains { message in
+                    message.role == .assistant && message.usage == nil
+                        && (!message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || !message.blocks.isEmpty)
+                }
+                let attributedModelIds = Set(vm.messages.compactMap { $0.usage?.calibrationModelId })
+                let usageMessages = vm.messages.filter { $0.role == .assistant && $0.usage != nil }
+                let allUsageMessagesHaveModelId = !usageMessages.isEmpty
+                    && usageMessages.allSatisfy { $0.usage?.calibrationModelId != nil }
+                let sessionModelId = attributedModelIds.count == 1 ? attributedModelIds.first : currentModelId
+                // A missing calibration id means legacy/unattributed, not a
+                // distinct model. It must not by itself turn a known single-
+                // model session into a cross-model session. If we do have an
+                // attributed model, require it to match the selected entry;
+                // multiple known ids remain ambiguous.
                 // Read-only lookup of the provider instance behind the current
                 // (or reported) model — used only to pick the right price key.
                 let currentInstance: ProviderInstance? = currentEntry.flatMap {
                     ProviderConfigStore.shared.instance(for: $0.providerInstanceId)
                 }
+                let sessionHasNoConflictingModelAttribution = attributedModelIds.count <= 1
+                    && (attributedModelIds.first == nil || attributedModelIds.first == currentModelId)
+                // calibrationModelId records a model id, not provider identity.
+                // Missing IDs do not imply cross-model use, but they are not
+                // enough evidence for a provider-specific bill either.
+                let ambiguousProvider = currentEntry.map { active in
+                    ProviderConfigStore.shared.modelEntries.contains {
+                        $0.model.id == active.model.id && $0.providerInstanceId != active.providerInstanceId
+                    }
+                } ?? true
+                let modelAttributionIsSafe = sessionHasNoConflictingModelAttribution
+                    && allUsageMessagesHaveModelId && attributedModelIds.count == 1
+                    && currentInstance != nil && !ambiguousProvider
                 let resolvedPrice: ResolvedPriceQuote? = modelAttributionIsSafe
                     ? priceStore.resolvePrice(modelId: sessionModelId, instance: currentInstance)
                     : nil
@@ -63,7 +87,13 @@ struct TokenUsageSheet: View {
                 ContextBreakdownSection(vm: vm)
 
                 Section(header: Text(LKey("Context"))) {
-                    StatRow(label: LKey("Context Used"), value: formatted(s.context), icon: "text.alignleft")
+                    let measuredCurrentContext = vm.contextUsage?.usedTokens ?? 0
+                    StatRow(label: LKey("Estimated Current Context"),
+                            value: measuredCurrentContext > 0 ? formatted(measuredCurrentContext) : "—",
+                            icon: "text.alignleft")
+                    StatRow(label: LKey("Latest Reported Context"),
+                            value: s.context > 0 ? formatted(s.context) : "—",
+                            icon: "chart.bar.xaxis")
                     if let window = vm.currentModelContextWindow {
                         StatRow(label: LKey("Context Window"), value: formatted(window), icon: "arrow.left.and.right")
                     }
@@ -88,14 +118,25 @@ struct TokenUsageSheet: View {
 
                 Section(header: Text(LKey("Tokens (Session Total)"))) {
                     let inputTotal = cost.totalInput
-                    StatRow(label: LKey("Input (incl. cache)"), value: formatted(inputTotal), icon: "arrow.down.circle")
-                    StatRow(label: LKey("Output"), value: formatted(s.output), icon: "arrow.up.circle")
-                    let costValue = cost.cost(prices: prices)
+                    StatRow(label: LKey("Input (incl. cache)"),
+                            value: usageBucketValue(inputTotal, hasUnreportedOutput: hasVisibleAssistantOutputWithoutUsage),
+                            icon: "arrow.down.circle")
+                    StatRow(label: LKey("Output"),
+                            value: usageBucketValue(s.output, hasUnreportedOutput: hasVisibleAssistantOutputWithoutUsage),
+                            icon: "arrow.up.circle")
+                    let costValue = hasVisibleAssistantOutputWithoutUsage
+                        ? nil : cost.cost(prices: prices)
                     let currency = resolvedPrice?.quote.currency ?? ""
                     let costText = costValue.map { "\(PriceCatalogFormat.amount($0)) \(currency)" } ?? "—"
                     StatRow(label: LKey("Cost (reported; estimated)"), value: costText, icon: "creditcard")
+                    if hasVisibleAssistantOutputWithoutUsage {
+                        Text(LKey("Only reported usage is included; visible assistant output without usage is unknown, not zero."))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                     priceNote(resolved: resolvedPrice,
-                              modelAttributionIsSafe: modelAttributionIsSafe)
+                              modelAttributionIsSafe: modelAttributionIsSafe,
+                            sessionHasNoConflictingModelAttribution: sessionHasNoConflictingModelAttribution)
                     if let searchAttribution {
                         StatRow(label: LKey("Independent searches"),
                                 value: AppLocalized("\(searchAttribution.independentRequests) · budget \(searchAttribution.independentBudget) results"),
@@ -121,8 +162,12 @@ struct TokenUsageSheet: View {
                 }
 
                 Section(header: Text(LKey("Cache (Session Total)"))) {
-                    StatRow(label: LKey("Cache Read"), value: formatted(s.cacheRead), icon: "arrow.triangle.2.circlepath")
-                    StatRow(label: LKey("Cache Write"), value: formatted(s.cacheWrite), icon: "square.and.arrow.down")
+                    StatRow(label: LKey("Cache Read"),
+                            value: usageBucketValue(s.cacheRead, hasUnreportedOutput: hasVisibleAssistantOutputWithoutUsage),
+                            icon: "arrow.triangle.2.circlepath")
+                    StatRow(label: LKey("Cache Write"),
+                            value: usageBucketValue(s.cacheWrite, hasUnreportedOutput: hasVisibleAssistantOutputWithoutUsage),
+                            icon: "square.and.arrow.down")
                     Label {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(LKey("Cache classification"))
@@ -146,21 +191,24 @@ struct TokenUsageSheet: View {
                 }
 
                 Section(header: Text(LKey("Speed"))) {
-                    let speed = vm.sessionOutputTokensPerSecond
+                    let speed = vm.displayOutputTokensPerSecond
                     StatRow(label: LKey("Output Speed"), value: speed > 0 ? String(format: "%.1f tok/s", speed) : "—", icon: "speedometer")
                     // [T-ios-composer-telemetry-ttft] Same figure and unit the
                     // composer strip prints (SessionTelemetry.latency), but
                     // scoped to the latest user turn, not this session's
                     // cumulative streaming time. A missing measurement is an
                     // em dash here, matching "Output Speed" before any stream.
-                    let firstToken = vm.sessionFirstTokenLatency
+                    let firstToken = vm.displayFirstTokenLatency
                     StatRow(label: LKey("First Token"),
                             value: firstToken.map { SessionTelemetry.latency($0) } ?? "—",
                             icon: "timer")
                 }
 
                 Section(header: Text(LKey("Agent Loop"))) {
-                    StatRow(label: LKey("Total Loops"), value: "\(s.loopCount)", icon: "repeat")
+                    StatRow(label: LKey("Estimated interactions"), value: "\(s.loopCount)", icon: "repeat")
+                    Text(LKey("Estimate based on assistant messages and tool blocks; not provider request count."))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     // [T-r15-token-sheet-compactions] Same number as the
                     // composer ring's compaction count, also available here for
                     // a quick glance at how often this session was compacted.
@@ -183,7 +231,8 @@ struct TokenUsageSheet: View {
 
     /// Explains where the estimate's rates came from, or why the cost is "—".
     @ViewBuilder
-    private func priceNote(resolved: ResolvedPriceQuote?, modelAttributionIsSafe: Bool) -> some View {
+    private func priceNote(resolved: ResolvedPriceQuote?, modelAttributionIsSafe: Bool,
+                           sessionHasNoConflictingModelAttribution: Bool) -> some View {
         if let resolved {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: PriceCatalogFormat.sourceLabel(resolved) + " · " + PriceCatalogFormat.quoteLine(resolved.quote))
@@ -202,7 +251,9 @@ struct TokenUsageSheet: View {
         } else {
             Text(modelAttributionIsSafe
                  ? AppLocalized("No published price for this model; cost is unknown, not zero. Add a custom price to estimate it.")
-                 : AppLocalized("Session spans models or has incomplete model attribution; cost is unknown, not priced using the current model."))
+                 : (sessionHasNoConflictingModelAttribution
+                    ? AppLocalized("Model attribution is incomplete for a provider-specific price; cost is unknown, not zero.")
+                    : AppLocalized("Session spans models or has conflicting model attribution; cost is unknown, not priced using the current model.")))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -213,6 +264,10 @@ struct TokenUsageSheet: View {
         if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
         if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000) }
         return "\(n)"
+    }
+
+    private func usageBucketValue(_ value: Int, hasUnreportedOutput: Bool) -> String {
+        value > 0 ? formatted(value) : (hasUnreportedOutput ? "—" : "0")
     }
 }
 

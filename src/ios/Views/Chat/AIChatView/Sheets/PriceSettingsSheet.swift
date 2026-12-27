@@ -169,13 +169,7 @@ struct PriceSettingsSheet: View {
                let resolved = store.resolvePrice(modelId: model, instance: previewInstance) {
                 PriceInfoRow(title: LKey("Model ID"), value: model)
                 PriceInfoRow(title: LKey("Price source"), value: PriceCatalogFormat.sourceLabel(resolved))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(LKey("Rates"))
-                    Text(verbatim: PriceCatalogFormat.quoteLine(resolved.quote))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                PriceRatesView(quote: resolved.quote)
                 if let at = resolved.updatedAt {
                     PriceInfoRow(title: LKey("Updated"), value: PriceCatalogFormat.timestamp(at))
                 }
@@ -364,6 +358,59 @@ struct PriceSettingsSheet: View {
             }
             return AppLocalized("Invalid \(name) price. Enter a non-negative number or leave it empty.")
         }
+    }
+}
+
+/// Compact read-only rates: keep the unit beside the heading and let the
+/// values reflow into two balanced columns (or one column at accessibility sizes).
+private struct PriceRatesView: View {
+    let quote: PriceQuote
+
+    @ScaledMetric(relativeTo: .caption) private var columnWidth: CGFloat = 130
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(LKey("Rates"))
+                    .font(.body)
+                Spacer(minLength: 4)
+                Text(verbatim: String(format: AppLocalized("%@ per 1M tokens"), quote.currency))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ViewThatFits(in: .horizontal) {
+                rateGrid(2).frame(minWidth: columnWidth * 2 + 24)
+                rateGrid(1)
+            }
+        }
+        // The unit, all labels and both rows of numbers share one text style.
+        .font(.caption)
+    }
+
+    private func rateGrid(_ count: Int) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .leading), count: count), spacing: 6) {
+            rateCell(title: LKey("Input"), value: quote.inputPerMillion)
+            rateCell(title: LKey("Cache Read"), value: quote.cacheReadPerMillion)
+            rateCell(title: LKey("Cache Write"), value: quote.cacheWritePerMillion)
+            rateCell(title: LKey("Output"), value: quote.outputPerMillion)
+        }
+    }
+
+    private func rateCell(title: LocalizedStringKey, value: Double?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(title)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 2)
+            Text(verbatim: PriceCatalogFormat.rateText(value))
+                .foregroundColor(.secondary)
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 

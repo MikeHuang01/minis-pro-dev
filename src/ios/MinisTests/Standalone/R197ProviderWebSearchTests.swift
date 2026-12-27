@@ -40,7 +40,7 @@ check("provider detail hosts Web Search section before custom User-Agent",
       detail.contains("providerWebSearchSection(instance)") && detail.range(of: "providerWebSearchSection(instance)")!.lowerBound < detail.range(of: "customUserAgentSection(instance)")!.lowerBound)
 check("provider Web Search toggle and adapter picker persist per-instance choices",
       native.contains("WebSearchSettings.setProviderEnabled(value, providerId: instance.id)")
-      && native.contains("WebSearchSettings.overridePrefix + instance.id")
+      && native.contains("WebSearchSettings.setAdapterOverride(value, providerId: instance.id)")
       && native.contains("Text(\"OpenRouter (web plugin)\").tag(\"openRouter\")")
       && native.contains("Text(\"xAI (web_search)\").tag(\"xAI\")"))
 check("dynamic automatic none/available status follows effective adapter",
@@ -51,25 +51,28 @@ check("dynamic automatic none/available status follows effective adapter",
        && native.contains("get: { enabled && adapterAvailable }")
        && native.contains(".disabled(!adapterAvailable)"))
 check("automatic-none guidance is scoped to this protocol, endpoint and sign-in",
-       native.contains("Automatic found no search adapter for this provider protocol, API address and sign-in.")
+       native.contains("No automatic match for this configuration.")
        && native.contains("case .openAIResponses where instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil:")
        && native.contains("direct OpenAI Responses endpoint with Codex sign-in")
        && native.contains("case .anthropic where instance.credentialType == .oauth && !WebSearchService.hasManualOAuthToken(instance: instance):")
        && native.contains("Claude subscription sign-in cannot use Anthropic web search here")
        && native.contains("an Anthropic API key or a compatible custom endpoint may change the result.")
-       && native.contains("case .openAIResponses, .anthropic, .gemini, .openAI, .openRouter, .xAI:")
-       && native.contains("recognized official API address and supported sign-in")
+       && native.contains("default:\n                    return AppLocalized(\"No automatic match for this configuration.")
+       && native.contains("WebSearchPolicy.independentAdapters.contains(adapter)")
+       && native.contains("guard instance.isEnabled else")
        && !native.contains("Claude providers do not support web search"))
 check("provider section says a custom API address is checked separately from label",
-       native.contains("a custom address is checked separately from the provider label."))
-check("automatic restores discovery instead of persisting a stale availability result",
-      native.contains("removeObject(forKey: WebSearchSettings.providerEnabledPrefix + instance.id)")
+       native.contains("a custom address is checked separately from the provider label.") && native.contains("compatible relay"))
+check("adapter changes cannot overwrite an explicit opt-out; an unset toggle follows discovery",
+      !native.contains("WebSearchSettings.providerEnabledPrefix")
+      && native.components(separatedBy: "WebSearchSettings.setProviderEnabled(").count == 2
+      && service.contains("automaticAdapterAvailable: defaultProviderEnabled(providerId: providerId)")
       && !native.contains("setProviderEnabled(WebSearchSettings.defaultProviderEnabled"))
 check("search status appears as a footer, not as a third settings row",
       native.contains("} footer: {") && native.contains("Text(webSearchStatus(instance: instance,")
       && native.range(of: "} footer: {")!.lowerBound < native.range(of: "Text(webSearchStatus(")!.lowerBound)
 check("global Agent Tools switch remains separate",
-      native.contains("The Agent Tools Web Search switch is still the global tool switch."))
+      native.contains("The Agent Tools Web Search switch is still the global tool switch.") && !native.contains("AgentToolSwitch.webSearch.set"))
 check("no forced provider Web Search section identity reset",
       !native.contains(".id(webSearchRefresh)") && native.contains("let _ = webSearchRefresh"))
 check("definition picker is single-select and disassociates previous definitions",
@@ -256,13 +259,25 @@ check("agent loop caches availability by key and refreshes the effective status 
       && agentLoop.contains("} else if userSystemPrompt.hasSuffix(priorWebSearchStatus) {")
       && agentLoop.contains("userSystemPrompt.removeLast(priorWebSearchStatus.count)")
       && agentLoop.contains("userSystemPrompt += activeWebSearchStatus")
-      && agentLoop.contains("if !tools.isEmpty { tools = makeAgentTools() }")
+      && agentLoop.contains("if !tools.isEmpty { tools = makeAgentTools(searchEntryId: activeEntryId) }")
       && agentLoop.contains("contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)"))
 check("agent loop fallback switch refreshes cached status/key and rebuilds tools on the active entry",
       agentLoop.components(separatedBy: "webSearchStatusFragment(currentEntryId: activeEntryId)").count - 1 == 3
       && agentLoop.components(separatedBy: "webSearchAvailabilityKey(currentEntryId: activeEntryId)").count - 1 == 3
       && !agentLoop.contains("webSearchStatusFragment(currentEntryId: resolveCurrentEntry()?.id)")
-      && agentLoop.contains("userSystemPrompt += memoryStatusFragment\n                activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)\n                userSystemPrompt += activeWebSearchStatus\n                webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)\n                if helperConfig == nil && !tools.isEmpty { tools = makeAgentTools() }"))
+      && agentLoop.contains("userSystemPrompt += memoryStatusFragment\n                activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)\n                userSystemPrompt += activeWebSearchStatus\n                webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)\n                if helperConfig == nil && !tools.isEmpty { tools = makeAgentTools(searchEntryId: activeEntryId) }"))
 
+let batch = readIOS("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
+let schemas = readIOS("Agent/Chat/AIChatViewModel+ToolDefinitions.swift")
+let routes = readIOS("Agent/Chat/AIChatViewModel+Fallback.swift")
+check("tool schema and every execution path use the served entry snapshot",
+      schemas.contains("WebSearchSettings.isAvailable(currentEntryId: searchEntryId)")
+      && agentLoop.contains("let searchEntrySnapshot = activeEntryId")
+      && agentLoop.components(separatedBy: "searchEntryId: searchEntrySnapshot").count == 4
+      && batch.contains("WebSearchService.search(argsJson: argsJson, currentEntryId: searchEntryId,"))
+check("empty responses advance the provider and never re-enable an empty tool list",
+      routes.contains("attemptProvider = await makeAgentProvider(for: next)")
+      && routes.contains("guard !tools.isEmpty else { return (prompt, []) }")
+      && routes.contains("pendingModelSwitch, let entry = resolveCurrentEntry(), entry.id != checkedEntryId"))
 if failures > 0 { exit(1) }
 print("R197ProviderWebSearchTests passed")

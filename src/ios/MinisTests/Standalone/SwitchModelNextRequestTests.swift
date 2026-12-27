@@ -187,7 +187,7 @@ if vm.isEmpty { print("  ⚠️  AIChatViewModel.swift not found — skipped") }
     check("seam gates cancellation on the retry ladder",
           vm.contains("let retryLadderLive = autoRetryAttempt > 0 || autoRetryCountdown > 0"))
     check("healthy turn sets the pending flag", vm.contains("if hasLoop && !retryLadderLive {\n            pendingModelSwitch = true"))
-    check("loop head consumes the flag", vm.contains("if pendingModelSwitch {\n                pendingModelSwitch = false\n                if let newEntry = resolveCurrentEntry()"))
+    check("loop head consumes the flag", vm.contains("if pendingModelSwitch {\n                pendingModelSwitch = false") && vm.contains("if let newEntry = resolveCurrentEntry(), newEntry.id != activeEntryId") && vm.contains("case .group(let gid, _) = binding.primarySource { activeGroupId = gid }"))
     check("activeModel is mutable so the next request gets the new limits",
           vm.contains("var activeModel = ProviderConfigStore.shared.entry(for: entry.id)?.model ?? selectedModel"))
     // The reset must precede the turn's resolve + `await makeAgentProvider`,

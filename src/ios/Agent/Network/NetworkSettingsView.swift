@@ -48,7 +48,7 @@ struct NetworkSettingsView: View {
             // iOS lists Local Discovery as a row of its own in Settings; the
             // Mac's sidebar lists pages only, so it heads Network Routing.
             if page == .routing {
-                Section { LocalDiscoveryToggle() }
+                Section { LocalDiscoveryToggle() } footer: { LocalDiscoveryToggle.explanation }
             }
             #endif
             // Tailscale and proxies are paused while routing is off, so their

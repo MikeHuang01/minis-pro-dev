@@ -241,130 +241,86 @@ struct RuntimeJITSettingsSection: View {
 
 }
 
-/// Compact, read-only live region meter for Tools › Linux Acceleration.
-/// It takes one detached snapshot on appearance/foreground return only; it
-/// does not subscribe to kernel state or poll while the Tools screen is open.
+/// One coherent sample on entry, mode change, foreground or explicit refresh.
 struct RuntimeJITRegionUsageView: View {
     @AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized
-    @State private var usage: RuntimeJITCapability.RegionUsage?
-    @State private var currentProcessMode: String?
-    @State private var currentProcessHasRegionLine = false
-    @State private var currentProcessRegionCapacityIsZero = false
-    @State private var isLoaded = false
+    @State private var live: RuntimeJITCapability.LiveState?
     @State private var isRefreshing = false
 
     var body: some View {
-        Group {
-            if mode == LinuxAcceleration.jit {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(executionPathStatus)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Text(AppLocalized("Current process code region"))
-                        Spacer(minLength: 6)
-                        if let usage, usage.capacityMB > 0 {
-                            if usage.isFull {
-                                Text(String(format: AppLocalized("%d MB capacity · allocation failed"), usage.capacityMB))
-                                    .monospacedDigit()
-                            } else {
-                                Text(String(format: AppLocalized("%.1f of %d MB"),
-                                            usage.usedMB, usage.capacityMB))
-                                    .monospacedDigit()
-                            }
-                        } else {
-                            Text(isLoaded ? noUsageStatus : AppLocalized("Checking…"))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    if let usage, usage.capacityMB > 0 {
-                        if usage.isFull {
-                            Text(AppLocalized("A code-block allocation failed and that block fell back to the gadget engine. Exact usage is not reported after this marker; restart Minis for a fresh region."))
-                                .foregroundColor(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)
-                            ProgressView(value: fraction)
-                                .tint(.accentColor)
-                            Text(String(format: AppLocalized("%.0f%% used"), fraction * 100))
-                                .foregroundColor(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                    Button {
-                        Task { await refresh() }
-                    } label: {
-                        Label(AppLocalized("Refresh JIT status"),
-                              systemImage: CompatSymbol.resolve("arrow.clockwise"))
-                            .font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isRefreshing)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(AppLocalized("JIT runtime"))
+                Spacer(minLength: 6)
+                Text(status).foregroundColor(statusColor).multilineTextAlignment(.trailing)
+                Button {
+                    Task { await refresh() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.subheadline)
-                .fixedSize(horizontal: false, vertical: true)
+                .buttonStyle(.borderless)
+                .disabled(isRefreshing)
+                .accessibilityLabel(Text(AppLocalized("Refresh JIT status")))
+            }
+            if case .active(let usage) = live {
+                if usage.isFull {
+                    Text(String(format: AppLocalized("%d MB capacity · allocation failed"), usage.capacityMB))
+                    Text(AppLocalized("A code block fell back to the gadget engine. Exact usage is unavailable until restart."))
+                        .font(.footnote).foregroundColor(.secondary)
+                } else {
+                    let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)
+                    HStack {
+                        Text(AppLocalized("Code Region"))
+                        Spacer(minLength: 6)
+                        Text(String(format: AppLocalized("%.1f / %d MB · %.0f%%"), usage.usedMB, usage.capacityMB, fraction * 100))
+                            .monospacedDigit().multilineTextAlignment(.trailing)
+                    }
+                    ProgressView(value: fraction).accessibilityHidden(true)
+                }
+            } else if live == .gadgets || live == .aotOnly {
+                HStack {
+                    Text(AppLocalized("Code Region"))
+                    Spacer(minLength: 6)
+                    Text(AppLocalized("Not allocated")).foregroundColor(.secondary)
+                }
             }
         }
+        .padding(.bottom, 6)
         .task(id: mode) { await refresh() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             Task { await refresh() }
         }
     }
 
-    @MainActor
-    private func refresh() async {
-        guard mode == LinuxAcceleration.jit, !isRefreshing else { return }
+    private var status: String {
+        switch live {
+        case .active(let usage): return usage.isFull ? AppLocalized("JIT · partial fallback") : AppLocalized("Enabled")
+        case .gadgets: return AppLocalized("Off · gadget engine")
+        case .aotOnly: return AppLocalized("Off · AOT only")
+        case .waiting: return AppLocalized("Waiting for Linux")
+        case .unknown: return AppLocalized("Status unavailable")
+        case nil: return AppLocalized("Checking…")
+        }
+    }
+
+    private var statusColor: Color {
+        switch live {
+        case .active(let usage): return usage.isFull ? .orange : .green
+        case .gadgets, .aotOnly: return mode == LinuxAcceleration.jit ? .orange : .secondary
+        default: return .secondary
+        }
+    }
+
+    @MainActor private func refresh() async {
+        guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        isLoaded = false
-        usage = nil
-        currentProcessMode = nil
-        currentProcessHasRegionLine = false
-        currentProcessRegionCapacityIsZero = false
-        let report = await Task.detached(priority: .utility) {
-            ISHKernel.jitRuntimeStatusReport()
+        live = await Task.detached(priority: .utility) {
+            guard ISHKernel.shared.isBooted else { return RuntimeJITCapability.LiveState.waiting }
+            return RuntimeJITCapability.LiveState.read(ISHKernel.jitRuntimeStatusReport(), booted: true)
         }.value
-        let lines = report.split(whereSeparator: \.isNewline)
-        currentProcessMode = lines.first(where: { $0.hasPrefix("mode: ") })
-            .map { String($0.dropFirst("mode: ".count)) }
-        currentProcessHasRegionLine = lines.contains { $0.hasPrefix("code region:") }
-        currentProcessRegionCapacityIsZero = lines.contains {
-            $0.hasPrefix("code region:") && $0.contains(" of 0 MB used")
-        }
-        usage = RuntimeJITCapability.RegionUsage.parse(report).flatMap { value in
-            value.capacityMB > 0 && value.usedMB.isFinite && value.usedMB >= 0 ? value : nil
-        }
-        isLoaded = true
-    }
-
-    private var noUsageStatus: String {
-        guard let currentProcessMode else {
-            return AppLocalized("Live region status unavailable for this process.")
-        }
-        if currentProcessMode.hasPrefix("off")
-            || currentProcessMode.hasPrefix("AOT images only")
-            || currentProcessRegionCapacityIsZero {
-            return AppLocalized("Not allocated in this process")
-        }
-        return AppLocalized("No live region usage is available for this process.")
-    }
-
-    private var executionPathStatus: String {
-        guard let currentProcessMode else {
-            return isLoaded
-                ? AppLocalized("Runtime execution path could not be read from this process report.")
-                : AppLocalized("Checking runtime execution path…")
-        }
-        if currentProcessMode.hasPrefix("off") {
-            return AppLocalized("Runtime JIT report: off; guest execution uses the gadget engine.")
-        }
-        if currentProcessMode.hasPrefix("AOT images only") {
-            return AppLocalized("Runtime JIT report: AOT images only; no runtime code region is installed.")
-        }
-        if currentProcessHasRegionLine {
-            return AppLocalized("Runtime JIT report: executable region is available; AOT images may also be used. This is not a per-instruction fallback count.")
-        }
-        return AppLocalized("JIT mode is reported, but this report has no runtime code-region line.")
     }
 }
 

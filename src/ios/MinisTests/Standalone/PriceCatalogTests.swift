@@ -99,6 +99,17 @@ print("\n[3] Sheet wiring + localization")
 check("token sheet resolves the price through the store (custom > live > seed)",
       usageSheet.contains("priceStore.resolvePrice(modelId: sessionModelId, instance: currentInstance)")
       && usageSheet.contains("let prices: UsageCostSnapshot.Prices? = resolvedPrice?.usagePrices()"))
+check("missing calibration ids alone do not imply a cross-model session; conflicting known ids remain unsafe",
+      usageSheet.contains("sessionHasNoConflictingModelAttribution = attributedModelIds.count <= 1")
+      && usageSheet.contains("attributedModelIds.first == nil || attributedModelIds.first == currentModelId")
+      && usageSheet.contains("sessionHasNoConflictingModelAttribution\n                    && allUsageMessagesHaveModelId"))
+check("provider-specific price is suppressed when session rows lack provider attribution",
+      usageSheet.contains("Model attribution is incomplete for a provider-specific price; cost is unknown, not zero.")
+      && usageSheet.contains("&& currentInstance != nil && !ambiguousProvider")
+      && usageSheet.contains("$0.providerInstanceId != active.providerInstanceId"))
+check("visible assistant output without usage makes session totals partial and cost unknown",
+      usageSheet.contains("Only reported usage is included; visible assistant output without usage is unknown, not zero.")
+      && usageSheet.contains("hasVisibleAssistantOutputWithoutUsage\n                        ? nil : cost.cost(prices: prices)"))
 check("R18 N2 policy contract strings are preserved in TokenUsageSheet",
       usageSheet.contains("UsageCostSnapshot(basis: .reportedSession, input: s.input,")
       && usageSheet.contains("let inputTotal = cost.totalInput")

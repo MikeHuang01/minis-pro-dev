@@ -24,9 +24,8 @@
 //       (non-empty text/thinking/tool-input/reasoning deltas, streamActivity)
 //       mark the instant; metadata never does; first mark wins across retries;
 //       wall-clock anomalies yield nil; a failed/cancelled call returns none.
-//   [8] the view model keeps one latest-turn reading: cleared at new turn /
-//       reload / session rebind, never overwritten or backfilled by later tool
-//       iterations, invalid values discarded, not persisted.
+//   [8] the view model keeps latest valid display readings per session, clears
+//       on rebind, restores only the matching session, and rejects stale writes.
 //
 // Run: swift SessionTelemetryTests.swift
 import Foundation
@@ -182,6 +181,8 @@ check("compaction 1_234_567", compact(1_234_567) == "1.2M")
 let model = source("Views/Chat/AIChatView/Support/SessionTelemetry.swift")
 let bar = source("Views/Chat/AIChatView/Composer/SessionTelemetryBar.swift")
 let inputBar = source("Views/Chat/AIChatView/AIChatView+InputBar.swift")
+let outputTelemetry = source("Agent/Chat/AIChatViewModel.swift")
+let pureModel = model
 
 check("the model refuses to build without a session id",
       model.contains("guard let sessionId, !sessionId.isEmpty else { return nil }"))
@@ -193,7 +194,7 @@ check("cache hit is cacheRead over billed input",
       model.contains("guard cacheReadTokens > 0, billableInputTokens > 0 else { return nil }")
       && model.contains("billableInputTokens: Int { inputTokens + cacheReadTokens + cacheWriteTokens }"))
 check("the model holds no state and no persistence",
-       !model.contains("UserDefaults") && !model.contains("static var cached") && !model.contains("@Published"))
+        !pureModel.contains("UserDefaults") && !pureModel.contains("static var cached") && !pureModel.contains("@Published"))
 check("the pure reading carries a clamped optional compaction count",
       model.contains("let compactionCount: Int")
       && model.contains("compactionCount: Int = 0")
@@ -257,7 +258,7 @@ check("tapping the strip opens the existing usage sheet",
 check("the strip cannot fabricate a percentage of its own",
       !bar.contains("usedTokens: 0") && bar.contains("telemetry.context"))
 check("the strip renders this session's measured output speed",
-      inputBar.contains("outputTokensPerSecond: vm.sessionOutputTokensPerSecond")
+      inputBar.contains("outputTokensPerSecond: vm.displayOutputTokensPerSecond")
       && model.contains("let outputTokensPerSecond: Double?")
       && bar.contains("telemetry.outputTokensPerSecond"))
 check("the model sanitises the speed instead of the view guessing",
@@ -320,7 +321,10 @@ check("first-token reading is an optional measured field on the pure model",
       && model.contains("let firstToken = firstTokenLatency.flatMap { value in")
       && model.contains("firstTokenLatency == nil"))
 check("the strip reads the measured first-token latency from the view model",
-      inputBar.contains("firstTokenLatency: vm.sessionFirstTokenLatency"))
+      inputBar.contains("firstTokenLatency: vm.displayFirstTokenLatency"))
+check("the strip reads latest display speed rather than aggregate average",
+      inputBar.contains("outputTokensPerSecond: vm.displayOutputTokensPerSecond")
+      && !inputBar.contains("outputTokensPerSecond: vm.sessionOutputTokensPerSecond"))
 check("a missing first-token value omits the whole segment",
       bar.contains("if let firstToken = telemetry.firstTokenLatency {"))
 check("the strip formats the latency with the shared helper",
@@ -333,11 +337,26 @@ check("VoiceOver speaks the first-token latency too",
       bar.contains("AppLocalized(\"First token %@\"")
       && bar.contains("SessionTelemetry.latency(firstToken)"))
 check("the usage sheet shows the same latest-turn first-token figure",
-      sheet.contains("vm.sessionFirstTokenLatency")
+       sheet.contains("vm.displayFirstTokenLatency")
       && sheet.contains("LKey(\"First Token\")")
       && sheet.contains("SessionTelemetry.latency($0)"))
 check("reloading a session clears the old first-token reading",
-      source("Agent/Chat/AIChatViewModel+Persistence.swift").contains("resetFirstTokenLatency()"))
+      source("Agent/Chat/AIChatViewModel+Persistence.swift").contains("resetFirstTokenLatency()")
+      && source("Agent/Chat/AIChatViewModel+Persistence.swift").contains("restoreLatestSessionOutput(sessionId: sessionId)"))
+check("latest telemetry is isolated by session, removed on clear and deletion",
+      outputTelemetry.contains("session.latestOutputTelemetry.v1.")
+      && outputTelemetry.contains("UserDefaults.standard.set(record, forKey: key(sessionId))")
+      && source("Agent/Chat/AIChatViewModel+BackgroundTask.swift").contains("clearLatestSessionOutput()")
+      && source("Agent/Chat/ChatStore+SessionDeletion.swift").contains("LatestSessionOutputTelemetryStore.remove(sessionId: id)")
+      && source("Agent/Chat/AIChatViewModel+AgentLoop.swift").contains("recordLatestSessionOutput(sessionId: measurementSession"))
+check("late writes from another session are rejected",
+      outputTelemetry.contains("guard self.sessionId == sessionId, !sessionId.isEmpty else { return }"))
+check("invalid speed and latency are rejected instead of persisted",
+      outputTelemetry.contains("$0.isFinite && $0 > 0 ? $0 : nil")
+      && outputTelemetry.contains("recordLatestSessionOutput("))
+check("the VM exposes dedicated latest display values",
+      source("Agent/Chat/AIChatViewModel.swift").contains("displayOutputTokensPerSecond: Double")
+      && source("Agent/Chat/AIChatViewModel.swift").contains("displayFirstTokenLatency: TimeInterval?"))
 
 // MARK: - [5] Output speed: a measurement, never a default
 
@@ -796,9 +815,12 @@ if let oldValue, oldValue != sessionId {
     if sessionId == nil { sessionMemoryEnabled = true }
     sessionGeneration &+= 1
     resetFirstTokenLatency()
+    sessionStreamDuration = 0
+    sessionStreamOutputTokens = 0
     sessionCompactionCount = 0
     pendingMessageSaveFailures.removeAll()
 }
+if oldValue != sessionId { restoreLatestSessionOutput(sessionId: sessionId) }
 """
 let sessionObserver = vm.components(separatedBy: "var sessionId: String? {\n        didSet {").dropFirst().first?
     .components(separatedBy: "\n        }\n    }").first ?? ""

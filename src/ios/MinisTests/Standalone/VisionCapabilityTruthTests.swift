@@ -238,8 +238,8 @@ check("VisionGroupResolver read", !resolver.isEmpty)
 check("OpenAIAgentProvider read", !openai.isEmpty)
 
 // (1) single source of truth
-check("activeModelHasNativeVision resolves from resolveCurrentEntry() with selectedModel as fallback",
-      toolDefs.contains("let model = resolveCurrentEntry()?.model ?? selectedModel"))
+check("activeModelHasNativeVision resolves the request snapshot with selectedModel as fallback",
+      toolDefs.contains("let model = entryId.flatMap { ProviderConfigStore.shared.entry(for: $0)?.model } ?? selectedModel"))
 /// Code lines only — the doc comment on activeModelHasNativeVision quotes the
 /// old wrong expression on purpose.
 func codeLines(_ src: String) -> String {

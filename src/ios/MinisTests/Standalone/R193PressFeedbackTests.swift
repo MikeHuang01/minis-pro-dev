@@ -22,6 +22,7 @@ let rows = read("Views/ContentView/Sidebar/SessionListRows.swift")
 let tools = read("Views/Settings/ToolsSettingsView.swift")
 let permissions = read("Views/Settings/OffloadPermissionSettingsView.swift")
 let picker = read("Views/Providers/UnifiedModelPicker.swift")
+let skills = read("Views/Skills/SkillsManagementView.swift")
 func between(_ text: String, _ start: String, _ end: String) -> String {
     guard let a = text.range(of: start),
           let b = text.range(of: end, range: a.upperBound..<text.endIndex) else { return "" }
@@ -78,6 +79,21 @@ check("session rows use the same Bot palette and asymmetric timing",
       && rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))
 check("no delayed manual navigation remains in the settings root",
       !settings.contains("DispatchQueue.main.asyncAfter") && !settings.contains("guard heldSettingsRowID"))
+check("settings root Bot press fill stays in the requested 267–400 ms window",
+      actionButton.contains("reduceMotion ? 120_000_000 : 320_000_000"))
+let skillRow = between(skills, "ForEach(filteredSkills) { skill in", ".onDelete { offsets in")
+check("skill detail and chevron use native buttons; toggle remains independent",
+      skillRow.components(separatedBy: "Button {").count >= 3
+      && !skillRow.contains("onTapGesture")
+      && skillRow.contains("PressHighlightButtonStyle(shape: RoundedRectangle(cornerRadius: 8))")
+      && skillRow.contains("Toggle(AppLocalized(\"\"), isOn:"))
+let providerSearchFooter = between(read("Views/Providers/ProviderInstanceDetailView.swift"),
+                                   "private func providerWebSearchSection(",
+                                   "private func webSearchStatus(")
+check("provider web-search footer reuses the Bot 28 source wording and retains the global gate",
+      providerSearchFooter.contains("The adapter that answers the web_search tool for this provider.")
+      && providerSearchFooter.contains("Automatic picks it from the provider's protocol, address and sign-in")
+      && providerSearchFooter.contains("The Agent Tools Web Search switch is still the global tool switch."))
 check("the shared settings row style owns padding, hit shape and pressed fill with no global state",
       shared.contains("struct SettingsRowButtonStyle: ButtonStyle")
       && shared.contains(".padding(.horizontal, 16)")
@@ -123,7 +139,7 @@ check("Permissions Background, approval-mode and device-capability rows use whol
       && permissionsBackgroundRow.contains("voiceCatalog.isReadyForCurrentLanguage")
       && permissionsApprovalRows.contains(".buttonStyle(SettingsRowButtonStyle())")
       && permissionsApprovalRows.contains(".listRowInsets(EdgeInsets())")
-      && between(permissions, "device.probe()", "} header: {").contains(".buttonStyle(SettingsRowButtonStyle())")
+      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(SettingsRowButtonStyle())")
       && !permissions.contains("PlainButtonStyle()")
       && !permissions.contains(".buttonStyle(.plain)"))
 

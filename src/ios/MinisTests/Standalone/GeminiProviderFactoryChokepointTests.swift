@@ -87,8 +87,9 @@ do {
     // Every rebuild site goes through the choke point.
     let fb = source("Agent/Chat/AIChatViewModel+Fallback.swift")
     let vm = chatViewModelSource()
-    checkEq("three group-fallback rebuilds", fb.components(separatedBy: "currentProvider = await makeAgentProvider(for: nextEntry)").count - 1, 3)
-    check("retry-countdown model switch rebuilds via the factory", fb.contains("let newProvider = await makeAgentProvider(for: entry)"))
+    checkEq("all four group-fallback rebuilds", fb.components(separatedBy: "currentProvider = await makeAgentProvider(for: nextEntry)").count - 1, 4)
+    check("retry-countdown model switch rebuilds via the factory", fb.contains("currentProvider = await makeAgentProvider(for: entry)"))
+    check("empty reply advances via the same factory", fb.contains("attemptProvider = await makeAgentProvider(for: next)"))
     check("the loop's initial provider comes from the factory", vm.contains("var provider = await makeAgentProvider(for: entry)"))
     check("mid-loop model switch too", vm.contains("provider = await makeAgentProvider(for: newEntry)"))
     // The gap this closes: a fresh provider used to start with an empty map.

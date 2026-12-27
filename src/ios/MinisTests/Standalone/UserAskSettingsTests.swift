@@ -162,7 +162,7 @@ check("exposure: the user's answer to a deferred card, app in foreground → a n
       ext.contains("if programmaticTurnOrigin == .userAskAnswer, !programmaticSilentTurn, foreground {\n            return (true, false, \"answer to a deferred ask, app in foreground\")"))
 check("decided once per run, before the tool list is built",
       vm.contains("let userAskDecision = computeUserAskExposure()\n        userAskExposedThisRun = userAskDecision.exposed\n        userAskDeferredThisRun = userAskDecision.deferred")
-      && vm.range(of: "userAskExposedThisRun = userAskDecision.exposed")!.lowerBound < vm.range(of: "var tools = makeAgentTools()")!.lowerBound)
+      && vm.range(of: "userAskExposedThisRun = userAskDecision.exposed")!.lowerBound < vm.range(of: "var tools = makeAgentTools(searchEntryId: activeEntryId)")!.lowerBound)
 check("tool list: user_ask only when exposed", defs.contains("if userAskExposed {\n            tools.append(Self.userAskToolDefinition)"))
 // [T-user-ask-prompt-consolidated] The tool switch gates every user_ask text:
 // off (or a sub agent) means no line in the system prompt and no tool in the

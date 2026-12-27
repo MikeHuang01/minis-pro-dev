@@ -55,7 +55,7 @@ extension AIChatViewModel {
         // must not be rewritten into a `bash` launcher that only exists in the
         // guest. `.app` — the default, and the only option without a jailbreak
         // or TrollStore marker — falls straight through to the old path.
-        // [T-env-bridge] Explicit side selection in device / hybrid mode:
+        // [T-env-bridge] Explicit side selection in every mode:
         // "@linux <cmd>" always runs in the app's Linux environment (python3,
         // busybox, apk …, with the device visible at /var/minis/device) and
         // "@device <cmd>" always runs in the device shell, never falling back.
@@ -64,6 +64,13 @@ extension AIChatViewModel {
         // device filesystem (within what the app's signature allows).
         do {
             let trimmed = command.drop(while: { $0 == " " || $0 == "\t" || $0 == "\n" })
+            // Consume the routing token even in App mode; it isn't a Linux executable.
+            if trimmed.hasPrefix("@linux ") || trimmed.hasPrefix("@linux\n") {
+                let result = try await runAppEnvironmentCommand(String(trimmed.dropFirst(7)), timeout: effectiveTimeout,
+                                                                lineCallback: lineCallback,
+                                                                partialCallback: partialCallback)
+                return Self.tagged(result, side: "linux")
+            }
             if AgentRunEnvironment.current == .app,
                trimmed.hasPrefix("@device ") || trimmed.hasPrefix("@device\n") {
                 let deviceCommand = String(trimmed.dropFirst(8))
@@ -79,12 +86,6 @@ extension AIChatViewModel {
         }
         if AgentRunEnvironment.current != .app {
             let trimmed = command.drop(while: { $0 == " " || $0 == "\t" || $0 == "\n" })
-            if trimmed.hasPrefix("@linux ") || trimmed.hasPrefix("@linux\n") {
-                let result = try await runAppEnvironmentCommand(String(trimmed.dropFirst(7)), timeout: effectiveTimeout,
-                                                                lineCallback: lineCallback,
-                                                                partialCallback: partialCallback)
-                return Self.tagged(result, side: "linux")
-            }
             if trimmed.hasPrefix("@device ") || trimmed.hasPrefix("@device\n") {
                 let deviceCommand = String(trimmed.dropFirst(8))
                 if !(DeviceEnvironmentInfo.shared.supportsDeviceShell && DeviceShellExecutor.hasShell),
@@ -1167,7 +1168,7 @@ final class DeviceShellCallbackBox: @unchecked Sendable {
 /// (see Minis-TrollStore.entitlements). The SPI is resolved with dlsym, so a
 /// build or OS without it simply reports root as unavailable.
 enum DeviceRootExecution {
-    /// User switch (Settings › Permissions › Device Capabilities). Default on:
+    /// User switch (Agent Tools › Linux Acceleration › Device Capabilities). Default on:
     /// the switch only matters once the probe has shown root is really there.
     static let enabledKey = "agent.device.runAsRoot"
 

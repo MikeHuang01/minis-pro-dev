@@ -28,8 +28,13 @@ check("missing/unsupported transcript tails surface an error", resume.contains("
       && resume.contains("cannot be resumed from its current message"))
 check("slot cancellation restores the resume affordance", resume.contains("guard let slotLease = await self.acquireSessionSlot(resumeSid) else {")
       && resume.contains("self.canResume = true\n                self.errorMessage = AppLocalized(\"Could not start the interrupted task."))
+check("user Stop wins during resume slot wait", resume.contains("if self.userDidCancel {\n                    self.finishStoppedTurn()\n                    return\n                }")
+      && resume.contains("guard !Task.isCancelled else { return }"))
 check("kernel failure leaves the interrupted task resumable", resume.contains("self.errorMessage = \"Kernel not available: \\(msg)\"\n                self.isProcessing = false\n                self.canResume = true"))
 check("loop failure surfaces error and preserves retry", resume.contains("self.canResume = true\n                    self.errorMessage = displayDesc"))
+check("normal no-content resume return stays recoverable", resume.contains("runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)")
+      && resume.contains("The interrupted task produced no new content. Tap Resume to try again.")
+      && resume.contains("self.canResume = true"))
 check("only terminal checkpoint is bypassed for unanswered user tail",
       resume.contains("let unansweredUserTail = messages.last?.role == .user")
       && resume.contains("case .terminal where unansweredUserTail:")

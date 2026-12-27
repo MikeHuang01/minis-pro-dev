@@ -79,7 +79,8 @@ check("the native Button press preference paints the full row without an extra g
        && !row.contains("settingsRowPressFeedback()"))
 check("the disclosure chevron stays for sighted users, is hidden from VoiceOver and opens the detail",
       row.contains("Image(systemName: CompatSymbol.resolve(\"chevron.right\"))")
-      && row.contains(".onTapGesture { onOpenSkill?(skill.id) }")
+      && row.contains("onOpenSkill?(skill.id)") && !row.contains(".onTapGesture")
+      && row.contains(".frame(width: 44, height: 44)")
       && row.contains(".accessibilityHidden(true)"))
 check("the source URL context menu and swipe-to-delete stay on the row",
       row.contains(".modifier(SkillSourceURLContextMenu(url: skill.importSource.copyableURL) {")

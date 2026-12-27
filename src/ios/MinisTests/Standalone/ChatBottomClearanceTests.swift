@@ -42,28 +42,28 @@ func floatingBarClearance(measured: CGFloat, bleed: CGFloat = shadowBleed) -> CG
     measured > 0 ? measured + bleed : 0
 }
 func bottomPad(inputBar: CGFloat, barMeasured: CGFloat, absorbed: CGFloat = 0) -> CGFloat {
-    inputBar + floatingBarClearance(measured: barMeasured) + 8 - absorbed
+    inputBar + floatingBarClearance(measured: barMeasured) + 24 - absorbed
 }
 func insetBarHeight(measured: CGFloat, hasBar: Bool) -> CGFloat {
     guard hasBar else { return 0 }
     return measured > 0 ? measured : minimumBarHeight
 }
 
-print("[1] Bar hidden → plain composer inset, no leftover gap")
-check("no bar: inset is composer + 8 only",
-      near(bottomPad(inputBar: 110, barMeasured: 0), 118))
+print("[1] Bar hidden → plain composer inset keeps natural clearance")
+check("no bar: inset keeps 24pt natural clearance",
+      near(bottomPad(inputBar: 110, barMeasured: 0), 134))
 check("no bar: no shadow bleed is reserved",
       near(floatingBarClearance(measured: 0), 0))
 check("hidden bar reports 0 even if a stale measurement lingers",
       near(insetBarHeight(measured: 40, hasBar: false), 0))
 
 print("[2] Bar visible → bar + shadow bleed + breathing room")
-check("collapsed bar (38pt): inset clears bar, bleed and 8pt gap",
-      near(bottomPad(inputBar: 110, barMeasured: minimumBarHeight), 110 + 38 + 8 + 8))
-check("bar alone clears the old 8pt-only inset by the bleed",
-      bottomPad(inputBar: 110, barMeasured: 38) - (110 + 38 + 8) == shadowBleed)
+check("collapsed bar (38pt): inset clears bar, bleed and natural 24pt gap",
+      near(bottomPad(inputBar: 110, barMeasured: minimumBarHeight), 110 + 38 + 8 + 24))
+check("bar adds its height and bleed to the 24pt no-bar clearance",
+      bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0) == 38 + shadowBleed)
 check("with preview thumbnail the taller bar is used",
-      near(bottomPad(inputBar: 110, barMeasured: thumbnailBarHeight), 110 + 65 + 8 + 8))
+      near(bottomPad(inputBar: 110, barMeasured: thumbnailBarHeight), 110 + 65 + 8 + 24))
 check("thumbnail toggle changes the inset by exactly the bar growth",
       near(bottomPad(inputBar: 110, barMeasured: 65) - bottomPad(inputBar: 110, barMeasured: 38), 27))
 
@@ -73,13 +73,14 @@ check("has bar but measured 0 → minimum height",
 check("measured height wins once it lands",
       near(insetBarHeight(measured: thumbnailBarHeight, hasBar: true), thumbnailBarHeight))
 check("first-frame inset already clears the bar",
-      near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 0, hasBar: true)), 110 + 38 + 8 + 8))
+      near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 0, hasBar: true)), 110 + 38 + 8 + 24))
 
 print("[4] Composer shrink absorption still composes with the bar clearance")
 check("absorbed shrink is subtracted from the total",
-      near(bottomPad(inputBar: 110, barMeasured: 38, absorbed: 12), 110 + 38 + 8 + 8 - 12))
-check("bar disappearing releases all bar space (no double gap)",
-      near(bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0), 38 + 8))
+      near(bottomPad(inputBar: 110, barMeasured: 38, absorbed: 12), 110 + 38 + 8 + 24 - 12))
+check("bar disappearing releases only bar-specific space, leaving 24pt natural gap",
+      near(bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0), 38 + 8)
+      && near(bottomPad(inputBar: 110, barMeasured: 0) - 110, 24))
 
 // MARK: - Source pins
 let list = source("Agent/MessageList/CollectionViewMessageListV3/CollectionViewMessageListV3.swift")
@@ -89,14 +90,16 @@ let controls = source("Views/Chat/AIChatView/AIChatView+ComposerControls.swift")
 let thinking = source("Views/Chat/AIChatView/Composer/ThinkingStrengthButton.swift")
 let mic = source("Views/Chat/AIChatView/Composer/MicButton.swift")
 let toolSheet = source("Views/Chat/ToolLiveSheet.swift")
+let footer = source("Agent/MessageList/CollectionViewMessageListV3/Cells/BridgedAssistantFooterV3.swift")
+let bridgeUpdates = source("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+BridgeUpdates.swift")
 
 print("[5] List inset source")
 check("shadow bleed is a named constant",
       list.contains("static let floatingBarShadowBleed: CGFloat = 8"))
 check("clearance is added only when the bar is present",
       list.contains("let floatingBarClearance = floatingBarHeight > 0\n            ? floatingBarHeight + Self.floatingBarShadowBleed\n            : 0"))
-check("bottomPad keeps the composer height, breathing room and shrink absorption",
-      list.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 8 - coord.composerShrink.absorbed"))
+check("bottomPad keeps the composer height, natural clearance and shrink absorption",
+      list.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 24 - coord.composerShrink.absorbed"))
 check("growing inset re-pins only for a follower or a near-bottom reader (history is never yanked)",
       list.contains("if coord.scrollMode == .autoScrolling || wasNearBottomBefore {"))
 check("bar growth re-pins without the shrink glide (glide only when the inset shrank)",
@@ -145,6 +148,27 @@ check("outline colour token is unchanged",
       source("Views/Chat/AIChatView/Support/ChatColors.swift").contains("static let inputIconBorder = Color(UIColor { traits in"))
 check("bar still sits in the composer overlay stack above the input bar",
       chat.contains("floatingToolPreview\n                                // [T-in-chat-search] Leaves with the composer while searching."))
+
+print("[8] Safe retry for an interrupted plain-text tail")
+check("Resume remains separate and Retry is shown only for a non-empty all-text assistant reply",
+      footer.contains("static func canSafelyRetryPlainReply(_ message: ChatMessage) -> Bool")
+      && footer.contains("message.blocks.allSatisfy")
+      && footer.contains("message.blocks.contains")
+      && footer.contains("if Self.canSafelyRetryPlainReply(message), let onRetry = bridge.onRetry"))
+check("resume and retry are independent actions in the interruption banner",
+      footer.contains("if let onResume = bridge.onResume")
+      && footer.contains("if Self.canSafelyRetryPlainReply(message), let onRetry = bridge.onRetry")
+      && footer.contains("Button(action: onRetry)"))
+check("footer height shape tracks when the safe retry affordance appears",
+      bridgeUpdates.contains("let canSafelyRetryPlainReply: Bool")
+      && bridgeUpdates.contains("canSafelyRetryPlainReply = bridge.canResume && bridge.onRetry != nil && BridgedAssistantFooterV3.canSafelyRetryPlainReply(message)")
+      && bridgeUpdates.contains("vm.messages.dropLast().last?.id == questionID")
+      && bridgeUpdates.contains("retryMsg(questionID)"))
+check("dynamic footer re-layout re-pins only an auto-following, idle list",
+      bridgeUpdates.contains("let shouldFollowFooterRelayout = isLast && scrollMode == .autoScrolling")
+      && bridgeUpdates.contains("guard let self, self.scrollMode == .autoScrolling")
+      && bridgeUpdates.contains("!cv.isTracking, !cv.isDragging, !cv.isDecelerating")
+      && bridgeUpdates.contains("cv.contentOffset.y = maxOffset"))
 
 print(failures == 0 ? "ALL PASSED" : "❌ \(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

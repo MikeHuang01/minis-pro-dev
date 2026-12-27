@@ -28,7 +28,7 @@ check("Search API Settings row is a Button opening a lazy sheet",
       tools.contains("@State private var showWebSearchSettings = false")
       && tools.contains("showWebSearchSettings = true")
       && tools.contains(".sheet(isPresented: $showWebSearchSettings)")
-      && tools.contains("CompatNavigationStack {\n                WebSearchSettingsView()"))
+      && tools.contains("CompatNavigationStack {\n                WebSearchSettingsView(onSourceChange: refreshWebSearchSourceStatus)"))
 check("WebSearchSettingsView receives a Done toolbar button",
       tools.contains("struct WebSearchSettingsView: View {")
       && tools.contains("@Environment(\\.presentationMode) private var presentationMode")
@@ -38,8 +38,8 @@ check("WebSearchSettingsView snapshots groups/instances and adapter state on app
       tools.contains("@State private var groups: [ModelGroup] = []")
       && tools.contains("@State private var instances: [ProviderInstance] = []")
       && tools.contains("@State private var nativeAdapterAvailable = false")
-      && tools.contains("ForEach(groups) { group in")
       && tools.contains("ForEach(instances) { instance in")
+      && tools.contains("ForEach(webSearchGroups) { group in Text(group.name).tag(group.id) }")
       && tools.contains("groups = store.config.modelGroups")
       && tools.contains("instances = store.config.instances")
       && tools.contains("nativeAdapterAvailable = WebSearchSettings.anyNativeAdapterAvailable"))

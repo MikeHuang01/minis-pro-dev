@@ -123,14 +123,16 @@ struct TokenUsageSheet: View {
                 Section(header: Text(LKey("Cache (Session Total)"))) {
                     StatRow(label: LKey("Cache Read"), value: formatted(s.cacheRead), icon: "arrow.triangle.2.circlepath")
                     StatRow(label: LKey("Cache Write"), value: formatted(s.cacheWrite), icon: "square.and.arrow.down")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Label(LKey("Cache classification"), systemImage: CompatSymbol.resolve("info.circle"))
-                            .font(.subheadline)
-                        Text(AppLocalized("Provider-reported buckets; next-request estimate separate"))
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.leading, 22)
+                    Label {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(LKey("Cache classification"))
+                            Text(AppLocalized("Provider-reported buckets; next-request estimate separate"))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } icon: {
+                        Image(systemName: CompatSymbol.resolve("info.circle"))
                     }
                     // [T-ios-token-usage-cache-hit-rate] Cache hit rate = cache read
                     // over total input (incl. cache) — the same denominator as the

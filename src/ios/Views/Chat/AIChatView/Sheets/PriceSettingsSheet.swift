@@ -44,7 +44,13 @@ enum PriceCatalogFormat {
         let cacheRead = rateText(q.cacheReadPerMillion)
         let cacheWrite = rateText(q.cacheWritePerMillion)
         let output = rateText(q.outputPerMillion)
-        return AppLocalized("Input \(input) · Cache read \(cacheRead) · Cache write \(cacheWrite) · Output \(output) · \(q.currency) per 1M tokens")
+        let line = AppLocalized("Input \(input) · Cache read \(cacheRead) · Cache write \(cacheWrite) · Output \(output) · \(q.currency) per 1M tokens")
+        // Keep the unit word glued to the number on a narrow row, so a Chinese
+        // line ending "… 100 万 Token" never strands "Token" on its own line.
+        // A non-breaking space is invisible and does not change the title size.
+        return line
+            .replacingOccurrences(of: "\u{0020}Token", with: "\u{00A0}Token")
+            .replacingOccurrences(of: "\u{0020}tokens", with: "\u{00A0}tokens")
     }
 
     /// Estimated cost amount: 4 decimals, or 6 for tiny non-zero amounts so a
@@ -165,7 +171,6 @@ struct PriceSettingsSheet: View {
                 PriceInfoRow(title: LKey("Price source"), value: PriceCatalogFormat.sourceLabel(resolved))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(LKey("Rates"))
-                        .font(.subheadline)
                     Text(verbatim: PriceCatalogFormat.quoteLine(resolved.quote))
                         .font(.caption)
                         .foregroundColor(.secondary)

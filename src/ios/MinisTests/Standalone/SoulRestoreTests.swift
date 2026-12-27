@@ -41,13 +41,18 @@ precondition(firstRequest.contains("await memorySaveTask?.value") &&
              firstRequest.contains("await ChatStore.shared.getMemoryEnabled(sessionId: sid)") &&
              firstRequest.contains("if revision == memoryPreferenceRevision { memoryEnabled = preference }"))
 precondition(loop.contains("var promptMemoryKey = systemPromptFreezeKey"))
+precondition(loop.contains("var webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)"))
+precondition(loop.contains("? webSearchAvailabilityKey(currentEntryId: activeEntryId)"))
 precondition(promptSource.contains("MemoryInjectionPolicy.signature(sessionId: memoryScopeID)"))
 let beforeDispatch = section(loop, "let currentMemoryKey = systemPromptFreezeKey",
                              "let dispatchInputTokens = recordContextDispatch(history: contextHistory, model: activeModel)")
 let refreshSteps = [
-    "if promptMemoryKey != currentMemoryKey {", "promptMemoryKey = currentMemoryKey",
+    "let memoryChanged = promptMemoryKey != currentMemoryKey",
+    "let webSearchChanged = helperConfig == nil && webSearchKey != currentWebSearchKey",
+    "if memoryChanged || webSearchChanged {",
+    "if memoryChanged {", "promptMemoryKey = currentMemoryKey",
     "systemPromptStable = stableSystemPrompt", "userSystemPrompt = baseSystemPrompt + Self.modelPromptFragments(activeModel)",
-    "+ memoryStatusFragment + webSearchStatusFragment(currentEntryId: activeEntryId)",
+    "+ memoryStatusFragment + activeWebSearchStatus",
     "if !tools.isEmpty { tools = makeAgentTools() }",
     "contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)"
 ]

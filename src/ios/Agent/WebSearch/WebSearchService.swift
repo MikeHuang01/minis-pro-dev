@@ -7,6 +7,10 @@ enum WebSearchSettings {
     static let sourceKey = "chat.tools.webSearchSource"
     static let overridePrefix = "webSearch.adapterOverride."
     static let providerEnabledPrefix = "webSearch.providerEnabled."
+    /// Bumped when the independent Search API credential changes. The agent
+    /// loop uses this cheap revision in its per-request availability key so it
+    /// does not re-read Keychain on every model iteration.
+    @MainActor private(set) static var availabilityRevision: UInt = 0
     private static let keychainInstance = "web-search-global"
     private static let keychainAccount = "web-search-api-key"
     /// Keychain account for a bearer token pasted via "Configure Manually"
@@ -19,13 +23,18 @@ enum WebSearchSettings {
         Provider(rawValue: UserDefaults.standard.string(forKey: providerKey) ?? "tavily") ?? .tavily
     }
     static var apiKey: String { ProviderKeychainHelper.loadOAuthString(instanceId: keychainInstance, account: keychainAccount) ?? "" }
-    static func saveAPIKey(_ value: String) {
+    @MainActor static func saveAPIKey(_ value: String) {
         if value.isEmpty { ProviderKeychainHelper.deleteOAuthString(instanceId: keychainInstance, account: keychainAccount) }
         else { ProviderKeychainHelper.saveOAuthString(value, instanceId: keychainInstance, account: keychainAccount) }
+        availabilityRevision &+= 1
     }
     static var source: String { UserDefaults.standard.string(forKey: sourceKey) ?? "follow" }
     static func adapterOverride(providerId: String) -> String {
         UserDefaults.standard.string(forKey: overridePrefix + providerId) ?? "automatic"
+    }
+    @MainActor static func setAdapterOverride(_ value: String, providerId: String) {
+        UserDefaults.standard.set(value, forKey: overridePrefix + providerId)
+        availabilityRevision &+= 1
     }
     /// Provider-level opt-out. A missing value follows the pre-existing
     /// automatic adapter result (unsupported providers default off).
@@ -60,6 +69,30 @@ enum WebSearchSettings {
     }
     @MainActor static func setProviderEnabled(_ enabled: Bool, providerId: String) {
         UserDefaults.standard.set(enabled, forKey: providerEnabledPrefix + providerId)
+        availabilityRevision &+= 1
+    }
+    /// Stable, cheap key for the per-request tool-schema/status refresh. It
+    /// includes the chosen entry/source and all config/credential/settings
+    /// epochs, but deliberately does not resolve adapters or touch Keychain.
+    @MainActor static func availabilityKey(currentEntryId: String?, store: ProviderConfigStore = .shared) -> String {
+        let candidateIds: [String]
+        if source == "follow" {
+            candidateIds = currentEntryId.flatMap { store.entry(for: $0) }.map { [$0.providerInstanceId] } ?? []
+        } else {
+            candidateIds = store.config.modelGroups.first(where: { $0.id == source })?.memberEntryIds.compactMap {
+                store.entry(for: $0)?.providerInstanceId
+            } ?? []
+        }
+        let providerSettings = Array(Set(candidateIds)).sorted().map { id in
+            let override = UserDefaults.standard.string(forKey: overridePrefix + id) ?? "automatic"
+            let enabled = UserDefaults.standard.object(forKey: providerEnabledPrefix + id).map { _ in
+                UserDefaults.standard.bool(forKey: providerEnabledPrefix + id) ? "on" : "off"
+            } ?? "auto"
+            return "\(id)=\(override),\(enabled)"
+        }.joined(separator: ";")
+        return [currentEntryId ?? "nil", source, AgentToolSwitch.webSearch.isEnabled ? "global-on" : "global-off",
+                String(store.configRevision), String(store.authRevision), String(availabilityRevision),
+                UserDefaults.standard.string(forKey: providerKey) ?? "tavily", providerSettings].joined(separator: "|")
     }
     @MainActor static var anyNativeAdapterAvailable: Bool {
         let store = ProviderConfigStore.shared
@@ -84,22 +117,95 @@ enum WebSearchSettings {
     @available(*, deprecated, renamed: "anyNativeAdapterAvailable")
     @MainActor static var currentModelHasAdapter: Bool { anyNativeAdapterAvailable }
     @MainActor static func isAvailable(currentEntryId: String?) -> Bool {
-        let store = ProviderConfigStore.shared
-        if source != "follow" {
-            guard let group = store.config.modelGroups.first(where: { $0.id == source }) else { return false }
-            return group.memberEntryIds.contains { id in
-                guard let entry = store.entry(for: id),
-                      let instance = store.instance(for: entry.providerInstanceId),
-                      instance.isEnabled, isProviderEnabled(providerId: instance.id) else { return false }
-                return isAdapterUsable(override: adapterOverride(providerId: instance.id),
-                                       instance: instance, modelId: entry.model.id)
+        resolveSourceAvailability(currentEntryId: currentEntryId).isAvailable
+    }
+
+    struct SourceAvailability {
+        let sourceName: String
+        let entries: [ModelEntry]
+        let reason: String
+        let isPreview: Bool
+        var isAvailable: Bool { !entries.isEmpty }
+    }
+
+    /// Resolve settings and runtime from the same candidate list. The fallback
+    /// order is only from the explicitly selected source; `follow` stays on the
+    /// current chat model. Group order is retained for compatibility with the
+    /// source picker contract and is never expanded to another group/source.
+    @MainActor static func resolveSourceAvailability(currentEntryId: String?, store: ProviderConfigStore = .shared) -> SourceAvailability {
+        guard AgentToolSwitch.webSearch.isEnabled else {
+            return SourceAvailability(sourceName: AppLocalized("Web Search"), entries: [],
+                                      reason: AppLocalized("Web Search is turned off."), isPreview: currentEntryId == nil)
+        }
+        if source == "follow" {
+            guard let currentEntryId, let entry = store.entry(for: currentEntryId) else {
+                return SourceAvailability(sourceName: AppLocalized("Follow Current Model"), entries: [],
+                                          reason: AppLocalized("Availability depends on the current chat model."), isPreview: currentEntryId == nil)
+            }
+            let reason = candidateUnavailableReason(entry, store: store)
+            return SourceAvailability(sourceName: AppLocalized("Follow Current Model"),
+                                      entries: reason == nil ? [entry] : [],
+                                      reason: reason ?? String(format: AppLocalized("Ready: %@."), store.instance(for: entry.providerInstanceId)?.label ?? entry.model.displayName),
+                                      isPreview: false)
+        }
+        guard let group = store.config.modelGroups.first(where: { $0.id == source }) else {
+            return SourceAvailability(sourceName: AppLocalized("Selected model group"), entries: [],
+                                      reason: AppLocalized("The selected model group is no longer available."), isPreview: currentEntryId == nil)
+        }
+        let candidates = group.memberEntryIds.compactMap { store.entry(for: $0) }
+        guard !candidates.isEmpty else {
+            return SourceAvailability(sourceName: group.name, entries: [], reason: AppLocalized("This model group has no entries."), isPreview: currentEntryId == nil)
+        }
+        var usable: [ModelEntry] = []
+        var lastReason = AppLocalized("No enabled model has a usable Web Search backend.")
+        for entry in candidates {
+            if let unavailable = candidateUnavailableReason(entry, store: store) {
+                lastReason = unavailable
+            } else {
+                usable.append(entry)
             }
         }
-        guard let entry = currentEntryId.flatMap({ store.entry(for: $0) }),
-              let instance = store.instance(for: entry.providerInstanceId),
-              instance.isEnabled, isProviderEnabled(providerId: instance.id) else { return false }
-        return isAdapterUsable(override: adapterOverride(providerId: instance.id),
-                               instance: instance, modelId: entry.model.id)
+        if let first = usable.first {
+            let label = store.instance(for: first.providerInstanceId)?.label ?? first.model.displayName
+            let availableNames = usable.compactMap { store.instance(for: $0.providerInstanceId)?.label }
+            let readyReason = String(format: AppLocalized("Ready: %@."), label)
+            let groupReason = usable.count > 1
+                ? AppLocalized("If this search fails, the selected group tries available members in configured order; each request may incur separate charges.")
+                : AppLocalized("No other available model in the selected group will be tried.")
+            return SourceAvailability(sourceName: group.name, entries: usable,
+                                      reason: readyReason + " " + groupReason + (availableNames.isEmpty ? "" : " " + String(format: AppLocalized("Available providers: %@."), availableNames.joined(separator: ", "))),
+                                      isPreview: currentEntryId == nil)
+        }
+        return SourceAvailability(sourceName: group.name, entries: [], reason: lastReason, isPreview: currentEntryId == nil)
+    }
+
+    /// The settings screen has no session. Resolve exactly one new-chat
+    /// default, never an unrelated provider just because it offers search.
+    @MainActor static func resolvePreviewAvailability(store: ProviderConfigStore = .shared) async -> SourceAvailability {
+        let follows = source == "follow"
+        let entry = follows && AgentToolSwitch.webSearch.isEnabled
+            ? await AIChatViewModel.defaultEntryPreview(store: store)?.entry : nil
+        let status = resolveSourceAvailability(currentEntryId: entry?.id, store: store)
+        return SourceAvailability(sourceName: status.sourceName, entries: status.entries,
+                                  reason: status.reason, isPreview: source == "follow")
+    }
+
+    @MainActor static func candidateUnavailableReason(_ entry: ModelEntry, store: ProviderConfigStore) -> String? {
+        do { try Task.checkCancellation() } catch { return AppLocalized("Search cancelled.") }
+        guard let instance = store.instance(for: entry.providerInstanceId) else {
+            return AppLocalized("A model's provider is unavailable.")
+        }
+        guard !entry.isHidden else { return AppLocalized("This model is hidden.") }
+        guard instance.isEnabled else { return String(format: AppLocalized("%@ is disabled."), instance.label) }
+        let override = adapterOverride(providerId: instance.id)
+        let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: entry.model.id)
+        guard adapter != "off", !adapter.isEmpty else {
+            return String(format: AppLocalized("Web Search is off for %@."), instance.label)
+        }
+        guard isAdapterUsable(override: override, instance: instance, modelId: entry.model.id) else {
+            return String(format: AppLocalized("No usable search backend for %@. Check its API address, sign-in, provider search switch, and Search API key."), instance.label)
+        }
+        return nil
     }
 
     /// Offer only enabled, routable adapters. A relay with unknown capabilities
@@ -200,17 +306,13 @@ enum WebSearchService {
         let rawCount: Int = (args["max_results"] as? NSNumber)?.intValue
             ?? ((args["max_results"] as? String).flatMap { Int($0) } ?? 5)
         let count = WebSearchPolicy.clampedResultCount(rawCount)
-        let store = ProviderConfigStore.shared
         let follow = WebSearchSettings.source == "follow"
-        let candidates: [ModelEntry]
-        if follow {
-            candidates = currentEntryId.flatMap { store.entry(for: $0) }.map { [$0] } ?? []
-        } else if let group = store.config.modelGroups.first(where: { $0.id == WebSearchSettings.source }) {
-            candidates = group.memberEntryIds.compactMap { store.entry(for: $0) }
-        } else {
-            candidates = []
+        let selected = WebSearchSettings.resolveSourceAvailability(currentEntryId: currentEntryId)
+        let candidates = selected.entries
+        guard !candidates.isEmpty else {
+            return Result(output: "Error: \(selected.reason)", success: false)
         }
-        if candidates.isEmpty { return Result(output: unavailableText, success: false) }
+        let store = ProviderConfigStore.shared
         var errors: [String] = []
         // [R18-N1] One dedupe ledger and one wall-clock budget for THIS call.
         //
@@ -234,18 +336,16 @@ enum WebSearchService {
         let independentRoute = WebSearchAttemptDeduper.normalizeRoute(
             NetworkRuntime.shared.snapshot.route(for: NetworkSessionFactory.ambientTag).raw)
         for entry in candidates {
-            guard let instance = store.instance(for: entry.providerInstanceId) else { continue }
-            guard instance.isEnabled else { errors.append("\(instance.label): provider disabled"); continue }
+            do { try budget.checkCancellation() } catch { return Result(output: "Search cancelled.", success: false) }
+            guard let instance = store.instance(for: entry.providerInstanceId) else {
+                errors.append(AppLocalized("Provider is unavailable.")); continue
+            }
+            guard instance.isEnabled else { errors.append(String(format: AppLocalized("%@ is disabled."), instance.label)); continue }
             let override = WebSearchSettings.adapterOverride(providerId: instance.id)
             let adapter = resolvedAdapter(override: override, instance: instance, modelId: entry.model.id)
-            guard WebSearchSettings.isProviderEnabled(providerId: instance.id) else {
-                if follow { return Result(output: unavailableText, success: false) }
-                errors.append("\(instance.label): provider web search disabled")
-                continue
-            }
-            if adapter == "off" || adapter.isEmpty {
-                if follow { return Result(output: unavailableText, success: false) }
-                errors.append("\(instance.label): adapter off")
+            if let unavailable = WebSearchSettings.candidateUnavailableReason(entry, store: store) {
+                errors.append(unavailable)
+                if follow { return Result(output: "Error: \(unavailable)", success: false) }
                 continue
             }
             // Cancellation and the call's total budget are checked before every
@@ -284,9 +384,8 @@ enum WebSearchService {
                 case .outOfTime(let message): errors.append(message)
                 }
             } else if WebSearchPolicy.nativeAdapters.contains(adapter) {
-                // Native search is provider-hosted: the route is the provider's
-                // own tag, and two entries of the same provider with the same
-                // model id resolve to the identical request.
+                // Native search is provider-hosted. The same provider/adapter
+                // route is deduped exactly once per query in this call.
                 let route = NetworkSessionFactory.tag(forProvider: instance.id)
                 let key = WebSearchAttemptDeduper.key(adapter: adapter,
                                                       configGeneration: configGeneration,

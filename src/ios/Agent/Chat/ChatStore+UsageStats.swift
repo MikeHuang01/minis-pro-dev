@@ -141,9 +141,14 @@ extension ChatStore {
         return rows
     }
 
-    /// Cheap candidate check for the Usage page's all-time empty state. This
-    /// deliberately does not claim that a candidate is a valid counted row;
-    /// callers must still run the exact usage parser before caching `true`.
+    /// Cheap CANDIDATE check for the Usage page's all-time empty state. It only
+    /// proves that some `token_usage` row exists; it deliberately does NOT
+    /// claim that row is a valid counted row. Callers must still run the exact
+    /// `UsageAggregator` parser before showing usage — this is important
+    /// because the SQLite JSON1 functions (`json_valid`/`json_type`) are not
+    /// guaranteed on every runtime build (see ChatStore+Search's prepare-time
+    /// JSON1 fallback), so a JSON-level filter here could silently hide real
+    /// usage when JSON1 is unavailable.
     func hasUsageRows() -> Bool {
         let sql = "SELECT EXISTS(SELECT 1 FROM messages WHERE token_usage IS NOT NULL LIMIT 1)"
         var stmt: OpaquePointer?

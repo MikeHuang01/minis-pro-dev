@@ -206,13 +206,18 @@ check("Settings view normalizes the saved key and refreshes its credential snaps
       viewBodySource.contains("let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)")
       && viewBodySource.contains("WebSearchSettings.saveAPIKey(trimmed)")
       && viewBodySource.contains("refreshCredentialSnapshot()")
-      && webSearchSettingsView.contains("private func refreshCredentialSnapshot() {\n        apiKey = WebSearchSettings.apiKey\n        nativeAdapterAvailable = WebSearchSettings.anyNativeAdapterAvailable\n    }"))
+      && viewBodySource.contains("onSourceChange?()")
+      && webSearchSettingsView.contains("groups = store.config.modelGroups")
+      && webSearchSettingsView.contains("sourceStatus = WebSearchSettings.resolveSourceAvailability(currentEntryId: nil, store: store)")
+      && webSearchSettingsView.contains("private func refreshCredentialSnapshot() {\n        apiKey = WebSearchSettings.apiKey\n        nativeAdapterAvailable = WebSearchSettings.anyNativeAdapterAvailable\n        sourceStatus = WebSearchSettings.resolveSourceAvailability(currentEntryId: nil)\n    }"))
 let overridePickerStart = viewBodySource.range(of: "Section(header: Text(AppLocalized(\"Provider Adapter Overrides\"))")
 let overridePickerBody = overridePickerStart.map { String(viewBodySource[$0.lowerBound...]) } ?? ""
-check("Adapter override change refreshes the availability snapshot instead of leaving it stale",
+check("Adapter override goes through the revisioned settings API and refreshes the availability snapshot",
       overridePickerBody.contains("set: { newValue in")
-      && overridePickerBody.contains("UserDefaults.standard.set(newValue, forKey: WebSearchSettings.overridePrefix + instance.id)")
-      && overridePickerBody.contains("refreshCredentialSnapshot()"))
+      && overridePickerBody.contains("WebSearchSettings.setAdapterOverride(newValue, providerId: instance.id)")
+      && !overridePickerBody.contains("UserDefaults.standard.set(newValue, forKey: WebSearchSettings.overridePrefix + instance.id)")
+      && overridePickerBody.contains("refreshCredentialSnapshot()")
+      && overridePickerBody.contains("onSourceChange?()"))
 
 check("renamed anyNativeAdapterAvailable property and call sites exist",
       service.contains("static var anyNativeAdapterAvailable: Bool")

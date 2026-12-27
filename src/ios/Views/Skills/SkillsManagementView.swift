@@ -119,7 +119,7 @@ struct SkillsManagementView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 4) {
                                         Text(skill.name).font(.body)
-                                        skillFunctionBadge(for: skill)
+                                        sourceBadge(for: skill)
                                     }
                                     if !skill.description.isEmpty {
                                         Text(skill.description)
@@ -274,66 +274,78 @@ struct SkillsManagementView: View {
         }
     }
 
+    /// Icon shown beside a skill's name. [T-skill-source-icon-only]
+    ///
+    /// Purely a projection of the skill's REAL `importSource`. An earlier
+    /// revision also guessed a "function" icon from words in the name and
+    /// description (skill-creator → cube, pptx → rectangle, docx → richtext…),
+    /// which invented provenance the store never recorded and made a file or
+    /// session skill look first-party. That inference is gone: the icon now
+    /// says only WHERE the skill came from.
+    ///
+    /// Bot (the agent) is the built-in origin, so `.bundled` renders the green
+    /// box. Ordinary file imports and in-session creations are both non-bot
+    /// document origins and render the yellow doc. URL imports stay visually
+    /// distinguishable as a blue link.
     @ViewBuilder
-    private func importSourceBadge(_ source: SkillImportSource) -> some View {
-        switch source {
+    private func sourceBadge(for skill: Skill) -> some View {
+        let origin = Self.displayOrigin(for: skill)
+        switch origin {
         case .url:
             Image(systemName: CompatSymbol.resolve("link"))
                 .font(.caption2)
                 .foregroundColor(.blue)
-        case .file:
-            Image(systemName: CompatSymbol.resolve("doc"))
-                .font(.caption2)
-                .foregroundColor(.yellow)
-                .accessibilityLabel(Text(AppLocalized("File import")))
-        case .bundled:
-            Image(systemName: CompatSymbol.resolve("shippingbox"))
-                .font(.caption2)
-                .foregroundColor(.green)
-                .accessibilityLabel(Text(AppLocalized("Built-in")))
-        case .session:
-            // Legacy directory recovery can also assign .session. Never guess
-            // bundled provenance from a skill's name or rewrite its metadata.
-            Image(systemName: CompatSymbol.resolve("doc.text"))
-                .font(.caption2)
-                .foregroundColor(.orange)
-                .accessibilityLabel(Text(AppLocalized("Session created")))
-        }
-    }
-
-    /// Classifies the skill's function without changing its persisted import
-    /// provenance. Keep this badge next to (and separate from) the source badge.
-    @ViewBuilder
-    private func skillFunctionBadge(for skill: Skill) -> some View {
-        let identity = "\(skill.name) \(skill.description)".lowercased()
-        if identity.contains("skill-creator") || identity.contains("create a new skill") {
+                .accessibilityLabel(Text(AppLocalized("Imported from URL")))
+        case .builtInBot:
             Image(systemName: CompatSymbol.resolve("cube"))
                 .font(.caption2)
                 .foregroundColor(.green)
-                .accessibilityLabel(Text(AppLocalized("Skill creation")))
-        } else if identity.contains("pptx") || identity.contains("powerpoint") || identity.contains("presentation") {
-            Image(systemName: CompatSymbol.resolve("rectangle.on.rectangle"))
+                .accessibilityLabel(Text(Self.botAccessibilityLabel(for: skill)))
+        case .fileOrSession:
+            Image(systemName: CompatSymbol.resolve("doc"))
                 .font(.caption2)
-                .foregroundColor(.orange)
-                .accessibilityLabel(Text(AppLocalized("Presentation")))
-        } else if identity.contains("docx") || identity.contains("word document") {
-            Image(systemName: CompatSymbol.resolve("doc.richtext"))
-                .font(.caption2)
-                .foregroundColor(.blue)
-                .accessibilityLabel(Text(AppLocalized("Word document")))
-        } else if identity.contains("pdf") {
-            Image(systemName: CompatSymbol.resolve("doc.text.magnifyingglass"))
-                .font(.caption2)
-                .foregroundColor(.red)
-                .accessibilityLabel(Text(AppLocalized("PDF document")))
-        } else if identity.contains("xlsx") || identity.contains("spreadsheet") || identity.contains("excel") {
-            Image(systemName: CompatSymbol.resolve("tablecells"))
-                .font(.caption2)
-                .foregroundColor(.green)
-                .accessibilityLabel(Text(AppLocalized("Spreadsheet")))
-        } else {
-            importSourceBadge(skill.importSource)
+                .foregroundColor(.yellow)
+                .accessibilityLabel(Text(AppLocalized(Self.isSessionSource(skill.importSource) ? "Session created" : "File import")))
         }
+    }
+
+    enum DisplayOrigin { case url, builtInBot, fileOrSession }
+
+    /// Shipped values used ONLY as read-only evidence for the legacy orphan
+    /// row. The store remains the single writer of provenance.
+    static func isSessionSource(_ source: SkillImportSource) -> Bool {
+        if case .session = source { return true }
+        return false
+    }
+
+    /// Display-only projection of the persisted source. NEVER writes back.
+    ///
+    /// A legacy orphan scan registers every untracked SKILL.md it finds with
+    /// `.session` — including a copy of the shipped `skill-creator` that the
+    /// agent re-created on disk. The store keeps that truth (the row really is
+    /// a session row); only the ICON is restored, and only when the in-memory
+    /// body is byte-identical to the shipped one. Name, version and
+    /// description are user-editable text and can be copied by a hand-made
+    /// skill, so none of them is treated as proof.
+    static func displayOrigin(for skill: Skill) -> DisplayOrigin {
+        if case .url = skill.importSource { return .url }
+        if case .bundled = skill.importSource { return .builtInBot }
+        if isRestoredBundledBot(skill) { return .builtInBot }
+        return .fileOrSession
+    }
+
+    static func isRestoredBundledBot(_ skill: Skill) -> Bool {
+        guard isSessionSource(skill.importSource) else { return false }
+        return SkillStore.matchesShippedSkillCreatorBody(skill)
+    }
+
+    /// The icon may show the built-in cube for a legacy session row, but
+    /// VoiceOver must keep telling the REAL persisted origin.
+    static func botAccessibilityLabel(for skill: Skill) -> String {
+        if isSessionSource(skill.importSource) {
+            return AppLocalized("Session copy of a built-in skill")
+        }
+        return AppLocalized("Built-in")
     }
 }
 

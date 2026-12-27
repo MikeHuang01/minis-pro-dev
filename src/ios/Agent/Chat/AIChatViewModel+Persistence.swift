@@ -2147,15 +2147,20 @@ extension AIChatViewModel {
     /// No binding, model optimization freeze, or session creation from Settings.
     /// A load-balanced group may select another member for a real session id.
     static func contextDefaultPreview(store: ProviderConfigStore) async -> AutoCompactSetting.Preview? {
+        guard let resolved = await defaultEntryPreview(store: store) else { return nil }
+        let model = resolved.entry.model
+        return .init(name: model.displayName, native: model.contextWindowTokens, groupLimit: resolved.limit)
+    }
+
+    static func defaultEntryPreview(store: ProviderConfigStore) async -> (entry: ModelEntry, limit: Int?)? {
         if let id = store.defaultPrimaryGroupId, let group = store.group(for: id),
            let entryID = ModelGroupRouter.resolve(group: group, sessionId: "__resolve__", store: store),
            let entry = store.entry(for: entryID) {
-            return .init(name: entry.model.displayName, native: entry.model.contextWindowTokens,
-                         groupLimit: group.contextLimitTokens)
+            return (entry, group.contextLimitTokens)
         }
         let recent = await resolveLastUsedEntry(excludingSessionId: "", store: store)
         guard !Task.isCancelled, let entry = recent ?? resolveLatestProviderTextEntry(store: store) else { return nil }
-        return .init(name: entry.model.displayName, native: entry.model.contextWindowTokens, groupLimit: nil)
+        return (entry, nil)
     }
 
     /// [T-newchat-default-model-fallback-ios] Tier-2 helper: scan the most

@@ -61,9 +61,9 @@ check("the row's detail opener routes the skill id through the native button",
        && row.contains("} label: {")
        && row.contains(".buttonStyle(SkillRowSelectionStyle())")
        && row.contains(".listRowInsets(EdgeInsets())"))
- check("the row keeps the name, single function-or-source badge, 2-line description and the Toggle",
+ check("the row keeps the name, single source badge, 2-line description and the Toggle",
        row.contains("Text(skill.name).font(.body)")
-       && row.contains("skillFunctionBadge(for: skill)")
+       && row.contains("sourceBadge(for: skill)")
       && row.contains(".lineLimit(2)")
       && row.contains("Toggle(AppLocalized(\"\"), isOn: Binding("))
 let buttonStyleEnd = row.range(of: ".buttonStyle(SkillRowSelectionStyle())")?.upperBound
@@ -211,25 +211,68 @@ check("detail inherits the native Back button; only confirmed deletion explicitl
       && detail.contains("store.deleteSkill(skillId)\n                presentationMode.wrappedValue.dismiss()"))
 check("localized detail labels do not rely on CompatLabeledContent translating strings",
       ["Version", "Last Modified", "Source"].allSatisfy { detail.contains("CompatLabeledContent(AppLocalized(\"\($0)\")") })
-let sourceBadges = section(skills, from: "private func importSourceBadge(", to: "/// Classifies the skill's function") ?? ""
-let functionBadge = section(skills, from: "private func skillFunctionBadge(", to: "private struct SkillRowPressed:") ?? ""
-check("badges preserve source provenance and never infer built-in status from the name",
-       sourceBadges.contains("switch source") && sourceBadges.contains("case .session:")
-       && !sourceBadges.contains("skill.name") && !sourceBadges.contains("skill.description")
-       && sourceBadges.contains("resolve(\"doc.text\")") && sourceBadges.contains("resolve(\"doc\")")
-       && sourceBadges.contains("resolve(\"shippingbox\")") && sourceBadges.contains("resolve(\"link\")")
-       && !sourceBadges.contains("bubble.left")
-       && functionBadge.contains("importSourceBadge(skill.importSource)"))
-check("skill function badge is separate from source provenance and classifies common document skills",
-      row.contains("skillFunctionBadge(for: skill)")
-      && !row.contains("importSourceBadge(skill.importSource)")
-      && !functionBadge.isEmpty
-      && functionBadge.contains("identity.contains(\"skill-creator\")")
-      && functionBadge.contains("CompatSymbol.resolve(\"cube\")")
-      && functionBadge.contains("identity.contains(\"pptx\")")
-      && functionBadge.contains("identity.contains(\"docx\")")
-      && functionBadge.contains("identity.contains(\"pdf\")")
-      && functionBadge.contains("identity.contains(\"spreadsheet\")"))
+let sourceBadge = section(skills, from: "private func sourceBadge(", to: "enum DisplayOrigin") ?? ""
+let originLogic = section(skills, from: "static func displayOrigin(", to: "private struct SkillRowPressed:") ?? ""
+let skillStore = readIOS("Agent/Session/SkillStore.swift")
+check("the row shows a single source badge, not a name-keyword function badge",
+       row.contains("sourceBadge(for: skill)")
+       && !row.contains("skillFunctionBadge")
+       && !skills.contains("skillFunctionBadge")
+       && !skills.contains("identity.contains("))
+check("icon is projected only from the real importSource",
+       sourceBadge.contains("Self.displayOrigin(for: skill)")
+       && sourceBadge.contains("case .url:")
+       && sourceBadge.contains("case .builtInBot:")
+       && sourceBadge.contains("case .fileOrSession:")
+       && !sourceBadge.contains("skill.name")
+       && !sourceBadge.contains("skill.description"))
+check("built-in bot is a green line-art cube; file and session are a yellow doc; URL is a link",
+       sourceBadge.contains("CompatSymbol.resolve(\"cube\")")
+       && !sourceBadge.contains("CompatSymbol.resolve(\"square.fill\")")
+       && sourceBadge.contains(".foregroundColor(.green)")
+       && sourceBadge.contains("CompatSymbol.resolve(\"doc\")")
+       && sourceBadge.contains(".foregroundColor(.yellow)")
+       && sourceBadge.contains("CompatSymbol.resolve(\"link\")")
+       && sourceBadge.contains(".foregroundColor(.blue)"))
+check("bundled maps to the bot origin, plain sources fall through to the doc",
+       originLogic.contains("if case .bundled = skill.importSource { return .builtInBot }")
+       && originLogic.contains("if case .url = skill.importSource { return .url }")
+       && originLogic.contains("return .fileOrSession"))
+check("a legacy session row is restored as bot ONLY from a full shipped-body match",
+       originLogic.contains("if isRestoredBundledBot(skill) { return .builtInBot }")
+       && originLogic.contains("guard isSessionSource(skill.importSource) else { return false }")
+       && originLogic.contains("SkillStore.matchesShippedSkillCreatorBody(skill)"))
+check("name / version / description are NOT accepted as built-in proof",
+       !originLogic.contains("skill.version")
+       && !originLogic.contains("skill.description")
+       && !originLogic.contains("skill.name")
+       && !skills.contains("bundledBotDescriptionPrefix"))
+check("body match compares in-memory state against the shipped body, never a disk read",
+       skillStore.contains("nonisolated static func matchesShippedSkillCreatorBody(_ skill: Skill) -> Bool")
+       && skillStore.contains("nonisolated private static let shippedSkillCreatorBody: String =\n        parse(skillMD: skillCreatorContent).body")
+       && skillStore.contains("let shipped = Self.shippedSkillCreatorBody")
+       && skillStore.contains("guard skill.body.utf8.count == shipped.utf8.count else { return false }")
+       && skillStore.contains("return skill.body == shipped")
+       && !skillStore.contains("FileManager")
+       && !skillStore.contains("contentsOfFile")
+       && !skillStore.contains("Data(contentsOf:"))
+check("the shipped body is parsed ONCE, not per row / per scroll tick",
+       // exactly one definition of the cached shipped body
+       skillStore.components(separatedBy: "shippedSkillCreatorBody: String =").count - 1 == 1
+       // and the matcher reads the cache, never re-parses
+       && !skillStore.contains("let shipped = parse(")
+       // parse is a pure nonisolated function so the list render can call it
+       // from any context (no main-actor hop, no Swift 6 isolation error)
+       && skillStore.contains("nonisolated static func parse(skillMD rawContent: String) -> ParsedSkillMD")
+       && skillStore.contains("nonisolated private static let skillCreatorContent"))
+check("the restore is display-only and never rewrites persisted provenance",
+       !originLogic.contains(".session =")
+       && !originLogic.contains("dbUpdate")
+       && !skills.contains("importSource = .bundled"))
+check("VoiceOver keeps the real origin even when the icon is restored",
+       sourceBadge.contains("Self.botAccessibilityLabel(for: skill)")
+       && originLogic.contains("return AppLocalized(\"Session copy of a built-in skill\")")
+       && originLogic.contains("return AppLocalized(\"Built-in\")"))
 
 if failures > 0 {
     print("R15SkillsFreezeTests FAILED (\(failures))")

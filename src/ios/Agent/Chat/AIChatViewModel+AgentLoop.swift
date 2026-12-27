@@ -287,7 +287,12 @@ extension AIChatViewModel {
         // baseSystemPrompt mentions when memory is disabled). Deliberately
         // outside the freeze: one line, derived only from the per-session gate.
         userSystemPrompt += memoryStatusFragment
-        userSystemPrompt += webSearchStatusFragment(currentEntryId: resolveCurrentEntry()?.id)
+        var activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)
+        userSystemPrompt += activeWebSearchStatus
+        // The compact key tracks settings/config revisions without resolving
+        // adapters or reading Keychain. Full availability is recalculated only
+        // when the current entry or one of those revisions changes.
+        var webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)
 
         let promptBuildMs = (CFAbsoluteTimeGetCurrent() - loopSetupStart) * 1000
         logger.info("⏱️ [runAgentLoop] prompt build elapsed=\(String(format: "%.1f", promptBuildMs))ms history=\(self.agentHistory.count)")
@@ -1055,11 +1060,28 @@ extension AIChatViewModel {
             // A long tool turn can outlive the user's memory selection. Refresh
             // both prompt halves and schemas before the next model iteration.
             let currentMemoryKey = systemPromptFreezeKey
-            if promptMemoryKey != currentMemoryKey {
+            let currentWebSearchKey = helperConfig == nil
+                ? webSearchAvailabilityKey(currentEntryId: activeEntryId)
+                : webSearchKey
+            let memoryChanged = promptMemoryKey != currentMemoryKey
+            let webSearchChanged = helperConfig == nil && webSearchKey != currentWebSearchKey
+            if memoryChanged || webSearchChanged {
+                let priorWebSearchStatus = activeWebSearchStatus
+                webSearchKey = currentWebSearchKey
+                activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)
+                if memoryChanged {
                 promptMemoryKey = currentMemoryKey
                 systemPromptStable = stableSystemPrompt
                 userSystemPrompt = baseSystemPrompt + Self.modelPromptFragments(activeModel)
-                    + memoryStatusFragment + webSearchStatusFragment(currentEntryId: activeEntryId)
+                    + memoryStatusFragment + activeWebSearchStatus
+                } else if userSystemPrompt.hasSuffix(priorWebSearchStatus) {
+                    userSystemPrompt.removeLast(priorWebSearchStatus.count)
+                    userSystemPrompt += activeWebSearchStatus
+                } else {
+                    // Defensive recovery if another prompt rebuild changed the
+                    // suffix: preserve the current prompt and append one status.
+                    userSystemPrompt += activeWebSearchStatus
+                }
                 if !tools.isEmpty { tools = makeAgentTools() }
                 contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)
             }
@@ -1166,7 +1188,10 @@ extension AIChatViewModel {
                 // buildDynamicPrompt's `helperConfig?.parentSessionId ?? sessionId`,
                 // so a helper that falls back still sees its PARENT's skills.
                 userSystemPrompt += memoryStatusFragment
-                userSystemPrompt += webSearchStatusFragment(currentEntryId: resolveCurrentEntry()?.id)
+                activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)
+                userSystemPrompt += activeWebSearchStatus
+                webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)
+                if helperConfig == nil && !tools.isEmpty { tools = makeAgentTools() }
                 fallbackTrigger += 1
                 if !fallbackReasons.isEmpty {
                     // Resync the assistant message index by its stable id before

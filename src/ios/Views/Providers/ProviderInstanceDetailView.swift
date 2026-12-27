@@ -38,11 +38,9 @@ struct ProviderInstanceDetailView: View {
     @State private var showKeyRevealed = false
     @State private var webSearchRefresh = false
     @State private var definitionRefresh = false
-    /// Hidden provider models stay persisted and searchable, but are folded out
-    /// of the default detail list so visibility edits do not leave a long dimmed
-    /// tail on screen. Search temporarily reveals matching hidden entries.
+    /// Hidden provider models stay persisted but are folded out of the default
+    /// detail list to keep the visible model list compact.
     @State private var hiddenModelsExpanded = false
-    @State private var modelListSearch = ""
 
     private var instance: ProviderInstance? {
         store.instance(for: instanceId)
@@ -446,7 +444,11 @@ struct ProviderInstanceDetailView: View {
                 Button(AppLocalized("Add Custom Model")) {
                     showAddCustomModel = true
                 }
-                .buttonStyle(SettingsNavigationButtonStyle())
+                .buttonStyle(.plain)
+                .foregroundColor(.accentColor)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .padding(.horizontal, 20)
                 .listRowInsets(EdgeInsets())
             }
 
@@ -1101,39 +1103,8 @@ struct ProviderInstanceDetailView: View {
     @ViewBuilder
     private func modelListSection(_ instance: ProviderInstance) -> some View {
         let entries = store.entries(for: instance.id)
-        let matchingEntries = entries.filter { entry in
-            modelListSearch.isEmpty
-                || entry.model.displayName.localizedCaseInsensitiveContains(modelListSearch)
-                || entry.model.id.localizedCaseInsensitiveContains(modelListSearch)
-        }
-        let visibleEntries = matchingEntries.filter { !$0.isHidden }
-        let hiddenEntries = matchingEntries.filter(\.isHidden)
-
-        HStack(spacing: 8) {
-            Image(systemName: CompatSymbol.resolve("magnifyingglass"))
-                .foregroundColor(.secondary)
-            TextField(AppLocalized("Search models"), text: $modelListSearch)
-                .compat14TextInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityIdentifier("provider-model-search")
-                .onChange(of: modelListSearch) { query in
-                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        hiddenModelsExpanded = true
-                    }
-                }
-            if !modelListSearch.isEmpty {
-                Button {
-                    modelListSearch = ""
-                } label: {
-                    Image(systemName: CompatSymbol.resolve("xmark.circle.fill"))
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(AppLocalized("Clear Search"))
-            }
-        }
-        .font(.subheadline)
-        .padding(.vertical, 5)
+        let visibleEntries = entries.filter { !$0.isHidden }
+        let hiddenEntries = entries.filter(\.isHidden)
 
         if entries.isEmpty {
             VStack(spacing: 8) {
@@ -1161,17 +1132,14 @@ struct ProviderInstanceDetailView: View {
                     hiddenModelsExpanded.toggle()
                 }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: CompatSymbol.resolve(hiddenModelsExpanded ? "eye" : "eye.slash"))
-                        .foregroundColor(hiddenModelsExpanded ? .accentColor : .secondary)
-                    Text(hiddenModelsExpanded
-                         ? AppLocalized("Hide hidden models")
-                         : AppLocalized("Show hidden models"))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Text("\(hiddenEntries.count)")
-                        .font(.caption.monospacedDigit())
+                HStack(spacing: 6) {
+                    Image(systemName: CompatSymbol.resolve("eye.slash"))
+                        .font(.caption)
                         .foregroundColor(.secondary)
+                    Text(String(format: AppLocalized("Hidden models (%d)"), hiddenEntries.count))
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 0)
                     Image(systemName: CompatSymbol.resolve(hiddenModelsExpanded ? "chevron.up" : "chevron.down"))
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.secondary)
@@ -1181,20 +1149,13 @@ struct ProviderInstanceDetailView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("provider-hidden-models-toggle")
             .accessibilityValue("\(hiddenEntries.count)")
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
 
             if hiddenModelsExpanded {
                 ForEach(hiddenEntries) { entry in
                     modelEntryRow(entry, isHidden: entry.isHidden)
                 }
             }
-        }
-
-        if !modelListSearch.isEmpty && matchingEntries.isEmpty {
-            Text(AppLocalized("No matching models"))
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 8)
         }
     }
 
@@ -1204,7 +1165,7 @@ struct ProviderInstanceDetailView: View {
                 editingModelEntry = entry
             } label: {
                 HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 5) {
                             Text(entry.model.displayName)
                                 .font(.subheadline)
@@ -1241,7 +1202,7 @@ struct ProviderInstanceDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
-            .accessibilityLabel(AppLocalized("Edit Model: \(entry.model.displayName)"))
+            .accessibilityLabel(String(format: AppLocalized("Edit Model: %@"), entry.model.displayName))
 
             Button {
                 store.setModelEntryHidden(!entry.isHidden, entryId: entry.id, instanceId: entry.providerInstanceId)
@@ -1264,10 +1225,10 @@ struct ProviderInstanceDetailView: View {
             }
             .buttonStyle(.plain)
             .frame(minWidth: 32, minHeight: 32)
-            .accessibilityLabel(AppLocalized("Delete Model: \(entry.model.displayName)"))
+            .accessibilityLabel(String(format: AppLocalized("Delete Model: %@"), entry.model.displayName))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.leading, 20)
+        .padding(.trailing, 12)
         .listRowInsets(EdgeInsets())
         .contextMenu {
             Button {

@@ -67,7 +67,7 @@ check("entry matches neighboring height, stays compact, and keeps neutral press 
        && button.contains(".frame(width: 12, height: 12)")
        && button.contains(".contentShape(Capsule())")
        && button.contains("fill(ChatColors.inputIconBg)")
-       && button.contains("Capsule().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.75)")
+       && button.contains("Capsule().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.5)")
        && button.contains(".buttonStyle(PressHighlightButtonStyle(shape: Capsule()))")
        && pressStyle.contains("PressFeedback.overlayTint(colorScheme)")
        && pressStyle.contains("accessibilityReduceMotion")

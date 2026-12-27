@@ -32,6 +32,21 @@ extension AIChatView {
         return 0
     }
 
+    /// [T-chat-bottom-toolbar-clearance] Lowest height the floating tool bar
+    /// can occupy while it is on screen (ToolStatusBar's 38pt minimum). Used as
+    /// the list inset's share of the bar until the geometry callback lands, so
+    /// the very first layout of a turn already clears the bar instead of
+    /// letting the last line sit under it.
+    static let floatingBarMinimumHeight: CGFloat = 38
+
+    /// Height the message list must keep clear for the floating tool bar:
+    /// measured height when known, the shipped minimum while it is on screen
+    /// and unmeasured, and 0 when no bar is shown (no leftover gap).
+    static func floatingBarInsetHeight(measured: CGFloat, hasBar: Bool) -> CGFloat {
+        guard hasBar else { return 0 }
+        return measured > 0 ? measured : floatingBarMinimumHeight
+    }
+
     var messagesArea: some View {
         let hasFloatingPreview = !floatingToolBlocks.isEmpty
         return ZStack {
@@ -72,7 +87,8 @@ extension AIChatView {
                 },
                 onShareMessages: { messageId in openSharePicker(selecting: messageId) },
                 maxContentWidth: maxContentWidth ?? 0,
-                floatingBarHeight: floatingBarHeight,
+                floatingBarHeight: Self.floatingBarInsetHeight(measured: floatingBarHeight,
+                                                               hasBar: hasFloatingPreview),
                 inputBarHeight: inputBarHeight,
                 extraTopInset: Self.listTopInset(forTopBanners: topBannersHeight),
                 composerLiveHeight: composerLiveHeight

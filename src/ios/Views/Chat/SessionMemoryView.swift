@@ -25,13 +25,29 @@ struct SessionMemoryView: View {
                         set: { vm.setSessionMemoryEnabled($0) }
                     ))
                     .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)
-                    Button(AppLocalized("memory_session_reset")) {
-                        MemoryInjectionPolicy.resetSessionOverrides(sessionId: vm.memoryScopeID)
-                        vm.resetFrozenDynamicPrompt()
-                    }
-                    .disabled(vm.isHelper)
                 } footer: {
-                    Text(AppLocalized(masterEnabled ? "memory_session_scope" : "memory_global_off"))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(AppLocalized(masterEnabled ? "memory_session_scope" : "memory_global_off"))
+                        // [T-memory-reset-link-footer] The reset used to be a
+                        // full-width blue Button row above the explanation — a
+                        // primary action visually louder than the switches it
+                        // restores. It belongs with its explanation: small,
+                        // secondary, still tappable (44pt hit target) and
+                        // announced as a button to VoiceOver.
+                        Button {
+                            MemoryInjectionPolicy.resetSessionOverrides(sessionId: vm.memoryScopeID)
+                            vm.resetFrozenDynamicPrompt()
+                        } label: {
+                            Text(AppLocalized("memory_session_reset"))
+                                .font(.caption)
+                                .foregroundColor(.accentColor)
+                                .frame(minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isHelper)
+                        .accessibilityAddTraits(.isButton)
+                    }
                 }
                 // Section 1: Auto-injected memories
                 Section {
@@ -167,6 +183,7 @@ struct SessionMemoryView: View {
         let memDir = AIChatViewModel.minisMemoryPersistentDir
         let offDetail = AppLocalized("Off — not injected")
         let overLimitDetail = AppLocalized("On — over the 3-log limit, not injected")
+        let emptyDetail = AppLocalized("Empty")
 
         // SOUL.md — listed first because it's the identity/personality
         // layer that SystemPromptBuilder.identitySection() injects at
@@ -183,7 +200,9 @@ struct SessionMemoryView: View {
                 fileName: MemoryInjectionPolicy.soulFileName,
                 kind: .soul,
                 name: "SOUL.md",
-                detail: soulEnabled ? "\(lineCount) lines (full)" : offDetail,
+                detail: soulEnabled
+                    ? String(format: AppLocalized("%lld lines (full)"), Int64(lineCount))
+                    : offDetail,
                 icon: "person.fill",
                 content: content,
                 fileURL: soulURL,
@@ -195,7 +214,7 @@ struct SessionMemoryView: View {
             items.append(AutoItem(
                 fileName: MemoryInjectionPolicy.soulFileName,
                 kind: .soul,
-                name: "SOUL.md", detail: "Empty", icon: "person", content: "(empty)", fileURL: soulURL,
+                name: "SOUL.md", detail: emptyDetail, icon: "person", content: AppLocalized("(empty)"), fileURL: soulURL,
                 hasContent: false, isEnabled: soulEnabled, isInjected: false))
         }
 
@@ -211,7 +230,9 @@ struct SessionMemoryView: View {
                 fileName: MemoryInjectionPolicy.globalFileName,
                 kind: .global,
                 name: "GLOBAL.md",
-                detail: globalEnabled ? "\(lineCount) lines (full)" : offDetail,
+                detail: globalEnabled
+                    ? String(format: AppLocalized("%lld lines (full)"), Int64(lineCount))
+                    : offDetail,
                 icon: "star.fill",
                 content: content,
                 fileURL: globalURL,
@@ -223,7 +244,7 @@ struct SessionMemoryView: View {
             items.append(AutoItem(
                 fileName: MemoryInjectionPolicy.globalFileName,
                 kind: .global,
-                name: "GLOBAL.md", detail: "Empty", icon: "star", content: "(empty)", fileURL: globalURL,
+                name: "GLOBAL.md", detail: emptyDetail, icon: "star", content: AppLocalized("(empty)"), fileURL: globalURL,
                 hasContent: false, isEnabled: globalEnabled, isInjected: false))
         }
 
@@ -239,20 +260,29 @@ struct SessionMemoryView: View {
             } else if !candidate.isInjected {
                 detail = overLimitDetail
             } else if candidate.lineCount > 200 {
-                detail = "\(candidate.previewLineCount)/\(candidate.lineCount) lines injected"
+                detail = String(format: AppLocalized("%lld/%lld lines injected"),
+                                Int64(candidate.previewLineCount), Int64(candidate.lineCount))
             } else {
-                detail = "\(candidate.lineCount) lines (full)"
+                detail = String(format: AppLocalized("%lld lines (full)"), Int64(candidate.lineCount))
             }
             let label: String
             switch candidate.dayOffset {
             case 0: label = AppLocalized("Today")
             case 1: label = AppLocalized("Yesterday")
-            default: label = candidate.dateStr
+            // [T-memory-row-date-double] The daily rows used to read
+            // "2026-12-26 — 2026-12-26.md": the label repeated the date that
+            // the filename already carries. Keep one occurrence — the
+            // localized day label when there is one, otherwise the filename
+            // itself — and always give the whole row one VoiceOver sentence.
+            default: label = ""
             }
+            let rowName = label.isEmpty
+                ? candidate.fileName
+                : "\(label) — \(candidate.fileName)"
             items.append(AutoItem(
                 fileName: candidate.fileName,
                 kind: .daily,
-                name: "\(label) — \(candidate.fileName)",
+                name: rowName,
                 detail: detail,
                 icon: "calendar",
                 content: candidate.content,
@@ -313,7 +343,10 @@ struct SessionMemoryView: View {
                     let resultLines = block.content.components(separatedBy: "\n").filter { !$0.isEmpty }
                     if let kw = keywords, !kw.isEmpty {
                         let matchCount = resultLines.filter { $0.hasPrefix("---") || $0.hasPrefix("## ") }.count
-                        detail = "Search: \(kw)" + (matchCount > 0 ? " (\(matchCount) files)" : "")
+                        detail = String(format: AppLocalized("Search: %@"), kw)
+                            + (matchCount > 0
+                                ? " (" + String(format: AppLocalized("%lld files"), Int64(matchCount)) + ")"
+                                : "")
                     } else {
                         detail = String((resultLines.first ?? "").prefix(100))
                     }
@@ -442,7 +475,7 @@ private struct MemoryWriteDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if let written = item.writtenContent {
-                            SectionHeader(title: "Written Content")
+                            SectionHeader(title: AppLocalized("Written Content"))
                             Text(written)
                                 .font(.system(.caption, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -450,7 +483,7 @@ private struct MemoryWriteDetailView: View {
                                 .compatTextSelection(.enabled)
                         }
 
-                        SectionHeader(title: "Tool Result")
+                        SectionHeader(title: AppLocalized("Tool Result"))
                         Text(item.content)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(.secondary)

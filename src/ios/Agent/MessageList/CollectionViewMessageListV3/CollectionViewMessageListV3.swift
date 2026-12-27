@@ -120,6 +120,12 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
     var maxContentWidth: CGFloat
     var floatingBarHeight: CGFloat
     var inputBarHeight: CGFloat
+    /// [T-chat-bottom-toolbar-clearance] The floating tool bar's soft shadow
+    /// bleeds above the bar's own frame. The 8pt breathing room alone was
+    /// consumed by that bleed, so the reply's last line sat against (and under)
+    /// the bar. Reserve the bleed too — but only while the bar is on screen
+    /// (`floatingBarHeight > 0`), so a hidden bar leaves no leftover gap.
+    static let floatingBarShadowBleed: CGFloat = 8
     /// [T-scheduled-banner] Height of a banner pinned under the navigation bar
     /// that the list must start below. Only non-zero on iOS 26, where the chat
     /// content extends behind the bar (liquid glass) and so behind the banner;
@@ -194,7 +200,15 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             composerLiveHeight?.onChange = { [weak coord] in coord?.composerLiveHeightDidChange() }
         }
         coord.composerShrink.noteCommitted(inputBarHeight)
-        let bottomPad: CGFloat = inputBarHeight + floatingBarHeight + 8 - coord.composerShrink.absorbed
+        // [T-chat-bottom-toolbar-clearance] `floatingBarHeight` is the bar's
+        // measured height (38pt collapsed, 65pt with the preview thumbnail);
+        // the shadow bleed is added only when a bar is actually present, so
+        // hiding the bar (or switching the status bar off) shrinks the inset
+        // back to the plain composer inset — no double breathing room.
+        let floatingBarClearance = floatingBarHeight > 0
+            ? floatingBarHeight + Self.floatingBarShadowBleed
+            : 0
+        let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 8 - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
             let cv = vc.collectionView!

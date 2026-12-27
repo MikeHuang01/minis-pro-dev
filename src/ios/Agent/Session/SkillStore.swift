@@ -527,7 +527,10 @@ final class SkillStore: ObservableObject {
     // MARK: - Bundled Skills
 
     private static let skillCreatorVersion = "2.1.0"
-    private static let skillCreatorContent = """
+    /// Immutable shipped text. `nonisolated` so the display-side body compare
+    /// (below) can read it from any context without hopping to the main actor;
+    /// it is a compile-time literal, never mutated.
+    nonisolated private static let skillCreatorContent = """
 ---
 name: skill-creator
 version: 2.1.0
@@ -631,6 +634,37 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         _ = try? importSkill(content: Self.skillCreatorContent, source: .bundled)
     }
 
+    // MARK: - Bundled identity for display
+
+    /// True only when `skill`'s IN-MEMORY body is byte-for-byte the shipped
+    /// `skill-creator` body (after the same normalization `parse` applies).
+    ///
+    /// Why this and not name/version/description: those three fields are
+    /// user-writable text, so a hand-made skill can copy all of them and would
+    /// then be mislabeled as built-in. The body is the one thing that must be
+    /// copied wholesale to match, and comparing it is a pure read of state the
+    /// store already loaded — no disk access during list rendering.
+    ///
+    /// Returns false for a skill whose row already says `.bundled` (callers
+    /// treat that as built-in directly) and for anything the store could not
+    /// parse. Never mutates the row: the persisted `importSource` stays as-is.
+    ///
+    /// PERFORMANCE: the shipped body is parsed exactly ONCE per process into
+    /// this `static let` (Swift lazily initializes it on first use). The
+    /// per-row cost is then a single short `String` comparison — no line
+    /// splitting or CRLF normalization on every list body pass / scroll tick.
+    nonisolated private static let shippedSkillCreatorBody: String =
+        parse(skillMD: skillCreatorContent).body
+
+    nonisolated static func matchesShippedSkillCreatorBody(_ skill: Skill) -> Bool {
+        guard !skill.body.isEmpty else { return false }
+        let shipped = Self.shippedSkillCreatorBody
+        guard !shipped.isEmpty else { return false }
+        // Cheap length gate before the full compare.
+        guard skill.body.utf8.count == shipped.utf8.count else { return false }
+        return skill.body == shipped
+    }
+
     // MARK: - One-time Migration: re-sync skills with bundled files
 
     /// On first launch after the bundle-sync update, mark all skills that have bundled files
@@ -660,6 +694,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
 
     nonisolated static let defaultSkillName = "Untitled Skill"
 
+    /// Nested types are nonisolated by construction; no annotation needed.
     struct ParsedSkillMD {
         var name: String = SkillStore.defaultSkillName
         var description: String = ""
@@ -667,7 +702,10 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         var body: String = ""
     }
 
-    static func parse(skillMD rawContent: String) -> ParsedSkillMD {
+    /// Pure, value-in/value-out frontmatter parser. `nonisolated`: it touches
+    /// no actor state (no `self`, no `await`, no store), so both the main actor
+    /// import paths and the list-render body compare may call it freely.
+    nonisolated static func parse(skillMD rawContent: String) -> ParsedSkillMD {
         var result = ParsedSkillMD()
         // Normalize line endings before splitting. A SKILL.md written on
         // Windows uses CRLF (classic Mac editors bare CR); splitting on "\n"

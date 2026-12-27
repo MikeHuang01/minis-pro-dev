@@ -27,6 +27,11 @@ func pickerSource(in source: String, label: String) -> String {
           let end = source.range(of: ".foregroundStyle(.secondary)", range: start.upperBound..<source.endIndex) else { return "" }
     return String(source[picker.lowerBound..<end.upperBound])
 }
+func sourceSlice(_ source: String, from start: String, to end: String) -> String {
+    guard let a = source.range(of: start),
+          let b = source.range(of: end, range: a.upperBound..<source.endIndex) else { return "" }
+    return String(source[a.lowerBound..<b.lowerBound])
+}
 let definitionPicker = pickerSource(in: definitions, label: "Definition File")
 let searchAdapterPicker = pickerSource(in: native, label: "Search Adapter")
 let timeoutPicker = pickerSource(in: timeout, label: "Response idle timeout")
@@ -111,7 +116,7 @@ let availability = service.components(separatedBy: "enum WebSearchService {").fi
 check("detail readiness and native requests share the full endpoint mismatch policy",
       availability.contains("WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter")
       && !availability.contains("WebSearchPolicy.explicitAdapterMismatchMessage(")
-      && service.components(separatedBy: "WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter").count == 3
+      && service.components(separatedBy: "WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter").count == 2
       && policy.contains("return explicitAdapterMismatchMessage(adapter: adapter"))
 check("master switch syncs model visibility, help outside switch row",
       manager.contains(".onChange(of: enabled) { _ in\n                        ProviderConfigStore.shared.syncDefinitionModels()")
@@ -124,8 +129,134 @@ check("definition logger and tracer controls remain wired",
 check("native adapter availability excludes independent Search API adapters",
       service.contains("guard WebSearchPolicy.nativeAdapters.contains(resolved) else { return false }"))
 check("per-provider explicit false gates availability and search",
-      service.contains("webSearch.providerEnabled.") && service.contains("provider web search disabled")
+      service.contains("webSearch.providerEnabled.")
+      && service.contains("guard isProviderEnabled(providerId: instance.id) else { return false }")
+      && service.contains("guard isAdapterUsable(override: override, instance: instance, modelId: entry.model.id) else {")
+      && service.contains("if let unavailable = WebSearchSettings.candidateUnavailableReason(entry, store: store)")
       && policy.contains("explicitValue ?? automaticAdapterAvailable"))
+
+// MARK: - Source resolution, preview isolation and effective runtime state
+
+let systemPrompt = readIOS("Agent/Chat/AIChatViewModel+SystemPrompt.swift")
+let agentLoop = readIOS("Agent/Chat/AIChatViewModel+AgentLoop.swift")
+let toolsSettings = readIOS("Views/Settings/ToolsSettingsView.swift")
+let persistence = readIOS("Agent/Chat/AIChatViewModel+Persistence.swift")
+let searchBody = sourceSlice(service,
+    from: "static func search(argsJson: String, currentEntryId: String? = nil,",
+    to: "// MARK: - Native (provider-hosted) search")
+let availabilityKeyBody = sourceSlice(service,
+    from: "static func availabilityKey(currentEntryId: String?, store: ProviderConfigStore = .shared) -> String",
+    to: "static var anyNativeAdapterAvailable: Bool")
+let resolveSourceBody = sourceSlice(service,
+    from: "static func resolveSourceAvailability(currentEntryId: String?, store: ProviderConfigStore = .shared) -> SourceAvailability",
+    to: "static func resolvePreviewAvailability(")
+
+check("source resolution returns typed availability with source, entries, reason and preview flag",
+      availability.contains("struct SourceAvailability {")
+      && availability.contains("let sourceName: String")
+      && availability.contains("let entries: [ModelEntry]")
+      && availability.contains("let reason: String")
+      && availability.contains("let isPreview: Bool")
+      && availability.contains("var isAvailable: Bool { !entries.isEmpty }"))
+check("follow uses only the current chat model; explicit source uses only the selected group",
+      !resolveSourceBody.isEmpty
+      && resolveSourceBody.contains("if source == \"follow\" {")
+      && resolveSourceBody.contains("guard let currentEntryId, let entry = store.entry(for: currentEntryId) else {")
+      && resolveSourceBody.contains("entries: reason == nil ? [entry] : [],")
+      && resolveSourceBody.contains("guard let group = store.config.modelGroups.first(where: { $0.id == source }) else {")
+      && resolveSourceBody.contains("let candidates = group.memberEntryIds.compactMap { store.entry(for: $0) }")
+      && !resolveSourceBody.contains("defaultPrimaryGroupId"))
+check("runtime search consumes resolved source entries and never the settings preview",
+      !searchBody.isEmpty
+      && searchBody.contains("let selected = WebSearchSettings.resolveSourceAvailability(currentEntryId: currentEntryId)")
+      && searchBody.contains("let candidates = selected.entries")
+      && searchBody.contains("guard !candidates.isEmpty else {")
+      && searchBody.contains("return Result(output: \"Error: \\(selected.reason)\", success: false)")
+      && !searchBody.contains("resolvePreviewAvailability"))
+check("runtime availability and prompt status share the same source resolution",
+      availability.contains("static func isAvailable(currentEntryId: String?) -> Bool {\n        resolveSourceAvailability(currentEntryId: currentEntryId).isAvailable\n    }")
+      && systemPrompt.contains("func webSearchStatusFragment(currentEntryId: String?)")
+      && systemPrompt.contains("AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: currentEntryId)"))
+check("settings preview is async, preview-only and resolves through the shared new-chat default",
+      availability.contains("@MainActor static func resolvePreviewAvailability(store: ProviderConfigStore = .shared) async -> SourceAvailability")
+      && availability.contains("let follows = source == \"follow\"")
+      && availability.contains("let entry = follows && AgentToolSwitch.webSearch.isEnabled")
+      && availability.contains("? await AIChatViewModel.defaultEntryPreview(store: store)?.entry : nil")
+      && availability.contains("let status = resolveSourceAvailability(currentEntryId: entry?.id, store: store)")
+      && availability.contains("isPreview: source == \"follow\")")
+      && persistence.contains("static func defaultEntryPreview(store: ProviderConfigStore) async -> (entry: ModelEntry, limit: Int?)?")
+      && persistence.contains("guard let resolved = await defaultEntryPreview(store: store) else { return nil }")
+      && persistence.contains("return .init(name: model.displayName, native: model.contextWindowTokens, groupLimit: resolved.limit)")
+      && persistence.contains("if let id = store.defaultPrimaryGroupId, let group = store.group(for: id),")
+      && persistence.contains("return (entry, group.contextLimitTokens)")
+      && persistence.contains("let recent = await resolveLastUsedEntry(excludingSessionId: \"\", store: store)")
+      && persistence.contains("guard !Task.isCancelled, let entry = recent ?? resolveLatestProviderTextEntry(store: store) else { return nil }")
+      && persistence.contains("return (entry, nil)"))
+check("settings preview refresh is scheduled asynchronously with stale-result guard and onDismiss resync",
+      toolsSettings.contains("@State private var webSearchRefreshID: UInt = 0")
+      && toolsSettings.contains("private func refreshWebSearchSourceStatus() {\n        let store = ProviderConfigStore.shared\n        webSearchGroups = store.config.modelGroups\n        webSearchRefreshID &+= 1\n    }")
+      && toolsSettings.contains(".task(id: webSearchRefreshID) { await loadWebSearchPreview() }")
+      && toolsSettings.contains(".onChange(of: webSearchSourceRaw) { _ in refreshWebSearchSourceStatus() }")
+      && toolsSettings.contains(".onChange(of: webSearchEnabled) { _ in refreshWebSearchSourceStatus() }")
+      && toolsSettings.contains(".sheet(isPresented: $showWebSearchSettings, onDismiss: refreshWebSearchSourceStatus)")
+      && toolsSettings.contains("let status = await WebSearchSettings.resolvePreviewAvailability(store: store)")
+      && toolsSettings.contains("guard !Task.isCancelled else { return }")
+      && toolsSettings.contains("webSearchEffectiveLabel = status.isPreview")
+      && toolsSettings.contains("String(format: AppLocalized(\"New chat default preview: %@\"), value)")
+      && toolsSettings.contains("AppLocalized(\"Currently unavailable\")")
+      && !toolsSettings.contains("let status = WebSearchSettings.resolvePreviewAvailability(store: store)"))
+check("adapter override writes through the revisioned settings API from the sheet",
+      toolsSettings.contains("WebSearchSettings.setAdapterOverride(newValue, providerId: instance.id)")
+      && !toolsSettings.contains("UserDefaults.standard.set(newValue, forKey: WebSearchSettings.overridePrefix + instance.id)")
+      && service.contains("@MainActor static func setAdapterOverride(_ value: String, providerId: String) {\n        UserDefaults.standard.set(value, forKey: overridePrefix + providerId)\n        availabilityRevision &+= 1\n    }"))
+check("native adapter label is exposed by policy and reused by the settings preview",
+      policy.contains("static func nativeAdapterLabel(_ adapter: String) -> String")
+      && !policy.contains("private static func nativeAdapterLabel(")
+      && toolsSettings.contains("backend = WebSearchPolicy.nativeAdapterLabel(adapter)"))
+check("Tools Search Source picker stays snapshot-driven; dynamic help lives in the footer",
+      toolsSettings.contains("Picker(AppLocalized(\"Search Source\"), selection: $webSearchSourceRaw) {")
+      && toolsSettings.contains("Text(AppLocalized(\"Follow Current Model\")).tag(\"follow\")")
+      && toolsSettings.contains("ForEach(webSearchGroups) { group in Text(group.name).tag(group.id) }")
+      && toolsSettings.contains("Text(AppLocalized(\"Currently effective\"))")
+      && toolsSettings.contains("Label(AppLocalized(\"Search API Settings\"), systemImage: CompatSymbol.resolve(\"key.fill\"))")
+      && toolsSettings.contains("} footer: {\n                VStack(alignment: .leading, spacing: 4) {\n                    Text(AppLocalized(\"An explicitly selected model group tries available members in configured order until one succeeds; a failed attempt may incur another charge. Follow Current Model uses only the current model's adapter.\"))\n                    if !webSearchSourceReady && webSearchEnabled {\n                        Text(webSearchSourceReason).foregroundColor(.orange)\n                    }\n                }\n            }")
+      && !toolsSettings.contains("Text(AppLocalized(\"Availability follows the current chat model's search adapter and provider settings.\"))"))
+check("effective availability key covers entry/source/switch/revisions/provider settings",
+      !availabilityKeyBody.isEmpty
+      && availabilityKeyBody.contains("let candidateIds: [String]")
+      && availabilityKeyBody.contains("if source == \"follow\" {")
+      && availabilityKeyBody.contains("candidateIds = currentEntryId.flatMap { store.entry(for: $0) }.map { [$0.providerInstanceId] } ?? []")
+      && availabilityKeyBody.contains("store.config.modelGroups.first(where: { $0.id == source })")
+      && availabilityKeyBody.contains("AgentToolSwitch.webSearch.isEnabled ? \"global-on\" : \"global-off\"")
+      && availabilityKeyBody.contains("String(store.configRevision), String(store.authRevision), String(availabilityRevision)")
+      && availabilityKeyBody.contains("UserDefaults.standard.string(forKey: providerKey) ?? \"tavily\"")
+      && availabilityKeyBody.contains("return \"\\(id)=\\(override),\\(enabled)\""))
+check("availability key is cheap: no adapter resolution or Keychain read",
+      !availabilityKeyBody.contains("resolvedAdapter")
+      && !availabilityKeyBody.contains("ProviderKeychainHelper")
+      && !availabilityKeyBody.contains("hasManualOAuthToken"))
+check("credential and adapter settings invalidate the availability revision",
+      service.components(separatedBy: "availabilityRevision &+= 1").count - 1 == 3)
+check("system prompt exposes the shared availability key",
+      systemPrompt.contains("@MainActor func webSearchAvailabilityKey(currentEntryId: String?) -> String {\n        WebSearchSettings.availabilityKey(currentEntryId: currentEntryId)\n    }"))
+check("agent loop caches availability by key and refreshes the effective status before dispatch",
+      agentLoop.contains("var activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)")
+      && agentLoop.contains("var webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)")
+      && agentLoop.contains("let currentWebSearchKey = helperConfig == nil\n                ? webSearchAvailabilityKey(currentEntryId: activeEntryId)\n                : webSearchKey")
+      && agentLoop.contains("let webSearchChanged = helperConfig == nil && webSearchKey != currentWebSearchKey")
+      && agentLoop.contains("if memoryChanged || webSearchChanged {")
+      && agentLoop.contains("webSearchKey = currentWebSearchKey")
+      && agentLoop.contains("activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)")
+      && agentLoop.contains("} else if userSystemPrompt.hasSuffix(priorWebSearchStatus) {")
+      && agentLoop.contains("userSystemPrompt.removeLast(priorWebSearchStatus.count)")
+      && agentLoop.contains("userSystemPrompt += activeWebSearchStatus")
+      && agentLoop.contains("if !tools.isEmpty { tools = makeAgentTools() }")
+      && agentLoop.contains("contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)"))
+check("agent loop fallback switch refreshes cached status/key and rebuilds tools on the active entry",
+      agentLoop.components(separatedBy: "webSearchStatusFragment(currentEntryId: activeEntryId)").count - 1 == 3
+      && agentLoop.components(separatedBy: "webSearchAvailabilityKey(currentEntryId: activeEntryId)").count - 1 == 3
+      && !agentLoop.contains("webSearchStatusFragment(currentEntryId: resolveCurrentEntry()?.id)")
+      && agentLoop.contains("userSystemPrompt += memoryStatusFragment\n                activeWebSearchStatus = webSearchStatusFragment(currentEntryId: activeEntryId)\n                userSystemPrompt += activeWebSearchStatus\n                webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)\n                if helperConfig == nil && !tools.isEmpty { tools = makeAgentTools() }"))
 
 if failures > 0 { exit(1) }
 print("R197ProviderWebSearchTests passed")

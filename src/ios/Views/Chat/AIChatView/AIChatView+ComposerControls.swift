@@ -344,7 +344,11 @@ extension AIChatView {
             .frame(height: 34)
             .background(ChatColors.inputIconBg)
             .clipShape(Capsule())
-            .overlay(Capsule().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+            // [T-composer-outline-parity] strokeBorder draws the outline
+            // INSIDE the shape, so PressHighlightButtonStyle's clip keeps the
+            // full 0.5pt line (the centered `.stroke` lost its outer half and
+            // read lighter than the plus / mic buttons).
+            .overlay(Capsule().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.5))
         }
         .buttonStyle(PressHighlightButtonStyle(shape: Capsule()))
         .frame(maxWidth: 190, alignment: .leading)
@@ -387,7 +391,11 @@ extension AIChatView {
                 .frame(width: 34, height: 34)
                 .background(ChatColors.inputIconBg)
                 .clipShape(Circle())
-                .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+                // [T-composer-outline-parity] Inside stroke: PressHighlight
+                // ButtonStyle clips the label to this circle, and a centered
+                // `.stroke` lost its outer half there, leaving "/" with a
+                // fainter outline than the plus / mic buttons.
+                .overlay(Circle().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.5))
         }
         .buttonStyle(PressHighlightButtonStyle(shape: Circle()))
         .accessibilityLabel(Text(LKey("Commands")))

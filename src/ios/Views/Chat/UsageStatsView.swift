@@ -57,8 +57,6 @@ final class UsageStatsViewModel: ObservableObject {
     private var loadCoordinator: Task<Void, Never>?
     private var loadGeneration = 0
     private var cachedHasAnyUsage: Bool?
-    private var allUsageTask: Task<Bool, Never>?
-    private var allUsageTaskID: UUID?
     private let reloadDebounceNanoseconds: UInt64 = 120_000_000
 
     init() {
@@ -176,33 +174,11 @@ final class UsageStatsViewModel: ObservableObject {
     /// fast range tap.
     private func hasAnyUsageAcrossAllTime(generation: Int) async -> Bool {
         if let cachedHasAnyUsage { return cachedHasAnyUsage }
-        let task: Task<Bool, Never>
-        if let existing = allUsageTask {
-            task = existing
-        } else {
-            let query = makeQuery(range: .all)
-            let created = Task {
-                guard await ChatStore.shared.hasUsageRows() else { return false }
-                let rows = await ChatStore.shared.fetchUsageRows()
-                return await Self.aggregate(rows, query).range != nil
-            }
-            allUsageTask = created
-            allUsageTaskID = UUID()
-            task = created
-        }
-        let taskID = allUsageTaskID
-        let result = await task.value
-        // Never cache a negative answer: a later range tap or explicit refresh
-        // must be able to discover a newly persisted usage row. Keep the shared
-        // task until the coordinator's generation check so a newer waiter does
-        // not start another full-history query while this one is finishing.
-        if generation == loadGeneration {
-            if result { cachedHasAnyUsage = true }
-            if allUsageTaskID == taskID {
-                allUsageTask = nil
-                allUsageTaskID = nil
-            }
-        }
+        let result = await ChatStore.shared.hasUsageRows()
+        // `hasUsageRows()` mirrors the stored-row validity rules without
+        // decoding the whole history. Cache only a positive result; an empty
+        // store can acquire its first usage row while this view is alive.
+        if result, generation == loadGeneration { cachedHasAnyUsage = true }
         return result
     }
 }
@@ -314,13 +290,9 @@ struct UsageStatsView: View {
                 }
             }
 
-            if vm.isLoading && vm.report != nil {
-                ProgressView()
-                    .progressViewStyle(.linear)
-                    .padding(.horizontal)
-            }
         }
         .navigationTitle(LKey("Usage"))
+        .navigationBarTitleDisplayMode(.inline)
         .task { await vm.load() }
         .onChange(of: vm.range) { _ in selectedBucket = nil; showAllGroups = false }
         .onChange(of: vm.groupBy) { _ in showAllGroups = false }

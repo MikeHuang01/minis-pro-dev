@@ -485,6 +485,12 @@ struct ToolsSettingsView: View {
     /// repeatedly during the push (the same freeze the Runtime Environment
     /// rows were moved out of the Form for in R9).
     @State private var showWebSearchSettings = false
+    @AppStorage(WebSearchSettings.sourceKey) private var webSearchSourceRaw: String = "follow"
+    @State private var webSearchGroups: [ModelGroup] = []
+    @State private var webSearchSourceReason = ""
+    @State private var webSearchSourceReady = false
+    @State private var webSearchEffectiveLabel = ""
+    @State private var webSearchRefreshID: UInt = 0
     // [T-tool-loading-mode] Mirrors ToolLoadingSettings.globalMode. Deliberately
     // @State, not @AppStorage: the value is a rawValue Int and the resolver must
     // stay the single decoder for legacy/Android-written values.
@@ -509,7 +515,7 @@ struct ToolsSettingsView: View {
                 .labelsHidden()
 
                 if accelMode == LinuxAcceleration.jit {
-        Stepper(value: $jitRegionMB, in: 16...256, step: 16) {
+                    Stepper(value: $jitRegionMB, in: 16...256, step: 16) {
                         HStack {
                             Text(AppLocalized("Code Region"))
                             Spacer()
@@ -519,9 +525,6 @@ struct ToolsSettingsView: View {
                     // [T-jit-region-size] The region is a fixed bump allocator:
                     // say so, and say the change only lands on the next launch,
                     // so the number here is not mistaken for a live value.
-                    Text(AppLocalized("Applied when Minis next launches: the region is allocated once and does not grow."))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
                     HStack {
                         Text(AppLocalized("JIT Status"))
                         Spacer()
@@ -537,11 +540,20 @@ struct ToolsSettingsView: View {
                         .buttonStyle(SettingsNavigationButtonStyle())
                         .listRowInsets(EdgeInsets())
                     }
+                    RuntimeJITRegionUsageView()
                 }
             } header: {
                 Text(AppLocalized("Linux Acceleration"))
             } footer: {
-                Text(accelFooter)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(accelFooter)
+                    if accelMode == LinuxAcceleration.jit {
+                    Text(String(format: AppLocalized("Next-launch setting: %d MB. The region is allocated once and does not grow. Current process usage is shown above separately."), jitRegionMB))
+                    Text(AppLocalized("For heavy Python, Node and package builds: 192 MB default, 256 MB maximum. Physical memory grows only as translated code is written."))
+                }
+                }
+            .font(.caption2)
+                .foregroundColor(.secondary)
             }
 
             // [T-device-shell] Where shell_execute runs. The device options are
@@ -613,6 +625,18 @@ struct ToolsSettingsView: View {
 
             Section {
                 toolRow(AppLocalized("Web Search"), tool: "web_search", icon: "magnifyingglass", isOn: $webSearchEnabled)
+                Picker(AppLocalized("Search Source"), selection: $webSearchSourceRaw) {
+                    Text(AppLocalized("Follow Current Model")).tag("follow")
+                    ForEach(webSearchGroups) { group in Text(group.name).tag(group.id) }
+                }
+                HStack(alignment: .top, spacing: 8) {
+                    Text(AppLocalized("Currently effective"))
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 8)
+                    Text(webSearchEffectiveLabel)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundColor(webSearchSourceReady && webSearchEnabled ? .green : .orange)
+                }
                 Button {
                     showWebSearchSettings = true
                 } label: {
@@ -627,7 +651,12 @@ struct ToolsSettingsView: View {
                 .buttonStyle(SettingsNavigationButtonStyle())
                 .listRowInsets(EdgeInsets())
             } footer: {
-                Text(AppLocalized("Searches the public web with Tavily, Brave Search, or Exa. The API key is kept in the Keychain and is not sent to the chat model. When off, web_search is removed from the tool schema."))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(AppLocalized("An explicitly selected model group tries available members in configured order until one succeeds; a failed attempt may incur another charge. Follow Current Model uses only the current model's adapter."))
+                    if !webSearchSourceReady && webSearchEnabled {
+                        Text(webSearchSourceReason).foregroundColor(.orange)
+                    }
+                }
             }
 
             Section {
@@ -687,6 +716,7 @@ struct ToolsSettingsView: View {
             // (minis-config, a settings reset) may have changed it while this
             // view was off screen.
             toolLoadingMode = ToolLoadingSettings.globalMode
+            refreshWebSearchSourceStatus()
             // Probe once per appearance: the probe is a real `brk` and has no
             // business running on every redraw.
             jitDebugger = ISHKernel.jitDebuggerAttached()
@@ -699,6 +729,9 @@ struct ToolsSettingsView: View {
                 runEnvironment = AgentRunEnvironment.app.rawValue
             }
         }
+        .task(id: webSearchRefreshID) { await loadWebSearchPreview() }
+        .onChange(of: webSearchSourceRaw) { _ in refreshWebSearchSourceStatus() }
+        .onChange(of: webSearchEnabled) { _ in refreshWebSearchSourceStatus() }
         // [T-env-bridge] Create / remove /var/minis/device for the Linux side.
         .onChange(of: runEnvironment) { _ in
             AIChatViewModel.syncDeviceRootBridgeInBackground()
@@ -724,15 +757,50 @@ struct ToolsSettingsView: View {
             }
             .settingsNavigationResponse()
         }
-        .sheet(isPresented: $showWebSearchSettings) {
+        .sheet(isPresented: $showWebSearchSettings, onDismiss: refreshWebSearchSourceStatus) {
             CompatNavigationStack {
-                WebSearchSettingsView()
+                WebSearchSettingsView(onSourceChange: refreshWebSearchSourceStatus)
             }
             .settingsNavigationResponse()
         }
         .compatTask {
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
             notificationsDenied = status == .denied
+        }
+    }
+
+    private func refreshWebSearchSourceStatus() {
+        let store = ProviderConfigStore.shared
+        webSearchGroups = store.config.modelGroups
+        webSearchRefreshID &+= 1
+    }
+
+    @MainActor private func loadWebSearchPreview() async {
+        let store = ProviderConfigStore.shared
+        let status = await WebSearchSettings.resolvePreviewAvailability(store: store)
+        guard !Task.isCancelled else { return }
+        webSearchSourceReady = status.isAvailable
+        webSearchSourceReason = status.reason
+        if let entry = status.entries.first,
+           let instance = store.instance(for: entry.providerInstanceId) {
+            let adapter = WebSearchService.resolvedAdapter(
+                override: WebSearchSettings.adapterOverride(providerId: instance.id),
+                instance: instance, modelId: entry.model.id)
+            let backend: String
+            if WebSearchPolicy.independentAdapters.contains(adapter) {
+                backend = String(format: AppLocalized("%@ Search API"), WebSearchSettings.Provider(rawValue: adapter)?.title ?? adapter)
+            } else if WebSearchPolicy.nativeAdapters.contains(adapter) {
+                backend = WebSearchPolicy.nativeAdapterLabel(adapter)
+            } else {
+                backend = AppLocalized("No compatible search adapter")
+            }
+            let modelName = entry.model.displayName
+            let value = "\(instance.label) · \(modelName) · \(backend)"
+            webSearchEffectiveLabel = status.isPreview
+                ? String(format: AppLocalized("New chat default preview: %@"), value)
+                : value
+        } else {
+            webSearchEffectiveLabel = AppLocalized("Currently unavailable")
         }
     }
 
@@ -867,7 +935,7 @@ struct ToolsSettingsView: View {
             // and the region is fixed at launch. Say what each route actually
             // is, that the chosen size is used at launch, and that a restart is
             // required — do not repeat one fixed number here.
-            return AppLocalized("Runs the ARM64 translator instead of the gadget dispatcher. The code region uses the size set above and is fixed when Minis launches, so restart after changing it. Below iOS 26 a TrollStore or jailbroken device takes the self-mapped route; on iOS 26/27 only an attached debugger (StikDebug) or a platform binary can grant executable memory.")
+            return AppLocalized("Runs the ARM64 translator instead of the gadget dispatcher. Below iOS 26 a TrollStore or jailbroken device takes the self-mapped route; on iOS 26/27 only an attached debugger (StikDebug) or a platform binary can grant executable memory.")
         case LinuxAcceleration.optimized:
             // [T-opt-decouple] This footer used to advertise the request-side
             // optimisation set (byte-stable prefix, 1h tools TTL, batched image
@@ -940,6 +1008,7 @@ struct ToolsSettingsView: View {
 /// separate from provider credentials allows a DeepSeek chat model to search.
 struct WebSearchSettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
+    var onSourceChange: (() -> Void)? = nil
     @AppStorage(WebSearchSettings.providerKey) private var providerRaw: String = WebSearchSettings.Provider.tavily.rawValue
     @AppStorage(WebSearchSettings.sourceKey) private var sourceRaw: String = "follow"
     @State private var apiKey: String = ""
@@ -950,6 +1019,7 @@ struct WebSearchSettingsView: View {
     @State private var groups: [ModelGroup] = []
     @State private var instances: [ProviderInstance] = []
     @State private var nativeAdapterAvailable = false
+    @State private var sourceStatus: WebSearchSettings.SourceAvailability?
 
     private var provider: WebSearchSettings.Provider {
         WebSearchSettings.Provider(rawValue: providerRaw) ?? .tavily
@@ -972,11 +1042,13 @@ struct WebSearchSettingsView: View {
         groups = store.config.modelGroups
         instances = store.config.instances
         refreshCredentialSnapshot()
+        sourceStatus = WebSearchSettings.resolveSourceAvailability(currentEntryId: nil, store: store)
     }
 
     private func refreshCredentialSnapshot() {
         apiKey = WebSearchSettings.apiKey
         nativeAdapterAvailable = WebSearchSettings.anyNativeAdapterAvailable
+        sourceStatus = WebSearchSettings.resolveSourceAvailability(currentEntryId: nil)
     }
 
     var body: some View {
@@ -985,15 +1057,12 @@ struct WebSearchSettingsView: View {
         // initializer on the 14.0 deployment floor.
         List {
             Section(header: Text(AppLocalized("Search Source"))) {
-                Picker(AppLocalized("Source"), selection: $sourceRaw) {
-                    Text(AppLocalized("Follow Current Model")).tag("follow")
-                    ForEach(groups) { group in
-                        Text(group.name).tag(group.id)
-                    }
-                }
-                Text(AppLocalized("A model group is tried in its configured member order until a search succeeds. Follow Current Model uses that provider's adapter."))
+                Text(AppLocalized("An explicitly selected model group tries available members in configured order until one succeeds; a failed attempt may incur another charge. Follow Current Model uses only the current model's adapter."))
                     .font(.caption)
                     .foregroundColor(.secondary)
+                Text(sourceStatus?.reason ?? AppLocalized("Open a chat to check current model availability."))
+                    .font(.footnote)
+                    .foregroundColor(sourceStatus?.isAvailable == true ? .green : .secondary)
             }
             Section(header: Text(AppLocalized("Search API")), footer: Text(AppLocalized("Choose Tavily, Brave Search, or Exa. The key is stored in the Keychain and is not included in prompts or logs. Search API requests follow Settings › Network (Default Route)."))) {
                 Picker(AppLocalized("Provider"), selection: $providerRaw) {
@@ -1010,6 +1079,7 @@ struct WebSearchSettingsView: View {
                         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                         WebSearchSettings.saveAPIKey(trimmed)
                         refreshCredentialSnapshot()
+                        onSourceChange?()
                     }
                 }
             }
@@ -1018,12 +1088,13 @@ struct WebSearchSettingsView: View {
                     Picker(instance.label, selection: Binding(
                         get: { WebSearchSettings.adapterOverride(providerId: instance.id) },
                         set: { newValue in
-                            UserDefaults.standard.set(newValue, forKey: WebSearchSettings.overridePrefix + instance.id)
+                            WebSearchSettings.setAdapterOverride(newValue, providerId: instance.id)
                             // The override changes which adapter is usable for
                             // this provider, so refresh the snapshot now rather
                             // than leaving the status row stale. This is still a
                             // user action, never a read from `body`.
                             refreshCredentialSnapshot()
+                            onSourceChange?()
                         }
                     )) {
                         Text(AppLocalized("Automatic")).tag("automatic")

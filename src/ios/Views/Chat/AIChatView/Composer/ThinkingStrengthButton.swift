@@ -58,7 +58,10 @@ struct ThinkingStrengthButton: View {
         // the original width budget for longer localized tier names.
         .frame(maxWidth: current.displayName.count <= 3 ? 64 : 72)
         .background(Capsule().fill(ChatColors.inputIconBg))
-        .overlay(Capsule().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.75)
+        // [T-composer-outline-parity] Same 0.5pt inside outline as the plus,
+        // mic and slash controls: 0.75 made this capsule read heavier than its
+        // neighbours while keeping size, glyph and text unchanged.
+        .overlay(Capsule().strokeBorder(ChatColors.inputIconBorder, lineWidth: 0.5)
             .allowsHitTesting(false))
         .contentShape(Capsule())
         .opacity(supported ? 1 : 0.55)

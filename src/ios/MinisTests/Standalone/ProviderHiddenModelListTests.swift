@@ -17,13 +17,6 @@ struct Entry {
     var binding: String
 }
 
-func matches(_ entry: Entry, _ query: String) -> Bool {
-    query.isEmpty || entry.name.localizedCaseInsensitiveContains(query)
-        || entry.modelID.localizedCaseInsensitiveContains(query)
-}
-func matching(_ entries: [Entry], instance: String, query: String) -> [Entry] {
-    entries.filter { $0.instance == instance && matches($0, query) }
-}
 func visibleCount(_ entries: [Entry], instance: String) -> Int {
     entries.filter { $0.instance == instance && !$0.hidden }.count
 }
@@ -37,18 +30,16 @@ var entries = [
 
 print("▶️  counts and instance isolation")
 check("visible count excludes hidden entries for the selected provider", visibleCount(entries, instance: "p1") == 1)
-check("same model id in another provider is not counted or matched", matching(entries, instance: "p1", query: "beta").map(\.id) == ["b"])
+check("same model id remains isolated to its provider", entries.filter { $0.instance == "p1" && $0.modelID == "beta" }.map(\.id) == ["b"])
 check("all and only this provider's hidden entries are available to fold", entries.filter { $0.instance == "p1" && $0.hidden }.map(\.id) == ["b", "c"])
 
-print("\n▶️  search, collapse, eye toggle and restore")
-check("hidden models remain searchable by display name", matching(entries, instance: "p1", query: "Hidden Beta").map(\.id) == ["b"])
-check("hidden models remain searchable by model id", matching(entries, instance: "p1", query: "gamma").map(\.id) == ["c"])
+print("\n▶️  collapse, eye toggle and restore")
 var expanded = false
-let query = "beta"
-if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { expanded = true }
-check("typing a query automatically opens matching hidden entries", expanded && matching(entries, instance: "p1", query: query).contains(where: \.hidden))
-expanded = false // user may manually fold even during search
-check("manual collapse remains effective while search is active", !expanded)
+check("hidden models start collapsed", !expanded)
+expanded.toggle()
+check("hidden models can be expanded", expanded)
+expanded.toggle()
+check("hidden models can be collapsed again", !expanded)
 let oldBinding = entries[1].binding
 entries[1].hidden = false // restore via eye
 check("eye restore changes visibility only and retains model binding", !entries[1].hidden && entries[1].binding == oldBinding)
@@ -64,7 +55,7 @@ func read(_ rel: String) -> String {
 let view = read("Views/Providers/ProviderInstanceDetailView.swift")
 let store = read("Providers/ProviderConfigStore.swift")
 let row = view.components(separatedBy: "private func modelEntryRow").dropFirst().first ?? ""
-check("provider detail uses an independent search query", view.contains("@State private var modelListSearch = \"\""))
+check("the previous detail search field and state are removed", !view.contains("modelListSearch") && !view.contains("provider-model-search"))
 check("hidden rows are omitted while collapsed and included when explicitly expanded", view.contains("if hiddenModelsExpanded {\n                ForEach(hiddenEntries)"))
 check("visibility action passes both instance and entry identity", view.contains("setModelEntryHidden(!entry.isHidden, entryId: entry.id, instanceId: entry.providerInstanceId)"))
 check("store checks provider instance plus entry id before mutation", store.contains("$0.id == entryId && $0.providerInstanceId == instanceId"))
@@ -75,9 +66,12 @@ check("row has three sibling native buttons and no custom drag/tap gesture", {
         && !row.contains("onTapGesture")
 }())
 check("main edit action covers content and chevron with at least 44pt height", row.contains("editingModelEntry = entry") && row.contains(".frame(minHeight: 44)") && row.contains("chevron.right"))
+check("model name and ID are stacked with no extra vertical spacing", row.contains("VStack(alignment: .leading, spacing: 0)"))
+check("main content stays leading-aligned at Bot's 20pt inset", row.contains(".padding(.leading, 20)"))
 check("eye and delete controls have at least 32pt hit areas", row.components(separatedBy: ".frame(minWidth: 32, minHeight: 32)").count >= 3)
 check("context menu remains attached to the row", row.contains(".contextMenu"))
-check("hidden search auto-expands but user can collapse while query remains", view.contains("hiddenModelsExpanded = true") && view.contains("hiddenModelsExpanded.toggle()") && view.contains("if hiddenModelsExpanded {\n                ForEach(hiddenEntries)"))
+check("hidden entry puts a secondary eye.slash before adjacent title/count and chevron after spacer", view.contains("eye.slash") && view.contains("Hidden models (%d)") && view.contains("Spacer(minLength: 0)") && view.contains("chevron.up"))
+check("Add Custom Model is a blue full-row native button with 20pt inset", view.contains("Button(AppLocalized(\"Add Custom Model\"))") && view.contains(".foregroundColor(.accentColor)") && view.contains(".padding(.horizontal, 20)"))
 check("no global navigation notification is posted by eye toggle", !row.contains("minisSettingsNavigationResolved"))
 
 if failures > 0 {

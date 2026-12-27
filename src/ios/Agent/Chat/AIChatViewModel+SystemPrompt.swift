@@ -527,6 +527,10 @@ extension AIChatViewModel {
     /// The tool schema is conditional; keep the prompt's feature availability
     /// notice consistent with the same gate and adapter resolution as
     /// ToolDefinitions (a provider-native adapter does not need a Search API).
+    @MainActor func webSearchAvailabilityKey(currentEntryId: String?) -> String {
+        WebSearchSettings.availabilityKey(currentEntryId: currentEntryId)
+    }
+
     func webSearchStatusFragment(currentEntryId: String?) -> String {
         if AgentToolSwitch.webSearch.isEnabled && WebSearchSettings.isAvailable(currentEntryId: currentEntryId) {
             return "\n\nWeb Search status: ENABLED. The web_search tool is registered and returns web results; cite the source URLs it returns."

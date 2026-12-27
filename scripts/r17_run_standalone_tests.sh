@@ -61,6 +61,11 @@ for name in \
   R198ScheduleManagerTests \
   UsageViewResponsivenessTests \
   ResumeRecoveryTests \
+  RetryRecoveryFailureTests \
+  SessionMemoryViewLayoutTests \
+  ChatBottomClearanceTests \
+  ComposerShrinkAbsorptionTests \
+  StopRetryPreservationTests \
   ProviderHiddenModelListTests \
   PendingMessageSaveRetryTests
 do

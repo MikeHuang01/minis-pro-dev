@@ -762,13 +762,29 @@ extension AIChatViewModel {
             if case .failed(let msg) = self.kernelStatus {
                 self.errorMessage = "Kernel not available: \(msg)"
                 self.isProcessing = false
+                self.canResume = true
                 self.endBackgroundProcessing()
                 return
             }
 
             // Concurrency gate: wait for a processing slot
             let retrySid = self.sessionId ?? "unknown"
-            guard let slotLease = await self.acquireSessionSlot(retrySid) else { return }
+            guard let slotLease = await self.acquireSessionSlot(retrySid) else {
+                // Stop owns user-requested cancellation. The slot waiter is
+                // cancelled before it can enter the loop's cancellation catch,
+                // so settle the stopped row here instead of reviving retry UI.
+                if self.userDidCancel {
+                    self.finishStoppedTurn()
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                // The incomplete assistant iteration was already trimmed above.
+                // If waiting for a slot is cancelled, leave the preserved turn
+                // available to retry rather than silently stranding it.
+                self.canResume = true
+                self.errorMessage = AppLocalized("Could not start the retry. Tap Resume to continue.")
+                return
+            }
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
             do {

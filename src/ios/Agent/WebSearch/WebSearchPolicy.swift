@@ -308,7 +308,7 @@ enum WebSearchPolicy {
         "api.deepseek.com": "DeepSeek",
     ]
 
-    private static func nativeAdapterLabel(_ adapter: String) -> String {
+    static func nativeAdapterLabel(_ adapter: String) -> String {
         switch adapter {
         case "anthropic": return "Anthropic"
         case "openaiResponses": return "OpenAI Responses"

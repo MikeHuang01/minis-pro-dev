@@ -2,6 +2,25 @@ import XCTest
 @testable import Minis
 
 final class ContextPolicyTests: XCTestCase {
+    func testIdleSummaryAutomaticAndWaitMargin() {
+        let model = AutoCompactSetting.Preview(name: "Large", native: 1_050_000, groupLimit: nil)
+        XCTAssertEqual(model.threshold(.percent(0)), 892_500)
+        XCTAssertEqual(model.idleSummaryThreshold(.percent(0)), 525_000)
+        XCTAssertEqual(model.idleSummaryThreshold(.tokens(900_000)), 682_500)
+        XCTAssertEqual(model.idleSummaryThreshold(.tokens(150_000)), 150_000)
+        XCTAssertEqual(model.idleSummaryThreshold(.percent(0), waitLine: 420_000), 210_000)
+        XCTAssertNil(model.idleSummaryThreshold(.percent(0), waitLine: 200_000))
+    }
+
+    func testIdleSummaryBoundaryAndSmallWindow() {
+        let automatic = AutoCompactSetting.IdleSummaryTrigger.percent(0)
+        XCTAssertEqual(automatic.line(window: 400_000, waitLine: 340_000), 240_000)
+        XCTAssertEqual(automatic.line(window: 400_001, waitLine: 340_000), 200_000)
+        XCTAssertNil(automatic.line(window: 32_000, waitLine: 28_000))
+        XCTAssertEqual(automatic.line(window: 100_001, waitLine: 60_000), 39_999)
+        XCTAssertNil(automatic.line(window: 128_000, waitLine: 0))
+    }
+
 
     func testContextPreviewMatchesRecordedAutomaticAndFixedValues() {
         let model = AutoCompactSetting.Preview(name: "Example", native: 1_050_000, groupLimit: nil)

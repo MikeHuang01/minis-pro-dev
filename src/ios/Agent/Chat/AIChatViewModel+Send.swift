@@ -828,14 +828,34 @@ extension AIChatViewModel {
         // R19.5 P2: needs the complete model history (Continue injection etc.).
         if deferUntilModelHistoryReady({ [weak self] in self?.resume() }) { return }
         settlePendingStop(before: "resume")  // [T-stop-cleanup-before-new-turn]
-        guard !isProcessing, canResume else { return }
+        // The footer is only offered while idle. Treat the tap as an atomic
+        // claim before any async work so duplicate taps cannot inject multiple
+        // continuation messages or launch overlapping loops.
+        guard !isProcessing, canResume else {
+            logger.info("[Resume] ignored: processing=\(self.isProcessing) canResume=\(self.canResume) task=\(self.sessionId.map { String($0.prefix(8)) } ?? "none")")
+            return
+        }
+        // An unanswered final user bubble is a safe fresh reply, not a replay
+        // of the checkpointed operation. Decide that shape before applying a
+        // terminal checkpoint: completed tool work must not block answering a
+        // user message that never received an assistant turn.
+        let unansweredUserTail = messages.last?.role == .user
+        if let sid = sessionId, UserAskCenter.shared.hasPendingAsk(inSession: sid) {
+            logger.info("[Resume] deferred while user_ask awaits an answer task=\(sid.prefix(8))")
+            errorMessage = AppLocalized("Answer the pending question before continuing this task.")
+            return
+        }
         if let sid = sessionId, let decision = TaskCheckpointStore.resumeDecision(taskID: sid, foreground: true) {
             switch decision {
+            case .terminal where unansweredUserTail:
+                logger.info("[TaskCheckpoint] terminal checkpoint bypassed for unanswered user tail task=\(sid.prefix(8))")
             case .terminal:
-                logger.info("[TaskCheckpoint] resume ignored for terminal checkpoint sid=\(sid.prefix(8))")
+                logger.info("[TaskCheckpoint] resume ignored terminal checkpoint task=\(sid.prefix(8))")
+                errorMessage = AppLocalized("This interrupted task is already finished and cannot be resumed.")
                 return
             case .leaveSuspended:
-                logger.info("[TaskCheckpoint] resume deferred while not foreground sid=\(sid.prefix(8))")
+                logger.info("[TaskCheckpoint] resume deferred off-foreground task=\(sid.prefix(8))")
+                errorMessage = AppLocalized("This task can resume when Minis is in the foreground.")
                 return
             case .askUser:
                 // Reaching resume() is itself the user's explicit activation
@@ -851,9 +871,17 @@ extension AIChatViewModel {
         // the user bubble. Take a separate path that asks for the reply from
         // scratch instead of bailing here, which is what left the session with
         // no recovery affordance whatsoever.
-        guard let lastMsg = messages.last else { return }
+        guard let lastMsg = messages.last else {
+            errorMessage = AppLocalized("This interrupted conversation has no message to resume.")
+            logger.warning("[Resume] no transcript tail task=\(self.sessionId.map { String($0.prefix(8)) } ?? "none")")
+            return
+        }
         if lastMsg.role != .assistant {
-            guard lastMsg.role == .user else { return }
+            guard lastMsg.role == .user else {
+                errorMessage = AppLocalized("This interrupted conversation cannot be resumed from its current message.")
+                logger.warning("[Resume] unsupported transcript tail role=\(lastMsg.role.rawValue) task=\(self.sessionId.map { String($0.prefix(8)) } ?? "none")")
+                return
+            }
             resumeUnansweredUserTurn()
             return
         }
@@ -925,12 +953,19 @@ extension AIChatViewModel {
             if case .failed(let msg) = self.kernelStatus {
                 self.errorMessage = "Kernel not available: \(msg)"
                 self.isProcessing = false
+                self.canResume = true
                 self.endBackgroundProcessing()
                 return
             }
 
             let resumeSid = self.sessionId ?? "unknown"
-            guard let slotLease = await self.acquireSessionSlot(resumeSid) else { return }
+            guard let slotLease = await self.acquireSessionSlot(resumeSid) else {
+                // A cancelled/full-slot wait is not a completed resume. Restore
+                // the affordance so the user can explicitly try again.
+                self.canResume = true
+                self.errorMessage = AppLocalized("Could not start the interrupted task. Tap Resume to try again.")
+                return
+            }
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
             do {
@@ -948,6 +983,8 @@ extension AIChatViewModel {
                     self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
+                    self.canResume = true
+                    self.errorMessage = displayDesc
                     // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
                     // Resolve the streaming assistant by the last ASSISTANT row,
                     // not messages.last. A queued .user message (enqueuePrompt

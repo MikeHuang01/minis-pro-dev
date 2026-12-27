@@ -52,7 +52,14 @@ final class UsageStatsViewModel: ObservableObject {
     private static let rangeKey = "usageStats.range"
     private static let groupByKey = "usageStats.groupBy"
     private static let exactKey = "usageStats.exactModelIds"
-    private var loadTask: Task<Void, Never>?
+    /// One serialized worker for the view. New taps update the generation and
+    /// are coalesced by the worker instead of starting another SQLite query.
+    private var loadCoordinator: Task<Void, Never>?
+    private var loadGeneration = 0
+    private var cachedHasAnyUsage: Bool?
+    private var allUsageTask: Task<Bool, Never>?
+    private var allUsageTaskID: UUID?
+    private let reloadDebounceNanoseconds: UInt64 = 120_000_000
 
     init() {
         let d = UserDefaults.standard
@@ -62,8 +69,23 @@ final class UsageStatsViewModel: ObservableObject {
     }
 
     func reload() {
-        loadTask?.cancel()
-        loadTask = Task { await load() }
+        loadGeneration += 1
+        isLoading = true
+        startLoadCoordinatorIfNeeded()
+    }
+
+    /// Explicit refresh invalidates the page-lifetime positive empty-state
+    /// cache. Range/group taps use `reload()` and keep a known `true` answer.
+    func refresh() {
+        cachedHasAnyUsage = nil
+        reload()
+    }
+
+    private func startLoadCoordinatorIfNeeded() {
+        guard loadCoordinator == nil else { return }
+        loadCoordinator = Task { [weak self] in
+            await self?.runLoadCoordinator()
+        }
     }
 
     /// The pure report, computed on a background thread.
@@ -87,32 +109,101 @@ final class UsageStatsViewModel: ObservableObject {
         return query
     }
 
-    func load() async {
-        isLoading = true
-        defer { isLoading = false }
+    func load(generation: Int? = nil) async {
+        if let generation {
+            // Kept for source compatibility with standalone callers. The
+            // coordinator owns normal UI loads; a stale direct call is a no-op.
+            await performLoad(generation: generation)
+            return
+        }
+        reload()
+        await loadCoordinator?.value
+    }
+
+    private func runLoadCoordinator() async {
+        while !Task.isCancelled {
+            let generation = loadGeneration
+            do {
+                try await Task.sleep(nanoseconds: reloadDebounceNanoseconds)
+            } catch {
+                return
+            }
+            guard generation == loadGeneration else { continue }
+            await performLoad(generation: generation)
+            // If a tap arrived while the SQL/aggregation was in flight, loop
+            // without launching a second worker. The next iteration debounces
+            // the latest selection and keeps all database work serialized.
+            if generation == loadGeneration {
+                isLoading = false
+                loadCoordinator = nil
+                return
+            }
+        }
+        if loadCoordinator != nil { loadCoordinator = nil }
+    }
+
+    private func performLoad(generation: Int) async {
         let query = makeQuery(range: range)
         // [T-usage-page-perf] Only the rows the range can contain are read
         // (inside the ChatStore actor, briefly); parsing and aggregating them
         // runs off that actor, so a running agent's message writes and sync
         // marking no longer queue behind a big history on every range switch.
         let rows = await ChatStore.shared.fetchUsageRows(since: UsageAggregator.boundedRangeStart(query))
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         let result = await Self.aggregate(rows, query)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         // The first-run empty state needs to know whether ANY range has a
         // counted row; ALL answers that directly (no counted row → no range).
         var any = result.range != nil && (result.activeDays > 0 || result.totals.total > 0)
-        if range == .all {
+        if query.range == .all {
             any = result.range != nil
-        } else if !any {
-            let all = makeQuery(range: .all)
-            let allRows = await ChatStore.shared.fetchUsageRows()
-            guard !Task.isCancelled else { return }
-            any = await Self.aggregate(allRows, all).range != nil
+            if any { cachedHasAnyUsage = true }
+        } else if any {
+            cachedHasAnyUsage = true
+        } else if let cachedHasAnyUsage {
+            any = cachedHasAnyUsage
+        } else {
+            any = await hasAnyUsageAcrossAllTime(generation: generation)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         report = result
         hasAnyUsage = any
+    }
+
+    /// Share the first all-time check across overlapping loads. Cancelling a
+    /// waiter must not launch another full-history SQLite read for the next
+    /// fast range tap.
+    private func hasAnyUsageAcrossAllTime(generation: Int) async -> Bool {
+        if let cachedHasAnyUsage { return cachedHasAnyUsage }
+        let task: Task<Bool, Never>
+        if let existing = allUsageTask {
+            task = existing
+        } else {
+            let query = makeQuery(range: .all)
+            let created = Task {
+                guard await ChatStore.shared.hasUsageRows() else { return false }
+                let rows = await ChatStore.shared.fetchUsageRows()
+                return await Self.aggregate(rows, query).range != nil
+            }
+            allUsageTask = created
+            allUsageTaskID = UUID()
+            task = created
+        }
+        let taskID = allUsageTaskID
+        let result = await task.value
+        // Never cache a negative answer: a later range tap or explicit refresh
+        // must be able to discover a newly persisted usage row. Keep the shared
+        // task until the coordinator's generation check so a newer waiter does
+        // not start another full-history query while this one is finishing.
+        if generation == loadGeneration {
+            if result { cachedHasAnyUsage = true }
+            if allUsageTaskID == taskID {
+                allUsageTask = nil
+                allUsageTaskID = nil
+            }
+        }
+        return result
     }
 }
 
@@ -235,8 +326,8 @@ struct UsageStatsView: View {
         .onChange(of: vm.groupBy) { _ in showAllGroups = false }
         // Today's range ends at local midnight: a new day, or a new time zone,
         // moves every bucket (design §7.4).
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in vm.reload() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in vm.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in vm.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in vm.refresh() }
     }
 
     // MARK: Overview

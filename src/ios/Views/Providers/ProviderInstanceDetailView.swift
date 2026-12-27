@@ -38,6 +38,11 @@ struct ProviderInstanceDetailView: View {
     @State private var showKeyRevealed = false
     @State private var webSearchRefresh = false
     @State private var definitionRefresh = false
+    /// Hidden provider models stay persisted and searchable, but are folded out
+    /// of the default detail list so visibility edits do not leave a long dimmed
+    /// tail on screen. Search temporarily reveals matching hidden entries.
+    @State private var hiddenModelsExpanded = false
+    @State private var modelListSearch = ""
 
     private var instance: ProviderInstance? {
         store.instance(for: instanceId)
@@ -603,15 +608,31 @@ struct ProviderInstanceDetailView: View {
             Text(AppLocalized("Web Search"))
         } footer: {
             VStack(alignment: .leading, spacing: 2) {
-                Text(webSearchStatus(adapter: adapter, override: override, available: adapterAvailable, enabled: enabled))
-                Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; choose another for a relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
+                Text(webSearchStatus(instance: instance, adapter: adapter, override: override,
+                                     available: adapterAvailable, enabled: enabled))
+                Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks from this instance's API protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
             }
         }
     }
 
-    private func webSearchStatus(adapter: String, override: String, available: Bool, enabled: Bool) -> String {
+    private func webSearchStatus(instance: ProviderInstance, adapter: String, override: String,
+                                 available: Bool, enabled: Bool) -> String {
         if override == "off" { return AppLocalized("Web Search is disabled for this provider.") }
-        guard available else { return AppLocalized("No usable web search adapter is available for this provider.") }
+        guard available else {
+            if override == "automatic" || override.isEmpty {
+                switch instance.providerType {
+                case .openAIResponses where instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil:
+                    return AppLocalized("Automatic found no search adapter: the direct OpenAI Responses endpoint with Codex sign-in does not support this route. An API key or a compatible custom endpoint may change the result.")
+                case .anthropic where instance.credentialType == .oauth && !WebSearchService.hasManualOAuthToken(instance: instance):
+                    return AppLocalized("Automatic found no search adapter for this endpoint and sign-in. Claude subscription sign-in cannot use Anthropic web search here; an Anthropic API key or a compatible custom endpoint may change the result.")
+                case .openAIResponses, .anthropic, .gemini, .openAI, .openRouter, .xAI:
+                    return AppLocalized("Automatic search is only selected for a recognized official API address and supported sign-in. This instance's address or sign-in did not match; for a compatible relay, choose its supported adapter explicitly.")
+                default:
+                    return AppLocalized("Automatic found no search adapter for this provider protocol, API address and sign-in. A compatible custom endpoint or an explicitly selected Search API may be available.")
+                }
+            }
+            return AppLocalized("This adapter is not compatible with this provider's protocol or API address. Choose Automatic or a compatible adapter.")
+        }
         guard enabled else { return AppLocalized("Web Search is disabled for this provider.") }
         if override == "automatic" || override.isEmpty {
             return String(format: AppLocalized("Automatic — available adapter: %@"), webSearchAdapterTitle(adapter))
@@ -1080,6 +1101,39 @@ struct ProviderInstanceDetailView: View {
     @ViewBuilder
     private func modelListSection(_ instance: ProviderInstance) -> some View {
         let entries = store.entries(for: instance.id)
+        let matchingEntries = entries.filter { entry in
+            modelListSearch.isEmpty
+                || entry.model.displayName.localizedCaseInsensitiveContains(modelListSearch)
+                || entry.model.id.localizedCaseInsensitiveContains(modelListSearch)
+        }
+        let visibleEntries = matchingEntries.filter { !$0.isHidden }
+        let hiddenEntries = matchingEntries.filter(\.isHidden)
+
+        HStack(spacing: 8) {
+            Image(systemName: CompatSymbol.resolve("magnifyingglass"))
+                .foregroundColor(.secondary)
+            TextField(AppLocalized("Search models"), text: $modelListSearch)
+                .compat14TextInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("provider-model-search")
+                .onChange(of: modelListSearch) { query in
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hiddenModelsExpanded = true
+                    }
+                }
+            if !modelListSearch.isEmpty {
+                Button {
+                    modelListSearch = ""
+                } label: {
+                    Image(systemName: CompatSymbol.resolve("xmark.circle.fill"))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(AppLocalized("Clear Search"))
+            }
+        }
+        .font(.subheadline)
+        .padding(.vertical, 5)
 
         if entries.isEmpty {
             VStack(spacing: 8) {
@@ -1097,52 +1151,109 @@ struct ProviderInstanceDetailView: View {
             .padding(.vertical, 8)
         }
 
-        ForEach(entries) { entry in
+        ForEach(visibleEntries) { entry in
             modelEntryRow(entry, isHidden: entry.isHidden)
+        }
+
+        if !hiddenEntries.isEmpty {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    hiddenModelsExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: CompatSymbol.resolve(hiddenModelsExpanded ? "eye" : "eye.slash"))
+                        .foregroundColor(hiddenModelsExpanded ? .accentColor : .secondary)
+                    Text(hiddenModelsExpanded
+                         ? AppLocalized("Hide hidden models")
+                         : AppLocalized("Show hidden models"))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Text("\(hiddenEntries.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                    Image(systemName: CompatSymbol.resolve(hiddenModelsExpanded ? "chevron.up" : "chevron.down"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("provider-hidden-models-toggle")
+            .accessibilityValue("\(hiddenEntries.count)")
+
+            if hiddenModelsExpanded {
+                ForEach(hiddenEntries) { entry in
+                    modelEntryRow(entry, isHidden: entry.isHidden)
+                }
+            }
+        }
+
+        if !modelListSearch.isEmpty && matchingEntries.isEmpty {
+            Text(AppLocalized("No matching models"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 8)
         }
     }
 
     private func modelEntryRow(_ entry: ModelEntry, isHidden: Bool) -> some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(entry.model.displayName)
-                        .font(.subheadline)
-                        .foregroundColor(isHidden || entry.isUnavailableFromProvider ? .secondary : .primary)
-                    modalityIcons(for: entry.model)
-                }
-                HStack(spacing: 4) {
-                    Text(entry.model.id)
-                        .font(.caption2)
-                        .foregroundColor(Color(UIColor.tertiaryLabel))
-                    if entry.isCustom {
-                        Text(AppLocalized("Custom"))
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(.orange)
-                    }
-                    // [T-model-absence-grace] The provider stopped listing this
-                    // model. The entry (and its overrides) is kept for the grace
-                    // window, so say why it is greyed out instead of letting it
-                    // look normal — or, as before, letting it silently vanish.
-                    if entry.isUnavailableFromProvider {
-                        Text(AppLocalized("Not listed by provider"))
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(.orange)
-                    }
-                }
-            }
-            Spacer()
             Button {
-                var updated = entry
-                updated.isHidden = !entry.isHidden
-                store.updateEntry(updated)
+                editingModelEntry = entry
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(entry.model.displayName)
+                                .font(.subheadline)
+                                .foregroundColor(isHidden || entry.isUnavailableFromProvider ? .secondary : .primary)
+                            modalityIcons(for: entry.model)
+                        }
+                        HStack(spacing: 4) {
+                            Text(entry.model.id)
+                                .font(.caption2)
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                            if entry.isCustom {
+                                Text(AppLocalized("Custom"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundColor(.orange)
+                            }
+                            // [T-model-absence-grace] The provider stopped listing this
+                            // model. The entry (and its overrides) is kept for the grace
+                            // window; explain its secondary styling without removing it.
+                            if entry.isUnavailableFromProvider {
+                                Text(AppLocalized("Not listed by provider"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundColor(.orange)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: CompatSymbol.resolve("chevron.right"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(Color(UIColor.tertiaryLabel))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .accessibilityLabel(AppLocalized("Edit Model: \(entry.model.displayName)"))
+
+            Button {
+                store.setModelEntryHidden(!entry.isHidden, entryId: entry.id, instanceId: entry.providerInstanceId)
             } label: {
                 Image(systemName: CompatSymbol.resolve(entry.isHidden ? "eye.slash" : "eye"))
                     .font(.caption)
-                    .foregroundColor(entry.isHidden ? Color(UIColor.tertiaryLabel) : .secondary)
+                    .foregroundColor(entry.isHidden ? Color(UIColor.tertiaryLabel) : .accentColor)
             }
             .buttonStyle(.plain)
-            .frame(minWidth: 22, minHeight: 22)
+            .frame(minWidth: 32, minHeight: 32)
+            .accessibilityLabel(AppLocalized(entry.isHidden ? "Show model" : "Hide model"))
+            .accessibilityIdentifier("provider-model-visibility-\(entry.id)")
 
             Button {
                 pendingDeleteModelEntry = entry
@@ -1152,19 +1263,11 @@ struct ProviderInstanceDetailView: View {
                     .foregroundColor(.red)
             }
             .buttonStyle(.plain)
-            .frame(minWidth: 22, minHeight: 22)
-
-            Image(systemName: CompatSymbol.resolve("chevron.right"))
-                .font(.caption.weight(.semibold))
-                .foregroundColor(Color(UIColor.tertiaryLabel))
+            .frame(minWidth: 32, minHeight: 32)
+            .accessibilityLabel(AppLocalized("Delete Model: \(entry.model.displayName)"))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .settingsRowPressFeedback(holdsUntilResponse: true)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            editingModelEntry = entry
-        }
         .listRowInsets(EdgeInsets())
         .contextMenu {
             Button {

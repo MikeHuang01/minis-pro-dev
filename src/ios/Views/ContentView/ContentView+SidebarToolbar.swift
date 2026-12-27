@@ -28,6 +28,7 @@ extension ContentView {
     /// background, and a hidden sidebar has nothing to display anyway.
     @MainActor
     func migrationSubtitleLoop() async {
+        guard #available(iOS 17.0, *) else { return }
         // Mirror the old `.onAppear { refreshMigrationSubtitle() }`: refresh once
         // immediately so the subtitle is correct as soon as the sidebar appears.
         refreshMigrationSubtitle()
@@ -42,13 +43,7 @@ extension ContentView {
             // Read the process-level flag (kept current by the scenePhase observer)
             // rather than the `@Environment(\.scenePhase)` captured in this `.task`
             // closure's `self` snapshot, which would be stale.
-            let backgrounded: Bool
-            if #available(iOS 17.0, *) {
-                backgrounded = SyncCore.shared.isAppInBackground
-            } else {
-                backgrounded = false
-            }
-            if !backgrounded {
+            if !SyncCore.shared.isAppInBackground {
                 refreshMigrationSubtitle()
             }
         }
@@ -266,7 +261,7 @@ extension ContentView {
                 // attached here gets torn down and re-created constantly and can
                 // drop a .soulMdChanged notification that arrives during the gap.
                 // This Text now only READS `soulName`.
-                let titleLabel = Text(soulName)
+                let titleLabel = Text(verbatim: soulName.isEmpty ? "Minis Pro" : soulName)
                     .font(.system(size: 18.5, weight: .semibold))
                     .foregroundColor(.primary)
                     // A custom SOUL name can be long, and the width claim below
@@ -334,7 +329,8 @@ extension ContentView {
                         titleLabel
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
+                // Give UIKit a nonzero fitting width even during a foreground relayout.
+                .frame(minWidth: 64, idealWidth: 112, maxWidth: .infinity, alignment: .center)
             }
         }
         ToolbarItem(placement: .compatTopBarLeading) {

@@ -141,6 +141,18 @@ extension ChatStore {
         return rows
     }
 
+    /// Cheap candidate check for the Usage page's all-time empty state. This
+    /// deliberately does not claim that a candidate is a valid counted row;
+    /// callers must still run the exact usage parser before caching `true`.
+    func hasUsageRows() -> Bool {
+        let sql = "SELECT EXISTS(SELECT 1 FROM messages WHERE token_usage IS NOT NULL LIMIT 1)"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else { return false }
+        return sqlite3_column_int(stmt, 0) != 0
+    }
+
     /// [T-usage-metrics] The usage page's report for one range and grouping.
     func usageReport(_ query: UsageQuery) -> UsageReport {
         UsageAggregator.report(rows: fetchUsageRows(since: UsageAggregator.boundedRangeStart(query)), query: query)

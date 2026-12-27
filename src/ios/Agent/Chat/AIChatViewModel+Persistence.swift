@@ -1192,7 +1192,8 @@ extension AIChatViewModel {
         // R19.6 P2: the persisted marker's compactedCount is the complete,
         // stable count — never the number of rows before the divider in this
         // bounded window.
-        let divider = ChatMessage(role: .compactDivider, content: "\(marker.compactedCount) messages compacted")
+        let dividerLabel = String(format: AppLocalized("%lld messages compacted"), Int64(marker.compactedCount))
+        let divider = ChatMessage(role: .compactDivider, content: dividerLabel)
         divider.compactSummary = marker.summary
         result.insert(divider, at: insertIdx)
         for i in 0..<insertIdx where result[i].role != .systemInfo {

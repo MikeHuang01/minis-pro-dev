@@ -333,9 +333,13 @@ struct BridgedAssistantFooterV3: View {
                         Text(AppLocalized("Resume")).font(.caption.weight(.semibold))
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .padding(.horizontal, 12).padding(.vertical, 11)
                     .background(Color.orange).clipShape(Capsule())
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(AppLocalized("Resume"))
+                .accessibilityHint(AppLocalized("Continue the interrupted response"))
             }
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)

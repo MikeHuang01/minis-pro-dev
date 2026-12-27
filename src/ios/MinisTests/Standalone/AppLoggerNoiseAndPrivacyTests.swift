@@ -208,6 +208,12 @@ check("VM+ConcurrentTools no longer logs raw argsJson/command/path",
 check("VM+ConcurrentTools logs kind/length/callId and gates detail on the window",
       tools.contains("kind=emptyCommand argsChars=") && tools.contains("argsKeys=[\\(keys)]")
       && tools.contains("AppLogger.isDetailEnabled()") && tools.contains("AppLogger.errorKind(error)"))
+check("tool repair and preflight warnings retain lengths but never raw chunks",
+      tools.contains("rawChars=\\(rawJoined.count)")
+      && tools.contains("lastChunkChars=\\(chunkRing.last?.count ?? 0)")
+      && !tools.contains("rawJoined=<<<")
+      && !tools.contains("lastChunk=<<<")
+      && tools.contains(#"strategies=[\(repairOutcome.repairs.joined(separator: ", "))]"#))
 check("MinisApp onOpenURL and AppDelegate no longer log absoluteString",
       !minisApp.contains("onOpenURL: \\(url.absoluteString)") && !delegate.contains("URL: \\(url.absoluteString)"))
 check("router logs URL shape + source enum, never absoluteString in a log",

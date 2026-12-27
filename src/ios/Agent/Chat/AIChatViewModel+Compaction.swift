@@ -19,9 +19,13 @@ extension AIChatViewModel {
               !target.isCompactedHistory, !target.isQueued,
               let anchor = agentHistory.last?.dbMessageId,
               cachedLatestMarker?.lastCompactedMessageId != anchor,
-              let policy = currentContextPolicy()?.policy, policy.compactThreshold > 0 else { return }
+               let context = currentContextPolicy(), context.policy.compactThreshold > 0 else { return }
+        let idleTrigger = AutoCompactSetting.idleTrigger()
+        guard let idleLine = idleTrigger.line(window: context.window,
+                                              waitLine: context.policy.compactThreshold) else { return }
         let plan = IdleSummaryPlan(session: sid, entry: entry.id, marker: cachedLatestMarker?.id,
-                                   anchor: anchor, trigger: policy.compactThreshold)
+                                   anchor: anchor, trigger: idleLine,
+                                   waitTrigger: context.policy.compactThreshold)
         idleSummaryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.idleSummaryTask = nil }
@@ -40,15 +44,20 @@ extension AIChatViewModel {
         let marker: String?
         let anchor: String
         let trigger: Int
+        let waitTrigger: Int
     }
 
     private func acceptsIdleSummary(_ plan: IdleSummaryPlan) -> Bool {
-        !Task.isCancelled && AutoCompactSetting.mode() == .seamless &&
+        guard !Task.isCancelled && AutoCompactSetting.mode() == .seamless &&
         !isProcessing && !isCompacting && compactTask == nil && promptQueue.isEmpty &&
         !showCompactBeforeSendPrompt && !showContextExhaustedPrompt && !turnWasStopped &&
         sessionId == plan.session && cachedLatestMarker?.id == plan.marker &&
-        agentHistory.last?.dbMessageId == plan.anchor && resolveCurrentEntry()?.id == plan.entry &&
-        currentContextPolicy()?.policy.compactThreshold == plan.trigger
+        agentHistory.last?.dbMessageId == plan.anchor && resolveCurrentEntry()?.id == plan.entry else { return false }
+        guard let context = currentContextPolicy(),
+              context.policy.compactThreshold == plan.waitTrigger,
+              AutoCompactSetting.idleTrigger().line(window: context.window,
+                                                    waitLine: plan.waitTrigger) == plan.trigger else { return false }
+        return true
     }
 
     /// Check context usage against the model's policy thresholds.
@@ -1551,7 +1560,8 @@ extension AIChatViewModel {
 
         // R19.6 P2: label from the persisted marker's complete compacted
         // count, never from the rows present in the current UI window.
-        let divider = ChatMessage(role: .compactDivider, content: "\(marker.compactedCount) messages compacted")
+        let dividerLabel = String(format: AppLocalized("%lld messages compacted"), Int64(marker.compactedCount))
+        let divider = ChatMessage(role: .compactDivider, content: dividerLabel)
         divider.compactSummary = summary
         messages.insert(divider, at: dividerInsertIdx)
 

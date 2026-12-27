@@ -119,7 +119,7 @@ struct SkillsManagementView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 4) {
                                         Text(skill.name).font(.body)
-                                        importSourceBadge(skill.importSource)
+                                        skillFunctionBadge(for: skill)
                                     }
                                     if !skill.description.isEmpty {
                                         Text(skill.description)
@@ -298,6 +298,41 @@ struct SkillsManagementView: View {
                 .font(.caption2)
                 .foregroundColor(.orange)
                 .accessibilityLabel(Text(AppLocalized("Session created")))
+        }
+    }
+
+    /// Classifies the skill's function without changing its persisted import
+    /// provenance. Keep this badge next to (and separate from) the source badge.
+    @ViewBuilder
+    private func skillFunctionBadge(for skill: Skill) -> some View {
+        let identity = "\(skill.name) \(skill.description)".lowercased()
+        if identity.contains("skill-creator") || identity.contains("create a new skill") {
+            Image(systemName: CompatSymbol.resolve("cube"))
+                .font(.caption2)
+                .foregroundColor(.green)
+                .accessibilityLabel(Text(AppLocalized("Skill creation")))
+        } else if identity.contains("pptx") || identity.contains("powerpoint") || identity.contains("presentation") {
+            Image(systemName: CompatSymbol.resolve("rectangle.on.rectangle"))
+                .font(.caption2)
+                .foregroundColor(.orange)
+                .accessibilityLabel(Text(AppLocalized("Presentation")))
+        } else if identity.contains("docx") || identity.contains("word document") {
+            Image(systemName: CompatSymbol.resolve("doc.richtext"))
+                .font(.caption2)
+                .foregroundColor(.blue)
+                .accessibilityLabel(Text(AppLocalized("Word document")))
+        } else if identity.contains("pdf") {
+            Image(systemName: CompatSymbol.resolve("doc.text.magnifyingglass"))
+                .font(.caption2)
+                .foregroundColor(.red)
+                .accessibilityLabel(Text(AppLocalized("PDF document")))
+        } else if identity.contains("xlsx") || identity.contains("spreadsheet") || identity.contains("excel") {
+            Image(systemName: CompatSymbol.resolve("tablecells"))
+                .font(.caption2)
+                .foregroundColor(.green)
+                .accessibilityLabel(Text(AppLocalized("Spreadsheet")))
+        } else {
+            importSourceBadge(skill.importSource)
         }
     }
 }

@@ -556,18 +556,6 @@ struct SettingsSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            // [T-background-settings-reachable] Keep the newly reachable page
-            // at the end of this section so adding the row never shifts the
-            // existing Skills/Soul/Memory/etc. positions.
-            settingsNavigationRow(.background, id: "settings.agent.enhancedBackground") {
-                Label {
-                    Text(AppLocalized("Enhanced Background Execution"))
-                } icon: {
-                    SettingsRowIcon(symbol: "moon.fill", size: 10.5, color: Color(UIColor.systemIndigo))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
         })
     }
 

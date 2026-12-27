@@ -163,7 +163,14 @@ struct PriceSettingsSheet: View {
                let resolved = store.resolvePrice(modelId: model, instance: previewInstance) {
                 PriceInfoRow(title: LKey("Model ID"), value: model)
                 PriceInfoRow(title: LKey("Price source"), value: PriceCatalogFormat.sourceLabel(resolved))
-                PriceInfoRow(title: LKey("Rates"), value: PriceCatalogFormat.quoteLine(resolved.quote))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(LKey("Rates"))
+                        .font(.subheadline)
+                    Text(verbatim: PriceCatalogFormat.quoteLine(resolved.quote))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let at = resolved.updatedAt {
                     PriceInfoRow(title: LKey("Updated"), value: PriceCatalogFormat.timestamp(at))
                 }

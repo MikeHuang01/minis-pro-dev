@@ -210,10 +210,15 @@ struct ContextManagementView: View {
     @AppStorage(AutoCompactSetting.key) private var percent = 0
     @AppStorage(AutoCompactSetting.fixedKey) private var fixed = false
     @AppStorage(AutoCompactSetting.tokenKey) private var tokens = 0
+    @AppStorage(AutoCompactSetting.idleFixedKey) private var idleFixed = false
+    @AppStorage(AutoCompactSetting.idlePercentKey) private var idlePercent = 0
+    @AppStorage(AutoCompactSetting.idleTokenKey) private var idleTokens = 0
     @State private var model: AutoCompactSetting.Preview?
     @State private var resolved = false
     @State private var edit = ""
     @State private var editingLimit = false
+    @State private var idleEdit = ""
+    @State private var editingIdleLimit = false
 
     private var selected: AutoCompactSetting.Mode {
         AutoCompactSetting.Mode(rawValue: mode) ?? (mode.isEmpty && previouslyAutomatic ? .standard : .ask)
@@ -223,6 +228,7 @@ struct ContextManagementView: View {
         Form {
             methods
             trigger
+            if selected == .seamless { idleSummary }
             preview
         }
         .navigationTitle(AppLocalized("Context Management"))
@@ -242,6 +248,15 @@ struct ContextManagementView: View {
             Button(AppLocalized("Save")) { if let n = validLimit { tokens = n } }
                 .disabled(validLimit == nil)
         } message: { Text(AppLocalized("Enter thousands of tokens (60–100,000). For example, 892 means 892,000 tokens.")) }
+        .alert(AppLocalized("Background Start Token Count"), isPresented: $editingIdleLimit) {
+            TextField("60 – 100000", text: $idleEdit).keyboardType(.numberPad)
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(AppLocalized("Save")) {
+                if let value = AutoCompactSetting.editedTokens(thousands: idleEdit) { idleTokens = value }
+            }.disabled(AutoCompactSetting.editedTokens(thousands: idleEdit) == nil)
+        } message: {
+            Text(AppLocalized("Enter thousands of tokens (60–100,000). The effective start point stays at least 20 percentage points before the compaction wait line."))
+        }
     }
 
     private var validLimit: Int? {
@@ -263,6 +278,16 @@ struct ContextManagementView: View {
         })
     }
 
+    private var idleFixedBinding: Binding<Bool> {
+        Binding(get: { idleFixed }, set: { enabled in
+            if enabled && idleTokens == 0 {
+                let suggested = model?.idleSummaryThreshold(.percent(0), waitLine: waitLine) ?? AutoCompactSetting.defaultTokens
+                idleTokens = max(AutoCompactSetting.minimumNewTokens, suggested / 1_000 * 1_000)
+            }
+            idleFixed = enabled
+        })
+    }
+
     private var methods: some View {
         Section {
             method(.seamless, AppLocalized("Seamless Compaction"), AppLocalized("Summarize earlier messages in the background before the conversation fills up."))
@@ -274,7 +299,7 @@ struct ContextManagementView: View {
             if mode.isEmpty && !previouslyAutomatic {
                 Text(AppLocalized("No method chosen yet. You will be asked how to compact when you first send to a nearly full conversation."))
             } else if selected == .seamless {
-                Text(AppLocalized("Background summaries use the selected model and may incur charges."))
+                Text(AppLocalized("Each summary uses an additional model request and may rebuild the prompt cache. Background summaries may incur charges."))
             }
         }
     }
@@ -339,14 +364,75 @@ struct ContextManagementView: View {
         }
     }
 
+    private var waitLine: Int {
+        model?.threshold(fixed ? .tokens(fixedTokens) : .percent(percent)) ?? 0
+    }
+
+    private var idleCount: Int {
+        (AutoCompactSetting.minimumTokens...AutoCompactSetting.maximumTokens).contains(idleTokens)
+            ? idleTokens : AutoCompactSetting.defaultTokens
+    }
+
+    private var idleStart: Int? {
+        model?.idleSummaryThreshold(idleFixed ? .tokens(idleCount) : .percent(idlePercent), waitLine: waitLine)
+    }
+
+    @ViewBuilder private var idleSummary: some View {
+        Section {
+            Picker(AppLocalized("Background Start Point"), selection: idleFixedBinding) {
+                Text(AppLocalized("Percentage")).tag(false)
+                Text(AppLocalized("Fixed Token Count")).tag(true)
+            }.pickerStyle(.segmented).disabled(!resolved)
+            if idleFixed {
+                Button {
+                    idleEdit = String(idleCount / 1_000)
+                    editingIdleLimit = true
+                } label: {
+                    HStack {
+                        Text(AppLocalized("Background Start Point")).foregroundColor(.primary)
+                        Spacer()
+                        Text(verbatim: AutoCompactSetting.tokenLabel(idleCount))
+                            .foregroundColor(.secondary)
+                    }
+                }.disabled(!resolved)
+            } else {
+                Picker(AppLocalized("Background Start Point"), selection: Binding(
+                    get: { (20...80).contains(idlePercent) ? idlePercent : 0 },
+                    set: { idlePercent = $0 })) {
+                    Text(idleAutomaticLabel).tag(0)
+                    ForEach([20, 30, 40, 50, 60, 70, 80], id: \.self) { p in
+                        Text(verbatim: "\(p)%").tag(p)
+                    }
+                }.pickerStyle(.menu).disabled(!resolved)
+            }
+        } footer: {
+            if !resolved || model == nil {
+                Text(AppLocalized("A default model is needed to preview the background start point."))
+            } else if idleStart == nil {
+                Text(AppLocalized("Automatic background summaries are unavailable for this context window or wait line."))
+            } else {
+                Text(AppLocalized("Automatic is 60% at 400k or below and 50% above 400k. It starts at least 20 percentage points before the compaction wait line. Background summaries may incur model charges."))
+            }
+        }
+    }
+
+    private var idleAutomaticLabel: String {
+        let value = AutoCompactSetting.IdleSummaryTrigger.automaticPercent(window: model?.window ?? 0)
+        return String(format: AppLocalized("Automatic (%lld%%)"), Int64(value))
+    }
+
     @ViewBuilder private var preview: some View {
         Section {
             let window = model?.window ?? 0
-            let threshold = model?.threshold(fixed ? .tokens(fixedTokens) : .percent(percent)) ?? 0
+            let threshold = waitLine
             LabeledContent(AppLocalized("Model"), value: model?.name ?? "—")
             LabeledContent(AppLocalized("Context Window"), value: AutoCompactSetting.tokenLabel(window))
                 .accessibilityValue(Text(verbatim: window > 0 ? window.formatted() : "—"))
             LabeledContent(AppLocalized("Compaction Trigger"), value: triggerDescription(threshold, window))
+            if selected == .seamless {
+                LabeledContent(AppLocalized("Background Start Point"),
+                               value: idleStart.map { triggerDescription($0, window) } ?? "—")
+            }
         } header: { Text(AppLocalized("Default Model")) } footer: {
             if resolved && model == nil {
                 Text(AppLocalized("No default model available"))

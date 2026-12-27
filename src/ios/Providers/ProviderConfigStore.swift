@@ -1932,6 +1932,23 @@ final class ProviderConfigStore: ObservableObject {
         save()
     }
 
+    /// Changes only the visibility bit on the latest stored entry. Keeping this
+    /// operation separate from `updateEntry(_:)` avoids writing a stale row copy
+    /// over concurrent model bindings or override edits from another screen.
+    /// The mutation is scoped by both provider instance and entry id, then uses
+    /// the normal persistence/sync funnel so it survives relaunch and iCloud.
+    @discardableResult
+    func setModelEntryHidden(_ isHidden: Bool, entryId: String, instanceId: String) -> Bool {
+        guard let idx = config.modelEntries.firstIndex(where: {
+            $0.id == entryId && $0.providerInstanceId == instanceId
+        }) else { return false }
+        guard config.modelEntries[idx].isHidden != isHidden else { return true }
+        config.modelEntries[idx].isHidden = isHidden
+        config.modelEntries[idx].userModifiedAt = Date()
+        save()
+        return true
+    }
+
     func removeEntry(_ entryId: String) {
         config.modelEntries.removeAll { $0.id == entryId }
         // Also remove from groups — stamp a member-removal tombstone on each

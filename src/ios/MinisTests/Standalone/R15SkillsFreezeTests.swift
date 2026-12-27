@@ -61,9 +61,9 @@ check("the row's detail opener routes the skill id through the native button",
        && row.contains("} label: {")
        && row.contains(".buttonStyle(SkillRowSelectionStyle())")
        && row.contains(".listRowInsets(EdgeInsets())"))
-check("the row keeps the name, source badge, 2-line description and the Toggle",
-      row.contains("Text(skill.name).font(.body)")
-      && row.contains("importSourceBadge(skill.importSource)")
+ check("the row keeps the name, single function-or-source badge, 2-line description and the Toggle",
+       row.contains("Text(skill.name).font(.body)")
+       && row.contains("skillFunctionBadge(for: skill)")
       && row.contains(".lineLimit(2)")
       && row.contains("Toggle(AppLocalized(\"\"), isOn: Binding("))
 let buttonStyleEnd = row.range(of: ".buttonStyle(SkillRowSelectionStyle())")?.upperBound
@@ -213,10 +213,21 @@ check("localized detail labels do not rely on CompatLabeledContent translating s
       ["Version", "Last Modified", "Source"].allSatisfy { detail.contains("CompatLabeledContent(AppLocalized(\"\($0)\")") })
 let badges = section(skills, from: "private func importSourceBadge(", to: "private struct SkillRowPressed:") ?? ""
 check("badges preserve source provenance and never infer built-in status from the name",
-      badges.contains("switch source") && badges.contains("case .session:") && !badges.contains("skill.name")
-      && badges.contains("resolve(\"doc.text\")") && badges.contains("resolve(\"doc\")")
-      && badges.contains("resolve(\"shippingbox\")") && badges.contains("resolve(\"link\")")
-      && !badges.contains("bubble.left"))
+       badges.contains("switch source") && badges.contains("case .session:") && !badges.contains("skill.name")
+       && badges.contains("resolve(\"doc.text\")") && badges.contains("resolve(\"doc\")")
+       && badges.contains("resolve(\"shippingbox\")") && badges.contains("resolve(\"link\")")
+       && !badges.contains("bubble.left"))
+check("skill function badge is separate from source provenance and classifies common document skills",
+      row.contains("skillFunctionBadge(for: skill)")
+      && !row.contains("importSourceBadge(skill.importSource)")
+      && skills.contains("private func skillFunctionBadge(for skill: Skill)")
+      && skills.contains("identity.contains(\"skill-creator\")")
+      && skills.contains("CompatSymbol.resolve(\"cube\")")
+      && skills.contains("identity.contains(\"pptx\")")
+      && skills.contains("identity.contains(\"docx\")")
+      && skills.contains("identity.contains(\"pdf\")")
+      && skills.contains("identity.contains(\"spreadsheet\")")
+      && skills.contains("importSourceBadge(skill.importSource)"))
 
 if failures > 0 {
     print("R15SkillsFreezeTests FAILED (\(failures))")

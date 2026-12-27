@@ -41,11 +41,11 @@ let rootSections = [
 let stableAgentIDs = [
     "settings.agent.tools", "settings.agent.subagents", "settings.agent.contextManagement",
     "settings.agent.skills", "settings.agent.soul", "settings.agent.memory", "settings.agent.mcp",
-    "settings.agent.environmentVariables", "settings.agent.enhancedBackground",
+    "settings.agent.environmentVariables",
 ]
 let idPositions = stableAgentIDs.compactMap { agentSection.range(of: "id: \"\($0)\"")?.lowerBound }
 check("every Agent Runtime row has an explicit stable identity",
-      stableAgentIDs.count == 9 && idPositions.count == stableAgentIDs.count)
+      stableAgentIDs.count == 8 && idPositions.count == stableAgentIDs.count)
 check("Agent Runtime identities follow the visual row order",
       idPositions.elementsEqual(idPositions.sorted { $0 < $1 }))
 check("the settings headers keep their intended case and context has a teal contraction icon",
@@ -56,7 +56,7 @@ check("root settings sections route through the shared row helper (no inline Nav
       !rootSections.contains("NavigationLink {") && !rootSections.contains("LazyDestination"))
 let rootRouteNames = [
     "providers", "modelGroups", "usage", "appearance", "tools", "subAgents",
-    "skills", "soul", "memory", "contextManagement", "mcpIntegrations", "environments", "background",
+    "skills", "soul", "memory", "contextManagement", "mcpIntegrations", "environments",
     "storage", "sharedFolders", "mountedFolders", "cloudSync", "backupAndRestore",
     "permissions", "faceIDProtection", "logs", "about",
 ]
@@ -64,20 +64,21 @@ let rootRowsHaveRoutes = rootRouteNames.allSatisfy {
     rootSections.contains("settingsNavigationRow(.\($0),")
 }
 check("each visible root destination is exposed by the shared typed-path row helper",
-      rootRouteNames.count == 22 && rootRowsHaveRoutes)
+      rootRouteNames.count == 21 && rootRowsHaveRoutes)
 let destinationSwitch = section(settings,
                                 from: "fileprivate func settingsDestination(_ dest: SettingsDestination)",
                                 to: "private func pushSettings(_ destination: SettingsDestination)") ?? ""
 let eachRootRouteHasDestination = rootRouteNames.allSatisfy {
     destinationSwitch.contains("case .\($0):")
 }
-check("each root path value still resolves to a destination view",
-      eachRootRouteHasDestination)
+check("each visible root path resolves and the deep-link-only Background route remains available",
+      eachRootRouteHasDestination
+      && destinationSwitch.contains("case .background:\n            return settingsPage(EnhancedBackgroundSettingsView())"))
 let rootRowIDs = [
     "settings.providers", "settings.modelGroups", "settings.usage", "settings.appearance",
     "settings.agent.tools", "settings.agent.subagents", "settings.agent.skills", "settings.agent.soul",
     "settings.agent.memory", "settings.agent.contextManagement", "settings.agent.mcp", "settings.agent.environmentVariables",
-    "settings.agent.enhancedBackground", "settings.storage", "settings.sharedFolders",
+    "settings.storage", "settings.sharedFolders",
     "settings.mountedFolders", "settings.cloudSync", "settings.backupAndRestore",
     "settings.permissions", "settings.faceIDProtection", "settings.logs", "settings.about",
 ]
@@ -85,9 +86,9 @@ let rootIDsAreStableAndDistinct = rootRowIDs.allSatisfy { rootSections.contains(
     && Set(rootRowIDs).count == rootRowIDs.count
 check("all root rows retain distinct stable identities", rootIDsAreStableAndDistinct)
 let skillsID = agentSection.range(of: "id: \"settings.agent.skills\"")
-let addedBackgroundID = agentSection.range(of: "id: \"settings.agent.enhancedBackground\"")
-check("the new Background row follows Skills, preserving existing row positions",
-      skillsID != nil && addedBackgroundID != nil && skillsID!.lowerBound < addedBackgroundID!.lowerBound)
+check("the Settings root does not duplicate Background; Permissions remains its visible entry",
+      skillsID != nil && !agentSection.contains("settings.agent.enhancedBackground")
+      && settings.contains("settingsNavigationRow(.permissions, id: \"settings.permissions\")"))
 
 print("\n[2] Path append, highlight and disclosure invariants")
 let sharedRow = section(settings, from: "private func settingsNavigationRow<Label: View>(", to: "private var providersSection: AnyView {") ?? ""

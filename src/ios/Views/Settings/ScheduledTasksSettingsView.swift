@@ -1,6 +1,15 @@
 import SwiftUI
 import UserNotifications
 
+private struct ScheduledListTimelineSchedule: TimelineSchedule {
+    let isPaused: Bool
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> AnySequence<Date> {
+        guard !isPaused else { return AnySequence([startDate]) }
+        return AnySequence(sequence(first: startDate) { $0.addingTimeInterval(2) })
+    }
+}
+
 /// Keep registry observations off the entire home list. Both compact and split
 /// layouts use this label; selecting sessions still replaces the toolbar.
 struct ScheduledHomeClock: View {
@@ -10,8 +19,8 @@ struct ScheduledHomeClock: View {
     var body: some View {
         let count = showCount ? registry.enabledScheduleCount : 0
         Image(systemName: CompatSymbol.resolve("clock"))
-            .font(.system(size: 19, weight: .regular))
-            .frame(width: 28, height: 32)
+            .font(.system(size: 18, weight: .regular))
+            .frame(width: 24, height: 24)
             .overlay(alignment: .topTrailing) {
                 if count > 0 {
                     Text(count > 99 ? "99+" : String(count))
@@ -31,11 +40,13 @@ struct ScheduledHomeClock: View {
 struct ScheduledTasksSettingsView: View {
     @ObservedObject private var registry = AgentJobRegistry.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AgentToolSwitch.scheduled.key) private var enabled = AgentToolSwitch.scheduled.defaultValue
     @State private var panel: Panel?
     @State private var removal: AgentJob?
     @State private var message: String?
-    @State private var now = Date()
+    @State private var wakeSettingsPresented = false
+    @State private var listIsVisible = false
 
     private enum Panel: Identifiable {
         case editor(AgentJob?), detail(AgentJob)
@@ -52,7 +63,14 @@ struct ScheduledTasksSettingsView: View {
     }
 
     var body: some View {
-        list
+        let jobs = scheduledJobs
+        let timelinePaused = jobs.isEmpty || panel != nil || wakeSettingsPresented
+            || !listIsVisible || scenePhase != .active
+        return TimelineView(ScheduledListTimelineSchedule(isPaused: timelinePaused)) { timeline in
+            list(jobs, at: timeline.date)
+        }
+            .onAppear { listIsVisible = true }
+            .onDisappear { listIsVisible = false }
             .navigationTitle(AppLocalized("Scheduled Tasks"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -60,9 +78,10 @@ struct ScheduledTasksSettingsView: View {
                     Button(AppLocalized("Done")) { dismiss() }
                 }
                 ToolbarItemGroup(placement: .compatTopBarTrailing) {
-                    NavigationLink(destination: ScheduleWakeSettings()) {
+                    Button { wakeSettingsPresented = true } label: {
                         Image(systemName: "gearshape")
-                    }.accessibilityLabel(Text(AppLocalized("Wake Settings")))
+                    }
+                    .accessibilityLabel(Text(AppLocalized("Wake Settings")))
                     Button { panel = .editor(nil) } label: { Image(systemName: "plus") }
                         .accessibilityLabel(Text(AppLocalized("New Scheduled Task")))
                         .disabled(!enabled)
@@ -76,6 +95,19 @@ struct ScheduledTasksSettingsView: View {
                     ScheduledTaskDetailView(callback: ScheduledJobRunner.detailCallback(for: job), hostSessionId: nil)
                 }
             }
+            // Keep the iOS 16 destination out of the toolbar's frequently
+            // recomputed NavigationLink subtree. A dedicated navigation sheet
+            // has stable lifetime even while registry rows publish updates.
+            .sheet(isPresented: $wakeSettingsPresented) {
+                CompatNavigationStack {
+                    ScheduleWakeSettings()
+                        .toolbar {
+                            ToolbarItem(placement: .compatTopBarTrailing) {
+                                Button(AppLocalized("Done")) { wakeSettingsPresented = false }
+                            }
+                        }
+                }
+            }
             .alert(AppLocalized("Delete this scheduled task?"), isPresented: Binding(
                 get: { removal != nil }, set: { if !$0 { removal = nil } }), presenting: removal) { job in
                 Button(AppLocalized("Delete"), role: .destructive) { remove(job) }
@@ -83,8 +115,7 @@ struct ScheduledTasksSettingsView: View {
             } message: { job in Text(verbatim: job.label ?? job.title) }
     }
 
-    private var list: some View {
-        let jobs = scheduledJobs
+    private func list(_ jobs: [AgentJob], at date: Date) -> some View {
         return List {
             Section {
                 Label(enabled ? AppLocalized("Tasks run while Minis Pro is active. Quitting the app clears these schedules.") : AppLocalized("Paused: Scheduled Tasks is off"), systemImage: "info.circle")
@@ -102,20 +133,11 @@ struct ScheduledTasksSettingsView: View {
                 }
             } else {
                 ForEach(jobs, id: \.id) { job in
-                    Section { taskRow(job, at: now) }
+                    Section { taskRow(job, at: date) }
                 }
             }
         }
         .compatInsetGroupedList()
-        .task(id: !jobs.isEmpty && panel == nil) {
-            guard !jobs.isEmpty, panel == nil else { return }
-            // Mutable jobs do not publish every timer deadline. Refresh the
-            // visible text without replacing row identities or button state.
-            while !Task.isCancelled {
-                now = Date()
-                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
-            }
-        }
     }
 
     private func taskRow(_ job: AgentJob, at date: Date) -> some View {
@@ -155,14 +177,12 @@ struct ScheduledTasksSettingsView: View {
                         guard enabled, AgentToolSwitch.scheduled.isEnabled, job.state == .pending,
                               registry.job(id: job.id) === job, !job.fireInFlight, !RootfsMaintenanceState.shared.isActive else { return }
                         registry.setEnabled(jobId: job.id, enabled: !job.isEnabled)
-                        now = Date()
                     }.disabled(!enabled || job.fireInFlight)
                     Button(AppLocalized("Run Now")) {
                         guard enabled, AgentToolSwitch.scheduled.isEnabled, !RootfsMaintenanceState.shared.isActive,
                               registry.job(id: job.id) === job else { return }
                         let started = ScheduledJobRunner.runNow(job, expectedRun: expected)
                         message = started ? AppLocalized("Task started.") : AppLocalized("Task could not be started.")
-                        now = Date()
                     }.disabled(!enabled || !ScheduledJobRunner.canRunNow(job))
                     if ScheduleEditor.canEdit(job) {
                         Button { panel = .editor(job) } label: { Image(systemName: "pencil") }

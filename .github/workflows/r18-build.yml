@@ -104,7 +104,7 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 23;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 24;' src/ios/Minis.xcodeproj/project.pbxproj
           grep -q 'MARKETING_VERSION = 1.10.6;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
@@ -364,7 +364,7 @@ jobs:
           PY
           ls "$OUTAPP/Frameworks"
           cd out
-          zip -qry "${{ inputs.app_name }}-unsigned.ipa" Payload
+          zip -9qry "${{ inputs.app_name }}-unsigned.ipa" Payload
           ls -lh "${{ inputs.app_name }}-unsigned.ipa"
           shasum -a 256 "${{ inputs.app_name }}-unsigned.ipa"
 
@@ -497,7 +497,7 @@ jobs:
           print("entitlements match the proven r2 release set exactly")
           PY
           cd tipa
-          zip -qry "../out/${{ inputs.app_name }}-TrollStore.tipa" Payload
+          zip -9qry "../out/${{ inputs.app_name }}-TrollStore.tipa" Payload
           ls -lh "../out/${{ inputs.app_name }}-TrollStore.tipa"
           shasum -a 256 "../out/${{ inputs.app_name }}-TrollStore.tipa"
 
@@ -547,11 +547,11 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.10.6 --expected-build 23 --expected-min-ios 16.0 \
+            --expected-version 1.10.6 --expected-build 24 --expected-min-ios 16.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
           {
-            echo '### Minis Pro R19.8 1.10.6 (23) candidate'
+            echo '### Minis Pro R19.8 1.10.6 (24) candidate'
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -590,7 +590,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.10.6', 'build': '23', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.10.6', 'build': '24', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),

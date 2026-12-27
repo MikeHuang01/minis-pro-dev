@@ -126,10 +126,16 @@ struct ProviderDefinitionViews: View {
             Section {
                 Button { showImporter = true } label: { Label(AppLocalized("Import file"), systemImage: "doc.badge.plus") }
                 HStack {
-                    TextField("", text: $urlText,
-                              prompt: Text("https://example.com/provider.js")
-                                .foregroundColor(Color(UIColor.placeholderText)))
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    ZStack(alignment: .leading) {
+                        if urlText.isEmpty {
+                            Text(verbatim: "https://example.com/provider.js")
+                                .foregroundColor(Color(UIColor.placeholderText))
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                        TextField("", text: $urlText)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
                     Button(AppLocalized("Import from URL")) { importURL() }.disabled(URL(string: urlText)?.scheme != "https")
                 }
                 Button { importClipboard() } label: { Label(AppLocalized("Paste from Clipboard"), systemImage: "doc.on.clipboard") }

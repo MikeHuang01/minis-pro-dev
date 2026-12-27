@@ -1319,11 +1319,48 @@ enum AutoCompactSetting {
     static let modeKey = "agent.context.mode"
     static let fixedKey = "agent.context.fixed"
     static let tokenKey = "agent.context.tokens"
+    static let idleFixedKey = "agent.context.idle.fixed"
+    static let idlePercentKey = "agent.context.idle.percent"
+    static let idleTokenKey = "agent.context.idle.tokens"
     static let defaultTokens = 64_000
     // Previously saved exact counts remain valid; new edits start at 60k.
     static let minimumTokens = 16_000
     static let minimumNewTokens = 60_000
     static let maximumTokens = 100_000_000
+
+    /// Idle summaries are the only compaction work that runs after a reply.
+    /// Keep their headroom policy pure so Settings preview and the scheduler
+    /// use exactly the same threshold.
+    enum IdleSummaryTrigger: Equatable {
+        case percent(Int), tokens(Int)
+
+        static let minimumWindow = 64_000
+        static let minimumHeadroomTokens = 20_000
+
+        static func automaticPercent(window: Int) -> Int { window > 400_000 ? 50 : 60 }
+
+        /// Effective trigger for the background start point. It must remain at
+        /// least 20 percentage points before the compaction wait line.
+        func line(window: Int, waitLine: Int) -> Int? {
+            guard window >= Self.minimumWindow, window > 0, waitLine > 0,
+                  waitLine <= window else { return nil }
+            let lead = window / 5 + (window.isMultiple(of: 5) ? 0 : 1)
+            let maxStart = waitLine - lead
+            guard maxStart > 0 else { return nil }
+            let requested: Int
+            switch self {
+            case .percent(let percent):
+                let effectivePercent = percent == 0 ? Self.automaticPercent(window: window) : percent
+                guard (20...80).contains(effectivePercent) else { return nil }
+                requested = window / 100 * effectivePercent + (window % 100) * effectivePercent / 100
+            case .tokens(let tokens):
+                guard tokens >= AutoCompactSetting.minimumTokens else { return nil }
+                requested = tokens
+            }
+            let effective = min(requested, maxStart)
+            return effective >= Self.minimumHeadroomTokens ? effective : nil
+        }
+    }
 
     struct Preview {
         let name: String
@@ -1340,6 +1377,12 @@ enum AutoCompactSetting {
 
         func threshold(_ trigger: Trigger) -> Int {
             ContextPolicy.managed(contextWindow: window, isUserCap: capped, trigger: trigger).compactThreshold
+        }
+
+        func idleSummaryThreshold(_ trigger: IdleSummaryTrigger,
+                                  waitLine: Int? = nil,
+                                  compactTrigger: Trigger = .percent(0)) -> Int? {
+            trigger.line(window: window, waitLine: waitLine ?? threshold(compactTrigger))
         }
 
         /// One fixed count for every model, not a percentage recalculated on
@@ -1375,6 +1418,15 @@ enum AutoCompactSetting {
     static func select(_ mode: Mode, in defaults: UserDefaults = .standard) {
         defaults.set(mode.rawValue, forKey: modeKey)
         defaults.set(mode != .ask, forKey: legacyKey)
+    }
+
+    static func idleTrigger(_ defaults: UserDefaults = .standard) -> IdleSummaryTrigger {
+        if defaults.bool(forKey: idleFixedKey) {
+            let n = defaults.integer(forKey: idleTokenKey)
+            return .tokens((minimumTokens...maximumTokens).contains(n) ? n : defaultTokens)
+        }
+        let p = defaults.integer(forKey: idlePercentKey)
+        return (20...80).contains(p) ? .percent(p) : .percent(0)
     }
 
     enum Trigger: Equatable {

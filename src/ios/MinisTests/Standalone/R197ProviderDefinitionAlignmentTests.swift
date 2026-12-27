@@ -37,9 +37,11 @@ import Foundation
         ]
         check("add area contains all import paths", addTexts.allSatisfy { definition.contains($0) })
         check("URL example is a placeholder rather than editable text",
-              definition.contains("TextField(\"\", text: $urlText")
-              && definition.contains("prompt: Text(\"https://example.com/provider.js\")")
-              && definition.contains("Color(UIColor.placeholderText)"))
+              definition.contains("if urlText.isEmpty")
+              && definition.contains("Text(verbatim: \"https://example.com/provider.js\")")
+              && definition.contains("Color(UIColor.placeholderText)")
+              && definition.contains(".allowsHitTesting(false)")
+              && definition.contains("TextField(\"\", text: $urlText)"))
         check("risk notice lives in add-section footer", definition.contains("Definition files run their own code") && definition.contains("} footer: {"))
         check("inline log history was removed", !definition.contains("ForEach(visibleEntries)") && !definition.contains("visibleEntryLimit"))
         check("Bot configuration editor remains available", definition.contains("ProviderDefinitionBotView(definition: definition)"))

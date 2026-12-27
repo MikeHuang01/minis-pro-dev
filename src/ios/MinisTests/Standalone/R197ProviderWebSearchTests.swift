@@ -39,15 +39,29 @@ check("provider Web Search toggle and adapter picker persist per-instance choice
       && native.contains("Text(\"OpenRouter (web plugin)\").tag(\"openRouter\")")
       && native.contains("Text(\"xAI (web_search)\").tag(\"xAI\")"))
 check("dynamic automatic none/available status follows effective adapter",
-      native.contains("Automatic (none)") && native.contains("Automatic — available adapter: %@")
-      && native.contains("WebSearchSettings.isAdapterRoutable(override: override")
-      && native.contains("get: { enabled && adapterAvailable }")
-      && native.contains(".disabled(!adapterAvailable)"))
+       native.contains("Automatic (none)") && native.contains("Automatic — available adapter: %@")
+       && native.contains("WebSearchSettings.isAdapterRoutable(override: override")
+       && native.contains("webSearchStatus(instance: instance, adapter: adapter")
+       && native.contains("private func webSearchStatus(instance: ProviderInstance, adapter: String")
+       && native.contains("get: { enabled && adapterAvailable }")
+       && native.contains(".disabled(!adapterAvailable)"))
+check("automatic-none guidance is scoped to this protocol, endpoint and sign-in",
+       native.contains("Automatic found no search adapter for this provider protocol, API address and sign-in.")
+       && native.contains("case .openAIResponses where instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil:")
+       && native.contains("direct OpenAI Responses endpoint with Codex sign-in")
+       && native.contains("case .anthropic where instance.credentialType == .oauth && !WebSearchService.hasManualOAuthToken(instance: instance):")
+       && native.contains("Claude subscription sign-in cannot use Anthropic web search here")
+       && native.contains("an Anthropic API key or a compatible custom endpoint may change the result.")
+       && native.contains("case .openAIResponses, .anthropic, .gemini, .openAI, .openRouter, .xAI:")
+       && native.contains("recognized official API address and supported sign-in")
+       && !native.contains("Claude providers do not support web search"))
+check("provider section says a custom API address is checked separately from label",
+       native.contains("a custom address is checked separately from the provider label."))
 check("automatic restores discovery instead of persisting a stale availability result",
       native.contains("removeObject(forKey: WebSearchSettings.providerEnabledPrefix + instance.id)")
       && !native.contains("setProviderEnabled(WebSearchSettings.defaultProviderEnabled"))
 check("search status appears as a footer, not as a third settings row",
-      native.contains("} footer: {") && native.contains("Text(webSearchStatus(")
+      native.contains("} footer: {") && native.contains("Text(webSearchStatus(instance: instance,")
       && native.range(of: "} footer: {")!.lowerBound < native.range(of: "Text(webSearchStatus(")!.lowerBound)
 check("global Agent Tools switch remains separate",
       native.contains("The Agent Tools Web Search switch is still the global tool switch."))

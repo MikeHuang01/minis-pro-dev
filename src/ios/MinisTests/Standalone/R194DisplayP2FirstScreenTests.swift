@@ -288,7 +288,7 @@ do {
           apply.contains("let insertIdx = projection.dividerAfterAnchor ? uiIdx + 1 : uiIdx")
           && apply.contains("result.insert(divider, at: insertIdx)")
           && apply.contains("for i in 0..<insertIdx where result[i].role != .systemInfo {")
-          && apply.contains("content: \"\\(marker.compactedCount) messages compacted\""))
+           && apply.contains("String(format: AppLocalized(\"%lld messages compacted\"), Int64(marker.compactedCount))"))
     check("R19.6 marker: stable persisted id resolves the UI anchor before the sort range",
           apply.contains("$0.sourceMessageId == anchorId")
           && apply.contains("projection.anchorMessageId")

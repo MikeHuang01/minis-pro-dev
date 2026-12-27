@@ -1,6 +1,635 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Background Start Token Count": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Start Token Count"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台开始点（Token）"
+          }
+        }
+      }
+    },
+    "Enter thousands of tokens (60–100,000). The effective start point stays at least 20 percentage points before the compaction wait line.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter thousands of tokens (60–100,000). The effective start point stays at least 20 percentage points before the compaction wait line."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以千（k）为单位输入 60–100,000。实际后台开始点至少比压缩触发点提前 20 个百分点。"
+          }
+        }
+      }
+    },
+    "Background Start Point": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Start Point"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台开始点"
+          }
+        }
+      }
+    },
+    "Automatic (%lld%%)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic (%lld%%)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动（%lld%%）"
+          }
+        }
+      }
+    },
+    "A default model is needed to preview the background start point.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A default model is needed to preview the background start point."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择默认模型后可预览后台开始点。"
+          }
+        }
+      }
+    },
+    "Automatic background summaries are unavailable for this context window or wait line.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic background summaries are unavailable for this context window or wait line."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前窗口或压缩触发点没有留出足够空间，暂不在后台总结。"
+          }
+        }
+      }
+    },
+    "Automatic is 60% at 400k or below and 50% above 400k. It starts at least 20 percentage points before the compaction wait line. Background summaries may incur model charges.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic is 60% at 400k or below and 50% above 400k. It starts at least 20 percentage points before the compaction wait line. Background summaries may incur model charges."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“自动”为上下文的 60%，超过 400k 时为 50%。始终比对话需要等待的触发点至少提前 20 个百分点。"
+          }
+        }
+      }
+    },
+    "Each summary uses an additional model request and may rebuild the prompt cache. Background summaries may incur charges.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each summary uses an additional model request and may rebuild the prompt cache. Background summaries may incur charges."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次总结会多用一次模型请求，可能产生费用。之后的请求可能需要重建提示缓存。"
+          }
+        }
+      }
+    },
+    "Skill creation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill creation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能创建"
+          }
+        }
+      }
+    },
+    "Presentation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Presentation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "演示文稿"
+          }
+        }
+      }
+    },
+    "Edit Model: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Model: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑模型：%@"
+          }
+        }
+      }
+    },
+    "Delete Model: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Model: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除模型：%@"
+          }
+        }
+      }
+    },
+    "The adapter that answers the web_search tool for this provider. Automatic picks from this instance's API protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The adapter that answers the web_search tool for this provider. Automatic picks from this instance's API protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为此供应商回答 web_search 工具的适配器。“自动”会根据此实例的 API 协议、地址和登录方式选择；自定义地址会独立于供应商名称进行检查。兼容的中转服务可手动选择适配器，也可以关闭。Agent 工具中的网页搜索开关仍是全局工具开关。"
+          }
+        }
+      }
+    },
+    "Automatic found no search adapter: the direct OpenAI Responses endpoint with Codex sign-in does not support this route. An API key or a compatible custom endpoint may change the result.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic found no search adapter: the direct OpenAI Responses endpoint with Codex sign-in does not support this route. An API key or a compatible custom endpoint may change the result."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到自动网页搜索适配器：OpenAI Responses 官方端点搭配 Codex 登录不支持此路径。改用 API Key 或兼容的自定义端点后，结果可能不同。"
+          }
+        }
+      }
+    },
+    "Automatic found no search adapter for this endpoint and sign-in. Claude subscription sign-in cannot use Anthropic web search here; an Anthropic API key or a compatible custom endpoint may change the result.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic found no search adapter for this endpoint and sign-in. Claude subscription sign-in cannot use Anthropic web search here; an Anthropic API key or a compatible custom endpoint may change the result."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此端点和登录方式没有可用的自动网页搜索适配器。Claude 订阅登录在此处不能使用 Anthropic 网页搜索；改用 Anthropic API Key 或兼容的自定义端点后，结果可能不同。"
+          }
+        }
+      }
+    },
+    "Automatic found no search adapter for this provider protocol, API address and sign-in. A compatible custom endpoint or an explicitly selected Search API may be available.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic found no search adapter for this provider protocol, API address and sign-in. A compatible custom endpoint or an explicitly selected Search API may be available."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此供应商协议、API 地址和登录方式没有可用的自动网页搜索适配器。兼容的自定义端点或手动选择的搜索 API 可能可用。"
+          }
+        }
+      }
+    },
+    "This adapter is not compatible with this provider's protocol or API address. Choose Automatic or a compatible adapter.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This adapter is not compatible with this provider's protocol or API address. Choose Automatic or a compatible adapter."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此适配器与该供应商的协议或 API 地址不兼容。请选择“自动”或兼容的适配器。"
+          }
+        }
+      }
+    },
+    "Automatic search is only selected for a recognized official API address and supported sign-in. This instance's address or sign-in did not match; for a compatible relay, choose its supported adapter explicitly.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic search is only selected for a recognized official API address and supported sign-in. This instance's address or sign-in did not match; for a compatible relay, choose its supported adapter explicitly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“自动”只会为已识别的官方 API 地址和受支持的登录方式选择搜索适配器。此实例的地址或登录方式不匹配；如果是兼容的中转服务，请手动选择其支持的适配器。"
+          }
+        }
+      }
+    },
+    "The agent first sees enabled skill names and descriptions (up to 20 skills, with each description capped at 300 characters and trigger instructions capped at 50 characters). It reads a skill's SKILL.md after that skill is triggered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The agent first sees enabled skill names and descriptions (up to 20 skills, with each description capped at 300 characters and trigger instructions capped at 50 characters). It reads a skill's SKILL.md after that skill is triggered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 会先查看已启用技能的名称和简介（最多 20 条，每条简介最多 300 个字符、触发指令最多 50 个字符）；技能触发后，再读取对应的 SKILL.md。"
+          }
+        }
+      }
+    },
+    "PDF document": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF document"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 文档"
+          }
+        }
+      }
+    },
+    "Word document": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Word document"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Word 文档"
+          }
+        }
+      }
+    },
+    "PowerPoint presentation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PowerPoint presentation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PowerPoint 演示文稿"
+          }
+        }
+      }
+    },
+    "Spreadsheet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spreadsheet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电子表格"
+          }
+        }
+      }
+    },
+    "%lld messages compacted": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld messages compacted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已压缩 %lld 条消息"
+          }
+        }
+      }
+    },
+    "This interrupted task is already finished and cannot be resumed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This interrupted task is already finished and cannot be resumed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此中断任务已结束，无法继续。"
+          }
+        }
+      }
+    },
+    "This task can resume when Minis is in the foreground.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task can resume when Minis is in the foreground."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minis 回到前台后即可继续此任务。"
+          }
+        }
+      }
+    },
+    "Answer the pending question before continuing this task.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Answer the pending question before continuing this task."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先回答待处理的问题，再继续此任务。"
+          }
+        }
+      }
+    },
+    "Continue the interrupted response": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue the interrupted response"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续中断的回复"
+          }
+        }
+      }
+    },
+    "This interrupted conversation has no message to resume.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This interrupted conversation has no message to resume."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此中断对话没有可继续的消息。"
+          }
+        }
+      }
+    },
+    "This interrupted conversation cannot be resumed from its current message.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This interrupted conversation cannot be resumed from its current message."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法从当前消息继续此中断对话。"
+          }
+        }
+      }
+    },
+    "Could not start the interrupted task. Tap Resume to try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not start the interrupted task. Tap Resume to try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法启动中断任务。请点按“继续”重试。"
+          }
+        }
+      }
+    },
+    "Clear Search": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Search"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除搜索"
+          }
+        }
+      }
+    },
+    "Show hidden models": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show hidden models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示已隐藏模型"
+          }
+        }
+      }
+    },
+    "Hide hidden models": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide hidden models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起已隐藏模型"
+          }
+        }
+      }
+    },
+    "No matching models": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的模型"
+          }
+        }
+      }
+    },
+    "Show model": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示模型"
+          }
+        }
+      }
+    },
+    "Hide model": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏模型"
+          }
+        }
+      }
+    },
     "Summarize earlier messages in the background before the conversation fills up.": {
       "extractionState": "manual",
       "localizations": {

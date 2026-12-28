@@ -38,19 +38,21 @@ final class R197SettingsSheetHostingTests: XCTestCase {
         window = host
         host.makeKeyAndVisible()
         let source = SettingsTapSource()
-        // A private wrapper above the SwiftUI page is normal inside a hosting
-        // controller. Put the marker there, not in the old root controller.
-        let skills = RouteBackedPage(.skills)
         let marker = UIView(frame: CGRect(x: 40, y: 80, width: 120, height: 44))
-        skills.view.addSubview(marker)
+        root.view.addSubview(marker)
         source.marker = marker
-        source.route = .skills
+        source.route = root.route
         host.layoutIfNeeded()
+        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .skills,
+                                     elapsed: 1, hasPendingRoute: false), .rebind)
+        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .contextManagement,
+                                     elapsed: 1, hasPendingRoute: false), .replace)
         XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
                                      elapsed: 0.1, hasPendingRoute: false), .ignore)
         XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
                                      elapsed: 1, hasPendingRoute: true), .ignore)
 
+        let skills = RouteBackedPage(.skills)
         let skillsShell = UIViewController()
         skillsShell.addChild(skills)
         skills.view.frame = skillsShell.view.bounds
@@ -59,22 +61,26 @@ final class R197SettingsSheetHostingTests: XCTestCase {
         skills.didMove(toParent: skillsShell)
         nav.pushViewController(skillsShell, animated: false)
         host.layoutIfNeeded()
-        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .skills,
-                                     elapsed: 1, hasPendingRoute: false), .rebind)
-        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .contextManagement,
-                                     elapsed: 1, hasPendingRoute: false), .replace)
         XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
                                      elapsed: 1, hasPendingRoute: false), .ignore)
         let detail = RouteBackedPage(.skillDetail(id: "a"))
-        let skillMarker = UIView()
-        detail.view.addSubview(skillMarker)
+        let skillMarker = UIView(frame: marker.frame)
+        skills.view.addSubview(skillMarker)
         let skillSource = SettingsTapSource()
         skillSource.marker = skillMarker
-        skillSource.route = .skills
+        skillSource.route = skills.route
+        XCTAssertEqual(skillSource.repair(for: [], current: [.skills], destination: .tools,
+                                          elapsed: 1, hasPendingRoute: false), .ignore)
+        XCTAssertEqual(skillSource.repair(for: [.skills], current: [.skills, .skillDetail(id: "a")],
+                                          destination: .skillDetail(id: "a"), elapsed: 1, hasPendingRoute: false), .rebind)
         nav.pushViewController(detail, animated: false)
         host.layoutIfNeeded()
         XCTAssertEqual(skillSource.repair(for: [.skills], current: [.skills, .skillDetail(id: "a")],
                                           destination: .skillDetail(id: "b"), elapsed: 1, hasPendingRoute: false), .ignore)
+        // UIKit popped the detail, but SwiftUI has not yet reconciled its path.
+        XCTAssertTrue(nav.popViewController(animated: false) === detail)
+        host.layoutIfNeeded()
+        XCTAssertTrue(nav.visibleViewController === skillsShell)
         XCTAssertEqual(skillSource.repair(for: [.skills], current: [.skills, .skillDetail(id: "a")],
                                           destination: .skillDetail(id: "b"), elapsed: 1, hasPendingRoute: false), .replace)
         skillMarker.removeFromSuperview()

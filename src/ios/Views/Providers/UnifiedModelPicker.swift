@@ -1651,8 +1651,8 @@ struct UnifiedModelPicker: View {
             quickTestButton(entry)
                 .padding(.trailing, 10)
         }
-        .background { selectionMarker(.entry(entry.id), selected: isSelected) }
         .modifier(SelectionRowFill())
+        .background { selectionMarker(.entry(entry.id), selected: isSelected) }
         .opacity(disabled ? 0.6 : 1)
         .listRowInsets(EdgeInsets())
     }

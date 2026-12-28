@@ -121,15 +121,19 @@ enum ArchivePreviewReader {
         guard length >= 22 else { throw Failure.invalid }
         let start = max(0, length - 65535 - 22)
         let tail = try bytes(file, at: start, count: length - start)
-        let eocd = stride(from: tail.count - 22, through: 0, by: -1).first { i in
-            tail[i] == 0x50 && tail[i+1] == 0x4b && tail[i+2] == 5 && tail[i+3] == 6
-                && i + 22 + Int(tail[i+20]) + Int(tail[i+21]) * 256 == tail.count
+        var eocd: Int?
+        for i in Swift.stride(from: tail.count - 22, through: 0, by: -1) {
+            guard tail[i] == 0x50, tail[i+1] == 0x4b, tail[i+2] == 5, tail[i+3] == 6 else { continue }
+            let commentLength = try number(tail, i + 20, 2)
+            guard commentLength == tail.count - i - 22 else { continue }
+            eocd = i
+            break
         }
         guard let end = eocd, try number(tail, end + 4, 4) == 0,
               try number(tail, end + 8, 2) == number(tail, end + 10, 2) else { throw Failure.invalid }
         var total = try number(tail, end + 10, 2)
         var size = try number(tail, end + 12, 4)
-        var offset = try number(tail, end + 16, 4)
+        var offset: Int = try number(tail, end + 16, 4)
         var boundary = start + end
         if total == 0xffff || size == 0xffffffff || offset == 0xffffffff {
             guard boundary >= 20 else { throw Failure.invalid }
@@ -147,7 +151,7 @@ enum ArchivePreviewReader {
         }
         guard offset <= boundary, size <= boundary - offset, total <= size / 46,
               total > 0 || size == 0 else { throw Failure.invalid }
-        let limit = offset + size
+        let limit: Int = offset + size
         listing.total = total
         listing.limited = total > rowLimit
         var budget = metadataLimit

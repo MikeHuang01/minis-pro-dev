@@ -810,6 +810,7 @@ check("source: view model record ignores later tool iterations and invalid value
 // preceding telemetry cleanup. Draft promotion (nil -> id) must skip it.
 let expectedRebind = """
 if let oldValue, oldValue != sessionId {
+    UserAskRetryStore.shared.releaseDraftFor(vm: self)
     memoryPreferenceOwner = nil
     memoryPreferenceRevision &+= 1
     if sessionId == nil { sessionMemoryEnabled = true }
@@ -821,6 +822,7 @@ if let oldValue, oldValue != sessionId {
     pendingMessageSaveFailures.removeAll()
 }
 if oldValue != sessionId { restoreLatestSessionOutput(sessionId: sessionId) }
+toolPreviewVisibility.bind(sessionId: sessionId, previous: oldValue)
 """
 let sessionObserver = vm.components(separatedBy: "var sessionId: String? {\n        didSet {").dropFirst().first?
     .components(separatedBy: "\n        }\n    }").first ?? ""

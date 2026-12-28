@@ -48,7 +48,7 @@ typealias I = UserAskRetryRule.Item
 func lead(_ items: [I], running: Bool = false, retried: Set<String> = []) -> String {
     UserAskRetryRule.retryableLead(items, isProcessing: running, retried: retried) ?? "nil"
 }
-func R(_ k: String, _ v: String) { print("R \(k)=\(v)") }
+func R<T>(_ k: String, _ v: T) { print("R \(k)=\(v)") }
 R("lone", lead([.userTurn, .notSentLead("a")]))
 R("running", lead([.userTurn, .notSentLead("a")], running: true))
 R("asked_after", lead([.userTurn, .notSentLead("a"), .asked]))

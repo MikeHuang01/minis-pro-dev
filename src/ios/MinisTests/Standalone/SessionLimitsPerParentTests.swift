@@ -66,6 +66,23 @@ struct AppLogger {
 }
 let logger = AppLogger(category: "test")
 
+struct CacheAttachment { let isImage: Bool }
+struct CacheBlock {
+    var content = ""
+    var cachedMarkdown: String?
+    var cachedAttributedString: NSAttributedString?
+}
+struct CacheMessage {
+    var content = ""
+    var attachments: [CacheAttachment] = []
+    var blocks: [CacheBlock] = []
+}
+@MainActor final class UserAskCenter {
+    static let shared = UserAskCenter()
+    var pending: Set<String> = []
+    func hasPendingAsk(inSession id: String) -> Bool { pending.contains(id) }
+}
+
 /// Stub of the chat view model: only what ViewModelCache and the drain touch.
 @MainActor final class AIChatViewModel {
     nonisolated(unsafe) static var activeSessionId: String?
@@ -77,6 +94,17 @@ let logger = AppLogger(category: "test")
     // [OpenMinis#433] read by ViewModelCache's new-chat parking
     var remoteDeviceId: String?
     var hasUnsentDraft = false
+    var messages: [CacheMessage] = []
+    var backgroundStatusTimer: Timer?
+    func stopBackgroundStatusTimer() { backgroundStatusTimer?.invalidate(); backgroundStatusTimer = nil }
+    func releaseRenderState() {
+        for i in messages.indices {
+            for j in messages[i].blocks.indices {
+                messages[i].blocks[j].cachedMarkdown = nil
+                messages[i].blocks[j].cachedAttributedString = nil
+            }
+        }
+    }
     var streamingUIUpdatesSuspended = false
     let vmInstanceId = String(UUID().uuidString.prefix(6))
     var released = false
@@ -335,6 +363,7 @@ let (cs, cout) = run("/usr/bin/xcrun", ["swiftc", "-swift-version", "5", "-parse
                                         "-target", "arm64-apple-ios17.0-macabi", "-sdk", sdk,
                                         "-Fsystem", sdk + "/System/iOSSupport/System/Library/Frameworks",
                                         "-I", sdk + "/System/iOSSupport/usr/include",
+                                        iosRoot.appendingPathComponent("Shared/SessionCacheCostPolicy.swift").path,
                                         mainFile.path, "-o", exe])
 guard cs == 0 else { print("❌ compile failed\n\(cout)"); exit(1) }
 let (_, rout) = run(exe, [])

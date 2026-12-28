@@ -162,6 +162,10 @@ extension CollectionViewMessageListV3.Coordinator {
                 displayHistoryOlderPages.removeAll()
                 displayHistoryOldestCursor = nil
                 displayHistoryExhausted = false
+                // A cursor lookup or page read for the previous window must
+                // not finish later and seed the recomputed plan with old rows.
+                displayHistoryPageLoadGeneration = UUID()
+                displayHistoryPageLoadInFlight = false
                 let rowKinds = messages.map { message -> DisplayHistoryRowKind in
                     if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
                     if message.role == .user { return .userTurn }
@@ -201,12 +205,15 @@ extension CollectionViewMessageListV3.Coordinator {
                 // Keep the up-scroll anchor in step with every re-apply.
                 if displayHistoryOldestCursor == nil {
                     let cursorGeneration = displayHistoryPageLoadGeneration
+                    let sourceMessageId = firstWindowRow.sourceMessageId
                     Task { @MainActor [weak self] in
-                        let resolved = await ChatStore.shared.displayCursor(
-                            sessionId: cursorSessionId, sortOrder: firstSort)
+                        let resolved = await vm.displayCursorForRenderedRow(
+                            sortOrder: firstSort, sourceMessageId: sourceMessageId
+                        )
                         guard let self,
                               self.displayHistoryPageLoadGeneration == cursorGeneration,
-                              self.vm?.sessionId == cursorSessionId else { return }
+                              self.vm === vm, vm.sessionId == cursorSessionId,
+                              self.displayHistoryOldestCursor == nil else { return }
                         self.displayHistoryOldestCursor = resolved
                     }
                 }

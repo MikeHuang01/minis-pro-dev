@@ -443,12 +443,15 @@ extension CollectionViewMessageListV3.Coordinator {
             // window's first row's source sort order.
             var cursor = displayHistoryOldestCursor
             if cursor == nil {
-                let firstSort = (displayHistoryOlderPages.first ?? snapshotMessages.first)?.sourceSortOrder
-                if let firstSort, let sid = vm.sessionId {
+                let first = displayHistoryOlderPages.first ?? snapshotMessages.first
+                if let first, let firstSort = first.sourceSortOrder, let sid = vm.sessionId {
+                    let sourceMessageId = first.sourceMessageId
                     displayHistoryPageLoadInFlight = true
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        let resolved = await ChatStore.shared.displayCursor(sessionId: sid, sortOrder: firstSort)
+                        let resolved = await vm.displayCursorForRenderedRow(
+                            sortOrder: firstSort, sourceMessageId: sourceMessageId
+                        )
                         guard self.displayHistoryPageLoadGeneration == generation else { return }
                         guard self.vm === vm, vm.sessionId == sid else {
                             self.displayHistoryPageLoadInFlight = false

@@ -1,6 +1,177 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Could not restart this sub agent. Check the conversation and model, then try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not restart this sub agent. Check the conversation and model, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子代理未能启动，请检查会话和模型后重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子代理未能啟動，請檢查對話和模型後重試。"
+          }
+        }
+      }
+    },
+    "This sub agent has already finished.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This sub agent has already finished."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该子代理已完成，无需重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "該子代理已完成，無需重試。"
+          }
+        }
+      }
+    },
+    "Retry complete": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry complete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试已完成"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重試已完成"
+          }
+        }
+      }
+    },
+    "Ask again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新提问"
+          }
+        }
+      }
+    },
+    "View pending question": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View pending question"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看待答问题"
+          }
+        }
+      }
+    },
+    "Please ask the last unanswered question again with user_ask. Ask only; do not run commands or make changes. This message is not an answer or authorization.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Please ask the last unanswered question again with user_ask. Ask only; do not run commands or make changes. This message is not an answer or authorization."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请用 user_ask 重新提出上一个未回答的问题。只提问，不执行命令或更改任何内容。这条消息不是回答，也不代表授权。"
+          }
+        }
+      }
+    },
+    "Review the draft, then tap Send.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review the draft, then tap Send."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查输入框中的草稿，确认后点发送。"
+          }
+        }
+      }
+    },
+    "Finish your current draft first.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish your current draft first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先处理输入框中的已有内容。"
+          }
+        }
+      }
+    },
+    "This question is no longer available.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This question is no longer available."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个问题已失效。"
+          }
+        }
+      }
+    },
     "Empty archive": {
       "extractionState": "manual",
       "localizations": {
@@ -1321,6 +1492,38 @@
         "en": { "stringUnit": { "state": "translated", "value": "Awaiting JIT initialization" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "等待 JIT 初始化" } },
         "zh-Hant": { "stringUnit": { "state": "translated", "value": "等待 JIT 初始化" } }
+      }
+    },
+    "Registered": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Registered" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已注册" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "已註冊" } }
+      }
+    },
+    "Linux has not reported its first translation yet. Refresh only checks the status.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Linux has not reported its first translation yet. Refresh only checks the status." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "尚未收到 Linux 首次翻译的报告。刷新只查看状态，不会启动翻译。" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "尚未收到 Linux 首次翻譯的報告。重新整理只會查看狀態，不會啟動翻譯。" } }
+      }
+    },
+    "Awaiting first translation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Awaiting first translation" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "等待首次翻译" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "等待首次翻譯" } }
+      }
+    },
+    "%lld AOJIT images registered. Runtime verification starts with the first translated Linux block.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld AOJIT images registered. Runtime verification starts with the first translated Linux block." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已注册 %lld 个 AOJIT 镜像。首次翻译 Linux 代码块后才会显示运行时验证结果。" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "已註冊 %lld 個 AOJIT 映像檔。首次翻譯 Linux 程式碼區塊後才會顯示執行階段驗證結果。" } }
       }
     },
     "Waiting for Linux": {

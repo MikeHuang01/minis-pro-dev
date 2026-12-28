@@ -90,9 +90,10 @@ final class SettingsTapSource {
         while let current = responder {
             defer { responder = current.next }
             guard let nav = current as? UINavigationController else { continue }
+            // UIKit's stack can contain hosting/wrapper controllers that are not
+            // Settings routes. Judge visibility by ancestry, not array count.
             guard let top = nav.topViewController, top === nav.visibleViewController,
                   let page = top.viewIfLoaded, marker.isDescendant(of: page),
-                  nav.viewControllers.count == path.count + 1,
                   nav.transitionCoordinator == nil, top.transitionCoordinator == nil,
                   nav.presentedViewController == nil, top.presentedViewController == nil,
                   !nav.isBeingDismissed, !top.isMovingFromParent else { return false }
@@ -119,13 +120,15 @@ private struct SettingsTapMarker: UIViewRepresentable {
     }
 }
 
-/// One full-width native button, like Permissions → Background. Only a real
-/// activation continues the same fill; cancelling a scroll never starts a hold.
+/// One full-width native button, like Permissions → Background. Activation
+/// lights the fill; feedback state must never suppress a later real tap.
 struct SettingsActionButton<Label: View>: View {
     let action: () -> Void
     let label: () -> Label
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activated = false
+    @State private var activation = 0
+    @State private var lastActionAt: TimeInterval = -.infinity
 
     init(action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
         self.action = action
@@ -134,28 +137,42 @@ struct SettingsActionButton<Label: View>: View {
 
     var body: some View {
         Button {
-            guard !activated else { return }
-            activated = true
+            let now = ProcessInfo.processInfo.systemUptime
+            // Separate accidental double taps; never tie this to the lifetime
+            // of an animation, a route, or the highlight's asynchronous task.
+            guard now - lastActionAt >= 0.25 else { return }
+            lastActionAt = now
+            setHighlight(true)
             action()
         } label: {
             label()
         }
         .buttonStyle(SettingsRowButtonStyle(activated: activated))
         .onDisappear { activated = false }
-        .task(id: activated) {
+        .task(id: activation) {
             guard activated else { return }
-            // The timeout only clears feedback. It never initiates navigation.
+            // This only releases feedback. Each real tap gets its own timeout;
+            // a cancelled task must never leave the next tap unable to act.
+            let token = activation
             do { try await Task.sleep(nanoseconds: reduceMotion ? 120_000_000 : 320_000_000) }
             catch { return }
-            guard !Task.isCancelled else { return }
-            activated = false
+            guard !Task.isCancelled, token == activation else { return }
+            setHighlight(false)
         }
+    }
+
+    private func setHighlight(_ on: Bool) {
+        // A busy main thread may batch both writes in one SwiftUI update.
+        // A generation is not tied to whether a previous Task got scheduled.
+        activation &+= 1
+        activated = on
     }
 }
 
 struct SettingsSheet: View {
     @Binding var showTerminal: Bool
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
+    @Environment(\.locale) private var settingsLocale
     @Environment(\.presentationMode) private var presentationMode
     /// [T-ios26-settings-hang] Deliberately NOT `@ObservedObject`: subscribing
     /// to the whole coordinator made every one of its a dozen `@Published`
@@ -226,6 +243,45 @@ struct SettingsSheet: View {
         Self.presentStart = CFAbsoluteTimeGetCurrent()
     }
 
+    /// Push/pop and tap bookkeeping change the path owner, not the eight
+    /// sections. Keep the list builder lazy behind a small value boundary.
+    /// The owner token prevents carrying actions into another presentation;
+    /// row-local SwiftUI state and observed objects still invalidate themselves.
+    private struct RootListContent: View, Equatable {
+        let owner: ObjectIdentifier
+        let biometricAvailable: Bool
+        let feedbackPresented: Bool
+        let locale: Locale
+        let appearance: Int
+        let iconStyle: String
+        let build: () -> AnyView
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.owner == rhs.owner && lhs.biometricAvailable == rhs.biometricAvailable
+                && lhs.feedbackPresented == rhs.feedbackPresented
+                && lhs.locale == rhs.locale && lhs.appearance == rhs.appearance
+                && lhs.iconStyle == rhs.iconStyle
+        }
+
+        var body: some View { build() }
+    }
+
+    @State private var updatedIconStyle: String?
+
+    private var rootListContent: AnyView {
+        AnyView(RootListContent(owner: ObjectIdentifier(rootSource),
+                                biometricAvailable: BiometricAuth.isAvailable,
+                                feedbackPresented: showFeedbackDialog,
+                                locale: settingsLocale,
+                                appearance: appearanceMode,
+                                iconStyle: updatedIconStyle ?? SettingsIconStyle.current,
+                                build: { settingsList })
+            .equatable()
+            .onReceive(NotificationCenter.default.publisher(for: SettingsIconStyle.didChange)) { _ in
+                updatedIconStyle = SettingsIconStyle.current
+            })
+    }
+
     // Keep the root list's styling out of the already large body metadata.
     // Sampled in the light appearance; dark and high contrast remain adaptive.
     private var settingsList: AnyView {
@@ -253,7 +309,7 @@ struct SettingsSheet: View {
     var body: some View {
         let bodyStartedAt = CFAbsoluteTimeGetCurrent()
         let root = Compat14PathStack(path: $navPath) {
-            settingsList
+            rootListContent
             .background(SettingsTapMarker(source: rootSource, route: nil))
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -300,8 +356,15 @@ struct SettingsSheet: View {
                     }
                 }
             }
-            .onReceive(DeepLinkCoordinator.shared.$pendingSettingsTarget.dropFirst()) { _ in
-                applyPendingDeepLink()
+            .onReceive(DeepLinkCoordinator.shared.$pendingSettingsTarget.dropFirst()) { target in
+                // @Published sends from willSet. A synchronous clear would
+                // re-enter this subscriber before that write committed. Ignore
+                // clears and reconcile only the still-current target next turn.
+                guard let target else { return }
+                DispatchQueue.main.async {
+                    guard deepLink.pendingSettingsTarget == target else { return }
+                    applyPendingDeepLink()
+                }
             }
         } destination: { dest in
             settingsDestination(dest)

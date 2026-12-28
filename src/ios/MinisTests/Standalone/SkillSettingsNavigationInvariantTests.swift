@@ -36,7 +36,7 @@ let rootSections = [
     section(settings, from: "private var storageSection: AnyView {", to: "private var permissionsSection: AnyView {") ?? "",
     section(settings, from: "private var permissionsSection: AnyView {", to: "private var logsSection: AnyView {") ?? "",
     section(settings, from: "private var logsSection: AnyView {", to: "private var aboutSection: AnyView {") ?? "",
-    section(settings, from: "private var aboutSection: AnyView {", to: "private func applyPendingDeepLink() {") ?? "",
+    section(settings, from: "private var aboutSection: AnyView {", to: "private func applyPendingDeepLink(") ?? "",
 ].joined(separator: "\n")
 let stableAgentIDs = [
     "settings.agent.tools", "settings.agent.subagents", "settings.agent.contextManagement",
@@ -145,7 +145,7 @@ check("only a fresh tap on the verified top page may repair a mismatched path",
       && settings.contains("route == path.last")
       && settings.contains("marker.isDescendant(of: page)")
       && settings.contains("top === nav.visibleViewController")
-      && settings.contains("nav.viewControllers.count == path.count + 1")
+      && !settings.contains("viewControllers.count == path.count")
       && settings.contains("nav.transitionCoordinator == nil, top.transitionCoordinator == nil")
       && settings.contains("nav.presentedViewController == nil, top.presentedViewController == nil")
       && settings.contains("guard repair != .ignore else { return }")
@@ -159,12 +159,29 @@ check("only the outer presentation releases the guard, not a pushed page or a co
       && (section(host, from: ".sheet(item: $activeToolSheet, onDismiss: {", to: "toolSheetContent(sheet)") ?? "")
           .contains("SettingsSheet.endPresentation()"))
 let directPathAppends = settings.components(separatedBy: "navPath.append(").count - 1
+let rootBoundary = section(settings, from: "private struct RootListContent: View, Equatable {", to: "private var settingsList: AnyView {") ?? ""
+check("path-only publishes do not eagerly construct the eight root sections or cache another sheet's actions",
+      rootBoundary.contains("owner: ObjectIdentifier(rootSource)")
+      && rootBoundary.contains("build: { settingsList }") && rootBoundary.contains(".equatable()")
+      && rootBoundary.contains("lhs.owner == rhs.owner") && !rootBoundary.contains("navPath")
+      && rootBoundary.contains("lhs.feedbackPresented == rhs.feedbackPresented")
+      && rootBoundary.contains("lhs.biometricAvailable == rhs.biometricAvailable")
+      && rootBoundary.contains("lhs.locale == rhs.locale")
+      && rootBoundary.contains("lhs.appearance == rhs.appearance")
+      && rootBoundary.contains("lhs.iconStyle == rhs.iconStyle")
+      && rootBoundary.contains("publisher(for: SettingsIconStyle.didChange)")
+      && settings.contains("Compat14PathStack(path: $navPath) {\n            rootListContent"))
 let pendingRoute = section(settings,
-                            from: "private func applyPendingDeepLink() {",
+                            from: "private func applyPendingDeepLink(",
                             to: "fileprivate static func makeFeedbackEmailURL()") ?? ""
 check("deep links use the same centralized append/reset path contract",
       directPathAppends == 1 && pendingRoute.contains("resetSettingsPath()")
-      && !pendingRoute.contains("navPath.append("))
+      && pendingRoute.contains("guard let target = deepLink.pendingSettingsTarget else { return }")
+      && pendingRoute.contains("deepLink.pendingSettingsTarget = nil")
+      && !pendingRoute.contains("navPath.append(")
+      && settings.contains(".onReceive(DeepLinkCoordinator.shared.$pendingSettingsTarget.dropFirst()) { target in")
+      && settings.contains("guard let target else { return }\n                DispatchQueue.main.async {\n                    guard deepLink.pendingSettingsTarget == target else { return }\n                    applyPendingDeepLink()")
+      && !settings.contains("delivered ?? deepLink.pendingSettingsTarget"))
 check("the button supplies one RTL-aware disclosure indicator hidden from VoiceOver",
       sharedRow.components(separatedBy: "Image(systemName: \"chevron.forward\")").count == 2
       && sharedRow.contains(".accessibilityHidden(true)") && !sharedRow.contains("chevron.right"))

@@ -162,12 +162,77 @@ extension AIChatViewModel {
 
     // MARK: - Retry a not-sent run ([T-user-ask-notsent-retry])
 
+    /// Human-readable, untrusted conversation text. It is intentionally NOT the
+    /// hidden internal reminder and is never classified as an app nudge.
+    static let userAskRetryDraftKey = "Please ask the last unanswered question again with user_ask. Ask only; do not run commands or make changes. This message is not an answer or authorization."
+
     /// Start following `isProcessing` for the Retry offer (idempotent, held
     /// by UserAskRetryStore), and refresh it now. Called once the session has
     /// a not-sent run.
     func trackUserAskRetry() {
         UserAskRetryStore.shared.track(self)
         refreshUserAskRetryable()
+    }
+
+    /// Prepare a visible, reviewable text draft for a question the user never
+    /// saw. This does not append history or execute the question.
+    func prepareUserAskRetryDraft(leadToolUseId: String) async -> Bool {
+        guard let sid = sessionId, remoteDeviceId == nil, !isProcessing,
+              !isCompacting, !isTruncatingForRetry,
+              !UserAskCenter.shared.hasPendingAsk(inSession: sid),
+              UserAskRetryStore.shared.isRetryable(leadToolUseId),
+              editingMessageIndex == nil, pendingSendText == nil,
+              messages.last?.role != .user else { return false }
+        if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty {
+            errorMessage = AppLocalized("Finish your current draft first.")
+            return false
+        }
+        let store = UserAskRetryStore.shared
+        guard store.session(forRetryable: leadToolUseId) == sid, store.owner(for: leadToolUseId) === self else { return false }
+        let generation = sessionGeneration
+        guard await ensureModelHistoryLoaded(reason: "prepareUserAskRetryDraft"),
+              !Task.isCancelled, sessionId == sid, sessionGeneration == generation, remoteDeviceId == nil,
+              !isProcessing, !isCompacting, !isTruncatingForRetry,
+              inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, attachments.isEmpty,
+              editingMessageIndex == nil, pendingSendText == nil, store.owner(for: leadToolUseId) === self,
+              !UserAskCenter.shared.hasPendingAsk(inSession: sid) else { return false }
+        refreshUserAskRetryable()
+        // Claim after assigning: the normal input observer releases edited drafts.
+        guard store.retryable[sid] == leadToolUseId, store.draftToolUseId(inSession: sid) == nil else { return false }
+        let original = inputText
+        inputText = AppLocalized(Self.userAskRetryDraftKey)
+        guard store.claimDraft(sid, toolUseId: leadToolUseId) else { inputText = original; return false }
+        requestUserAskRetryFocusSignal.send()
+        return true
+    }
+
+    func consumeUserAskRetryDraft() -> Bool {
+        guard let sid = sessionId,
+              remoteDeviceId == nil, !isProcessing, !isCompacting,
+              !isTruncatingForRetry,
+              let toolUseId = UserAskRetryStore.shared.draftToolUseId(inSession: sid),
+              UserAskRetryStore.shared.owner(for: toolUseId) === self,
+              !UserAskCenter.shared.hasPendingAsk(inSession: sid),
+              UserAskRetryStore.shared.hasClaimedDraft(inSession: sid) else { return false }
+        // The complete historical tail may reveal that this failed question
+        // was already followed by a delivered card or a newer user turn.
+        // Refresh its claim against current history before accepting Send.
+        refreshUserAskRetryable()
+        guard UserAskRetryStore.shared.hasClaimedDraft(inSession: sid) else { return false }
+        return true
+    }
+
+    @discardableResult
+    func markUserAskRetryDraftSent(leadToolUseId: String?) -> Bool {
+        guard let sid = sessionId, let leadToolUseId,
+              UserAskRetryStore.shared.hasClaimedDraft(inSession: sid),
+              UserAskRetryStore.shared.draftToolUseId(inSession: sid) == leadToolUseId else { return false }
+        return UserAskRetryStore.shared.markDraftsSent(inSession: sid, leadToolUseId: leadToolUseId)
+    }
+
+    func releaseUserAskRetryDraft(leadToolUseId: String?) {
+        guard let sid = sessionId, let leadToolUseId else { return }
+        UserAskRetryStore.shared.releaseDraft(sid, leadToolUseId: leadToolUseId)
     }
 
     /// Which not-sent run of this session offers Retry now (UserAskRetryRule).
@@ -196,36 +261,8 @@ extension AIChatViewModel {
         UserAskRetryStore.shared.setRetryable(sessionId: sid, leadToolUseId: lead, owner: self)
     }
 
-    /// The user tapped Retry on a not-sent run: ask the model to call
-    /// user_ask again. A hidden user turn (RawMessage.userAskRetryNudgeText) is
-    /// appended to the history and persisted first, then the reply starts
-    /// through the same path that answers an unanswered user turn - a normal
-    /// foreground run, so user_ask is offered interactively, on any provider.
-    /// The not-sent rows, their tool results and the stored messages are not
-    /// touched. Returns false when the retry could not start.
-    func retryNotSentUserAsk(leadToolUseId: String) async -> Bool {
-        let tag = "[UserAsk] RETRY lead=\(leadToolUseId.prefix(16)) sid=\(sessionId?.prefix(8) ?? "nil")"
-        guard !isProcessing, sessionId != nil, remoteDeviceId == nil, !isCompacting else {
-            userAskLogger.info("\(tag) refused: processing=\(isProcessing) compacting=\(isCompacting)")
-            return false
-        }
-        // R19.5 P2: appending the hidden nudge indexes into the complete history.
-        guard await ensureModelHistoryLoaded(reason: "retryNotSentUserAsk") else { return false }
-        let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskRetryNudgeText)])
-        let nudgeIndex = agentHistory.count
-        let pid = await persistAgentMessage(nudge, historyIndex: nudgeIndex)
-        // A run may have started while the row was being written.
-        guard !isProcessing else {
-            userAskLogger.info("\(tag) refused after persist: a run started")
-            return false
-        }
-        var stored = nudge
-        stored.dbMessageId = pid
-        agentHistory.append(stored)
-        userAskLogger.info("\(tag) hidden retry turn appended (persisted=\(pid != nil))")
-        resumeUnansweredUserTurn(afterHiddenNudge: true)
-        return isProcessing
-    }
+    /// The model now replies to an explicitly reviewed composer draft through
+    /// the normal Send path; a card tap never calls a separate model entry.
 
     private func setBlockContent(msgIdx: Int, blockIdx: Int, _ text: String) {
         guard msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count else { return }

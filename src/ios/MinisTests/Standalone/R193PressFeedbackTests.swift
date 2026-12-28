@@ -43,9 +43,16 @@ check("settings root buttons use the lazy typed destination, without competing l
       && rootRow.contains(".listRowInsets(EdgeInsets())") && rootRow.contains(".contentShape(Rectangle())")
       && settings.contains("private var aboutFeedbackRow: AnyView"))
 let actionButton = between(settings, "struct SettingsActionButton<Label: View>: View {", "struct SettingsSheet: View {")
+let committedTap = between(actionButton, "Button {", "} label: {")
+let releaseFeedback = between(actionButton, ".task(id: activation)", "private func setHighlight(")
 let rowStyle = between(shared, "struct SettingsRowButtonStyle: ButtonStyle {", "struct SettingsNavigationButtonStyle: ButtonStyle {")
 check("one native button owns both touch-down and committed row feedback",
-      actionButton.contains("Button {\n            guard !activated else { return }\n            activated = true\n            action()")
+      actionButton.contains("guard now - lastActionAt >= 0.25 else { return }")
+      && actionButton.contains("lastActionAt = now\n            setHighlight(true)\n            action()")
+      && committedTap.contains("guard now - lastActionAt >= 0.25 else { return }")
+      && !committedTap.contains("activated") && !committedTap.contains("Task.sleep")
+      && releaseFeedback.contains("guard activated else { return }")
+      && releaseFeedback.contains("catch { return }") && !releaseFeedback.contains("action()")
       && actionButton.contains(".buttonStyle(SettingsRowButtonStyle(activated: activated))")
       && rowStyle.components(separatedBy: ".background(").count == 2
       && rowStyle.contains("(configuration.isPressed || activated) && isEnabled")
@@ -57,12 +64,14 @@ check("one native button owns both touch-down and committed row feedback",
       && !settings.contains("SettingsNavigationRowButtonStyle"))
 check("the cancellable timeout only clears an activation and never starts navigation or holds a cancelled swipe",
       actionButton.contains("@State private var activated = false")
-      && actionButton.components(separatedBy: "activated = true").count == 2
+      && actionButton.contains("private func setHighlight(_ on: Bool) {\n        // A busy main thread may batch both writes in one SwiftUI update.\n        // A generation is not tied to whether a previous Task got scheduled.\n        activation &+= 1\n        activated = on\n    }")
+      && actionButton.components(separatedBy: "setHighlight(true)").count == 2
+      && actionButton.components(separatedBy: "setHighlight(false)").count == 2
       && actionButton.components(separatedBy: "action()").count == 2
       && actionButton.contains(".onDisappear { activated = false }")
-      && actionButton.contains(".task(id: activated)")
+      && actionButton.contains(".task(id: activation)")
       && actionButton.contains("reduceMotion ? 120_000_000 : 320_000_000")
-      && actionButton.contains("guard !Task.isCancelled else { return }\n            activated = false")
+      && actionButton.contains("guard !Task.isCancelled, token == activation else { return }\n            setHighlight(false)")
       && !actionButton.contains("Gesture") && !actionButton.contains(".gesture(") && !actionButton.contains("navPath"))
 let pickerStyle = between(picker, "private struct SelectionStyle: ButtonStyle", "private func groupRow(")
 let pickerRow = between(picker, "private struct SelectionRowFill: ViewModifier", "private struct SelectionStyle: ButtonStyle")
@@ -147,7 +156,8 @@ check("Permissions Background, approval-mode and device-capability rows use whol
       && permissionsBackgroundRow.contains("voiceCatalog.isReadyForCurrentLanguage")
       && permissionsApprovalRows.contains(".buttonStyle(SettingsRowButtonStyle())")
       && permissionsApprovalRows.contains(".listRowInsets(EdgeInsets())")
-      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(SettingsRowButtonStyle())")
+      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(.automatic)")
+      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".contentShape(Rectangle())")
       && !permissions.contains("PlainButtonStyle()")
       && !permissions.contains(".buttonStyle(.plain)"))
 

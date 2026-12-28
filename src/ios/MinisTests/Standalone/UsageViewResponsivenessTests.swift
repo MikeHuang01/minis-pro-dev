@@ -50,6 +50,20 @@ check(view.contains("fetchUsageRows(since: UsageAggregator.boundedRangeStart(que
 let widgetWriter = source("Agent/WidgetSnapshotWriter.swift")
 let widget = source("AgentWidget/ChatsWidget.swift")
 let home = source("Views/ContentView/ContentView+SessionList.swift")
+let content = source("Views/ContentView/ContentView.swift")
+let settings = source("Views/Settings/SettingsSheet.swift")
+let usageSheet = content.components(separatedBy: "case .usage:").dropFirst().first?.components(separatedBy: "case .artifacts:").first ?? ""
+check(home.contains("HomeUsageCard {\n            guard activeToolSheet == nil else { return }\n            activeToolSheet = .usage")
+      && view.contains("Button(action: openUsage)") && !view.contains("pendingSettingsTarget = .usage")
+      && usageSheet.contains("UsageStatsView()") && !usageSheet.contains("SettingsSheet(")
+      && usageSheet.contains("Button(AppLocalized(\"Done\")) { activeToolSheet = nil }"),
+      "the home usage card presents one independent sheet and closes directly to the list")
+check(content.contains("guard deepLink.pendingSettingsTarget == .usage, activeToolSheet != .settings else { return }")
+      && content.contains("deepLink.pendingSettingsTarget = nil\n        guard activeToolSheet == nil, !rootfsMaintenance.isActive else { return }\n        activeToolSheet = .usage")
+      && content.contains("else if deepLink.pendingSettingsTarget == .usage {")
+      && content.contains("if target == .usage {\n                openStandaloneUsageIfPending()")
+      && settings.contains("return settingsPage(UsageStatsView())"),
+      "cold and warm widget links share the direct route; an open Settings stack owns its Usage destination")
 check(view.contains("counting.setStart(Date())") && view.contains("counting.setStart(nil)")
       && view.contains(".onChange(of: counting.scope)") && view.contains("query.countingScope = UsageCountingSettings.shared.scope")
       && view.contains("query.countingScope != UsageCountingScope()"), "counting preferences are reversible and bypass unfiltered empty-state cache")

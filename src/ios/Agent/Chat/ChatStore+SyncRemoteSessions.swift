@@ -594,6 +594,7 @@ extension ChatStore {
     }
 
     func deleteRemoteSession(id: String, deviceId: String) {
+        Task { @MainActor in ToolPreviewPreferenceStore.remove(sessionId: id) }
         // Parameterized deletes to avoid SQL injection
         for table in ["remote_messages", "remote_media"] {
             let sql = "DELETE FROM \(table) WHERE session_id = ? AND device_id = ?"

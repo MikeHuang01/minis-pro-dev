@@ -211,7 +211,7 @@ extension AIChatView {
             // captured AIChatView copy crashed in `destroy for FloatingToolBar`
             // (build 25, iOS 16.6).
             let vm = self.vm
-            FloatingToolBar(toolBlocks: allToolBlocks, toolSnapshots: vm.toolSnapshots, browserPool: vm.browserTabPool, onBrowserTakeover: { [vm] in
+            FloatingToolBar(toolBlocks: allToolBlocks, toolSnapshots: vm.toolSnapshots, browserPool: vm.browserTabPool, previewState: vm.toolPreviewVisibility, onBrowserTakeover: { [vm] in
                 vm.browserTakeoverActive = true
             }, onTakeoverDone: { [vm] in
                 vm.resumeFromBrowserTakeover()

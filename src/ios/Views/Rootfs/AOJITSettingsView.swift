@@ -506,6 +506,14 @@ struct AOJITRuntimeStatus {
     var abi: String?
     var imageCount: Int?
     var hasReport = false
+    var awaitingTranslation = false
+    var registered: Set<String> = []
+    var registeredCount: Int?
+
+    func isAccepted(_ image: AOJITImage) -> Bool {
+        !awaitingTranslation && (imageCount ?? 0) > 0 && accepted.contains(image.recordedPath)
+            && !rejected.contains(image.recordedPath)
+    }
 
     /// Totals over every module file the image serves: the recorded file and
     /// any other version in its family (reported under its own real path).
@@ -516,7 +524,26 @@ struct AOJITRuntimeStatus {
     }
 
     init(report: String) {
-        for raw in report.split(separator: "\n") {
+        let lines = report.split(separator: "\n")
+        if lines.first == "mode: pending initialization" {
+            // Build 27 returned only the first line. Pending is never the same
+            // as zero accepted images or a failed read. Count only complete lists.
+            awaitingTranslation = true
+            for raw in lines.dropFirst() {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("registered images: ") {
+                    registeredCount = Int(line.dropFirst("registered images: ".count))
+                } else if line.hasPrefix("registered /") {
+                    registered.insert(String(line.dropFirst("registered ".count)))
+                }
+            }
+            if registeredCount != registered.count {
+                registeredCount = nil
+                registered.removeAll()
+            }
+            return
+        }
+        for raw in lines {
             let line = raw.trimmingCharacters(in: .whitespaces)
             let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
             if parts.first == "images:" {
@@ -755,6 +782,8 @@ final class AOJITSettingsModel: ObservableObject {
     @Published var states: [String: AOJITModuleState] = [:]
     @Published var runtime = AOJITRuntimeStatus(report: "")
     @Published private(set) var didRefresh = false
+    @Published private(set) var refreshingRuntime = false
+    private var refreshGeneration: UInt64 = 0
     @Published var installedPackageVersions: [String: String] = [:]
     @Published var fixing: String?
     @Published var fixError: String?
@@ -768,18 +797,36 @@ final class AOJITSettingsModel: ObservableObject {
     }
 
     func refresh() {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        refreshingRuntime = false
         didRefresh = false
-        for image in AOJITImage.catalog { states[image.id] = .checking }
+        states = [:]
         Task.detached(priority: .userInitiated) {
             let result = Dictionary(uniqueKeysWithValues: AOJITImage.catalog.map { ($0.id, AOJITModuleProbe.state(for: $0)) })
             let installedPackages = AOJITPackageProbe.installedVersions()
             let report = ISHKernel.aojitStatusReport()
             await MainActor.run {
+                guard generation == self.refreshGeneration else { return }
                 self.states = result
                 self.installedPackageVersions = installedPackages
                 self.runtime = AOJITRuntimeStatus(report: report)
                 self.didRefresh = true
             }
+        }
+    }
+
+    // Do not rescan packages or start the guest just to check if it has
+    // reached its first translated block since this page opened.
+    func refreshRuntime() {
+        guard didRefresh, !refreshingRuntime, enabled else { return }
+        refreshingRuntime = true
+        let generation = refreshGeneration
+        Task { @MainActor in
+            let report = await Task.detached(priority: .utility) { ISHKernel.aojitStatusReport() }.value
+            guard generation == self.refreshGeneration else { return }
+            self.refreshingRuntime = false
+            self.runtime = AOJITRuntimeStatus(report: report)
         }
     }
 
@@ -1021,6 +1068,23 @@ struct AOJITSettingsSection: View {
                 Label("AOJIT Optimization", systemImage: CompatSymbol.resolve("bolt.horizontal.circle"))
             }
             if model.enabled {
+                if model.didRefresh, model.runtime.imageCount == nil {
+                    Button { model.refreshRuntime() } label: {
+                        HStack(spacing: 8) {
+                            Text(model.runtime.awaitingTranslation ? AppLocalized("Awaiting first translation") : AppLocalized("Unavailable"))
+                                .font(.subheadline).foregroundColor(.secondary)
+                            Spacer(minLength: 4)
+                            if model.refreshingRuntime {
+                                ProgressView().compatControlSize(.small)
+                            } else {
+                                Label(AppLocalized("Refresh"), systemImage: "arrow.clockwise").font(.subheadline)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.automatic)
+                    .disabled(model.refreshingRuntime || model.fixing != nil)
+                }
                 // [T-r11-aojit-list] Always show the module list. The R10
                 // no-image card + plain tools checklist appeared before the
                 // kernel was started and hid the useful per-module status.
@@ -1058,7 +1122,11 @@ struct AOJITSettingsSection: View {
     @ViewBuilder
     private var footerContent: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if model.didRefresh, (model.runtime.imageCount ?? 0) > 0 {
+            if model.didRefresh, model.runtime.awaitingTranslation {
+                if let count = model.runtime.registeredCount {
+                    Text(String(format: AppLocalized("%lld AOJIT images registered. Runtime verification starts with the first translated Linux block."), Int64(count)))
+                }
+            } else if model.didRefresh, (model.runtime.imageCount ?? 0) > 0 {
                 Text(AppLocalized("Runs JIT code recorded and compiled ahead of time for the libraries below, instead of emulating them instruction by instruction. Shell pipelines typically run 2–4× faster. Applies to commands started after switching."))
                 // [T-aojit-family]
                 Text(AppLocalized("Each library has one image, recorded from the build listed: that build runs at full speed. Other versions of the same library still run the code that did not change from the image and emulate the rest, so they get part of the gain."))
@@ -1133,9 +1201,7 @@ struct AOJITSettingsSection: View {
             Text(image.binaries).font(.system(.caption, design: .monospaced)).foregroundColor(.secondary)
             Text(image.affects).font(.caption).foregroundColor(.secondary)
             Text("Image recorded from \(image.build.package)").font(.caption2).foregroundColor(Color(UIColor.tertiaryLabel))
-            if model.didRefresh, model.runtime.imageCount == nil {
-                Text(AppLocalized("AOJIT image availability could not be read.")).font(.caption2).foregroundColor(.secondary)
-            } else if model.didRefresh {
+            if model.didRefresh, model.runtime.isAccepted(image) {
                 // [T-aojit-family] 仅当运行时确实报告存在镜像时才给出覆盖结论。
                 switch state {
                 case .matched:
@@ -1150,7 +1216,7 @@ struct AOJITSettingsSection: View {
                     EmptyView()
                 }
             }
-            if model.didRefresh, (model.runtime.imageCount ?? 0) > 0,
+            if model.didRefresh, model.runtime.isAccepted(image),
                let c = model.runtime.coverage(for: image), c.blocks > 0 {
                 Text("AOT coverage: \(Self.percent(c.hits, of: c.blocks)) of \(c.blocks) blocks").font(.caption2).foregroundColor(Color(UIColor.tertiaryLabel))
                 if c.moved > 0 {
@@ -1171,7 +1237,7 @@ struct AOJITSettingsSection: View {
             // restore.sh alone; offering the button there produced a guaranteed
             // failure ("missing bundled package for musl", exit 10). Show the
             // reason instead of a control that cannot work.
-            if model.didRefresh, (model.runtime.imageCount ?? 0) > 0,
+            if model.didRefresh, model.runtime.isAccepted(image),
                !image.restorePackages.isEmpty, case .mismatch = state {
                 if AOJITPackageRepair.bundledAPKsAvailable(for: image) {
                     Text("You can put back the build bundled with Minis.")
@@ -1251,13 +1317,21 @@ struct AOJITSettingsSection: View {
     private func stateBadge(_ image: AOJITImage) -> some View {
         if !model.didRefresh {
             ProgressView().compatControlSize(.mini)
-        } else if model.runtime.imageCount == nil {
-            Text(AppLocalized("AOJIT image availability could not be read.")).font(.caption2).foregroundColor(.secondary)
         } else if model.runtime.rejected.contains(image.recordedPath) {
             badge("Rejected", color: .red)
         } else {
             switch model.states[image.id] ?? .checking {
             case .checking: ProgressView().compatControlSize(.mini)
+            case .matched where model.runtime.awaitingTranslation,
+                 .family where model.runtime.awaitingTranslation:
+                if model.runtime.registered.contains(image.recordedPath) {
+                    badge("Registered", color: .secondary)
+                } else {
+                    badge("Waiting", color: .secondary)
+                }
+            case .matched where !model.runtime.isAccepted(image),
+                 .family where !model.runtime.isAccepted(image):
+                badge("Inactive", color: .secondary)
             case .matched: badge("Ready", color: .green)
             case .family: badge("Partial", color: .blue)
             case .notInstalled: badge("Not installed", color: .secondary)

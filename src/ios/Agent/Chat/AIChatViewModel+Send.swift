@@ -32,6 +32,11 @@ extension AIChatViewModel {
     ///   the text here keeps a background turn from reading, overwriting, or
     ///   emptying whatever the user is typing at that moment.
     func send(overrideText: String? = nil) {
+        // The prepared text is never a programmatic prompt. It may only leave
+        // through the reviewed composer, with the same session and tool claim.
+        let isAskRetryDraft = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+            == AppLocalized(Self.userAskRetryDraftKey)
+        if isAskRetryDraft && (overrideText != nil || !isModelHistoryLoaded) { return }
         // R19.5 P2: the complete model history is loaded lazily. send() must not
         // read agentHistory / run context checks before it is committed: this
         // captures the draft (or overrideText), clears the composer like a
@@ -72,6 +77,10 @@ extension AIChatViewModel {
         // text inline at the same position; only the local storage differs.
         let text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
         let pendingAttachments = attachments
+        // Claim identity, not visible text: localization or editing the draft
+        // cannot turn an ordinary message into an implicit re-ask.
+        let askRetryDraftOwner = usingComposer ? sessionId.flatMap { UserAskRetryStore.shared.draftToolUseId(inSession: $0) } : nil
+        let reviewedAskRetryDraft = usingComposer && isAskRetryDraft && askRetryDraftOwner != nil && consumeUserAskRetryDraft()
         #if DEBUG
         logger.info("🔑DRAFT [vm=\(self.vmInstanceId)] send() text=\(text.count)ch attachments=\(pendingAttachments.count) isProcessing=\(self.isProcessing) sessionId=\(self.sessionId ?? "nil") draftId=\(self.draftId ?? "nil") inputText='\(String(self.inputText.prefix(30)))'")
         #else
@@ -80,6 +89,9 @@ extension AIChatViewModel {
         guard !text.isEmpty || !pendingAttachments.isEmpty, !isProcessing else {
             logger.warning("🔑DRAFT [vm=\(self.vmInstanceId)] send() GUARD FAILED — text.isEmpty=\(text.isEmpty) attachments.isEmpty=\(pendingAttachments.isEmpty) isProcessing=\(self.isProcessing)")
             return
+        }
+        if isAskRetryDraft || askRetryDraftOwner != nil {
+            guard reviewedAskRetryDraft, pendingAttachments.isEmpty, editingMessageIndex == nil else { return }
         }
 
         // Don't stop TTS here — let the previous reply finish playing. The stream
@@ -180,6 +192,14 @@ extension AIChatViewModel {
         userDidCancel = false
         delegationResultsMuted = false
 
+        // A compact prompt or other review step above keeps the visible draft
+        // claim alive. Consume it only at the last point before submission.
+        if reviewedAskRetryDraft {
+            guard markUserAskRetryDraftSent(leadToolUseId: askRetryDraftOwner) else {
+                logger.warning("[UserAsk] retry draft claim expired before send; refusing turn")
+                return
+            }
+        }
         if usingComposer { inputText = "" }
 
         // If editing a previous message, truncate conversation from that point first

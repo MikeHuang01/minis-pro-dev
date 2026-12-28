@@ -733,6 +733,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var voiceUsedInComposition = false
     @Published var inputText = "" {
         didSet {
+            if inputText != oldValue, let sid = sessionId,
+               UserAskRetryStore.shared.hasClaimedDraft(inSession: sid),
+               !(inputText.isEmpty && pendingSendIsFromComposer && pendingSendText == oldValue),
+               !(oldValue.isEmpty && inputText == AppLocalized(Self.userAskRetryDraftKey)) {
+                UserAskRetryStore.shared.releaseDraftFor(vm: self)
+            }
             if inputText.isEmpty && !oldValue.isEmpty {
                 voiceUsedInComposition = false
                 #if DEBUG
@@ -1298,6 +1304,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// (e.g. after a `/skill` tap fills the input — the user expects to
     /// immediately type their question without an extra tap on the field).
     let requestComposerFocusSignal = PassthroughSubject<Void, Never>()
+    /// Focus the composer for an explicitly prepared user_ask retry draft.
+    let requestUserAskRetryFocusSignal = PassthroughSubject<Void, Never>()
     /// Force scroll-to-bottom AND re-enable auto-scroll. Used only for explicit user actions
     /// (send, enqueue, session reuse) — NOT during streaming, so user scroll position is respected.
     let forceScrollToBottom = PassthroughSubject<Void, Never>()
@@ -1621,6 +1629,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// agents browse in one tab set (T-p2-shared-workspace). Per-agent default
     /// tabs keep them from stepping on each other — see BrowserTabPool.owner.
     var browserTabPool = BrowserTabPool()
+    /// Per-session explicit thumbnail state for the floating tool bar.
+    let toolPreviewVisibility = ToolPreviewVisibility()
     /// When true, the agent loop pauses at the next checkpoint to let the user operate the browser.
     @Published var browserTakeoverActive = false
 
@@ -1696,6 +1706,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // 上一会话的首 Token 读数不能跟着过去。草稿升级为正式会话
             // （nil → 新 id）是同一轮请求的延续，保留正在测量/已测到的值。
             if let oldValue, oldValue != sessionId {
+                UserAskRetryStore.shared.releaseDraftFor(vm: self)
                 memoryPreferenceOwner = nil
                 memoryPreferenceRevision &+= 1
                 if sessionId == nil { sessionMemoryEnabled = true }
@@ -1707,6 +1718,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 pendingMessageSaveFailures.removeAll()
             }
             if oldValue != sessionId { restoreLatestSessionOutput(sessionId: sessionId) }
+            toolPreviewVisibility.bind(sessionId: sessionId, previous: oldValue)
         }
     }
 

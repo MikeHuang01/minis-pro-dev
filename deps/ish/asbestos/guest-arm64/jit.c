@@ -3502,6 +3502,12 @@ size_t jit_describe(char *buf, size_t size) {
 #define OUT(...) do { if (n < size) n += (size_t) snprintf(buf + n, size - n, __VA_ARGS__); } while (0)
     if (!atomic_load_explicit(&jit_init_finished, memory_order_acquire)) {
         OUT("mode: pending initialization\n");
+        // Only the immutable pre-main constructor registry is safe to read
+        // here. Do not inspect aot_images, jit_abi() or pinning while the
+        // first translation is initializing; registration is not validation.
+        OUT("registered images: %u\n", aot_nregistered);
+        for (unsigned i = 0; i < aot_nregistered; i++)
+            OUT("  registered %s\n", aot_registered[i]->path);
         return n < size ? n : size;
     }
     const char *mode = !jit_on ? "off (gadgets only)" :

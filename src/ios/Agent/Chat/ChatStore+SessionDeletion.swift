@@ -288,6 +288,7 @@ extension ChatStore {
         Task { @MainActor in
             SessionBadgeStore.shared.clearAll(for: id)
             LatestSessionOutputTelemetryStore.remove(sessionId: id)
+            ToolPreviewPreferenceStore.remove(sessionId: id)
             // [R19.4 N2] The persistent subagent usage ledger outlives
             // view models and session snapshots; drop this session's rows
             // (and rows of any child/grandchild run it owns) together with

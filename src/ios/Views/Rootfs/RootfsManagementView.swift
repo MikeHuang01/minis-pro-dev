@@ -94,13 +94,6 @@ struct RootfsManagementView: View {
                 AOJITSettingsSection()
             }
 
-            // [T-runtime-jit-gating] Runtime JIT — the same section Settings ›
-            // Tools hosts, so both pages edit one stored mode and there is no
-            // second state to keep in sync.
-            if viewModel.isInstalled {
-                RuntimeJITSettingsSection()
-            }
-
             // [T-minisdev-rootfs-install] Independent from AOJIT: this is a
             // personal device-side Theos/SDK environment, not an Alpine package
             // manager and not an AOT switch.

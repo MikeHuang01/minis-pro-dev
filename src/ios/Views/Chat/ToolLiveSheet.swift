@@ -299,6 +299,7 @@ struct FloatingToolBar: View {
     let toolBlocks: [AssistantBlock]
     var toolSnapshots: [ToolSnapshotItem] = []
     var browserPool: BrowserTabPool?
+    @ObservedObject var previewState: ToolPreviewVisibility
     var onBrowserTakeover: (() -> Void)?
     var onTakeoverDone: (() -> Void)?
     @State private var selectedIdx: Int? = nil
@@ -360,7 +361,7 @@ struct FloatingToolBar: View {
     /// showing it. (The 1 Hz TimelineView below stays: the 5-second hold rule
     /// is driven by elapsed time, which no event announces.)
     @ObservedObject private var activity = SessionActivityTracker.shared
-    @AppStorage("toolPreviewEnabled") private var toolPreviewEnabled: Bool = true
+    @AppStorage("toolPreviewEnabled") private var previewSettingEnabled: Bool = true
     // [T-p2-agent-in-toolbar] A tool that just finished stays on top for a
     // few seconds so its result is seen, then the bar falls back to the
     // background agent block that is still running (kept `.running` by
@@ -805,17 +806,18 @@ extension FloatingToolBar {
         var copy = self
         copy.now = now
         let idx = copy.displayedIdx(in: facts)
+        let previewOn = previewSettingEnabled && (previewState.isExplicitOpen || (facts.indices.contains(idx) && facts[idx].isActive))
         return Group {
             if copy.toolBlocks.indices.contains(idx) {
-                collapsedBarContent(block: copy.toolBlocks[idx], idx: idx)
+                collapsedBarContent(block: copy.toolBlocks[idx], idx: idx, previewOn: previewOn)
             }
         }
     }
 
-    private func collapsedBarContent(block: AssistantBlock, idx: Int) -> some View {
+    private func collapsedBarContent(block: AssistantBlock, idx: Int, previewOn: Bool) -> some View {
         // Resolve once here, not on every streamed output update that redraws
         // the observed ToolStatusBar. A disabled preview skips the lookup.
-        let snapshot = toolPreviewEnabled ? toolSnapshots.first(where: { $0.id == block.toolUseId }) : nil
+        let snapshot = previewOn ? toolSnapshots.first(where: { $0.id == block.toolUseId }) : nil
         return ToolStatusBar(
             block: block,
             toolBlocks: toolBlocks,
@@ -823,7 +825,8 @@ extension FloatingToolBar {
             expanded: $expanded,
             selectedIdx: $selectedIdx,
             selectedAt: $selectedAt,
-            previewEnabled: toolPreviewEnabled,
+            previewSettingEnabled: previewSettingEnabled,
+            previewState: previewState,
             previewInset: Self.thumbnailWidth + 18
         ) {
             AnyView(
@@ -863,6 +866,20 @@ extension FloatingToolBar {
             get: { (UserDefaults.standard.object(forKey: "toolPreviewEnabled") as? Bool) ?? true },
             set: { on in
                 if on { UserDefaults.standard.set(true, forKey: "toolPreviewEnabled") } else { closeToolPreview() }
+            })
+    }
+
+    static func toolPreviewBinding(_ state: ToolPreviewVisibility) -> Binding<Bool> {
+        Binding(
+            get: { (UserDefaults.standard.object(forKey: "toolPreviewEnabled") as? Bool) ?? true },
+            set: { on in
+                if on {
+                    UserDefaults.standard.set(true, forKey: "toolPreviewEnabled")
+                    state.setOpen(true)
+                } else {
+                    state.setOpen(false)
+                    closeToolPreview()
+                }
             })
     }
 
@@ -935,22 +952,6 @@ struct ToolLiveSheet: View {
         let hasChild = b.helperChildSessionId != nil
             || (AIChatViewModel.parseDelegateResult(b.content)?["child_session_id"] is String)
         return HelperBlockInfo.canRetryManually(HelperBlockInfo.parse(b), hasChildSession: hasChild)
-    }
-
-    /// [T-sub-agents-resume] Resume the run behind an agent block — the same
-    /// call the card's refresh makes, so the two surfaces cannot diverge.
-    private func resumeAgent(from b: AssistantBlock) {
-        let childId = b.helperChildSessionId
-            ?? (AIChatViewModel.parseDelegateResult(b.content)?["child_session_id"] as? String)
-        guard let childId, let sid = sessionId,
-              let parent = ViewModelCache.shared.get(for: sid) else { return }
-        AppLogger(category: "ToolLiveSheet").info("[agent] resume/retry tapped child=\(childId.prefix(8))")
-        presentationMode.wrappedValue.dismiss()
-        Task { @MainActor in
-            if let why = await parent.resumeInterruptedHelper(childSessionId: childId) {
-                AppLogger(category: "ToolLiveSheet").warning("[agent] resume refused — \(why)")
-            }
-        }
     }
 
     @State private var browserSnapshot: UIImage?
@@ -1447,15 +1448,14 @@ struct ToolLiveSheet: View {
                     // transcript card's own refresh covers, so the two surfaces
                     // cannot disagree about whether a run can come back.
                     if canRetryAgent(block) {
-                        Button { resumeAgent(from: block) } label: {
-                            Image(systemName: CompatSymbol.resolve("arrow.clockwise"))
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(HelperAccent.color)
-                                .frame(width: 32, height: 32)
-                                .background(ChatColors.secondaryBg)
-                                .clipShape(Circle())
-                        }
-                        .accessibilityLabel(Text(AppLocalized("Resume sub agent", comment: "VoiceOver label for the button that restarts an interrupted or failed sub agent")))
+                        let retryTarget = block.id
+                        HelperRetryButton(block: block, isResume: HelperBlockInfo.parse(block).isInterrupted,
+                                          diameter: 32, parentSessionId: sessionId, onStarted: {
+                            // Never dismiss a different tool after an async handoff.
+                            if self.block.id == retryTarget {
+                                presentationMode.wrappedValue.dismiss()
+                            }
+                        })
                     }
                     // [T-agent-detail-buttons] An agent block has no shell
                     // command to prefill; its top-right action is the child's
@@ -3585,10 +3585,13 @@ private struct ToolPreviewThumbnail: View {
             }
         }
         .onAppear {
-            startBrowserTimer()
+            if isLive { startBrowserTimer() }
             loadThumbnailIfNeeded()
         }
         .onDisappear { stopBrowserTimer() }
+        .onChange(of: isLive) { running in
+            if running { startBrowserTimer() } else { stopBrowserTimer() }
+        }
         .onChange(of: block.imageFilePath) { _ in
             loadThumbnailIfNeeded(force: true)
         }
@@ -3609,6 +3612,7 @@ private struct ToolPreviewThumbnail: View {
     }
 
     private func startBrowserTimer() {
+        guard isLive, snapshotTimer == nil else { return }
         takeBrowserSnapshot()
         let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
             takeBrowserSnapshot()
@@ -3622,6 +3626,7 @@ private struct ToolPreviewThumbnail: View {
     }
 
     private func takeBrowserSnapshot() {
+        guard isLive else { return }
         guard let manager = browserPool?.activeManager else { return }
         Task { @MainActor in
             let config = WKSnapshotConfiguration()
@@ -3727,10 +3732,10 @@ private struct ToolStatusBar: View {
     /// [T-agent-manual-hold] Stamped when the user picks with the arrows, so
     /// the owner can expire the manual choice after a minute.
     @Binding var selectedAt: Date
-    let previewEnabled: Bool
+    let previewSettingEnabled: Bool
+    @ObservedObject var previewState: ToolPreviewVisibility
     let previewInset: CGFloat
     let thumbnail: () -> AnyView
-    @State private var previewedID: UUID? = nil
 
     var body: some View {
         // Observe only the displayed block. A status change is not a change
@@ -3740,17 +3745,12 @@ private struct ToolStatusBar: View {
         case .streaming, .running: live = true
         default: live = false
         }
-        let visible = previewEnabled && (live || previewedID == block.id)
+        let visible = previewSettingEnabled && (live || previewState.isExplicitOpen)
         return ZStack(alignment: .bottomLeading) {
             statusRow(live: live, visible: visible)
                 .zIndex(0)
             // Keep the tile in front even during an animated pager change.
             if visible { thumbnail().zIndex(1) }
-        }
-        .onChange(of: block.id) { _ in previewedID = nil }
-        .onChange(of: live) { _ in previewedID = nil }
-        .onChange(of: previewEnabled) { enabled in
-            previewedID = enabled && !live ? block.id : nil
         }
     }
 
@@ -3784,7 +3784,7 @@ private struct ToolStatusBar: View {
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
             .compatContextMenu {
-                Toggle(isOn: FloatingToolBar.toolPreviewBinding) {
+                Toggle(isOn: FloatingToolBar.toolPreviewBinding(previewState)) {
                     Label(LKey("Tool Preview Window"), systemImage: CompatSymbol.resolve("rectangle.inset.topleft.filled"))
                 }
                 // [T-tool-bar-close] Hide the whole bar.
@@ -3797,9 +3797,9 @@ private struct ToolStatusBar: View {
                 MessageContextMenuPreview(text: title)
             }
 
-            if previewEnabled && !live {
+            if previewSettingEnabled && !live {
                 Button {
-                    previewedID = visible ? nil : block.id
+                    previewState.setOpen(!visible)
                 } label: {
                     Image(systemName: CompatSymbol.resolve(visible ? "eye.slash" : "eye"))
                         .font(.footnote)

@@ -1099,6 +1099,10 @@ struct AIChatView: View {
             // the user can keep typing without an extra tap on the field.
             inputFocused = true
         }
+        .onReceive(vm.requestUserAskRetryFocusSignal) {
+            guard !vm.isProcessing, !vm.inputText.isEmpty else { return }
+            inputFocused = true
+        }
         .modifier(ChatInputAppendListener(vm: vm, inputFocused: $inputFocused))
         .modifier(RerunFromToolBlockListener(vm: vm))
         .modifier(ChatSearchHostModifier(search: vm.chatSearch, isActive: $isChatSearchActive,

@@ -157,6 +157,9 @@ final class AgentJob: Identifiable {
     /// the run was not continuous — its tool context was lost midway, and the
     /// elapsed/turn counts below cover only the resumed part.
     var wasResumed = false
+    /// One explicit press starts at most one run. Do not silently turn it
+    /// into another series of potentially billable automatic retries.
+    var isManualHelperRetry = false
     /// Automatic safe-resume retry count for a child timeout/transient error.
     /// This is intentionally bounded by HelperRunner's retry policy.
     var automaticRetryAttempt = 0
@@ -407,7 +410,10 @@ final class AgentJobRegistry: ObservableObject {
     /// Drop anything queued for `parentSessionId` (session deleted, user stop).
     func dropQueuedDelegations(parent parentSessionId: String, reason: String) {
         let before = queuedDelegations.count
+        let dropped = queuedDelegations.filter { $0.parentSessionId == parentSessionId }
+            .compactMap { $0.args["__resume_child"] as? String }
         queuedDelegations.removeAll { $0.parentSessionId == parentSessionId }
+        for child in dropped { notifyHelperRetry(child) }
         if before != queuedDelegations.count {
             logger.info("[Jobs] dropped \(before - self.queuedDelegations.count) queued delegation(s) for \(parentSessionId.prefix(8)) — \(reason)")
         }
@@ -416,8 +422,6 @@ final class AgentJobRegistry: ObservableObject {
     @Published private(set) var jobs: [String: AgentJob] = [:]
     /// runSessionId → jobId, for closing jobs from the loop-end notification.
     private var jobBySession: [String: String] = [:]
-    /// Guards simultaneous auto/manual restart requests for a persisted child.
-    private var helperResumeClaims: Set<String> = []
     private var loopEndObserver: Any?
     private var activityObserver: Any?
 
@@ -473,6 +477,14 @@ final class AgentJobRegistry: ObservableObject {
     }
 
     func job(id: String) -> AgentJob? { jobs[id] }
+
+    /// Fast-path for a visible result card. The existing session index is
+    /// installed by markRunning and removed on finish, never inferred from UI.
+    func runningHelperJob(child: String) -> AgentJob? {
+        guard let id = jobBySession[child], let job = jobs[id],
+              job.target.isChildOfCurrent, job.state == .running else { return nil }
+        return job
+    }
 
     // Keep the job identity, destination, fire log and downstream completion
     // hooks. Replacing a job through cancel/register would trigger those hooks.
@@ -642,11 +654,13 @@ final class AgentJobRegistry: ObservableObject {
     func claimHelperResume(childSessionId: String) -> Bool {
         guard !helperResumeClaims.contains(childSessionId) else { return false }
         helperResumeClaims.insert(childSessionId)
+        notifyHelperRetry(childSessionId)
         return true
     }
 
     func releaseHelperResume(childSessionId: String) {
         helperResumeClaims.remove(childSessionId)
+        notifyHelperRetry(childSessionId)
     }
 
     /// Running/pending child-session jobs of `parent` — the capsule's data.
@@ -769,6 +783,7 @@ final class AgentJobRegistry: ObservableObject {
         // the moment the job is running, independent of observer timing,
         // message writes or a resident view model, and is flushed to disk now.
         UsageLedgerStore.shared.recordRunStart(job)
+        if job.wasResumed, let sid = sessionId { notifyHelperRetry(sid) }
         logger.info("[Jobs] RUNNING \(job.logLabel) session=\(sessionId?.prefix(8) ?? "nil") fired=\(job.firedCount)")
         jobsDidChange()
     }
@@ -825,6 +840,7 @@ final class AgentJobRegistry: ObservableObject {
         }
         job.completionHook?(job)
         job.completionHook = nil
+        if job.wasResumed, let sid = job.runSessionId { notifyHelperRetry(sid) }
         // Every terminal state reports back — a parent that delegated in the
         // background must learn about a cancel / timeout / failure just as it
         // learns about success (the header carries `status`).
@@ -866,6 +882,44 @@ final class AgentJobRegistry: ObservableObject {
     /// returns immediately unless there is both a free slot and something
     /// queued.
     // BEGIN PerParentDrain
+    /// Guards simultaneous auto/manual restart requests for a persisted child.
+    private var helperResumeClaims: Set<String> = []
+    // Cover the asynchronous parent lookup BEFORE the runner takes its claim,
+    // and the queue-to-run handoff AFTER a queue entry has been removed.
+    private var manualHelperStarts: Set<String> = []
+    private var drainingHelperStarts: Set<String> = []
+    private var drainingManualHelperStarts: Set<String> = []
+
+    func hasManualHelperStart(_ child: String) -> Bool {
+        manualHelperStarts.contains(child) || drainingManualHelperStarts.contains(child)
+    }
+
+    static let helperRetryChanged = Notification.Name("Minis.helperRetryChanged")
+    private func notifyHelperRetry(_ child: String) {
+        NotificationCenter.default.post(name: Self.helperRetryChanged, object: child)
+    }
+
+    func queuedHelperResume(_ child: String) -> Bool {
+        queuedDelegations.contains { ($0.args["__resume_child"] as? String) == child }
+    }
+
+    func startingHelperResume(_ child: String) -> Bool {
+        manualHelperStarts.contains(child) || helperResumeClaims.contains(child) || drainingHelperStarts.contains(child)
+    }
+
+    func beginManualHelperStart(_ child: String) -> Bool {
+        guard !child.isEmpty, !startingHelperResume(child), !queuedHelperResume(child),
+              !jobs.values.contains(where: { $0.runSessionId == child && ($0.state == .running || $0.state == .pending) }),
+              manualHelperStarts.insert(child).inserted else { return false }
+        notifyHelperRetry(child)
+        return true
+    }
+
+    func endManualHelperStart(_ child: String) {
+        manualHelperStarts.remove(child)
+        notifyHelperRetry(child)
+    }
+
     func drainIfStalled() {
         guard queuedDelegations.contains(where: { canStartChildJob(parent: $0.parentSessionId) }) else { return }
         logger.warning("[Jobs] queue stalled with a free slot (\(self.queuedDelegations.count) waiting) — draining")
@@ -899,7 +953,15 @@ final class AgentJobRegistry: ObservableObject {
             started.append((item, parent))
         }
         guard !started.isEmpty || remaining.count != queuedDelegations.count else { return }
+        let removedChildren = queuedDelegations.compactMap { $0.args["__resume_child"] as? String }
+        for (item, _) in started {
+            if let child = item.args["__resume_child"] as? String {
+                drainingHelperStarts.insert(child)
+                if item.args["__manual_retry"] as? Bool == true { drainingManualHelperStarts.insert(child) }
+            }
+        }
         queuedDelegations = remaining
+        for child in removedChildren where !queuedHelperResume(child) { notifyHelperRetry(child) }
         for (item, parent) in started {
             var args = item.args
             args["wait"] = false
@@ -908,8 +970,16 @@ final class AgentJobRegistry: ObservableObject {
                 // The reservation is held until the start has either registered
                 // its job as running or failed; then it is released (and the
                 // queue drained again for whatever that frees).
-                defer { self.releaseChildStart(key: item.toolUseId) }
-                guard await ChatStore.shared.sessionExists(id: item.parentSessionId) else {
+                defer {
+                    if let child = item.args["__resume_child"] as? String {
+                        self.drainingHelperStarts.remove(child)
+                        self.drainingManualHelperStarts.remove(child)
+                        self.notifyHelperRetry(child)
+                    }
+                    self.releaseChildStart(key: item.toolUseId)
+                }
+                guard await ChatStore.shared.sessionExists(id: item.parentSessionId),
+                      parent.sessionId == item.parentSessionId else {
                     logger.warning("[Jobs] queued delegation dropped — session \(item.parentSessionId.prefix(8)) no longer exists")
                     return
                 }

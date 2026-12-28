@@ -8,6 +8,8 @@ kernel = rd('src/ios/iSH/ISHKernel.m')
 settings = rd('src/ios/Views/Settings/ToolsSettingsView.swift')
 runtime_section = rd('src/ios/Views/Settings/RuntimeJITSettingsSection.swift')
 capability = rd('src/ios/Views/Settings/RuntimeJITCapability.swift')
+rootfs = rd('src/ios/Views/Rootfs/RootfsManagementView.swift')
+aojit = rd('src/ios/Views/Rootfs/AOJITSettingsView.swift')
 jit_aot = rd('deps/ish/tools/jit_aot/gen.py')
 fails = 0
 def chk(lbl, v):
@@ -47,11 +49,25 @@ chk("AOT direct links beyond b range are left unlinked",
 chk("picker exposes 16...256, default 192",
     '@AppStorage("agent.jit.regionMB") private var jitRegionMB: Int = 192' in settings
     and 'Stepper(value: $jitRegionMB, in: 16...256, step: 16)' in settings)
-chk("Tools hosts the compact live meter without duplicating the full Runtime JIT section",
-    'RuntimeJITRegionUsageView()' in settings
+chk("Tools owns the single JIT toggle and live meter, RootFS keeps AOJIT only",
+    settings.count('RuntimeJITRegionUsageView()') == 1
+    and settings.count('RuntimeJITToggle(') == 1
+    and 'RuntimeJITSettingsSection()' not in rootfs and 'RuntimeJITToggle(' not in rootfs
+    and 'AOJITSettingsSection(' in rootfs
     and 'RuntimeJITSettingsSection()' not in settings
     and 'if accelMode == LinuxAcceleration.jit {' in settings
     and 'JITSetupSheet(attached: $jitDebugger)' in settings)
+pending = between(jitC, 'if (!atomic_load_explicit(&jit_init_finished, memory_order_acquire)) {', 'return n < size ? n : size;')
+pending_code = '\n'.join(line for line in pending.splitlines() if not line.strip().startswith('//'))
+chk('pre-translation status reads only the immutable constructor registry',
+    'mode: pending initialization' in pending_code and 'registered images: %u' in pending_code
+    and 'aot_registered[i]->path' in pending_code and 'aot_nregistered' in pending_code
+    and all(key not in pending_code for key in ('aot_images', 'aot_nimages', 'jit_abi(', 'pthread_once(', 'jit_init(')))
+chk('per-image speed claims require accepted paths, not a nonempty catalog',
+    'if model.didRefresh, model.runtime.isAccepted(image)' in aojit
+    and 'model.runtime.registered.contains(image.recordedPath)' in aojit
+    and 'guard generation == self.refreshGeneration else { return }' in aojit
+    and aojit.count('AOJIT image availability could not be read.') == 1)
 chk("runtime JIT card reports real use and full fallback",
     'ISHKernel.jitRuntimeStatusReport()' in runtime_section
     and 'RegionUsage.parse(report)' in capability
@@ -69,7 +85,7 @@ chk("weak import", 'ish_jit_set_region_size(size_t bytes) __attribute__((weak_im
 chk("footer retired literal gone", '32 MB covers most sessions' not in settings)
 chk("capacity picker is a next-launch preference, not live usage",
     'AppLocalized("Next launch")' in settings and 'after restarting the app, not in the current process' in settings
-    and 'jitRegionMB' not in between(runtime_section, 'struct RuntimeJITRegionUsageView:', 'private struct RuntimeJITProbeSnapshot'))
+    and 'jitRegionMB' not in between(runtime_section, 'struct RuntimeJITRegionUsageView:', 'struct RuntimeJITProbeSnapshot'))
 chk("footer retains default and maximum region guidance",
     '192 MB default, 256 MB maximum' in settings)
 chk("single mb decl", kernel.count('NSInteger mb = [[NSUserDefaults standardUserDefaults] integerForKey:@"agent.jit.regionMB"];') == 1)
@@ -131,8 +147,37 @@ for invalid in ["", "mode: JIT", "mode: JIT\ncode region: 3 of 0 MB used", "mode
 '''
     compiled = subprocess.run([swift, '-'], input='import Foundation\nstruct RuntimeJITCapability {\n' + parser + cases, text=True)
     chk("live JIT production parser samples", compiled.returncode == 0)
+    # Compile the actual RootFS parser with a tiny catalog stand-in. These
+    # cases deliberately keep pre-validation registration distinct from use.
+    ao_parser = between(aojit, 'struct AOJITRuntimeStatus {', 'private enum AOJITPackageRepair')
+    support = '''import Foundation
+struct AOJITImage {
+    let recordedPath: String
+    func servesFamily(_ name: String) -> Bool { false }
+}
+struct AOJITRuntimeStatus {'''
+    ao_cases = r'''
+let image = AOJITImage(recordedPath: "/bin/busybox")
+let prefix = "mode: pending initialization\n"
+let pending = AOJITRuntimeStatus(report: prefix + "registered images: 1\n  registered /bin/busybox\n")
+precondition(pending.awaitingTranslation && pending.registeredCount == 1)
+precondition(pending.registered.contains(image.recordedPath) && !pending.isAccepted(image) && pending.imageCount == nil)
+precondition(AOJITRuntimeStatus(report: prefix).awaitingTranslation)
+let partial = AOJITRuntimeStatus(report: prefix + "registered images: 2\n  registered /bin/busybox\n")
+precondition(partial.registeredCount == nil && partial.registered.isEmpty)
+let live = AOJITRuntimeStatus(report: "mode: JIT\nimages: 1 in use, 1 rejected (abi abcdef01)\n  ok /bin/busybox\n  rejected /lib/libz.so\n")
+precondition(!live.awaitingTranslation && live.imageCount == 1 && live.isAccepted(image))
+precondition(!live.isAccepted(AOJITImage(recordedPath: "/lib/libz.so")))
+precondition(!live.isAccepted(AOJITImage(recordedPath: "/usr/bin/node")))
+let off = AOJITRuntimeStatus(report: "mode: off (gadgets only)\nimages: 0 in use, 0 rejected (abi abcdef01)\n")
+precondition(off.hasReport && off.imageCount == 0 && !off.isAccepted(image))
+let bad = AOJITRuntimeStatus(report: "")
+precondition(!bad.hasReport && !bad.awaitingTranslation && bad.imageCount == nil)
+'''
+    compiled = subprocess.run([swift, '-'], input=support + ao_parser + ao_cases, text=True)
+    chk('AOJIT pending, registered, rejected, inactive and unreadable samples', compiled.returncode == 0)
 else:
-    print('SKIP live JIT production parser samples: Swift not installed')
+    print('SKIP live JIT and AOJIT production parser samples: Swift not installed')
 
 print("FAILS", fails)
 sys.exit(1 if fails else 0)

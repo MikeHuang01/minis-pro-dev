@@ -24,36 +24,57 @@ final class R197SettingsSheetHostingTests: XCTestCase {
     }
 
     func testSettingsStalePathRecoveryRequiresAnIdleVisibleSource() {
-        let root = UIViewController()
+        final class RouteBackedPage: UIViewController {
+            let route: SettingsDestination?
+            init(_ route: SettingsDestination?) { self.route = route; super.init(nibName: nil, bundle: nil) }
+            required init?(coder: NSCoder) { fatalError("not used in hosting test") }
+        }
+        // A hosting container may retain a private wrapper around the SwiftUI
+        // page. It is the active ancestor, not the stack array count, that matters.
+        let root = RouteBackedPage(nil)
         let nav = UINavigationController(rootViewController: root)
         let host = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         host.rootViewController = nav
         window = host
         host.makeKeyAndVisible()
         let source = SettingsTapSource()
-        let marker = UIView()
-        root.view.addSubview(marker)
+        // A private wrapper above the SwiftUI page is normal inside a hosting
+        // controller. Put the marker there, not in the old root controller.
+        let skills = RouteBackedPage(.skills)
+        let marker = UIView(frame: CGRect(x: 40, y: 80, width: 120, height: 44))
+        skills.view.addSubview(marker)
         source.marker = marker
+        source.route = .skills
+        host.layoutIfNeeded()
+        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
+                                     elapsed: 0.1, hasPendingRoute: false), .ignore)
+        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
+                                     elapsed: 1, hasPendingRoute: true), .ignore)
+
+        let skillsShell = UIViewController()
+        skillsShell.addChild(skills)
+        skills.view.frame = skillsShell.view.bounds
+        skills.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        skillsShell.view.addSubview(skills.view)
+        skills.didMove(toParent: skillsShell)
+        nav.pushViewController(skillsShell, animated: false)
         host.layoutIfNeeded()
         XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .skills,
                                      elapsed: 1, hasPendingRoute: false), .rebind)
         XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .contextManagement,
                                      elapsed: 1, hasPendingRoute: false), .replace)
         XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
-                                     elapsed: 0.1, hasPendingRoute: false), .ignore)
-        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
-                                     elapsed: 1, hasPendingRoute: true), .ignore)
-
-        let skills = UIViewController()
-        nav.pushViewController(skills, animated: false)
-        host.layoutIfNeeded()
-        XCTAssertEqual(source.repair(for: [], current: [.skills], destination: .tools,
                                      elapsed: 1, hasPendingRoute: false), .ignore)
+        let detail = RouteBackedPage(.skillDetail(id: "a"))
         let skillMarker = UIView()
-        skills.view.addSubview(skillMarker)
+        detail.view.addSubview(skillMarker)
         let skillSource = SettingsTapSource()
         skillSource.marker = skillMarker
         skillSource.route = .skills
+        nav.pushViewController(detail, animated: false)
+        host.layoutIfNeeded()
+        XCTAssertEqual(skillSource.repair(for: [.skills], current: [.skills, .skillDetail(id: "a")],
+                                          destination: .skillDetail(id: "b"), elapsed: 1, hasPendingRoute: false), .ignore)
         XCTAssertEqual(skillSource.repair(for: [.skills], current: [.skills, .skillDetail(id: "a")],
                                           destination: .skillDetail(id: "b"), elapsed: 1, hasPendingRoute: false), .replace)
         skillMarker.removeFromSuperview()

@@ -75,11 +75,10 @@ final class HomeUsageSummary: ObservableObject {
 
 struct HomeUsageCard: View {
     @ObservedObject private var summary = HomeUsageSummary.shared
+    let openUsage: () -> Void
 
     var body: some View {
-        Button {
-            DeepLinkCoordinator.shared.pendingSettingsTarget = .usage
-        } label: {
+        Button(action: openUsage) {
             HStack(spacing: 8) {
                 Image(systemName: "chart.line.uptrend.xyaxis").foregroundColor(.accentColor)
                 Text(LKey("Today"))

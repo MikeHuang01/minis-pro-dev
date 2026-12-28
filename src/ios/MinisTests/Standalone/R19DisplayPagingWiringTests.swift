@@ -54,6 +54,19 @@ check("the viewport anchor is preserved across a prepend",
       && scroll.contains("cv.layoutAttributesForItem(at:")
       && scroll.contains("let target = attributes.frame.minY - anchor.1")
       && scroll.contains("scrollView.contentOffset.y = target"))
+check("a rendered row's cursor uses its persisted id and follows local/remote ownership",
+      scroll.contains("vm.displayCursorForRenderedRow(\n                            sortOrder: firstSort, sourceMessageId: sourceMessageId")
+      && vmDisplay.contains("func displayCursorForRenderedRow(sortOrder: Int, sourceMessageId: String?) async -> DisplayHistoryCursor?")
+      && vmDisplay.contains("ChatStore.shared.displayCursor(\n            sessionId: sid, sortOrder: sortOrder, id: sourceMessageId")
+      && vmDisplay.contains("ChatStore.shared.remoteMessageOrderCursor(\n                sessionId: sid, deviceId: deviceId, id: sourceMessageId"))
+check("a cursor lookup cannot overwrite a cursor already advanced by an older page",
+      snap.contains("let sourceMessageId = firstWindowRow.sourceMessageId")
+      && snap.contains("self.vm === vm, vm.sessionId == cursorSessionId,\n                              self.displayHistoryOldestCursor == nil")
+      && snap.contains("self.displayHistoryOldestCursor = resolved"))
+check("recomputing the window invalidates both cursor lookups and in-flight older reads",
+      snap.components(separatedBy: "displayHistoryPageLoadGeneration = UUID()").count == 3
+      && snap.components(separatedBy: "displayHistoryPageLoadInFlight = false").count == 3
+      && snap.components(separatedBy: "displayHistoryOldestCursor = nil\n                displayHistoryExhausted = false\n                displayHistoryPageLoadGeneration = UUID()\n                displayHistoryPageLoadInFlight = false").count == 2)
 check("the DB result anchors the current reader after the await and never repins a replaced session",
       scroll.contains("vm.sessionId == requestedSession, !vm.isLoadingSession")
       && scroll.components(separatedBy: "await vm.loadOlderDisplayPageFromDB(before: cursor)").last?.contains("let anchor = self.viewportAnchor") == true

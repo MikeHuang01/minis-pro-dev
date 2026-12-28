@@ -311,6 +311,7 @@ enum UserAskRetryRule {
 struct UserAskRetryClaims: Equatable {
     private(set) var ids: [String] = []
     let cap: Int
+    private(set) var draftIds: Set<String> = []
 
     init(ids: [String] = [], cap: Int = 300) {
         self.ids = Array(ids.suffix(cap))
@@ -328,6 +329,16 @@ struct UserAskRetryClaims: Equatable {
     }
 
     mutating func release(_ id: String) { ids.removeAll { $0 == id } }
+    mutating func claimDraft(_ id: String) -> Bool {
+        guard !id.isEmpty, !ids.contains(id), !draftIds.contains(id) else { return false }
+        draftIds.insert(id)
+        return true
+    }
+    mutating func releaseDraft(_ id: String) { draftIds.remove(id) }
+    mutating func markDraftSent(_ id: String) -> Bool {
+        guard draftIds.remove(id) != nil else { return false }
+        return claim(id)
+    }
 }
 // END UserAskRetryRule
 
@@ -336,8 +347,7 @@ struct UserAskRetryClaims: Equatable {
 ///
 /// The retried ids (the run lead's toolUseId, stable across reloads, unlike
 /// block ids) persist in UserDefaults, so a reloaded row still reads
-/// "Retried". Nothing is written to the transcript or the tool results; the
-/// only transcript change is the hidden retry turn itself.
+/// "Retried". Preparing a draft does not write a turn or a tool result.
 final class UserAskRetryStore: ObservableObject {
     static let shared = UserAskRetryStore()
     static let retriedKey = "agent.tools.userAsk.retriedNotSent"
@@ -345,6 +355,8 @@ final class UserAskRetryStore: ObservableObject {
     @Published private(set) var claims: UserAskRetryClaims
     /// sessionId → the lead toolUseId that offers Retry right now.
     @Published private(set) var retryable: [String: String] = [:]
+    @Published private(set) var draftingBySession: [String: String] = [:]
+    @Published private var preparing: Set<String> = []
     private var owners: [String: WeakChatVM] = [:]
     /// One `isProcessing` subscription per tracked vm (see track(_:)).
     private var tracking: [ObjectIdentifier: (owner: WeakChatVM, sub: AnyCancellable)] = [:]
@@ -377,12 +389,34 @@ final class UserAskRetryStore: ObservableObject {
 
     func setRetryable(sessionId: String, leadToolUseId: String?, owner: AIChatViewModel) {
         if let id = leadToolUseId { owners[id] = WeakChatVM(vm: owner) }
+        if let drafted = draftingBySession[sessionId], drafted != leadToolUseId {
+            // A real question arrived or a newer turn superseded the draft.
+            // Keep the user's text visible; Send's exact-id guard below refuses
+            // the stale instruction instead of re-asking over a live blue card.
+            draftingBySession.removeValue(forKey: sessionId)
+            claims.releaseDraft(drafted)
+        }
         guard retryable[sessionId] != leadToolUseId else { return }
         retryable[sessionId] = leadToolUseId
     }
 
-    /// The tap. Marks the run retried (persisted) and hands back the session
-    /// that should retry, once; nil for any later tap.
+    func session(forRetryable toolUseId: String) -> String? {
+        retryable.first(where: { $0.value == toolUseId })?.key
+    }
+
+    func owner(for toolUseId: String) -> AIChatViewModel? { owners[toolUseId]?.vm }
+
+    func isPreparingDraft(_ toolUseId: String) -> Bool { preparing.contains(toolUseId) }
+
+    func claimDraft(_ sid: String, toolUseId id: String) -> Bool {
+        guard retryable[sid] == id, draftingBySession[sid] == nil,
+              claims.claimDraft(id) else { return false }
+        draftingBySession[sid] = id
+        return true
+    }
+
+    /// Legacy in-process claim retained for source compatibility; the card no
+    /// longer calls it. Hand control back to the caller without replaying tools.
     func claim(_ toolUseId: String) -> AIChatViewModel? {
         guard isRetryable(toolUseId), let vm = owners[toolUseId]?.vm else { return nil }
         guard claims.claim(toolUseId) else { return nil }
@@ -391,11 +425,43 @@ final class UserAskRetryStore: ObservableObject {
         return vm
     }
 
-    /// The retry could not start after all (a run began in between).
     func release(_ toolUseId: String) {
         claims.release(toolUseId)
         UserDefaults.standard.set(claims.ids, forKey: Self.retriedKey)
     }
+
+    func hasClaimedDraft(inSession sid: String) -> Bool {
+        guard let id = draftingBySession[sid] else { return false }
+        return claims.draftIds.contains(id) && retryable[sid] == id
+    }
+    func draftToolUseId(inSession sid: String) -> String? { draftingBySession[sid] }
+    func releaseDraft(_ sid: String, leadToolUseId id: String) {
+        guard draftingBySession[sid] == id else { return }
+        draftingBySession.removeValue(forKey: sid)
+        claims.releaseDraft(id)
+    }
+    /// Called only by ordinary Send after the visible text and active session
+    /// have been revalidated.
+    @discardableResult
+    func markDraftsSent(inSession sid: String, leadToolUseId id: String) -> Bool {
+        guard draftingBySession[sid] == id, claims.draftIds.contains(id), retryable[sid] == id else { return false }
+        draftingBySession.removeValue(forKey: sid)
+        guard claims.markDraftSent(id) else { return false }
+        retryable = retryable.filter { $0.value != id }
+        UserDefaults.standard.set(claims.ids, forKey: Self.retriedKey)
+        return true
+    }
+    func releaseDraftFor(vm: AIChatViewModel) {
+        for (sid, id) in draftingBySession where owners[id]?.vm === vm {
+            releaseDraft(sid, leadToolUseId: id)
+        }
+    }
+    @discardableResult
+    func beginPreparing(_ id: String) -> Bool {
+        guard !id.isEmpty, !claims.draftIds.contains(id) else { return false }
+        return preparing.insert(id).inserted
+    }
+    func endPreparing(_ id: String) { preparing.remove(id) }
 }
 
 extension UserAskNotSentGrouping {
@@ -499,10 +565,9 @@ struct UserAskCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.gray.opacity(0.25), lineWidth: 0.8))
     }
 
-    /// [T-user-ask-notsent-retry] Retry on the session's last not-sent run
-    /// (UserAskRetryRule), "Retried" once tapped. The tap marks the run retried
-    /// before anything else, so the button is gone on the next render and a
-    /// second tap finds nothing to claim.
+    /// [T-user-ask-notsent-retry] A stale, never-delivered question can be
+    /// turned into a reviewable composer draft. It remains visible until the
+    /// user edits, discards or sends it; merely opening the draft is not retry.
     @ViewBuilder
     private var retryAccessory: some View {
         let id = block.toolUseId
@@ -516,14 +581,13 @@ struct UserAskCardView: View {
             // than its two text lines, or the row would change height in place
             // when the button appears. The hit area is grown instead.
             Button {
-                guard let vm = UserAskRetryStore.shared.claim(id) else { return }
+                guard let vm = retry.owner(for: id), retry.beginPreparing(id) else { return }
                 Task { @MainActor in
-                    if !(await vm.retryNotSentUserAsk(leadToolUseId: id)) {
-                        UserAskRetryStore.shared.release(id)
-                    }
+                    defer { retry.endPreparing(id) }
+                    _ = await vm.prepareUserAskRetryDraft(leadToolUseId: id)
                 }
             } label: {
-                Text(AppLocalized("Retry"))
+                Text(retry.isPreparingDraft(id) ? AppLocalized("Checking…") : AppLocalized("Ask again"))
                     .font(.system(size: t.meta, weight: .semibold))
                     .lineLimit(1)
                     .padding(.horizontal, 12).padding(.vertical, 6)
@@ -532,6 +596,7 @@ struct UserAskCardView: View {
                     .contentShape(Rectangle().inset(by: -10))
             }
             .buttonStyle(.plain)
+            .disabled(retry.isPreparingDraft(id) || retry.claims.draftIds.contains(id))
             .fixedSize()
             .accessibilityIdentifier("userAskRetry")
         }

@@ -1597,7 +1597,7 @@ final class PermissionDeviceCapabilities: ObservableObject {
 
     /// [T-device-capabilities-probe] What the host filesystem lets this
     /// process do outside its container.
-    enum FileAccess {
+    enum FileAccess: Sendable {
         case unknown, none, readOnly, readWrite
     }
 
@@ -1611,29 +1611,35 @@ final class PermissionDeviceCapabilities: ObservableObject {
 
     func probe() {
         guard !isProbing else { return }
-        let fm = FileManager.default
-        let markers = ["/var/jb", "/usr/libexec/cydia", "/Applications/Cydia.app",
-                       "/private/var/lib/dpkg", "/usr/sbin/sshd"]
-        let found = markers.contains { fm.fileExists(atPath: $0) }
-            || ProcessInfo.processInfo.environment["JB_ROOT"] != nil
-        if found { isJailbroken = true }
-        lastProbe = Date()
-
         isProbing = true
-        // Spawning the root probe and the file tests can take a moment; keep
-        // them off the main thread (see [T-ios26-settings-hang]).
+        lastProbe = Date()
+        // The first access is from a Form expansion or a Permissions render.
+        // Even the marker checks and the first signature mapping can block.
         DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            let markers = ["/var/jb", "/usr/libexec/cydia", "/Applications/Cydia.app",
+                           "/private/var/lib/dpkg", "/usr/sbin/sshd"]
+            let found = markers.contains { fm.fileExists(atPath: $0) }
+                || ProcessInfo.processInfo.environment["JB_ROOT"] != nil
             let deviceShell = DeviceEnvironmentInfo.shared.supportsDeviceShell
+            let visible = found || deviceShell
+            if visible {
+                // Warm the immutable signing cache before making those rows
+                // visible. Show categories without waiting for the root test.
+                _ = SigningEntitlements.current
+                DispatchQueue.main.async {
+                    if !self.isJailbroken { self.isJailbroken = true }
+                }
+            }
             let access = Self.probeFileAccess()
             let root = deviceShell ? DeviceRootExecution.probe() : false
-            Task { @MainActor in
-                let caps = PermissionDeviceCapabilities.shared
-                // TrollStore without jailbreak markers still has these
-                // capabilities, so it shows the section too.
-                caps.isJailbroken = found || deviceShell
-                caps.fileAccess = access
-                caps.rootExecution = root
-                caps.isProbing = false
+            // The same serial queue preserves publication order even if the
+            // root test returns immediately. No subsequent probe starts early.
+            DispatchQueue.main.async {
+                if self.isJailbroken != visible { self.isJailbroken = visible }
+                self.fileAccess = access
+                self.rootExecution = root
+                self.isProbing = false
             }
         }
     }

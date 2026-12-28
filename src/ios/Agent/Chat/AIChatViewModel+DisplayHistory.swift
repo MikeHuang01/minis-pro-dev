@@ -256,6 +256,22 @@ extension AIChatViewModel {
         )
     }
 
+    /// Resolve a rendered row's cursor by its own persisted identity. A plain
+    /// sort_order lookup is ambiguous for older transcripts containing ties;
+    /// using the id also keeps local and read-only remote rows in their own DB.
+    func displayCursorForRenderedRow(sortOrder: Int, sourceMessageId: String?) async -> DisplayHistoryCursor? {
+        guard let sid = sessionId else { return nil }
+        if let deviceId = remoteDeviceId {
+            guard let sourceMessageId, !sourceMessageId.isEmpty else { return nil }
+            return await ChatStore.shared.remoteMessageOrderCursor(
+                sessionId: sid, deviceId: deviceId, id: sourceMessageId
+            )
+        }
+        return await ChatStore.shared.displayCursor(
+            sessionId: sid, sortOrder: sortOrder, id: sourceMessageId
+        )
+    }
+
     /// R19.6 P2: the COMPLETE persisted transcript as display objects for
     /// in-chat search. Reads all rows in bounded keyset segments, converts
     /// display-only off main, then reuses the exact live `ChatMessage`

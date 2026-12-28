@@ -183,126 +183,46 @@ check("the resolver never consults the signature",
         .contains("platformApplication"))
 check("the reason text is where the signature is mentioned",
       capability.contains("if facts.isTrollStore || facts.isJailbroken || (facts.platformApplication && facts.noSandbox)"))
-check("the section explains its independence from AOJIT in the UI",
-      section.contains("Runtime JIT is independent of AOJIT"))
-check("full Runtime JIT card stays out of Settings › Tools; Tools keeps only the compact meter",
-      settingsTools.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 0
-      && settingsTools.contains("if accelMode == LinuxAcceleration.jit {")
-      && settingsTools.components(separatedBy: "RuntimeJITRegionUsageView()").count - 1 == 1
-      && settingsTools.contains("} footer: {\n                VStack(alignment: .leading, spacing: 4) {\n                    Text(accelFooter)")
-       && settingsTools.contains("Text(AppLocalized(\"Next launch\"))"))
-check("the section reuses the existing attach sheet instead of a second flow",
-      section.contains("JITSetupSheet(attached: $debuggerAttached)"))
-check("the section does not claim platform-application is sufficient",
-      // Spelling moved in the seventh pass: the two marks are computed into
-      // locals so the whole diagnostic renders as ONE caption2 line instead of
-      // two stacked label/value rows. The requirement is unchanged — both facts
-      // must still be rendered, each with its own ✓/✗.
-      section.contains("let signatureLabel = AppLocalized(\"Signature\")")
-      && section.contains("let applicationMark = facts.platformApplication ? \"✓\" : \"✗\"")
-      && section.contains("\": platform-application \" + applicationMark + \" no-sandbox \" + sandboxMark"))
-check("the section renders a single self-contained Section",
-      section.contains("var body: some View {\n        Section {")
-      && section.contains("} header: {")
-      && section.contains("} footer: {"))
-check("a debugger route is not promised before the launch proves it",
-      section.contains("case .pendingLaunch(.debugger) = RuntimeJITCapability.modeState(facts)")
-      && section.contains("If the debugger does not answer at launch"))
-check("both new files are registered in the Xcode project",
-      // Four entries each (PBXBuildFile, PBXFileReference, group child,
-      // Sources phase); the build-file line names the file twice.
+// Runtime JIT moved from RootFS into the existing Linux Acceleration section.
+// The switch is a shortcut, never a second source of truth or a second sheet.
+let regionMeter = between(section, "struct RuntimeJITRegionUsageView: View {", "struct RuntimeJITProbeSnapshot")
+let regionMeterCode = code(regionMeter)
+let runtimeControl = between(section, "struct RuntimeJITToggle: View {", "struct LinuxRowAccessory: View {")
+check("only Tools owns the runtime controls; AOJIT remains under RootFS",
+      rootfsPage.contains("AOJITSettingsSection()") && !rootfsPage.contains("RuntimeJIT")
+      && !rootfsPage.contains("LinuxAcceleration") && !rootfsPage.contains("agent.linux.acceleration.mode")
+      && settingsTools.components(separatedBy: "RuntimeJITToggle(mode: $accelMode, facts: jitFacts)").count == 2
+      && settingsTools.components(separatedBy: "RuntimeJITRegionUsageView()").count == 2
+      && settingsTools.contains("Runtime JIT is independent of AOJIT")
+      && settingsTools.contains("Text(AppLocalized(\"Next launch\"))"))
+check("all engine preference controls use one stored mode with no extra writes from the meter",
+      settingsTools.components(separatedBy: "\"agent.linux.acceleration.mode\"").count == 2
+      && settingsTools.contains("@AppStorage(LinuxAcceleration.modeKey) private var accelMode: String = LinuxAcceleration.optimized")
+      && settingsTools.contains("Picker(selection: $accelMode)")
+      && runtimeControl.contains("@Binding var mode: String")
+      && runtimeControl.contains("Toggle(isOn: jitEnabledBinding)")
+      && runtimeControl.contains("get: { mode == LinuxAcceleration.jit }")
+      && runtimeControl.contains("if mode == LinuxAcceleration.jit { mode = LinuxAcceleration.optimized }")
+      && regionMeterCode.contains("@AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized")
+      && !regionMeterCode.contains("Toggle(") && !regionMeterCode.contains("mode = ")
+      && !section.contains("\"agent.linux.acceleration.mode\""))
+check("unavailable JIT uses the existing setup flow; a signature alone never promises translation",
+      runtimeControl.contains("RuntimeJITCapability.resolve(facts).isAvailable")
+      && runtimeControl.contains("openSetup()") && runtimeControl.contains("JITBootstrap.claimIfPossible()")
+      && settingsTools.contains("JITSetupSheet(attached: $jitDebugger)")
+      && settingsTools.contains("RuntimeJITCapability.reason(for: block, facts: facts)")
+      && settingsTools.contains("If the debugger does not answer at launch")
+      && !section.contains("This process already holds an executable region")
+      && !regionMeterCode.contains("regionClaimed"))
+check("only one capability sample feeds runtime preference and device details",
+      settingsTools.contains("jitFacts = RuntimeJITCapability.Facts(")
+      && settingsTools.contains("platformApplication: SigningEntitlements.platformApplication")
+      && settingsTools.contains("noSandbox: SigningEntitlements.noSandbox")
+      && !runtimeControl.contains("Task.detached") && !section.contains("JITSetupSheet("))
+check("both files are registered in the Xcode project",
       project.components(separatedBy: "RuntimeJITCapability.swift").count - 1 == 6
       && project.components(separatedBy: "RuntimeJITSettingsSection.swift").count - 1 == 6)
 
-// MARK: - [2b] Two entry points, one stored mode
-
-check("the Rootfs page hosts the very same section, where the VM is managed",
-      rootfsPage.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 1)
-check("the Rootfs entry is gated like AOJIT's and owns no state of its own",
-      rootfsPage.contains("if viewModel.isInstalled {\n                RuntimeJITSettingsSection()\n            }")
-      && !rootfsPage.contains("LinuxAcceleration")
-      && !rootfsPage.contains("agent.linux.acceleration.mode"))
-let regionMeter = between(section, "struct RuntimeJITRegionUsageView: View {", "private struct RuntimeJITProbeSnapshot")
-let regionMeterCode = code(regionMeter)
-check("Rootfs remains the sole full Runtime JIT card host; Tools' compact meter shares the mode key without a second switch",
-      settingsTools.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 0
-      && rootfsPage.components(separatedBy: "RuntimeJITSettingsSection()").count - 1 == 1
-      && !rootfsPage.contains("RuntimeJITSettingsSection(mode:")
-      && !settingsTools.contains("RuntimeJITSettingsSection(mode:")
-      && rootfsPage.contains("if viewModel.isInstalled {\n                RuntimeJITSettingsSection()\n            }")
-      && !rootfsPage.contains("RuntimeJITRegionUsageView()")
-      && section.components(separatedBy: "struct RuntimeJITSettingsSection: View {").count - 1 == 1
-      && section.components(separatedBy: "struct RuntimeJITRegionUsageView: View {").count - 1 == 1
-      && section.components(separatedBy: "@AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized").count - 1 == 2
-      && !regionMeter.isEmpty
-      && regionMeterCode.contains("@AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized")
-      && !regionMeterCode.contains("Toggle(")
-      && !regionMeterCode.contains("JITSetupSheet(")
-      && !regionMeterCode.contains("mode = "))
-check("every writer of the mode reads the same key, so the pages cannot disagree",
-      // The raw literal lives in exactly one place — LinuxAcceleration.modeKey —
-      // and both switches (the Rootfs page's section and Tools' picker) reach it
-      // through that constant. A literal anywhere else would be a second key.
-      settingsTools.contains("static let modeKey = \"agent.linux.acceleration.mode\"")
-      && settingsTools.components(separatedBy: "\"agent.linux.acceleration.mode\"").count - 1 == 1
-      && section.contains("@AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized")
-      && settingsTools.contains("@AppStorage(LinuxAcceleration.modeKey) private var accelMode: String = LinuxAcceleration.optimized")
-      && !section.contains("\"agent.linux.acceleration.mode\"")
-      && !rootfsPage.contains("LinuxAcceleration"))
-
-// MARK: - [2c] Switch + status row layout
-//
-// [T-rootfs-ui-jit-card] Seventh device pass: the user asked for the opposite
-// of the collapsed DisclosureGroup — "把详情都放到下面的小字里面去，简单描述
-// 介绍JIT是什么，用来干什么的". The card is now:
-//
-//   row 1: Toggle + "Runtime JIT"          (never a sentence in this row)
-//   (no duplicate status row; state details remain in the footer)
-//   footer: caption2 — what JIT is, the state's explanation, the
-//           route/signature diagnostics on ONE line, and the debugger caveat
-//
-// So the assertions below are inverted on purpose: the diagnostics must be
-// VISIBLE (folded nothing hides them any more) and must stay captions.
-
-check("Runtime JIT is presented as a toggle bound to the shared mode",
-      section.contains("Toggle(isOn: jitEnabledBinding)")
-      && section.contains("get: { mode == LinuxAcceleration.jit }")
-      && section.contains("mode = LinuxAcceleration.optimized"))
-check("status summary row is removed; details remain in footer",
-      !section.contains("Text(AppLocalized(\"Status\"))")
-      && !section.contains("Text(statusSummary)"))
-check("unavailable JIT remains honest and offers the setup sheet",
-      section.contains("RuntimeJITCapability.resolve(facts).isAvailable")
-      && section.contains("showSetup = true")
-      && section.contains("JITSetupSheet(attached: $debuggerAttached)"))
-check("diagnostics are visible captions, not folded behind a DisclosureGroup",
-      !section.contains("DisclosureGroup(")
-      && !section.contains("showDiagnostics")
-      && section.contains("let diagnostic = routeLabel + \": \" + route + \" · \" + signatureLabel")
-      && section.contains("Text(diagnostic)")
-      && section.contains(".font(.caption2)"))
-check("the card explains what JIT is and does, in the footer",
-      section.contains("Runtime JIT gives iSH") // the plain-language line
-      && section.contains("executable memory so it can translate Linux code as it runs."))
-check("the separate status badge row is removed, leaving only the footer detail",
-      !section.contains("RuntimeJITCapability.badge(for:")
-      && !section.contains("Text(statusSummary)"))
-check("the footer status detail covers active, pending, unavailable and disabled modes",
-      section.contains("private var statusDetail: String?")
-      && section.contains("case .active")
-      && section.contains("case .pendingLaunch")
-      && section.contains("case .requestedUnavailable")
-      && section.contains("case .off"))
-
-// MARK: - [2d] The visible title is the full name
-//
-// The fourth device pass (2026-12-18) showed the acronym-only title was the
-// wrong call for the new switch layout the user asked for: reference design
-// (Rootfs page, dark) reads "Runtime JIT" with a toggle and a "status" line
-// underneath. So the catalog values are back to the full name in all three
-// shipped languages. Still a TEXT change only: the key stays "Runtime JIT"
-// (Rootfs keeps the full section; Tools keeps its picker and compact live
-// meter on the same mode key) and no capability logic moves.
 let catalogData = try? Data(contentsOf: root.appendingPathComponent("Localizable.xcstrings"))
 let catalog = (try? JSONSerialization.jsonObject(with: catalogData ?? Data())) as? [String: Any] ?? [:]
 func localized(_ key: String, _ language: String) -> String? {
@@ -323,13 +243,10 @@ check("the card's visible title is the full name in every shipped language",
 check("the Chinese titles are translated, not copied from English",
       !(localized("Runtime JIT", "zh-Hans") ?? "").contains("Runtime")
       && !(localized("Runtime JIT", "zh-Hant") ?? "").contains("Runtime"))
-check("card row and section header still share that one key",
-      section.components(separatedBy: "AppLocalized(\"Runtime JIT\")").count - 1 == 2)
-check("no second title key was invented in code",
-      !section.contains("AppLocalized(\"JIT\")") && !section.contains("LKey(\"JIT\")"))
-check("the rename is text only: the capability wiring is untouched",
-      section.contains("RuntimeJITCapability.modeState(facts)")
-      && section.contains("@AppStorage(LinuxAcceleration.modeKey) private var mode"))
+check("single localized switch label, no extra header and no repeated probe",
+      section.components(separatedBy: "AppLocalized(\"Runtime JIT\")").count == 2
+      && !section.contains("AppLocalized(\"JIT\")") && !section.contains("LKey(\"JIT\")")
+      && !section.contains("Text(statusSummary)"))
 
 // MARK: - [3] Build facts behind the reasons
 check("TrollStore entitlements carry the executable-memory keys",
@@ -419,7 +336,8 @@ check("next launch capacity is separate from current reported usage",
       && settingsTools.contains("after restarting the app, not in the current process")
       && !regionMeterCode.contains("jitRegionMB"))
 check("the compact meter stays visible even after changing preference",
-      settingsTools.contains("\n                RuntimeJITRegionUsageView()\n                DisclosureGroup")
+      settingsTools.contains("\n                RuntimeJITRegionUsageView()\n                Button {")
+      && idx(settingsTools, "RuntimeJITRegionUsageView()") < idx(settingsTools, "if showDeviceCapabilities {")
       && !regionMeterCode.contains("if mode == LinuxAcceleration.jit")
       && regionMeterCode.contains("ISHKernel.jitRuntimeStatusReport()")
       && capability.contains("RegionUsage.parse(report)"))
@@ -456,15 +374,43 @@ check("allocation failure preserves capacity but never displays synthetic 100%",
       && !fullBranch.contains("ProgressView") && !fullBranch.contains("usage.usedMB")
       && regionMeter.contains("let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)"))
 let permissions = source("Views/Settings/OffloadPermissionSettingsView.swift")
+let deviceProbe = between(source("Agent/Offload/OffloadPermissionManager.swift"),
+                          "final class PermissionDeviceCapabilities: ObservableObject {",
+                          "nonisolated static func probeFileAccess()")
+let probeStart = between(deviceProbe, "func probe() {", "DispatchQueue.global(qos: .utility).async {")
+let backgroundProbe = between(deviceProbe, "DispatchQueue.global(qos: .utility).async {", "self.isProbing = false")
+check("first expansion never scans markers, reads the signature or probes the filesystem on main",
+      probeStart.contains("guard !isProbing else { return }") && probeStart.contains("isProbing = true")
+      && !probeStart.contains("FileManager") && !probeStart.contains("fileExists(")
+      && !probeStart.contains("SigningEntitlements") && !probeStart.contains("DeviceEnvironmentInfo.shared")
+      && backgroundProbe.contains("fm.fileExists(atPath: $0)")
+      && backgroundProbe.contains("let visible = found || deviceShell")
+      && backgroundProbe.contains("let access = Self.probeFileAccess()")
+      && backgroundProbe.contains("let root = deviceShell ? DeviceRootExecution.probe() : false")
+      && idx(backgroundProbe, "SigningEntitlements.current") < idx(backgroundProbe, "self.isJailbroken = true")
+      && backgroundProbe.contains("self.rootExecution = root"))
+let supportProbe = between(settingsTools, "private func loadJITSupport(", "private var jitStatusText:")
+check("JIT support reads run away from UI and obsolete mode results cannot request setup",
+      settingsTools.contains(".task(id: jitSupportRevision)")
+      && supportProbe.contains("await Task.detached(priority: .utility)")
+      && supportProbe.contains("ISHKernel.jitSelfMapAvailable()")
+      && supportProbe.contains("guard !Task.isCancelled, revision == jitSupportRevision")
+      && supportProbe.contains("if accelMode == LinuxAcceleration.jit, !jitReady"))
+check("disclosure and refresh actions share the accessory column, with checking feedback",
+      settingsTools.contains("LinuxRowAccessory(symbol: showDeviceCapabilities ?")
+      && settingsTools.contains("DisclosureGroup(isExpanded: $showDeviceCapabilities)")
+      && regionMeter.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\")")
+      && permissions.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\")")
+      && permissions.contains("device.isProbing && !device.isJailbroken")
+      && permissions.contains(".disabled(device.isProbing)")
+      && permissions.contains("device.probe()") && permissions.contains("refreshSupport()"))
 check("device details are lazy and retain the original root gate, not an inferred JIT state",
       settingsTools.contains("if showDeviceCapabilities {") && settingsTools.contains("LinuxDeviceCapabilities(jitSupport:")
       && !permissions.contains("deviceCapabilitiesSection") && !permissions.contains("device.jitEnabled")
       && permissions.contains("if device.rootExecution == true {") && permissions.contains("DeviceRootExecution.enabledKey"))
-check("RootFS capability card does not duplicate live code-region usage",
-      !between(section, "struct RuntimeJITSettingsSection: View", "struct RuntimeJITRegionUsageView: View")
-          .contains("JIT runtime")
-      && !between(section, "struct RuntimeJITSettingsSection: View", "struct RuntimeJITRegionUsageView: View")
-          .contains("regionUsage"))
+check("the meter owns the only live state; pending is not an allocation failure",
+      regionMeter.contains("Awaiting first translation") && !runtimeControl.contains("regionUsage")
+      && !rootfsPage.contains("RuntimeJITRegionUsageView()"))
 check("the kernel runtime report is the live source, not the preference value",
       kernel.contains("+ (NSString *)jitRuntimeStatusReport")
       && capability.contains("static func parse(_ report: String) -> RegionUsage?"))
@@ -482,7 +428,7 @@ check("the JIT report exposes mode and a sticky full marker, not a live fallback
 let regionCopyKeys = [
     "JIT runtime", "Code Region", "%.1f / %d MB · %.0f%%", "Not allocated", "Checking…",
     "%d MB capacity · allocation failed", "Off · gadget engine", "Off · AOT only", "JIT · partial fallback",
-    "Waiting for Linux", "Awaiting JIT initialization", "Status unavailable", "Refresh JIT status", "Next launch",
+    "Waiting for Linux", "Awaiting first translation", "Status unavailable", "Refresh JIT status", "Next launch",
     "A code block fell back to the gadget engine. Exact usage is unavailable until restart.",
     "Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process.",
 ]

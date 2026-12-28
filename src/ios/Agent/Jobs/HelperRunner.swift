@@ -735,9 +735,10 @@ extension AIChatViewModel {
             logger.info("[delegate_task] SAFE RESUME wait-mode queued attempt=\(nextAttempt)/\(Self.maxAutomaticHelperRetries)")
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: Self.helperRetryDelaySeconds(after: nextAttempt) * 1_000_000_000)
-                guard let self else { return }
+                guard let self, !Task.isCancelled,
+                      SubAgentTerminationStore.shared.record(for: childId)?.jobId == job.id else { return }
                 if let why = await self.resumeInterruptedHelper(childSessionId: childId,
-                                                               automaticRetryAttempt: nextAttempt) {
+                                                               automaticRetryAttempt: nextAttempt, expectedJobId: job.id) {
                     logger.warning("[delegate_task] SAFE RESUME wait-mode refused attempt=\(nextAttempt): \(why)")
                     self.markHelperRetryReadyForManualRetry(toolUseId: toolUseId)
                 }
@@ -981,7 +982,7 @@ extension AIChatViewModel {
                 status: reportedStatus, error: child.errorMessage,
                 userCancelled: child.userDidCancel, stoppedForTimeout: child.helperStoppedForTimeout)
             let retryAttempt = finished.automaticRetryAttempt
-            let shouldAutoRetry = canRetry && retryAttempt < Self.maxAutomaticHelperRetries
+            let shouldAutoRetry = !finished.isManualHelperRetry && canRetry && retryAttempt < Self.maxAutomaticHelperRetries
             payload["retryable"] = canRetry
             payload["automatic_retry_attempt"] = retryAttempt
             if shouldAutoRetry { payload["retry_state"] = "automatic" }
@@ -1007,9 +1008,10 @@ extension AIChatViewModel {
                 logger.info("[delegate_task] SAFE RESUME queued attempt=\(nextAttempt)/\(Self.maxAutomaticHelperRetries) state=\(finished.state.rawValue)")
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: Self.helperRetryDelaySeconds(after: nextAttempt) * 1_000_000_000)
-                    guard let self else { return }
+                    guard let self, !Task.isCancelled,
+                          SubAgentTerminationStore.shared.record(for: childId)?.jobId == finished.id else { return }
                     if let why = await self.resumeInterruptedHelper(childSessionId: childId,
-                                                                   automaticRetryAttempt: nextAttempt) {
+                                                                   automaticRetryAttempt: nextAttempt, expectedJobId: finished.id) {
                         logger.warning("[delegate_task] SAFE RESUME refused attempt=\(nextAttempt): \(why)")
                         self.markHelperRetryReadyForManualRetry(toolUseId: toolUseId)
                     }
@@ -1566,9 +1568,15 @@ extension AIChatViewModel {
         // the resume path instead of trying to spawn a new sub agent.
         if let childId = args["__resume_child"] as? String {
             let attempt = args["__automatic_retry_attempt"] as? Int ?? 0
-            let failure = await resumeInterruptedHelper(childSessionId: childId, automaticRetryAttempt: attempt)
+            let failure = await resumeInterruptedHelper(childSessionId: childId, automaticRetryAttempt: attempt,
+                                                        expectedJobId: args["__retry_source_job"] as? String,
+                                                        manual: args["__manual_retry"] as? Bool == true)
             if let failure {
                 logger.warning("[subagent_task] queued resume failed — \(failure)")
+                if args["__manual_retry"] as? Bool == true,
+                   let sid = sessionId, sid == AIChatViewModel.activeSessionId {
+                    MinisToast.show(AppLocalized("Could not restart this sub agent. Check the conversation and model, then try again."))
+                }
             }
             return failure == nil
         }
@@ -1612,7 +1620,7 @@ extension AIChatViewModel {
     /// calls browser_use on a tab that no longer exists and burns rounds
     /// rediscovering that.
     static let helperResumeNotice = """
-    [This run was interrupted and has been resumed. The tool results above are still valid, but all live state is gone: browser tabs are closed, shell processes have ended, and anything unsaved is lost. Files in the workspace are still there. Continue from what the transcript already establishes — reopen pages or re-run commands when you need them, and do not assume anything is still open.]
+    [This run was interrupted and has been resumed. Continue from the existing transcript, not from the beginning. Prior tool results remain valid; do not repeat completed side effects. If a write, submission or payment was interrupted, verify the current state without changing it before deciding whether any action remains. A retry is not new authorization. Files may still exist but do not assume a browser tab or shell process is still open.]
     """
 
     /// [T-sub-agents-resume] Restart an interrupted sub agent from its own
@@ -1739,13 +1747,25 @@ extension AIChatViewModel {
     }
 
     @discardableResult
-    func resumeInterruptedHelper(childSessionId childId: String, automaticRetryAttempt: Int = 0) async -> String? {
+    func resumeInterruptedHelper(childSessionId childId: String, automaticRetryAttempt: Int = 0,
+                                 expectedJobId: String? = nil, manual: Bool = false) async -> String? {
         guard !isHelper else { return "a sub agent cannot resume another" }
-        guard let parentSid = sessionId else { return "no session" }
+        guard let parentSid = sessionId, remoteDeviceId == nil else { return "no local session" }
+        let parentGeneration = sessionGeneration
         guard await ChatStore.shared.sessionExists(id: childId) else {
             return "that sub agent's session no longer exists"
         }
         let registry = AgentJobRegistry.shared
+        if registry.queuedHelperResume(childId) { return nil }
+        // A delayed automatic retry may wake while the user's tap is still
+        // resolving the parent. Let the explicit request own this attempt,
+        // including the no-automatic-chain policy and its queue handoff.
+        if !manual, registry.hasManualHelperStart(childId) { return nil }
+        if let expectedJobId, let latest = SubAgentTerminationStore.shared.record(for: childId),
+           latest.jobId != expectedJobId { return "a newer attempt already exists" }
+        if manual, SubAgentTerminationStore.shared.record(for: childId)?.reason == .completed {
+            return "that sub agent has already finished"
+        }
         guard registry.claimHelperResume(childSessionId: childId) else { return "that sub agent is already being resumed" }
         defer { registry.releaseHelperResume(childSessionId: childId) }
         // Already running (double tap, or it was resumed from another surface).
@@ -1815,20 +1835,21 @@ extension AIChatViewModel {
         // ── Slot / queue, exactly as a fresh delegation ──────────────────
         // [T-limits-per-parent] This conversation's own slots; a resume coming
         // back from the queue holds a reservation under this tool_use id.
+        guard !Task.isCancelled, sessionId == parentSid, sessionGeneration == parentGeneration else {
+            return "the parent conversation changed"
+        }
         guard registry.canStartChildJob(parent: parentSid, excludingReservation: toolUseId) else {
             var args: [String: Any] = ["__resume_child": childId, "tool_title": title]
             if automaticRetryAttempt > 0 { args["__automatic_retry_attempt"] = automaticRetryAttempt }
+            if manual { args["__manual_retry"] = true }
+            if let expectedJobId { args["__retry_source_job"] = expectedJobId }
             // A full queue refuses, and says so - reporting "queued" here left a
             // resume that would never start.
             guard registry.enqueueDelegation(.init(parentSessionId: parentSid, args: args, toolUseId: toolUseId)) else {
                 return "this conversation already has \(AgentJobRegistry.maxChildJobsPerParent) sub agents running and \(AgentJobRegistry.maxQueuedDelegationsPerParent) queued; it was NOT queued - resume it again once some finish"
             }
-            writeParentBlock(toolUseId: toolUseId,
-                             content: Self.jsonString([
-                                "ok": true, "status": "queued",
-                                "detail": "All \(AgentJobRegistry.maxChildJobsPerParent) sub agent slots of this conversation are busy; this resume is queued and starts when one frees.",
-                             ]),
-                             status: .running)
+            // Keep the last result intact until acceptance. The registry owns
+            // the queued state, so a dropped reservation cannot orphan the card.
             return nil
         }
         // Held until the resumed job is running (see executeDelegateTask).
@@ -1839,6 +1860,18 @@ extension AIChatViewModel {
         // [T-vmcache-pools] Resume path — same child pool as the start path.
         let (child, fresh) = ViewModelCache.shared.getOrCreate(for: childId, kind: .child)
         if fresh || child.messages.isEmpty { await child.loadSession() }
+        guard !child.isProcessing, await child.ensureModelHistoryLoaded(reason: "helperResume"),
+              await ChatStore.shared.sessionExists(id: parentSid),
+              let currentChild = await ChatStore.shared.getSession(childId),
+              currentChild.parentSessionId == parentSid, currentChild.parentToolUseId == toolUseId,
+              !Task.isCancelled, sessionId == parentSid, sessionGeneration == parentGeneration,
+              child.sessionId == childId, child.remoteDeviceId == nil,
+              !child.isProcessing, !child.isCompacting, !child.isTruncatingForRetry,
+              child.isModelHistoryLoaded, !child.agentHistory.isEmpty else {
+            return "the original conversation is busy or unavailable"
+        }
+        if let expectedJobId, let latest = SubAgentTerminationStore.shared.record(for: childId),
+           latest.jobId != expectedJobId { return "a newer attempt already exists" }
         child.sessionSource = sessionSource
         child.memoryEnabled = false
         child.suppressGeneralCompletionNotification = true
@@ -1852,6 +1885,7 @@ extension AIChatViewModel {
         job.subAgentName = subAgent.name
         job.modelIdentity = HelperModelIdentity.make(resolution: resolution)
         job.wasResumed = true
+        job.isManualHelperRetry = manual
         job.automaticRetryAttempt = automaticRetryAttempt
 
         child.helperConfig = HelperConfig(parentSessionId: parentSid,
@@ -1884,8 +1918,6 @@ extension AIChatViewModel {
                 block.helperChildSessionId = childId
                 block.helperModel = job.modelIdentity
                 if block.toolSummary?.isEmpty ?? true { block.toolSummary = title }
-                block.content = Self.progressLine(title: title, tool: "", status: AppLocalized("running"), elapsed: 0)
-                block.toolStatus = .running
                 break
             }
         }
@@ -1894,8 +1926,7 @@ extension AIChatViewModel {
         // The notice goes in as a normal programmatic prompt, so the child
         // reads it at the top of its next turn like any other injected text.
         child.helperStoppedForTimeout = false   // [T-subagent-timeout-reason] fresh run
-        // R19.5 P2: complete history before the synchronous acceptance + wait loop.
-        _ = await child.ensureModelHistoryLoaded(reason: "helperResume")
+        // No suspension between the verified idle transcript and submission.
         let outcome = child.submitProgrammaticPrompt(Self.helperResumeNotice,
                                                      origin: .job(jobId: job.id), silent: true)
         guard outcome == .sent else {
@@ -1910,6 +1941,8 @@ extension AIChatViewModel {
         // creating a second delegation or replaying completed tool calls.
         for msg in messages where msg.role == .assistant {
             if let block = msg.blocks.first(where: { $0.toolUseId == toolUseId }) {
+                block.toolStartTime = job.startedAt
+                block.toolDuration = nil
                 block.content = Self.progressLine(title: title, tool: "", status: AppLocalized("running"), elapsed: 0)
                 block.toolStatus = .running
                 break

@@ -332,7 +332,10 @@ extension ContentView {
     }
 
     private var homeUsageCard: AnyView {
-        AnyView(HomeUsageCard()
+        AnyView(HomeUsageCard {
+            guard activeToolSheet == nil else { return }
+            activeToolSheet = .usage
+        }
             .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
             .compatListRowSeparator(.hidden)
             .modifier(SelectionDisabledIfAvailable()))

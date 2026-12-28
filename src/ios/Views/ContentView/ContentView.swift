@@ -77,6 +77,7 @@ private let draftLog = AppLogger(category: "DraftSession")
 /// Sheets triggered from the toolbar menu, consolidated into a single `.sheet(item:)`.
 enum ToolSheet: String, Identifiable {
     case settings
+    case usage
     case rootfsManagement
     case browser
     case browserManagement
@@ -659,11 +660,29 @@ struct ContentView: View {
         .compatDetents([.medium, .large])
     }
 
+    private func openStandaloneUsageIfPending() {
+        guard deepLink.pendingSettingsTarget == .usage, activeToolSheet != .settings else { return }
+        // Consume this URL once. Don't dismiss a file operation, or allow an
+        // old widget tap to hijack a future Settings presentation.
+        deepLink.pendingSettingsTarget = nil
+        guard activeToolSheet == nil, !rootfsMaintenance.isActive else { return }
+        activeToolSheet = .usage
+    }
+
     @ViewBuilder
     private func toolSheetContent(_ sheet: ToolSheet) -> some View {
         switch sheet {
         case .settings:
             SettingsSheet(showTerminal: $showTerminal)
+        case .usage:
+            CompatNavigationStack {
+                UsageStatsView()
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button(AppLocalized("Done")) { activeToolSheet = nil }
+                        }
+                    }
+            }
         case .artifacts:
             ArtifactsGalleryView { activeToolSheet = nil }
         case .rootfsManagement:
@@ -858,6 +877,9 @@ struct ContentView: View {
                     guard SettingsSheet.beginPresentation() else { return }
                     activeToolSheet = .settings
                 }
+            } else if deepLink.pendingSettingsTarget == .usage {
+                // A widget may have delivered its URL before onChange mounted.
+                openStandaloneUsageIfPending()
             }
             // [T-ios-bg-nav-push-watchdog] Backstop for the scenePhase flush.
             // `.onChange(of: scenePhase)` only fires on a TRANSITION, so a
@@ -1551,15 +1573,16 @@ struct ContentView: View {
                 deepLink.showAlarmList = false
             }
         }
-        // Open the SettingsSheet whenever a deep link sets a settings
-        // target. SettingsSheet itself reads `deepLink.pendingSettingsTarget`
-        // in onAppear/onChange to push the right destination, then clears it.
+        // Do not present Settings just to push its Usage subpage. When Settings
+        // is already open it owns its own navigation and back button as before.
         .onChange(of: deepLink.pendingSettingsTarget) { target in
-            guard target != nil else { return }
-            if activeToolSheet != .settings {
-                guard SettingsSheet.beginPresentation() else { return }
-                activeToolSheet = .settings
+            guard let target, activeToolSheet != .settings else { return }
+            if target == .usage {
+                openStandaloneUsageIfPending()
+                return
             }
+            guard SettingsSheet.beginPresentation() else { return }
+            activeToolSheet = .settings
         }
         .onChange(of: deepLink.pendingRootfsManagement) { pending in
             if pending {

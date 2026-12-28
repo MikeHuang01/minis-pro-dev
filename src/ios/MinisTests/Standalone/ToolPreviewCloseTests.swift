@@ -26,9 +26,9 @@ let mount = (mountStart != nil && mountEnd != nil) ? String(sheet[mountStart!.lo
 check("the menu is on the thumbnail mounted in the collapsed bar",
       mount.contains("ToolPreviewThumbnail(") && mount.contains(".contextMenu {") && mount.contains("Self.closeToolPreview()"))
 check("the menu offers one destructive 'Close Preview Window' item",
-      mount.contains("Button(role: .destructive)") && mount.contains("AppLocalized(\"Close Preview Window\")"))
+      mount.contains("CompatRoleButton(.destructive)") && mount.contains("LKey(\"Close Preview Window\")"))
 check("the lift preview keeps the tile's rounded shape",
-      mount.contains(".contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 8))"))
+      mount.contains(".compatContextMenuPreviewShape(RoundedRectangle(cornerRadius: 8))"))
 check("the menu is NOT inside ToolPreviewThumbnail (it renders itself again for a sub agent)",
       {
           guard let s = sheet.range(of: "private struct ToolPreviewThumbnail: View {") else { return false }
@@ -57,24 +57,25 @@ let barBody: String = {
     return String(t[..<(t.range(of: "private func move(to idx: Int)")?.lowerBound ?? t.endIndex)])
 }()
 check("the status bar's long-press menu toggles the preview window",
-      barBody.contains(".contextMenu {") && barBody.contains("Toggle(isOn: FloatingToolBar.toolPreviewBinding)")
-      && barBody.contains("AppLocalized(\"Tool Preview Window\")"))
+      barBody.contains(".compatContextMenu {") && barBody.contains("Toggle(isOn: FloatingToolBar.toolPreviewBinding(previewState))")
+      && barBody.contains("LKey(\"Tool Preview Window\")"))
 check("the menu sits on the status/title area, not over the pager arrows (their own long-press jumps)",
       {
-          guard let menu = barBody.range(of: ".contextMenu {"),
+          guard let menu = barBody.range(of: ".compatContextMenu {"),
                 let pager = barBody.range(of: "if toolBlocks.count > 1 {") else { return false }
           return menu.lowerBound < pager.lowerBound
       }())
 check("the lift shows an opaque card (glass does not survive the snapshot)",
       barBody.contains("MessageContextMenuPreview(text: title)"))
 let binding: String = {
-    guard let s = sheet.range(of: "static var toolPreviewBinding: Binding<Bool> {") else { return "" }
+    guard let s = sheet.range(of: "static func toolPreviewBinding(_ state: ToolPreviewVisibility) -> Binding<Bool> {") else { return "" }
     let t = sheet[s.upperBound...]
     return String(t[..<(t.range(of: "static func closeToolPreview()")?.lowerBound ?? t.endIndex)])
 }()
 check("the toggle reads the setting when the menu opens and turns off through closeToolPreview (toast)",
       binding.contains(#"get: { (UserDefaults.standard.object(forKey: "toolPreviewEnabled") as? Bool) ?? true }"#)
-      && binding.contains("} else { closeToolPreview() }")
+      && binding.contains("state.setOpen(true)") && binding.contains("state.setOpen(false)")
+      && binding.contains("closeToolPreview()")
       && binding.contains(#"UserDefaults.standard.set(true, forKey: "toolPreviewEnabled")"#))
 
 // Both strings are in the catalog for every locale the setting itself has.

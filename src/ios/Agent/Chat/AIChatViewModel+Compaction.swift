@@ -545,6 +545,28 @@ extension AIChatViewModel {
         // [T-programmatic-prompt-no-composer] Consume the provenance with the
         // text: the eventual send() must know whether this was the composer's.
         let fromComposer = pendingSendIsFromComposer
+        if text == AppLocalized(Self.userAskRetryDraftKey) {
+            // The confirmation may have waited while a real question arrived.
+            // Validate again before a queued prompt can start any model work.
+            guard fromComposer, atts.isEmpty, consumeUserAskRetryDraft() else {
+                cancelCompactBeforeSend()
+                return
+            }
+            let active = messages.lazy.filter {
+                $0.role != .compactDivider && $0.role != .systemInfo && !$0.isCompactedHistory && !$0.isQueued
+            }
+            if active.prefix(2).count < 2 {
+                cancelCompactBeforeSend()
+                skipCompactCheck = true
+                send()
+                return
+            }
+            guard let sid = sessionId, let id = UserAskRetryStore.shared.draftToolUseId(inSession: sid),
+                  markUserAskRetryDraftSent(leadToolUseId: id) else {
+                cancelCompactBeforeSend()
+                return
+            }
+        }
         pendingSendText = nil
         pendingSendAttachments = []
         pendingSendIsFromComposer = false

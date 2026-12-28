@@ -64,6 +64,10 @@ for name in \
   RetryRecoveryFailureTests \
   SessionMemoryViewLayoutTests \
   UserAskDictationTests \
+  UserAskRetryTests \
+  ComputerVisibilityTests \
+  ToolPreviewCloseTests \
+  SessionLimitsPerParentTests \
   GuestResourceTests \
   ArchivePreviewTests \
   SpeechOffloadTests \

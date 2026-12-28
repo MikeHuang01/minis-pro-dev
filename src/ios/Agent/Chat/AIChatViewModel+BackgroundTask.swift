@@ -1131,6 +1131,7 @@ extension AIChatViewModel {
         cachedLatestMarker = nil
         sessionCompactionCount = 0
         clearLatestSessionOutput()
+        toolPreviewVisibility.reset()
         toolLoopDetector.reset()
 
         if let sessionId {

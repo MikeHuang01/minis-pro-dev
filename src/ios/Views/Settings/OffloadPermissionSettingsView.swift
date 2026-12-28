@@ -157,10 +157,8 @@ struct OffloadPermissionSettingsView: View {
             }
         }
         .onAppear {
-            // PermissionDeviceCapabilities starts its first probe in its
-            // singleton initializer. Repeating this here re-runs synchronous
-            // filesystem marker checks on the navigation appearance path;
-            // users can still explicitly refresh with "Probe Again" below.
+            // The shared device probe already started asynchronously. Manual
+            // refresh lives in Tools > Linux Acceleration, not on navigation.
             // [T-r9-background-hang] Warm the system TTS catalog AFTER the
             // first frame. This is a fire-and-forget detached build (never
             // gates navigation), but it is still kicked from a Task so the
@@ -325,6 +323,13 @@ struct LinuxDeviceCapabilities: View {
             Spacer()
             Text(jitSupport).foregroundColor(.secondary).multilineTextAlignment(.trailing)
         }
+        if device.isProbing && !device.isJailbroken {
+            HStack {
+                Text(AppLocalized("Checking…")).foregroundColor(.secondary)
+                Spacer()
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+            }
+        }
         if device.isJailbroken {
             HStack {
                 Text(AppLocalized("System File Access"))
@@ -351,15 +356,25 @@ struct LinuxDeviceCapabilities: View {
             // [T-trollstore-root] Only offered once root was really observed.
             if device.rootExecution == true {
                 Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
+                    .disabled(device.isProbing)
             }
             Button {
                 device.probe()
                 refreshSupport()
             } label: {
-                Label(AppLocalized("Probe Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
+                HStack(spacing: 8) {
+                    Text(device.isProbing ? AppLocalized("Checking…") : AppLocalized("Probe Again"))
+                        .foregroundStyle(.tint)
+                    Spacer(minLength: 0)
+                    if device.isProbing {
+                        ProgressView().controlSize(.small).frame(minWidth: 22).accessibilityHidden(true)
+                    } else {
+                        LinuxRowAccessory(symbol: "arrow.clockwise")
+                    }
+                }
+                .contentShape(Rectangle())
             }
-            .buttonStyle(SettingsRowButtonStyle())
-            .listRowInsets(EdgeInsets())
+            .buttonStyle(.automatic)
             .disabled(device.isProbing)
             Group {
                 // [T-sandbox-detect] Say why everything reads "Unavailable" when the

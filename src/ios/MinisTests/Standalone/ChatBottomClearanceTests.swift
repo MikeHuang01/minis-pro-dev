@@ -84,9 +84,27 @@ check("bar disappearing releases bar-specific space, leaving 12pt natural gap",
 check("thumbnail disappearing ignores stale measurement even during a composer shrink",
       near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 65, hasBar: false), absorbed: 15), 107))
 
+// The status strip is optional: on the very first interruption there may be
+// no usage, while a subsequent interruption retains the last session reading.
+var stackCasesOK = true
+for strip in [CGFloat(0), 21, 26.5] {
+    for waiting in [CGFloat(0), 32] {
+        for bar in [CGFloat(0), minimumBarHeight, thumbnailBarHeight] {
+            let editor: CGFloat = 110
+            let stack = editor + strip + waiting
+            let baseline = bottomPad(inputBar: editor, barMeasured: bar) - editor
+            let settled = bottomPad(inputBar: stack, barMeasured: bar) - stack
+            let shrunk = bottomPad(inputBar: stack + 15, barMeasured: bar, absorbed: 15) - stack
+            stackCasesOK = stackCasesOK && near(baseline, settled) && near(baseline, shrunk)
+        }
+    }
+}
+check("telemetry and suspension rows never consume the clearance or double-count the floating bar", stackCasesOK)
+
 // MARK: - Source pins
 let list = source("Agent/MessageList/CollectionViewMessageListV3/CollectionViewMessageListV3.swift")
 let area = source("Views/Chat/AIChatView/AIChatView+MessagesArea.swift")
+let inputBar = source("Views/Chat/AIChatView/AIChatView+InputBar.swift")
 let chat = source("Views/Chat/AIChatView/AIChatView.swift")
 let controls = source("Views/Chat/AIChatView/AIChatView+ComposerControls.swift")
 let thinking = source("Views/Chat/AIChatView/Composer/ThinkingStrengthButton.swift")
@@ -96,6 +114,18 @@ let footer = source("Agent/MessageList/CollectionViewMessageListV3/Cells/Bridged
 let bridgeUpdates = source("Agent/MessageList/CollectionViewMessageListV3/Coordinator/MessageListV3Coordinator+BridgeUpdates.swift")
 
 print("[5] List inset source")
+let stackBody = between(inputBar, "private var composerStack: some View {", "var inputBar: some View {") ?? ""
+let measuredStack = between(inputBar, "var inputBar: some View {", ".id(host)") ?? ""
+check("the measured stack includes both optional siblings but excludes the separately measured tool preview",
+      stackBody.contains("if vm.isSuspended {") && stackBody.contains("inputFieldOrWaveform")
+      && stackBody.contains("\n            sessionTelemetryBar\n        }")
+      && !stackBody.contains("floatingToolPreview") && !stackBody.contains("ComposerAnchorView("))
+check("the normal observer and the re-entry fallback both measure the complete composer",
+      measuredStack.contains("return composerStack\n            .background(ComposerAnchorView(anchor: composerAnchor)")
+      && measuredStack.contains(".compatOnGeometryChange(for: CGRect.self)")
+      && measuredStack.contains("let newH = frame.size.height")
+      && measuredStack.contains("composerLiveHeight.report(newH)")
+      && measuredStack.contains("inputBarHeight = newH") && area.contains("inputBarHeight: inputBarHeight,"))
 check("shadow bleed is a named constant",
       list.contains("static let floatingBarShadowBleed: CGFloat = 8"))
 check("clearance is added only when the bar is present",

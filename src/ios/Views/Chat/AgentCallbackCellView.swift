@@ -36,9 +36,19 @@ struct AgentCallbackDetailTarget: Identifiable {
     /// output, not the agent sheet.
     var opensBackgroundOutput: Bool { callback.kind == .background }
 
-    init(callback: AgentCallback, hostSessionId: String? = nil) {
+    @MainActor init(callback: AgentCallback, hostSessionId: String? = nil) {
         self.callback = callback
-        self.block = callback.syntheticBlock()
+        if callback.kind == .progress, let child = callback.childSessionId, let hostSessionId,
+           let job = AgentJobRegistry.shared.runningHelperJob(child: child), job.id == callback.jobId,
+           case .childOfCurrent(let parent, let toolId) = job.target, parent == hostSessionId,
+           let toolId, let vm = ViewModelCache.shared.get(for: parent),
+           let real = vm.messages.lazy.flatMap({ $0.blocks }).first(where: {
+               $0.toolUseId == toolId && $0.helperChildSessionId == child
+           }) {
+            self.block = real
+        } else {
+            self.block = callback.syntheticBlock()
+        }
         self.hostSessionId = hostSessionId
     }
 
@@ -146,8 +156,55 @@ struct AgentCallbackCellView: View {
     let callback: AgentCallback
     let sessionId: String?
     @EnvironmentObject private var vm: AIChatViewModel
+    @State private var retryRevision: UInt = 0
+
+    /// A callback is immutable history: do not write new progress or costs into
+    /// the old message. Only subscribe to the originating child's lifecycle.
+    private var retryPhase: HelperManualRetry.Phase? {
+        _ = retryRevision
+        guard callback.kind == .finished,
+              HelperBlockInfo.manuallyRetryableStatuses.contains(callback.status),
+              let child = callback.childSessionId, !child.isEmpty else { return nil }
+        return HelperManualRetry.phase(child: child, previousJob: callback.jobId, parent: sessionId)
+    }
+
+    /// Resolve on tap, not on every redraw. A successful retry opens the new
+    /// result, not a stale cancellation. Prefer the delivered callback after a
+    /// reload; never copy the previous attempt's text into the new attempt.
+    private func callbackForDetail() -> AgentCallback {
+        guard let phase = retryPhase, let child = callback.childSessionId else { return callback }
+        let parent = sessionId ?? vm.sessionId
+        switch phase {
+        case .ended(let jobId, let status):
+            if let delivered = vm.messages.lazy.reversed().compactMap({ $0.agentCallback }).first(where: {
+                $0.kind == .finished && $0.jobId == jobId && $0.childSessionId == child
+            }) { return delivered }
+            if let job = AgentJobRegistry.shared.job(id: jobId), job.target.parentSessionId == parent,
+               job.runSessionId == child, job.state.rawValue == status {
+                return AgentJobRegistry.completionCallback(for: job, result: job.resultText ?? "")
+            }
+            return AgentCallback(kind: .finished, jobId: jobId, childSessionId: child, title: callback.title,
+                                 status: status, tier: nil, elapsed: nil, tool: nil, activity: nil,
+                                 turn: nil, summary: nil, body: phase.label)
+        case .starting, .queued, .running:
+            let job = AgentJobRegistry.shared.runningHelperJob(child: child)
+            guard job?.target.parentSessionId == parent else { return callback }
+            return AgentCallback(kind: .progress, jobId: job?.id ?? callback.jobId, childSessionId: child,
+                                 title: callback.title, status: "running", tier: job?.modelOrigin,
+                                 elapsed: nil, tool: nil, activity: phase.label, turn: nil, summary: nil,
+                                 body: "", modelIdentity: job?.modelIdentity, agent: job?.subAgentName)
+        }
+    }
 
     private var accent: Color {
+        if let phase = retryPhase {
+            switch phase {
+            case .ended(_, "done"): return .green
+            case .ended(_, "cancelled"), .ended(_, "timeout"): return .yellow
+            case .ended: return .red
+            default: return HelperAccent.color
+            }
+        }
         // [T-scheduled-task-card] Amber for the scheduler, whatever its status:
         // the colour distinguishes WHO injected the turn, not how it went. An
         // agent callback keeps its status-driven palette (blue running, green
@@ -164,6 +221,16 @@ struct AgentCallbackCellView: View {
     }
 
     private var icon: String {
+        if let phase = retryPhase {
+            switch phase {
+            case .ended(_, "done"): return "checkmark.circle.fill"
+            case .ended(_, "cancelled"): return "xmark.circle.fill"
+            case .ended(_, "timeout"): return "clock.badge.exclamationmark"
+            case .ended: return "exclamationmark.triangle.fill"
+            case .queued: return "clock.fill"
+            default: return "arrow.triangle.2.circlepath"
+            }
+        }
         switch callback.kind {
         case .progress: return "arrow.triangle.2.circlepath"
         // [T-scheduled-task-card] Calendar+clock reads as "this fired on a
@@ -230,6 +297,7 @@ struct AgentCallbackCellView: View {
     /// a permanently un-retryable card — the exact bug the sub agent card just
     /// fixed.
     private var callbackRetryBlock: AssistantBlock? {
+        if case .ended(_, "done")? = retryPhase { return nil }
         guard callback.kind == .finished else { return nil }
         guard let childSessionId = callback.childSessionId,
               !childSessionId.isEmpty else { return nil }
@@ -268,6 +336,7 @@ struct AgentCallbackCellView: View {
     @Environment(\.chatSearchMessageId) private var searchMessageId
 
     private var subline: String {
+        if let phase = retryPhase { return phase.label }
         // [T-scheduled-task-card] A firing has no status/elapsed worth showing
         // — it just happened. What matters is which run this is and how many
         // remain, which is also what the model is told to steer by.
@@ -377,7 +446,7 @@ struct AgentCallbackCellView: View {
             if let retryBlock = callbackRetryBlock {
                 HelperRetryButton(block: retryBlock,
                                   isResume: callbackRetryIsResume,
-                                  diameter: 22)
+                                  diameter: 22, parentSessionId: sessionId ?? vm.sessionId)
                     .padding(.trailing, 2)
             }
             if retryableBackground {
@@ -417,9 +486,15 @@ struct AgentCallbackCellView: View {
             .stroke(isClaudeStyle ? Color.clear : accent.opacity(0.25), lineWidth: 1))
         .contentShape(Rectangle())
         .onTapGesture {
-            var info: [String: Any] = ["callback": callback]
-            if let sessionId { info["sessionId"] = sessionId }
+            guard retryPhase != .starting, retryPhase != .queued else { return }
+            var info: [String: Any] = ["callback": callbackForDetail()]
+            if let sid = sessionId ?? vm.sessionId { info["sessionId"] = sid }
             NotificationCenter.default.post(name: .openAgentCallback, object: nil, userInfo: info)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AgentJobRegistry.helperRetryChanged)) { notice in
+            guard callback.kind == .finished, let id = notice.object as? String,
+                  id == callback.childSessionId else { return }
+            retryRevision &+= 1
         }
         .contextMenu {
             // [T-scheduled-cancel-from-card] Cancelling a timer required asking
@@ -437,7 +512,7 @@ struct AgentCallbackCellView: View {
                 }
             }
             Button {
-                UIPasteboard.general.string = callback.body
+                UIPasteboard.general.string = callbackForDetail().body
             } label: {
                 // [T-scheduled-task-card] The body of a scheduled firing is
                 // the injected prompt, not a result — say so.
@@ -445,7 +520,7 @@ struct AgentCallbackCellView: View {
                         ? AppLocalized("Copy prompt")
                         : AppLocalized("Copy result"),
                       systemImage: CompatSymbol.resolve("doc.on.doc"))
-            }
+            }.disabled(retryPhase?.busy == true)
         }
         // [T-agent-callback-card-width] Horizontal inset deliberately NOT applied
         // here — see `AgentCallbackCellView.horizontalInset` and the call site in

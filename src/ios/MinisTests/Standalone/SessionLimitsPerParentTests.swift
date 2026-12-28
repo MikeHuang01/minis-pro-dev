@@ -191,6 +191,13 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
 
 @MainActor func runRegistry() async {
     let r = AgentJobRegistry.shared
+    out("retry.first", r.beginManualHelperStart("retry-child"))
+    out("retry.secondRefused", !r.beginManualHelperStart("retry-child"))
+    out("retry.otherChild", r.beginManualHelperStart("other-child"))
+    r.endManualHelperStart("other-child")
+    r.endManualHelperStart("retry-child")
+    out("retry.rearmed", r.beginManualHelperStart("retry-child"))
+    r.endManualHelperStart("retry-child")
     out("r.cap", AgentJobRegistry.maxChildJobsPerParent)
     out("r.queueCap", AgentJobRegistry.maxQueuedDelegationsPerParent)
     job("A", 3)
@@ -201,7 +208,8 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     var accepted = 0
     for i in 0..<11 where r.enqueueDelegation(.init(parentSessionId: "A", args: [:], toolUseId: "qa\(i)")) { accepted += 1 }
     out("r.aQueued", accepted)
-    out("r.bStillQueues", r.enqueueDelegation(.init(parentSessionId: "B", args: [:], toolUseId: "qb0")))
+    out("r.bStillQueues", r.enqueueDelegation(.init(parentSessionId: "B", args: ["__resume_child": "retry-child", "__manual_retry": true], toolUseId: "qb0")))
+    out("retry.notWhileQueued", !r.beginManualHelperStart("retry-child"))
     // Head-of-line: A's ten come first and A is full; B's one must still start.
     let vmc = ViewModelCache.shared
     for p in ["A", "B", "C"] { _ = vmc.getOrCreate(for: p) }
@@ -212,7 +220,9 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
         AgentJobRegistry.shared.releaseChildStart(key: tu)
     }
     r.drainQueuedDelegations()
+    out("retry.notDuringHandoff", r.hasManualHelperStart("retry-child") && !r.beginManualHelperStart("retry-child"))
     for _ in 0..<50 { await Task.yield() }
+    out("retry.reservationReleased", !r.startingHelperResume("retry-child") && !r.hasManualHelperStart("retry-child"))
     out("r.hol.bStarted", AIChatViewModel.started.map(\.toolUseId) == ["qb0"])
     out("r.hol.aKeptInOrder", r.queuedDelegations.map(\.toolUseId) == (0..<10).map { "qa\($0)" })
     // A frees ONE slot: exactly one of A's starts, the oldest.
@@ -346,6 +356,9 @@ check("every lease returned leaves no slot held", r["s.allReleased"] == "true")
 check("DEBUG override still reaches the session cap", r["s.override"] == "9")
 
 print("\n2. Sub agents: 3 per parent, queue 10 per parent, no head-of-line blocking")
+check("one retry per child through lookup, queue and handoff, then release on refusal",
+      ["first", "secondRefused", "otherChild", "rearmed", "notWhileQueued", "notDuringHandoff", "reservationReleased"]
+          .allSatisfy { r["retry." + $0] == "true" })
 check("per-parent cap 3, queue cap 10", r["r.cap"] == "3" && r["r.queueCap"] == "10")
 check("a parent with 3 running is full; another parent has all 3 free", r["r.aFull"] == "true" && r["r.bFree"] == "true" && r["r.countA"] == "3")
 check("a parent queues 10, the 11th is refused", r["r.aQueued"] == "10")

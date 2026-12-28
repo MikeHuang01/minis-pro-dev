@@ -33,6 +33,11 @@ func runProductionPolicy() -> (Int32, String) {
     check("a stationary visible composer passes geometric validation",
           ComposerRecovery.isVisible(CGRect(x: 0, y: 720, width: 390, height: 90),
                                      in: CGRect(x: 0, y: 0, width: 390, height: 844)))
+    let window = CGRect(x: 0, y: 0, width: 1024, height: 768)
+    check("a composer inset by a split-view sidebar remains visible",
+          ComposerRecovery.isVisible(CGRect(x: 280, y: 610, width: 744, height: 120), in: window))
+    check("a sliding pane with too little visible width is rejected",
+          !ComposerRecovery.isVisible(CGRect(x: 600, y: 610, width: 744, height: 120), in: window))
     check("a missing change callback reconciles measured production geometry",
           healthy.next(token: healthyToken, eligible: true, reported: false,
                        measured: 90, protected: false) == .reconcile(90))

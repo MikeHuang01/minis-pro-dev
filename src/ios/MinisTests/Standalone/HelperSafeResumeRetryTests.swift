@@ -134,10 +134,32 @@ check("the refresh circle is shared by the classic card and the Claude-style age
       && view.contains("HelperRetryButton(block: block, isResume: info.isInterrupted, diameter: 22)"))
 check("the card's button continues the child transcript, with no second retry channel",
       view.contains("HelperBlockInfo.canRetryHelper(info, block: block, childId: helperChildId)")
-      && view.contains("let why = await parent.resumeInterruptedHelper(childSessionId: childId)")
+      && view.contains("let why = await parent.resumeInterruptedHelper(childSessionId: childId, expectedJobId: expectedJob, manual: true)")
       && !view.contains("createSession("))
 check("the detail sheet offers the same states, from the same rule",
-      sheet.contains("HelperBlockInfo.canRetryManually(HelperBlockInfo.parse(b), hasChildSession: hasChild)"))
+      sheet.contains("HelperBlockInfo.canRetryManually(HelperBlockInfo.parse(b), hasChildSession: hasChild)")
+      && sheet.contains("HelperRetryButton(block: block, isResume: HelperBlockInfo.parse(block).isInterrupted")
+      && !sheet.contains("parent.resumeInterruptedHelper("))
+let callbackCard = source("Views/Chat/AgentCallbackCellView.swift")
+check("retry follows the child across recycled callback cards, not the synthetic block UUID",
+      callbackCard.contains("HelperManualRetry.phase(child: child, previousJob: callback.jobId")
+      && callbackCard.contains("id == callback.childSessionId") && callbackCard.contains("callbackForDetail()")
+      && callbackCard.contains("if let phase = retryPhase { return phase.label }")
+      && view.contains("registry.beginManualHelperStart(child)") && view.contains("defer { registry.endManualHelperStart(child) }")
+      && view.contains("ProgressView().controlSize(.small)") && view.contains(".disabled(resuming || complete)"))
+check("accepted start, queue handoff and terminal delivery all notify without polling",
+      registry.contains("if job.wasResumed, let sid = sessionId { notifyHelperRetry(sid) }")
+      && registry.contains("if job.wasResumed, let sid = job.runSessionId { notifyHelperRetry(sid) }")
+      && registry.contains("drainingHelperStarts.insert(child)") && registry.contains("self.drainingHelperStarts.remove(child)"))
+check("one press cannot silently chain paid retries or send into an empty or stale transcript",
+      resumeImpl.contains("child.isModelHistoryLoaded, !child.agentHistory.isEmpty")
+      && resumeImpl.contains("currentChild.parentSessionId == parentSid, currentChild.parentToolUseId == toolUseId")
+      && resumeImpl.contains("if registry.queuedHelperResume(childId) { return nil }")
+      && resumeImpl.contains("if !manual, registry.hasManualHelperStart(childId) { return nil }")
+      && resumeImpl.contains("latest.jobId != expectedJobId") && runner.contains("!finished.isManualHelperRetry && canRetry")
+      && resumeImpl.contains("job.isManualHelperRetry = manual")
+      && resumeImpl.contains("if manual, SubAgentTerminationStore.shared.record(for: childId)?.reason == .completed")
+      && runner.contains("do not repeat completed side effects"))
 check("a failed tool call is retried through the append-only AI retry turn",
       capsule.contains("vm.retryFailedToolStepAppended(blockId: block.id)")
       && sheet.contains("vm.retryFailedToolStepAppended(blockId: block.id)"))

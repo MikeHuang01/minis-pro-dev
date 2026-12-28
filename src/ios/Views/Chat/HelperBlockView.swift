@@ -737,6 +737,51 @@ enum HelperAccent {
 /// backoff). A press is the user deciding to try again — including after an
 /// auth failure, a permanent 4xx, or a cancellation they want to revisit.
 enum HelperManualRetry {
+    enum Phase: Equatable {
+        case starting, queued, running, ended(job: String, status: String)
+
+        var busy: Bool {
+            if case .ended = self { return false }
+            return true
+        }
+
+        var label: String {
+            switch self {
+            case .starting: return AppLocalized("Starting…")
+            case .queued: return AppLocalized("Queued")
+            case .running: return AppLocalized("Retrying") + " · " + AppLocalized("Running")
+            case .ended(_, let status):
+                if status == "done" { return AppLocalized("Retry complete") }
+                if status == "interrupted" { return AppLocalized("Interrupted") }
+                return AgentCallback.localizedStatus(status)
+            }
+        }
+    }
+
+    /// The XML envelope and synthetic blocks are historical snapshots. Resolve
+    /// their newer attempt by child ID, not the synthetic block's random UUID.
+    /// Never turn a persisted `running` record into a phantom live job.
+    @MainActor static func phase(child: String, previousJob: String?, parent: String?) -> Phase? {
+        let registry = AgentJobRegistry.shared
+        if registry.queuedHelperResume(child) { return .queued }
+        if let job = registry.runningHelperJob(child: child), parent == nil || job.target.parentSessionId == parent {
+            return .running
+        }
+        if registry.startingHelperResume(child) { return .starting }
+        guard let record = SubAgentTerminationStore.shared.record(for: child),
+              parent == nil || record.parentSessionId == parent,
+              record.jobId != previousJob || record.reason == .completed else { return nil }
+        let status: String
+        switch record.reason {
+        case .completed: status = "done"
+        case .timeout: status = "timeout"
+        case .cancelled: status = "cancelled"
+        case .toolError, .modelError: status = "failed"
+        case .interrupted, .running: status = "interrupted"
+        }
+        return .ended(job: record.jobId, status: status)
+    }
+
     /// Child session this block belongs to. A live block carries the link in
     /// memory; a reloaded one only has the result JSON.
     static func childSessionId(of block: AssistantBlock) -> String? {
@@ -747,8 +792,7 @@ enum HelperManualRetry {
     /// - Returns: nil when the resume started (or the job is already live), or
     ///   a short reason it was refused.
     @MainActor
-    static func resume(block: AssistantBlock) async -> String? {
-        guard let childId = childSessionId(of: block) else { return "no child session" }
+    static func resume(childId: String, expectedParent: String?, expectedJob: String?) async -> String? {
         // The parent id comes from the CHILD SESSION ROW, not from the
         // environment: each cell is its own UIHostingConfiguration, a fresh
         // SwiftUI hierarchy that AIChatView's .environment does not reach
@@ -757,6 +801,7 @@ enum HelperManualRetry {
         // would silently do nothing.
         guard let child = await ChatStore.shared.getSession(childId),
               let parentSid = child.parentSessionId,
+              expectedParent == nil || expectedParent == parentSid,
               await ChatStore.shared.sessionExists(id: parentSid) else {
             AppLogger(category: "HelperBlockView").warning("[agent] retry: no parent for child \(childId.prefix(8))")
             return "no parent conversation for that sub agent"
@@ -766,7 +811,10 @@ enum HelperManualRetry {
         // the user is looking at either way.
         let (parent, fresh) = ViewModelCache.shared.getOrCreate(for: parentSid)
         if fresh { await parent.loadSession() }
-        let why = await parent.resumeInterruptedHelper(childSessionId: childId)
+        guard parent.sessionId == parentSid, parent.remoteDeviceId == nil, !Task.isCancelled else {
+            return "the conversation changed"
+        }
+        let why = await parent.resumeInterruptedHelper(childSessionId: childId, expectedJobId: expectedJob, manual: true)
         return why
     }
 }
@@ -781,45 +829,69 @@ struct HelperRetryButton: View {
     /// timed-out or cancelled one ("Retry sub agent").
     let isResume: Bool
     var diameter: CGFloat = 24
+    var parentSessionId: String? = nil
+    var onStarted: (() -> Void)? = nil
 
     /// Set the moment the button is tapped so it cannot be pressed twice while
     /// the resume is in flight. The registry's per-child claim is the real
     /// guard; this is only the drawing state.
-    @State private var resuming = false
+    @State private var revision: UInt = 0
+
+    private var phase: HelperManualRetry.Phase? {
+        _ = revision
+        guard let child = HelperManualRetry.childSessionId(of: block) else { return nil }
+        return HelperManualRetry.phase(child: child,
+                                       previousJob: AIChatViewModel.parseDelegateResult(block.content)?["job_id"] as? String,
+                                       parent: parentSessionId)
+    }
 
     var body: some View {
+        let current = phase
+        let resuming = current?.busy == true
+        let complete: Bool = { if case .ended(_, "done")? = current { return true }; return false }()
         Button { retry() } label: {
             ZStack {
-                Circle().fill(HelperAccent.color.opacity(resuming ? 0.25 : 1))
+                Circle().fill(complete ? Color.green : HelperAccent.color.opacity(resuming ? 0.12 : 1))
                     .frame(width: diameter, height: diameter)
-                Image(systemName: CompatSymbol.resolve("arrow.clockwise"))
-                    .font(.system(size: diameter * 0.46, weight: .bold))
-                    .foregroundColor(.white)
+                if resuming {
+                    ProgressView().controlSize(.small).tint(HelperAccent.color)
+                } else {
+                    Image(systemName: complete ? "checkmark" : CompatSymbol.resolve("arrow.clockwise"))
+                        .font(.system(size: diameter * 0.46, weight: .bold))
+                        .foregroundColor(.white)
+                }
             }
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(resuming)
-        .accessibilityLabel(LKey(isResume ? "Resume sub agent" : "Retry sub agent"))
+        .disabled(resuming || complete)
+        .accessibilityLabel(Text((resuming || complete) ? (current?.label ?? "") : AppLocalized(isResume ? "Resume sub agent" : "Retry sub agent")))
         .accessibilityIdentifier("helperRetryButton")
+        .onReceive(NotificationCenter.default.publisher(for: AgentJobRegistry.helperRetryChanged)) { notice in
+            guard let child = notice.object as? String, child == HelperManualRetry.childSessionId(of: block) else { return }
+            revision &+= 1
+        }
     }
 
     private func retry() {
-        guard !resuming else { return }
-        resuming = true
+        guard let child = HelperManualRetry.childSessionId(of: block) else { return }
+        let registry = AgentJobRegistry.shared
+        let last = SubAgentTerminationStore.shared.record(for: child)
+        guard last?.reason != .completed else {
+            MinisToast.show(AppLocalized("This sub agent has already finished."))
+            return
+        }
+        guard registry.beginManualHelperStart(child) else { return }
+        let expectedJob = last?.jobId ?? (AIChatViewModel.parseDelegateResult(block.content)?["job_id"] as? String)
         Task { @MainActor in
-            let why = await HelperManualRetry.resume(block: block)
+            defer { registry.endManualHelperStart(child) }
+            let why = await HelperManualRetry.resume(childId: child, expectedParent: parentSessionId, expectedJob: expectedJob)
             if let why {
                 AppLogger(category: "HelperBlockView").warning("[agent] retry refused — \(why)")
+                MinisToast.show(AppLocalized("Could not restart this sub agent. Check the conversation and model, then try again."))
+            } else {
+                onStarted?()
             }
-            // On success the block flips to .running on its own and this
-            // button goes with it. On a refusal — or if `resume` returned nil
-            // because a job for this child was already live while the card
-            // still showed a finished state — clear the drawing state so the
-            // card is not left with a dimmed, disabled refresh forever. A
-            // second press during the hand-off is refused by
-            // `claimHelperResume`, not by this flag.
-            resuming = false
         }
     }
 }

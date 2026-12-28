@@ -467,8 +467,10 @@ struct ToolsSettingsView: View {
     @AppStorage(LongToolMode.thresholdKey) private var longToolThreshold: Double = LongToolMode.defaultThreshold
     @State private var jitDebugger: Bool? = nil
     /// [T-trollstore-jit] Executable memory without a debugger (TrollStore /
-    /// jailbreak below iOS 26). nil until probed in onAppear.
-    @State private var jitSelfMap: Bool? = nil
+    /// jailbreak below iOS 26). nil until the background check completes.
+    @State private var jitFacts: RuntimeJITCapability.Facts?
+    @State private var jitSupportRevision: UInt = 0
+    @State private var checkSetupAfterSelection = false
     @State private var showJITSetup = false
     @State private var showDeviceCapabilities = false
     /// Only the lightweight route is stored here. The destination view is
@@ -511,6 +513,7 @@ struct ToolsSettingsView: View {
                 .pickerStyle(.inline)
                 .labelsHidden()
 
+                RuntimeJITToggle(mode: $accelMode, facts: jitFacts) { showJITSetup = true }
                 if accelMode == LinuxAcceleration.jit {
                     Stepper(value: $jitRegionMB, in: 16...256, step: 16) {
                         HStack {
@@ -519,7 +522,7 @@ struct ToolsSettingsView: View {
                             Text("\(jitRegionMB) MB").foregroundColor(.secondary)
                         }
                     }
-                    if !jitReady && jitDebugger != nil && jitSelfMap != nil {
+                    if !jitReady && jitFacts != nil {
                         Button {
                             showJITSetup = true
                         } label: {
@@ -530,19 +533,47 @@ struct ToolsSettingsView: View {
                     }
                 }
                 RuntimeJITRegionUsageView()
-                DisclosureGroup(isExpanded: $showDeviceCapabilities) {
-                    if showDeviceCapabilities {
-                        LinuxDeviceCapabilities(jitSupport: jitStatusText, refreshSupport: refreshJITSupport)
-                    }
+                Button {
+                    // iOS 16 animates the old bottom corners through the first
+                    // inserted row. Commit the new section shape atomically.
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { showDeviceCapabilities.toggle() }
                 } label: {
-                    Text(AppLocalized("Device Capabilities"))
+                    HStack(spacing: 8) {
+                        Text(AppLocalized("Device Capabilities")).foregroundColor(.primary)
+                        Spacer(minLength: 0)
+                        LinuxRowAccessory(symbol: showDeviceCapabilities ? "chevron.down" : "chevron.forward")
+                            .imageScale(.small).fontWeight(.semibold)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.automatic)
+                .accessibilityRepresentation {
+                    DisclosureGroup(isExpanded: $showDeviceCapabilities) {
+                        EmptyView()
+                    } label: {
+                        Text(AppLocalized("Device Capabilities"))
+                    }
+                }
+                if showDeviceCapabilities {
+                    LinuxDeviceCapabilities(jitSupport: jitStatusText, refreshSupport: refreshJITSupport)
                 }
             } header: {
                 Text(AppLocalized("Linux Acceleration"))
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(accelFooter)
+                    if let facts = jitFacts, accelMode == LinuxAcceleration.jit {
+                        let capability = RuntimeJITCapability.resolve(facts)
+                        if let block = capability.block {
+                            Text(RuntimeJITCapability.reason(for: block, facts: facts))
+                        } else if capability.route == .debugger {
+                            Text(AppLocalized("If the debugger does not answer at launch, Minis keeps this setting but runs on the gadget engine."))
+                        }
+                    }
                     if accelMode == LinuxAcceleration.jit {
+                        Text(AppLocalized("Runtime JIT is independent of AOJIT; AOJIT keeps its own switch."))
                         Text(AppLocalized("Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process."))
                     }
                 }
@@ -711,9 +742,6 @@ struct ToolsSettingsView: View {
             // view was off screen.
             toolLoadingMode = ToolLoadingSettings.globalMode
             refreshWebSearchSourceStatus()
-            // Probe once per appearance: the probe is a real `brk` and has no
-            // business running on every redraw.
-            refreshJITSupport()
             // [T-device-shell] Clamp a stored device/hybrid choice that this
             // device cannot honour (restored backup, or a build without the
             // markers) so the visible picker and the router always agree.
@@ -723,6 +751,7 @@ struct ToolsSettingsView: View {
             }
         }
         .task(id: webSearchRefreshID) { await loadWebSearchPreview() }
+        .task(id: jitSupportRevision) { await loadJITSupport(revision: jitSupportRevision) }
         .onChange(of: webSearchSourceRaw) { _ in refreshWebSearchSourceStatus() }
         .onChange(of: webSearchEnabled) { _ in refreshWebSearchSourceStatus() }
         // [T-env-bridge] Create / remove /var/minis/device for the Linux side.
@@ -730,13 +759,8 @@ struct ToolsSettingsView: View {
             AIChatViewModel.syncDeviceRootBridgeInBackground()
         }
         .onChange(of: accelMode) { mode in
-            if mode == LinuxAcceleration.jit, ISHKernel.jitDebuggerAttached() == false,
-               !ISHKernel.jitSelfMapAvailable() {
-                // Manual acquisition: the user has to attach StikDebug (or use
-                // TrollStore) before a region can be obtained. Do not pretend
-                // the switch alone turned JIT on.
-                showJITSetup = true
-            }
+            checkSetupAfterSelection = mode == LinuxAcceleration.jit
+            if checkSetupAfterSelection { refreshJITSupport() }
         }
         .sheet(isPresented: $showJITSetup, onDismiss: refreshJITSupport) {
             JITSetupSheet(attached: $jitDebugger).settingsNavigationResponse()
@@ -911,18 +935,67 @@ struct ToolsSettingsView: View {
 
     /// [T-trollstore-jit] JIT can run: a debugger services the trap protocol,
     /// or the process may map executable memory itself.
-    private var jitReady: Bool { jitDebugger == true || jitSelfMap == true }
+    private var jitReady: Bool { jitFacts.map { RuntimeJITCapability.resolve($0).isAvailable } ?? false }
 
     private func refreshJITSupport() {
-        jitDebugger = ISHKernel.jitDebuggerAttached()
-        jitSelfMap = ISHKernel.jitSelfMapAvailable()
+        jitSupportRevision &+= 1
+    }
+
+    @MainActor private func loadJITSupport(revision: UInt) async {
+        // The first self-map capability check can be slow. A previous result
+        // must not overwrite a newer refresh or present setup on a stale mode.
+        let snapshot = await Task.detached(priority: .utility) { () -> RuntimeJITProbeSnapshot in
+            let env = DeviceEnvironmentInfo.shared
+            return RuntimeJITProbeSnapshot(
+                osMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                selfMapAvailable: ISHKernel.jitSelfMapAvailable(),
+                regionClaimed: ISHKernel.jitRegionClaimed(),
+                debuggerAttached: ISHKernel.jitDebuggerAttached(),
+                platformApplication: SigningEntitlements.platformApplication,
+                noSandbox: SigningEntitlements.noSandbox,
+                isTrollStore: env.isTrollStore,
+                isJailbroken: env.isJailbroken)
+        }.value
+        guard !Task.isCancelled, revision == jitSupportRevision else { return }
+        // StikDebug availability asks UIApplication whether the scheme is
+        // registered, so it stays on the main actor.
+        let servicer = JITBootstrap.isStikDebugInstalled
+        jitDebugger = snapshot.debuggerAttached
+        jitFacts = RuntimeJITCapability.Facts(
+            osMajorVersion: snapshot.osMajor,
+            isArm64: Self.isArm64Build,
+            debuggerAttached: snapshot.debuggerAttached,
+            trapServicerInstalled: servicer,
+            selfMapAvailable: snapshot.selfMapAvailable,
+            regionClaimed: snapshot.regionClaimed,
+            platformApplication: snapshot.platformApplication,
+            noSandbox: snapshot.noSandbox,
+            isTrollStore: snapshot.isTrollStore,
+            isJailbroken: snapshot.isJailbroken,
+            mode: accelMode
+        )
+        guard checkSetupAfterSelection else { return }
+        checkSetupAfterSelection = false
+        if accelMode == LinuxAcceleration.jit, !jitReady {
+            showJITSetup = true
+        }
+    }
+
+    private static var isArm64Build: Bool {
+        #if arch(arm64)
+        return true
+        #else
+        return false
+        #endif
     }
 
     private var jitStatusText: String {
-        if jitDebugger == nil && jitSelfMap == nil { return "—" }
-        if jitDebugger == true { return AppLocalized("Debugger Attached") }
-        if jitSelfMap == true { return AppLocalized("Available (no debugger needed)") }
-        return AppLocalized("Not Attached")
+        guard let facts = jitFacts else { return AppLocalized("Checking…") }
+        switch RuntimeJITCapability.resolve(facts).route {
+        case .selfMap: return AppLocalized("Available (no debugger needed)")
+        case .debugger: return AppLocalized("Debugger Attached")
+        case nil: return AppLocalized("Unavailable")
+        }
     }
 
     private var accelFooter: String {

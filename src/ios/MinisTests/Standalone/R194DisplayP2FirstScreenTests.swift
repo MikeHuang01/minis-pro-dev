@@ -387,9 +387,12 @@ do {
               .contains("guard await ensureModelHistoryLoaded(reason: \"revertCompact\") else { return }")
           && between(compaction, "await loadSession()", "publishMeasuredContextUsage()")
               .contains("_ = await ensureModelHistoryLoaded(reason: \"revertCompactAfterLoad\")"))
-    check("consumer user_ask: retryNotSentUserAsk awaits ensure before appending the nudge",
-          between(userAsk, "func retryNotSentUserAsk(leadToolUseId: String) async -> Bool {", "let nudge = AgentMessage(role: .user, parts: [.text(RawMessage.userAskRetryNudgeText)])")
-              .contains("guard await ensureModelHistoryLoaded(reason: \"retryNotSentUserAsk\") else { return false }"))
+    let prepareAsk = between(userAsk, "func prepareUserAskRetryDraft(leadToolUseId: String) async -> Bool {", "inputText = AppLocalized(Self.userAskRetryDraftKey)")
+    check("consumer user_ask: await full history and revalidate before creating a draft, never append a hidden turn",
+          prepareAsk.contains("guard await ensureModelHistoryLoaded(reason: \"prepareUserAskRetryDraft\")")
+          && prepareAsk.contains("sessionId == sid, sessionGeneration == generation")
+          && prepareAsk.contains("refreshUserAskRetryable()")
+          && !userAsk.contains("RawMessage.userAskRetryNudgeText"))
     check("R19.6 consumer programmatic prompt: deferred prompt returns .queued, never an early .sent",
           between(programmatic, "if isCompacting {", "// Registered before the hand-off: once send()/enqueuePrompt() accept")
               .contains("deferProgrammaticPromptUntilModelHistoryReady(")

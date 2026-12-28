@@ -245,11 +245,10 @@ check("every send opens the window (the force-scroll signal)",
       && index(bindings, "self.composerShrinkAbsorbDeadline = ") > index(bindings, "vm.forceScrollToBottom"))
 check("the base inset has the absorbed part taken out, and the committed height is noted first",
       representable.contains("coord.composerShrink.noteCommitted(inputBarHeight)")
-      && representable.contains("let floatingBarClearance = floatingBarHeight > 0\n            ? floatingBarHeight + Self.floatingBarShadowBleed\n            : 0")
-      && representable.contains("let composerGap: CGFloat = floatingBarHeight > 0 ? 24 : 12")
-      && representable.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + composerGap - coord.composerShrink.absorbed")
+      && representable.contains("static let composerGap: CGFloat = 12")
+      && representable.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarHeight + Self.composerGap - coord.composerShrink.absorbed")
       && representable.range(of: "coord.composerShrink.noteCommitted(inputBarHeight)")!.lowerBound
-          < representable.range(of: "let bottomPad: CGFloat = inputBarHeight + floatingBarClearance")!.lowerBound)
+          < representable.range(of: "let bottomPad: CGFloat = inputBarHeight + floatingBarHeight")!.lowerBound)
 check("a composer that grows back is given its space at once",
       representable.contains("composerLiveHeight?.onChange = { [weak coord] in coord?.composerLiveHeightDidChange() }")
       && scroll.contains("let give = composerShrink.release(live: live)"))

@@ -222,7 +222,6 @@ final class WidgetSnapshotCoordinator {
         // it only after that await so a just-enabled privacy toggle cannot race
         // this write and accidentally encode a preview.
         let hideContent = WidgetSnapshotStore.hideContent
-        let visibleSessions = sessions.filter { !$0.isChild }
         let tracker = SessionActivityTracker.shared
         let activeIds = tracker.activeSessions
         let delegatingIds = tracker.delegatingSessions
@@ -241,8 +240,7 @@ final class WidgetSnapshotCoordinator {
         let titleOf: (ChatSession) -> String = { session in
             session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
-        let recent = visibleSessions
-            .prefix(20)
+        let recent = sessions
             .map { session in
                 let title = titleOf(session)
                 let preview = hideContent
@@ -268,8 +266,7 @@ final class WidgetSnapshotCoordinator {
         // state. A session whose loop is actively running is not unfinished
         // (the sidebar suppresses the paused glyph in that case too). Titles
         // only: never message previews, so privacy mode keeps the same shape.
-        let unfinished: [WidgetUnfinished] = visibleSessions
-            .prefix(20)
+        let unfinished: [WidgetUnfinished] = sessions
             .compactMap { session in
                 guard pausedIds.contains(session.id), !isRunning(session) else { return nil }
                 return WidgetUnfinished(id: session.id,
@@ -543,6 +540,13 @@ extension ChatStore {
         defer { sqlite3_finalize(statement) }
         guard result == SQLITE_OK,
               sqlite3_step(statement) == SQLITE_ROW else { return nil }
-        return listSessions(limit: nil)
+        // Preserve listSessions' canonical newest-first ordering and all its
+        // filtering, but avoid materializing every row on the main actor. The
+        // filter must precede the cap so child rows do not consume widget slots.
+        return Array(listSessions(limit: nil)
+            .lazy
+            .filter { !$0.isChild }
+            .prefix(20)
+        )
     }
 }

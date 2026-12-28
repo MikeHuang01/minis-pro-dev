@@ -195,6 +195,11 @@ check("that function runs once", finishFn.contains("guard !finished else { retur
 check("viewDidAppear no longer ends the request", !controller.contains("override func viewDidAppear"))
 check("processing is bounded", controller.contains("private static let processingLimit: TimeInterval = 8")
       && controller.contains("let timedOut = await processWithLimit(vm, items)") && controller.contains("vm.finalizeItems()"))
+check("the winning task cancels its peer; timed out providers cannot start new work or finalize a second time",
+      controller.contains("processing.cancel()") && controller.contains("timeout?.cancel()")
+      && viewModel.contains("for provider in attachments {\n                guard !Task.isCancelled, generation == mediaPipelineGeneration else { return }")
+      && viewModel.contains("guard !Task.isCancelled, generation == mediaPipelineGeneration else { return }\n        finalizeItems()")
+      && viewModel.contains("UTType.image.identifier),\n              !Task.isCancelled, generation == mediaPipelineGeneration"))
 check("nothing saved -> cancel without opening the app",
       controller.contains("case .cancel:\n                finish(.cancel)\n            case .openAppThenComplete:"))
 check("the request completes when the open reports back, or after a grace period",

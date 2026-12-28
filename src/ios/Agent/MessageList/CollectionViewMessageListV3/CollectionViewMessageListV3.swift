@@ -120,12 +120,9 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
     var maxContentWidth: CGFloat
     var floatingBarHeight: CGFloat
     var inputBarHeight: CGFloat
-    /// [T-chat-bottom-toolbar-clearance] The floating tool bar's soft shadow
-    /// bleeds above the bar's own frame. The 8pt breathing room alone was
-    /// consumed by that bleed, so the reply's last line sat against (and under)
-    /// the bar. Reserve the bleed too — but only while the bar is on screen
-    /// (`floatingBarHeight > 0`), so a hidden bar leaves no leftover gap.
-    static let floatingBarShadowBleed: CGFloat = 8
+    /// Keep a single gap above whichever surface is uppermost. The tool bar's
+    /// ~8pt shadow fits inside it, leaving 4pt clear above the shadow.
+    static let composerGap: CGFloat = 12
     /// [T-scheduled-banner] Height of a banner pinned under the navigation bar
     /// that the list must start below. Only non-zero on iOS 26, where the chat
     /// content extends behind the bar (liquid glass) and so behind the banner;
@@ -181,14 +178,6 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         // applySubViewportCompensation is the only writer of cv.contentInset.bottom;
         // it reads coord.baseBottomInset and adds overflow on top when needed.
         //
-        // [T-bottom-occluded 0a6d3c92] introduced +16 to fix a perceived
-        // clip of the last bubble's bottom text. That report turned out
-        // to be the cell-height bug fixed in [ClipFix 2026-05-16]
-        // (boundingRect / mtv missing textContainerInset). With cell
-        // heights now accurate the +16 breathing room becomes pure
-        // dead space — observed as ~100pt gap between the last bubble
-        // and the composer top. Restored to the historical +8.
-        //
         // [T-send-composer-shrink-absorb] `inputBarHeight` is debounced. Any
         // part of a shrink the composer has already reported and appended rows
         // have already consumed is taken out here too, so a re-render between
@@ -200,19 +189,9 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             composerLiveHeight?.onChange = { [weak coord] in coord?.composerLiveHeightDidChange() }
         }
         coord.composerShrink.noteCommitted(inputBarHeight)
-        // [T-chat-bottom-toolbar-clearance] `floatingBarHeight` is the bar's
-        // measured height (38pt collapsed, 65pt with the preview thumbnail);
-        // the shadow bleed is added only when a bar is actually present, so
-        // hiding the bar (or switching the status bar off) shrinks the inset
-        // back to the plain composer inset.
-        let floatingBarClearance = floatingBarHeight > 0
-            ? floatingBarHeight + Self.floatingBarShadowBleed
-            : 0
-        // Leave room for the composer's own shadow, but release the extra
-        // breathing room as soon as the floating bar goes away. Keep the
-        // existing measured clearance for both regular and thumbnail bars.
-        let composerGap: CGFloat = floatingBarHeight > 0 ? 24 : 12
-        let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + composerGap - coord.composerShrink.absorbed
+        // The overlay stacks both measured surfaces with zero spacing. Adding
+        // a separate gap for each created 32pt of whitespace above the bar.
+        let bottomPad: CGFloat = inputBarHeight + floatingBarHeight + Self.composerGap - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
             let cv = vc.collectionView!

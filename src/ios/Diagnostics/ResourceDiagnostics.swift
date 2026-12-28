@@ -194,7 +194,7 @@ enum ResourceDiagnostics {
     static func start() {
         guard started.exchange(1) == 0 else { return }
         let t = DispatchSource.makeTimerSource(queue: timerQueue)
-        t.schedule(deadline: .now() + sampleInterval, repeating: sampleInterval)
+        t.schedule(deadline: .now() + sampleInterval, repeating: sampleInterval, leeway: .seconds(3))
         t.setEventHandler { sampleAndLog() }
         timer = t
         t.resume()

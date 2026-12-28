@@ -348,6 +348,10 @@ struct Compat14AsyncBytes {
 
     /// The body as `String` lines, without their terminators.
     var lines: Compat14LineSequence { Compat14LineSequence(stream: loader.lineStream) }
+
+    /// Cancel an opened body when the caller stops consuming without waiting
+    /// for AsyncSequence termination to propagate. Idempotent in the loader.
+    func cancel() { loader.cancelFromOwner() }
 }
 
 struct Compat14LineSequence: AsyncSequence {
@@ -559,6 +563,8 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
     private func cancel() {
         cancelOpen(with: URLError(.cancelled))
     }
+
+    fileprivate func cancelFromOwner() { cancel() }
 
     // MARK: - Response-head resolution & teardown
 

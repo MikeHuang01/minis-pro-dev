@@ -325,6 +325,14 @@ if sched.isEmpty || mfm.isEmpty || app.isEmpty {
     check("resolves run concurrently in a task group", mfm.contains("group.addTask { await Self.resolveAndCommit(entry: entry) }"))
     check("the timeout variant polls the flag (never awaits the pass)",
           mfm.contains("while !didCompleteActivationPass && Date() < deadline {"))
+    check("a cancelled headless waiter does not busy-loop until the deadline",
+          mfm.contains("do { try await Task.sleep(nanoseconds: 50_000_000) }\n            catch { return }"))
+    check("the first bookmark result wins without joining an uninterruptible provider",
+          mfm.contains("let race = BookmarkRace(continuation)") && mfm.contains("timer.cancel()")
+          && mfm.contains("race.take()?.resume(returning: nil)") && mfm.contains("if let waiter = race.take()")
+          && !mfm.contains("await timeoutTask.value") && !mfm.contains("await resolveTask.value"))
+    check("a late successful bookmark releases only the scope it acquired",
+          mfm.contains("else if case .success(let resolved) = result, resolved.scopeStarted {\n                    resolved.url.stopAccessingSecurityScopedResource()"))
     check("…and returns on expiry without cancelling", mfm.contains("gave up after") && !mfm.contains("activationPass?.cancel()"))
     check("the root view still calls activateAll", app.contains("MountedFoldersManager.shared.activateAll()"))
 

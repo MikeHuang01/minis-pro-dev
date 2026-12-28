@@ -322,6 +322,15 @@ let inlineCut = between(runner, "finalStatus = \"timeout\"", "break") ?? ""
 check("wait mode: the flag goes up right before the runner's own cancel()",
       inlineCut.contains("child.helperStoppedForTimeout = true\n                        child.cancel()"))
 let bgCut = between(runner, "cancelledForTimeout = true", "awaitChildIdle") ?? ""
+let idleWait = between(runner, "static func awaitChildIdle(", "static let helperWrapUpToolPatience") ?? ""
+check("a cancelled child wait exits instead of spinning through the grace window",
+      idleWait.contains("catch { return false }") && !idleWait.contains("try? await Task.sleep"))
+check("finishing the job also cancels its unstructured waits",
+      runner.contains("} onCancel: {\n                budget.cancel()\n                watcher.cancel()")
+      && runner.contains("guard !Task.isCancelled else { return }\n            var cancelledForTimeout"))
+check("cancelled wrap-up cannot stop a newer command or cancel a reused child",
+      runner.contains("guard !Task.isCancelled else { return false }\n        if child.isProcessing")
+      && runner.contains("if await !Self.awaitHelperWrapUp(child, childId: childId) {\n                    guard !Task.isCancelled else { return }"))
 check("background mode: same, before cancel()",
       bgCut.contains("child.helperStoppedForTimeout = true\n                    child.cancel()"))
 check("the flag is reset when a run starts, fresh and resumed",

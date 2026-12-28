@@ -23,6 +23,42 @@ final class R197SettingsSheetHostingTests: XCTestCase {
         super.tearDown()
     }
 
+    func testCancelledPromptDoesNotWaitForExistingSheet() async {
+        let slots = OffloadPermissionManager.PromptSlotQueue()
+        let owner = await slots.acquire()
+        XCTAssertTrue(owner)
+        let waiting = Task { @MainActor in await slots.acquire() }
+        await Task.yield()
+        waiting.cancel()
+        // This must finish while the previous sheet remains visible.
+        let granted = await waiting.value
+        XCTAssertFalse(granted)
+        slots.release()
+        let next = await slots.acquire()
+        XCTAssertTrue(next)
+        slots.release()
+    }
+
+    func testBrowserWaitTimeoutDoesNotReleaseCurrentOperation() async {
+        let slot = BrowserTabPool.TabSlot()
+        let expired = await slot.wait(nanoseconds: 1)
+        XCTAssertFalse(expired)
+        XCTAssertEqual(slot.waitingCount, 0)
+        let waiting = Task { @MainActor in await slot.wait(nanoseconds: 2_000_000_000) }
+        for _ in 0..<100 where slot.waitingCount == 0 { await Task.yield() }
+        XCTAssertEqual(slot.waitingCount, 1)
+        let cancelled = Task { @MainActor in await slot.wait(nanoseconds: 2_000_000_000) }
+        for _ in 0..<100 where slot.waitingCount < 2 { await Task.yield() }
+        cancelled.cancel()
+        let cancelledGrant = await cancelled.value
+        XCTAssertFalse(cancelledGrant)
+        XCTAssertEqual(slot.waitingCount, 1)
+        XCTAssertTrue(slot.handoff())
+        let granted = await waiting.value
+        XCTAssertTrue(granted)
+        XCTAssertFalse(slot.handoff())
+    }
+
     func testSettingsStalePathRecoveryRequiresAnIdleVisibleSource() {
         final class RouteBackedPage: UIViewController {
             let route: SettingsDestination?
@@ -86,6 +122,39 @@ final class R197SettingsSheetHostingTests: XCTestCase {
         skillMarker.removeFromSuperview()
         XCTAssertEqual(skillSource.repair(for: [.skills], current: [.skills, .skillDetail(id: "a")],
                                           destination: .skillDetail(id: "b"), elapsed: 1, hasPendingRoute: false), .ignore)
+    }
+
+    func testHomeUsageOpensAndClosesWithoutASettingsParent() {
+        var route: ToolSheet?
+        var presented: [ToolSheet] = []
+        let selection = Binding<ToolSheet?>(get: { route }, set: { next in
+            route = next
+            if let next { presented.append(next) }
+        })
+        let card = HomeUsageCard(activeToolSheet: selection)
+        let sheet = StandaloneUsageSheet(activeToolSheet: selection)
+        let host = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window = host
+        for _ in 0..<2 {
+            card.openUsage()
+            card.openUsage() // A second tap during presentation must not enqueue a push.
+            XCTAssertEqual(route, .usage)
+            let controller = UIHostingController(rootView: sheet)
+            host.rootViewController = controller
+            host.makeKeyAndVisible()
+            controller.view.layoutIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            controller.view.layoutIfNeeded()
+            XCTAssertGreaterThan(controller.view.bounds.height, 0)
+            sheet.close()
+            XCTAssertNil(route)
+            host.rootViewController = nil
+        }
+        XCTAssertEqual(presented, [.usage, .usage])
+        route = .settings
+        card.openUsage()
+        sheet.close()
+        XCTAssertEqual(route, .settings)
     }
 
     func testSettingsSheetLoadsAndLaysOutInHostedWindow() {

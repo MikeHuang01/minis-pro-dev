@@ -239,16 +239,14 @@ final class BrowserTabPool: ObservableObject {
 
     // MARK: - Per-tab serialization (T-browser-use-per-tab-serial-ios)
 
-    /// Tail of each tab id's serial chain. Concurrent tool execution (TaskGroup)
+    /// One FIFO per tab. Concurrent tool execution (TaskGroup)
     /// can call `execute(action:)` for the SAME tab id at the same time; the
     /// pool is @MainActor but each call `await`s `manager.execute`, releasing the
     /// actor and letting a sibling operate the same WKWebView mid-flight — the
     /// two stomp on each other (the "9to5Mac" red tool error). We serialize per
     /// tab id: an operation awaits the previous one for that tab before touching
-    /// the manager. Different tab ids keep independent chains and stay parallel.
-    /// Each tail is tagged with a monotonic token so the tail-cleanup compares by
-    /// value (Task is a struct — no identity `===`).
-    private var tabSerialChains: [Int: (token: UInt64, task: Task<Void, Never>)] = [:]
+    /// the manager. Different tab ids stay parallel.
+    private var tabSlots: [Int: TabSlot] = [:]
     private var nextSerialToken: UInt64 = 0
 
     /// [T-browser-cli-timeout-reclaim] OpenMinis#245. The action currently
@@ -268,7 +266,18 @@ final class BrowserTabPool: ObservableObject {
     /// be ahead in a tab's queue is the same caller's previous action.
     private static let serialWaitTimeout: TimeInterval = 20
 
-    @Published var tabs: [Tab] = []
+    @Published var tabs: [Tab] = [] {
+        didSet {
+            // Every cached conversation has a pool, even if it has never
+            // browsed. No tabs means nothing to reclaim and no timer needed.
+            if tabs.isEmpty {
+                idleTimer?.invalidate()
+                idleTimer = nil
+            } else if idleTimer == nil {
+                startIdleTimer()
+            }
+        }
+    }
     // [T-p2-shared-workspace] One pool can now serve a parent agent and its
     // helpers. Each agent (`owner` = its session id) keeps its own default
     // tab, so an implicit-tab action from one agent never lands on the tab
@@ -430,7 +439,6 @@ final class BrowserTabPool: ObservableObject {
         // Restore the persisted UA preference and global custom viewport
         // (0 = not set → fall back to UA).
         syncGlobalDefaultsFromStore()
-        startIdleTimer()
         BrowserTabPoolRegistry.shared.register(self)
         #if DEBUG
         Self.debugInstance = self
@@ -656,111 +664,67 @@ final class BrowserTabPool: ObservableObject {
     /// open-a-new-tab guidance error). The release is also what lets the NEXT
     /// queued operation for this tab proceed.
     ///
-    /// Implementation: each caller appends a gated `Task` to the tab's chain and
-    /// awaits the PREVIOUS tail (with a timeout). Its own gate is only completed
-    /// by `release`, so the next caller blocks on it. The timeout races the
-    /// predecessor await against a sleep — it does NOT cancel the predecessor's
-    /// real browser work, only this caller's willingness to keep waiting.
+    /// Timeouts remove only the corresponding waiter. Never wait on another
+    /// task's value: cancellation of that wait cannot interrupt the holder.
     private func acquireSerialSlot(tabId: Int) async -> (() -> Void)? {
-        let predecessor = tabSerialChains[tabId]?.task
-
-        // Our gate: completed by `release`. The successor awaits this.
-        // We previously stored the resume closure in an IUO populated INSIDE the
-        // gate `Task { ... }` body. Under memory pressure the gate Task can be
-        // scheduled late, so `release()` would run before the IUO was assigned
-        // and crash on `nil!` (P0 SIGTRAP — 7 hits on a single iPhone 14 PM in
-        // 8 minutes, all paired with mach_vm_allocate_kernel failed kernel
-        // triage). [T-ios-browsertabpool-serialslot-nil-crash]
-        //
-        // Fix: store the gate as a one-shot box that can hold EITHER a
-        // resume closure OR a pre-arrived `release()` signal. The gate Task
-        // installs its continuation atomically; if release fired first, the
-        // continuation resumes synchronously the moment it's installed. Either
-        // ordering is safe — no IUO, no race.
-        let token = nextSerialToken
-        nextSerialToken &+= 1
-
-        final class GateBox: @unchecked Sendable {
-            private var lock = os_unfair_lock()
-            private var resume: (() -> Void)?
-            private var preFired = false
-
-            /// Called by `release()`. If the gate Task has already installed
-            /// its continuation, fire it; otherwise mark pre-fired so the
-            /// installer fires immediately on arrival.
-            func signal() {
-                os_unfair_lock_lock(&lock)
-                if let r = resume {
-                    resume = nil
-                    os_unfair_lock_unlock(&lock)
-                    r()
-                } else {
-                    preFired = true
-                    os_unfair_lock_unlock(&lock)
-                }
-            }
-
-            /// Called from the gate Task once `withCheckedContinuation` hands
-            /// it the resume closure. If release already fired, drain it now.
-            func install(_ r: @escaping () -> Void) {
-                os_unfair_lock_lock(&lock)
-                if preFired {
-                    os_unfair_lock_unlock(&lock)
-                    r()
-                } else {
-                    resume = r
-                    os_unfair_lock_unlock(&lock)
-                }
-            }
+        guard !Task.isCancelled else { return nil }
+        let slot: TabSlot
+        if let current = tabSlots[tabId] {
+            slot = current
+            guard await slot.wait(nanoseconds: UInt64(Self.serialWaitTimeout * 1_000_000_000)) else { return nil }
+        } else {
+            slot = TabSlot()
+            tabSlots[tabId] = slot
         }
-        let gateBox = GateBox()
-        let gate = Task<Void, Never> {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                gateBox.install { cont.resume() }
-            }
-        }
-        tabSerialChains[tabId] = (token, gate)
-
         var released = false
-        let release: () -> Void = { [weak self] in
+        return { [weak self] in
             guard !released else { return }
             released = true
-            gateBox.signal()
-            // Clear the chain entry if we're still the tail (no one queued after
-            // us) — compare by token since Task is a struct.
-            Task { @MainActor in
-                guard let self else { return }
-                if self.tabSerialChains[tabId]?.token == token {
-                    self.tabSerialChains.removeValue(forKey: tabId)
+            if !slot.handoff(), self?.tabSlots[tabId] === slot {
+                self?.tabSlots.removeValue(forKey: tabId)
+            }
+        }
+    }
+
+    @MainActor final class TabSlot {
+        private struct Waiter {
+            let id: UUID
+            let result: CheckedContinuation<Bool, Never>
+            let deadline: Task<Void, Never>
+        }
+        private var waiters: [Waiter] = []
+        var waitingCount: Int { waiters.count }
+
+        func wait(nanoseconds: UInt64) async -> Bool {
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    guard !Task.isCancelled else { continuation.resume(returning: false); return }
+                    let deadline = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(nanoseconds: nanoseconds) }
+                        catch { return }
+                        self?.remove(id)
+                    }
+                    waiters.append(Waiter(id: id, result: continuation, deadline: deadline))
                 }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.remove(id) }
             }
         }
 
-        guard let predecessor else {
-            // No one ahead — slot is free immediately.
-            return release
+        private func remove(_ id: UUID) {
+            guard let i = waiters.firstIndex(where: { $0.id == id }) else { return }
+            let waiter = waiters.remove(at: i)
+            waiter.deadline.cancel()
+            waiter.result.resume(returning: false)
         }
 
-        // Wait for the predecessor, but no longer than serialWaitTimeout.
-        let waited = await withTaskGroup(of: Bool.self) { group -> Bool in
-            group.addTask { await predecessor.value; return true }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(Self.serialWaitTimeout * 1_000_000_000))
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
-        }
-
-        if waited {
-            return release
-        } else {
-            // Timed out waiting for the slot. Detach our gate from the chain so
-            // we don't block successors, and signal the caller to bail.
-            logger.warning("[SerialDiag] tab \(tabId): serial-wait timed out after \(Int(Self.serialWaitTimeout))s — releasing own gate, returning open-new-tab guidance")
-            release()
-            return nil
+        func handoff() -> Bool {
+            guard !waiters.isEmpty else { return false }
+            let waiter = waiters.removeFirst()
+            waiter.deadline.cancel()
+            waiter.result.resume(returning: true)
+            return true
         }
     }
 
@@ -1025,12 +989,13 @@ final class BrowserTabPool: ObservableObject {
         }
 
         // [T-browser-use-per-tab-serial-ios] Serialize per tab id. Acquire the
-        // tab's serial slot, waiting at most serialWaitTimeout (60s) for any
+        // tab's serial slot, waiting at most serialWaitTimeout for any
         // in-flight op on this SAME tab. On timeout, tell the model to open a
         // fresh tab instead of contending. This wait is independent of the
         // per-action browser timeout below (manager.execute), which is unchanged.
         let serialWaitStart = CFAbsoluteTimeGetCurrent()
         guard let releaseSerialSlot = await acquireSerialSlot(tabId: targetId) else {
+            try Task.checkCancellation()
             let serialWaitMs = Int((CFAbsoluteTimeGetCurrent() - serialWaitStart) * 1000)
             logger.info("[PoolTiming] serial_slot_timeout elapsed=\(serialWaitMs)ms tab=\(targetId) action=\(input.action.rawValue)")
             return .error(AppLocalized("Multiple actions are operating on browser tab \(targetId) at the same time and it could not be acquired in time. Open a new tab (action: new_tab, or pass a different tab_id) and retry this action there so it can run in parallel."))
@@ -1040,6 +1005,7 @@ final class BrowserTabPool: ObservableObject {
             logger.info("[PoolTiming] serial_slot_waited elapsed=\(serialAcquiredMs)ms tab=\(targetId)")
         }
         defer { releaseSerialSlot() }
+        try Task.checkCancellation()
 
         // Re-resolve the tab by id — `idx` was computed before the serial-slot
         // await, during which the tabs array may have changed (idle reclaim,
@@ -1401,12 +1367,15 @@ final class BrowserTabPool: ObservableObject {
                 self?.evictIdleTabs()
             }
         }
+        idleTimer?.tolerance = 3
     }
 
     /// Remove tabs that have been idle (not in use) for longer than `idleTimeout`.
     /// Saves their URLs so they can be restored on next use.
     private func evictIdleTabs() {
         let now = Date()
+        // Calling removeAll on @Published publishes even on a no-op.
+        guard tabs.contains(where: { !$0.inUse && now.timeIntervalSince($0.lastActivityDate) >= Self.idleTimeout }) else { return }
         var evicted = 0
         tabs.removeAll { tab in
             guard !tab.inUse else { return false }

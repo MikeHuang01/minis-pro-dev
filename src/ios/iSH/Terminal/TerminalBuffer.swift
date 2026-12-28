@@ -7,6 +7,46 @@
 
 import Foundation
 
+/// A bounded, zero-based random-access collection backed by a ring buffer.
+/// Appending at capacity replaces the oldest element without shifting storage.
+struct ScrollbackRing<Element>: RandomAccessCollection {
+    typealias Index = Int
+
+    private var storage: [Element] = []
+    private var head = 0
+    let capacity: Int
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { storage.count }
+
+    init(capacity: Int) {
+        self.capacity = Swift.max(0, capacity)
+    }
+
+    subscript(position: Int) -> Element {
+        precondition(position >= 0 && position < endIndex, "Scrollback index out of bounds")
+        return storage[(head + position) % capacity]
+    }
+
+    func index(after i: Int) -> Int { i + 1 }
+    func index(before i: Int) -> Int { i - 1 }
+
+    mutating func append(_ element: Element) {
+        guard capacity > 0 else { return }
+        if storage.count < capacity {
+            storage.append(element)
+        } else {
+            storage[head] = element
+            head = (head + 1) % capacity
+        }
+    }
+
+    mutating func removeAll() {
+        storage.removeAll()
+        head = 0
+    }
+}
+
 /// Terminal screen buffer managing a character grid with scrollback history
 final class TerminalBuffer {
     /// Number of columns
@@ -18,7 +58,7 @@ final class TerminalBuffer {
     var grid: [[TerminalCell]]
 
     /// Scrollback history (oldest first)
-    var scrollback: [[TerminalCell]] = []
+    private(set) var scrollback: ScrollbackRing<[TerminalCell]>
     /// Maximum scrollback lines
     let maxScrollback: Int
 
@@ -59,7 +99,8 @@ final class TerminalBuffer {
     init(cols: Int, rows: Int, maxScrollback: Int = 2000) {
         self.cols = cols
         self.rows = rows
-        self.maxScrollback = maxScrollback
+        self.maxScrollback = max(0, maxScrollback)
+        self.scrollback = ScrollbackRing<[TerminalCell]>(capacity: maxScrollback)
         self.scrollBottom = rows - 1
         self.grid = Self.makeGrid(cols: cols, rows: rows)
     }
@@ -206,11 +247,10 @@ final class TerminalBuffer {
     func scrollUp(_ n: Int) {
         for _ in 0..<n {
             if scrollbackEnabled {
-                scrollback.append(grid[scrollTop])
-                if scrollback.count > maxScrollback {
-                    scrollback.removeFirst()
+                if maxScrollback > 0 && scrollback.count == maxScrollback {
                     scrollbackHeadIndex += 1
                 }
+                scrollback.append(grid[scrollTop])
             }
             grid.remove(at: scrollTop)
             grid.insert(blankLine(), at: scrollBottom)
@@ -256,8 +296,7 @@ final class TerminalBuffer {
             for r in 0..<rows {
                 grid[r] = blankLine()
             }
-            scrollback.removeAll()
-            scrollbackHeadIndex = 0
+            clearScrollback()
         default:
             break
         }

@@ -1069,20 +1069,19 @@ struct AOJITSettingsSection: View {
             }
             if model.enabled {
                 if model.didRefresh, model.runtime.imageCount == nil {
+                    let status = model.runtime.awaitingTranslation ? AppLocalized("Awaiting first translation") : AppLocalized("Unavailable")
                     Button { model.refreshRuntime() } label: {
                         HStack(spacing: 8) {
-                            Text(model.runtime.awaitingTranslation ? AppLocalized("Awaiting first translation") : AppLocalized("Unavailable"))
+                            Text(status)
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer(minLength: 4)
-                            if model.refreshingRuntime {
-                                ProgressView().compatControlSize(.small)
-                            } else {
-                                Label(AppLocalized("Refresh"), systemImage: "arrow.clockwise").font(.subheadline)
-                            }
+                            LinuxRowAccessory(symbol: "arrow.clockwise", busy: model.refreshingRuntime)
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.automatic)
+                    .buttonStyle(LinuxActionStyle())
+                    .listRowInsets(LinuxActionStyle.insets)
+                    .accessibilityLabel(Text(AppLocalized("Refresh")))
+                    .accessibilityValue(Text(status))
                     .disabled(model.refreshingRuntime || model.fixing != nil)
                 }
                 // [T-r11-aojit-list] Always show the module list. The R10
@@ -1193,7 +1192,7 @@ struct AOJITSettingsSection: View {
     private func row(_ image: AOJITImage) -> some View {
         let state = model.states[image.id] ?? .checking
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .center) {
                 Text(verbatim: image.name).font(.subheadline.weight(.semibold))
                 Spacer()
                 stateBadge(image)
@@ -1324,10 +1323,13 @@ struct AOJITSettingsSection: View {
             case .checking: ProgressView().compatControlSize(.mini)
             case .matched where model.runtime.awaitingTranslation,
                  .family where model.runtime.awaitingTranslation:
-                if model.runtime.registered.contains(image.recordedPath) {
-                    badge("Registered", color: .secondary)
-                } else {
+                // An old or truncated report cannot prove a missing registration.
+                if model.runtime.registeredCount == nil {
                     badge("Waiting", color: .secondary)
+                } else if model.runtime.registered.contains(image.recordedPath) {
+                    badge("Registered", color: .blue)
+                } else {
+                    badge("Not registered", color: .secondary)
                 }
             case .matched where !model.runtime.isAccepted(image),
                  .family where !model.runtime.isAccepted(image):

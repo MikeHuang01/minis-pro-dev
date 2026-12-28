@@ -101,5 +101,30 @@ check("purge logs widths, dropped counts and whether a re-seed is wired",
 check("re-seed logs its cost, deferral logged",
       reseed.contains("[WidthPurge] reseeded") && reseed.contains("[WidthPurge] reseed deferred"))
 
+print("[5] Drag settle and deferred height ownership")
+let scroll = source(coordDir + "MessageListV3Coordinator+ScrollViewDelegate.swift")
+let settle = between(scroll, "private func settleAfterInteraction", "// MARK: - R19.2 P2") ?? ""
+check("a stale deceleration callback cannot thaw a new drag",
+      ordered(scroll, ["dragGeneration &+= 1", "func scrollViewDidEndDecelerating", "let generation = dragGeneration",
+                       "self.dragGeneration == generation", "self.viewController?.collectionView === scrollView",
+                       "!scrollView.isDragging, !scrollView.isDecelerating", "self.settleAfterInteraction(scrollView)"]))
+check("keep deferred Markdown fixes and normal invalidation; only force layout with parked heights",
+      ordered(settle, ["layout.deferSelfSizing = false", "consumeDeferredCorrectionIfNeeded()",
+                       "let needsHeightFlush = layout.deferredHeightCount > 0", "layout.applyDeferredHeights()",
+                       "layout.invalidateLayout()", "if needsHeightFlush { cv.layoutIfNeeded() }",
+                       "vm?.setStreamingUIUpdatesSuspended(false)", "self.dragGeneration == generation",
+                       "self.flushPendingSnapshotIfNeeded("]))
+check("pending shrinks move with items, not positions",
+      ordered(layout, ["func updateCacheForSnapshot", "let oldIndex = oldIndexByItem[item]",
+                       "let h = deferredHeights[oldIndex]", "newDeferred[newIndex] = h", "deferredHeights = newDeferred"]))
+check("width and session changes discard parked values",
+      purge.contains("self.deferredHeights.removeAll()")
+      && layout.contains("func clearHeightCache() {\n        deferredHeights.removeAll()"))
+check("stable, growing, invalidated or remeasured rows supersede parked shrinks",
+      ordered(layout, ["deferredHeights[index] = preferred", "} else {", "deferredHeights.removeValue(forKey: index)",
+                       "return false", "deferredHeights.removeValue(forKey: index)", "let delta = abs(preferred - original)",
+                       "setMeasuredHeight(newHeight, at: index)", "func invalidateHeight(at index:", "deferredHeights.removeValue(forKey: index)",
+                       "func setMeasuredHeight(_ height:", "deferredHeights.removeValue(forKey: index)"]))
+
 print(failures == 0 ? "ALL PASSED" : "❌ \(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

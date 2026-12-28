@@ -207,7 +207,12 @@ final class MessageListLayout: UICollectionViewLayout {
             return
         }
 
-        itemAttributes.removeAll(keepingCapacity: true)
+        // Attributes are geometry only. When the streaming tail changes, the
+        // prefix usually has identical frames. Never mutate an object UIKit
+        // may still hold for the previous layout or an in-flight animation.
+        if itemAttributes.count > itemCount {
+            itemAttributes.removeLast(itemAttributes.count - itemCount)
+        }
         itemAttributes.reserveCapacity(itemCount)
 
         var y: CGFloat = 0
@@ -215,8 +220,6 @@ final class MessageListLayout: UICollectionViewLayout {
         // hugging footer the row above gave its gap up for.
         var gapWithheld = false
         for i in 0..<itemCount {
-            let ip = IndexPath(item: i, section: 0)
-            let attrs = UICollectionViewLayoutAttributes(forCellWith: ip)
             let h: CGFloat
             if let cached = heightCache[i] {
                 h = cached
@@ -227,8 +230,13 @@ final class MessageListLayout: UICollectionViewLayout {
             } else {
                 h = estimatedItemHeight
             }
-            attrs.frame = CGRect(x: 0, y: y, width: width, height: h)
-            itemAttributes.append(attrs)
+            let frame = CGRect(x: 0, y: y, width: width, height: h)
+            if i >= itemAttributes.count || itemAttributes[i].frame != frame {
+                let attrs = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: i, section: 0))
+                attrs.frame = frame
+                if i == itemAttributes.count { itemAttributes.append(attrs) }
+                else { itemAttributes[i] = attrs }
+            }
             y += h
             // [T-ios-footer-hug] Suppress the inter-cell spacing when the NEXT
             // cell is this message's assistantFooter (content key prefix "f:").
@@ -291,7 +299,9 @@ final class MessageListLayout: UICollectionViewLayout {
         // A full screen caused too many UIHostingConfiguration cells to be created
         // simultaneously during fast scrolling, each triggering self-sizing that
         // invalidates layout — halving the margin significantly reduces hitch rate.
+        #if DEBUG
         let t0 = CACurrentMediaTime()
+        #endif
         guard !itemAttributes.isEmpty else { return nil }
 
         let prefetchMargin = rect.height * 0.5
@@ -317,6 +327,7 @@ final class MessageListLayout: UICollectionViewLayout {
             result.append(attrs)
         }
 
+        #if DEBUG
         // [ScrollStall] Sampled rate-limited log. Every 1s we emit one summary
         // line giving fire count + slowest one for long scrolling sessions.
         Self.lafeCallCount &+= 1
@@ -329,6 +340,7 @@ final class MessageListLayout: UICollectionViewLayout {
             Self.lafeSlowest = 0
             Self.lafeLastFlush = now
         }
+        #endif
 
         return result
     }
@@ -354,8 +366,7 @@ final class MessageListLayout: UICollectionViewLayout {
     var deferredHeightCount: Int { deferredHeights.count }
 
     /// Move deferred heights into the real cache.  Call after scrolling ends.
-    /// Only writes if the cache doesn't already have a value (GeometryReader
-    /// may have reported a more precise height while we were deferring).
+    /// New measurements and explicit invalidations cancel older parked values.
     func applyDeferredHeights() {
         guard !deferredHeights.isEmpty else { return }
         // [SettleJitter] Evidence log: classify every deferred correction by
@@ -392,7 +403,7 @@ final class MessageListLayout: UICollectionViewLayout {
                 if frame.maxY <= viewportTop { pos = "above"; aboveSum += delta }
                 else if frame.minY < viewportBottom { pos = "inside"; insideSum += delta }
                 else { pos = "below" }
-                if abs(delta) > 0.5 {
+                if abs(delta) > 0.5, detail.count < 12 {
                     detail.append("idx\(idx) \(pos) \(String(format: "%+.1f", delta)) (\(String(format: "%.0f", old))→\(String(format: "%.0f", h)))")
                 }
                 #if DEBUG
@@ -437,6 +448,9 @@ final class MessageListLayout: UICollectionViewLayout {
                     // Shrinking or stable — defer the update.
                     if abs(preferred - original) > 0.5 {
                         deferredHeights[index] = preferred
+                    } else {
+                        // The row returned to its original height during this drag.
+                        deferredHeights.removeValue(forKey: index)
                     }
                     // [T-video-squish-evidence] Only worth a line when a REAL
                     // correction is being parked (large deltas are the media
@@ -447,7 +461,9 @@ final class MessageListLayout: UICollectionViewLayout {
                     }
                     return false
                 }
-                // Growing while deferred + has cache — allow through
+                // Growth supersedes an earlier shrink, even within the 2pt
+                // tolerance where no invalidationContext will be requested.
+                deferredHeights.removeValue(forKey: index)
             } else {
                 // First measurement (no cached height) — allow it through
                 // so the cell isn't truncated when scrolled into view.
@@ -462,6 +478,7 @@ final class MessageListLayout: UICollectionViewLayout {
         } else {
             shouldInvalidate = delta > 0.5
         }
+        #if DEBUG
         // Streaming produces deltas in the 20–100pt range every token, so the
         // old "> 20" gate fired ~once per token. Restrict to genuinely large
         // height jumps (image attachment placeholder→loaded, etc.).
@@ -484,6 +501,7 @@ final class MessageListLayout: UICollectionViewLayout {
                 Self.invLastFlush = now
             }
         }
+        #endif
         return shouldInvalidate
     }
     private static var invIdxCounts: [Int: Int] = [:]
@@ -511,7 +529,7 @@ final class MessageListLayout: UICollectionViewLayout {
             : (estimatedHeights[index] != nil ? "est" : "def"))
 
         // Cache the new height. prepare() will use this to compute correct totalHeight.
-        heightCache[index] = newHeight
+        setMeasuredHeight(newHeight, at: index)
         heightDeltaSincePrepare += delta
 
         // [SettleJitter] Evidence log (H2): a correction passing through DURING
@@ -790,6 +808,7 @@ final class MessageListLayout: UICollectionViewLayout {
                            est: self.estimatedHeights.count)
             let oldWidth = self.lastSettledWidth
             self.heightCache.removeAll()
+            self.deferredHeights.removeAll()
             self.precalcHeights.removeAll()
             self.estimatedHeights.removeAll()
             self.lastSettledWidth = cv.bounds.width
@@ -831,14 +850,19 @@ final class MessageListLayout: UICollectionViewLayout {
         var newCache: [Int: CGFloat] = [:]
         var newEstimated: [Int: CGFloat] = [:]
         var newPrecalc: [Int: CGFloat] = [:]
+        var newDeferred: [Int: CGFloat] = [:]
         for (newIndex, item) in newIds.enumerated() {
             if let oldIndex = oldIndexByItem[item] {
+                // A prepend can move the same row while the finger is down.
+                // Never replay a correction onto the replacement at its old index.
+                if !deferredHeights.isEmpty, let h = deferredHeights[oldIndex] { newDeferred[newIndex] = h }
                 if let h = heightCache[oldIndex] { newCache[newIndex] = h }
                 if let h = precalcHeights[oldIndex] { newPrecalc[newIndex] = h }
                 if let h = estimatedHeights[oldIndex] { newEstimated[newIndex] = h }
             }
         }
         heightCache = newCache
+        deferredHeights = newDeferred
         precalcHeights = newPrecalc
         estimatedHeights = newEstimated
     }
@@ -846,6 +870,7 @@ final class MessageListLayout: UICollectionViewLayout {
     /// Invalidate the cached height for a specific item index, forcing re-measurement.
     /// Use this for the actively streaming message whose height is changing.
     func invalidateHeight(at index: Int) {
+        deferredHeights.removeValue(forKey: index)
         heightCache.removeValue(forKey: index)
         // [T-ios-scroll-decel-height-drift] Belt-and-suspenders: also drop the
         // content-keyed memo for this index. The content-versioned key already
@@ -863,6 +888,7 @@ final class MessageListLayout: UICollectionViewLayout {
     /// the old height to the new one in a single (animated) layout pass,
     /// instead of `invalidateHeight` dropping the cell to its estimate first.
     func setMeasuredHeight(_ height: CGFloat, at index: Int) {
+        deferredHeights.removeValue(forKey: index)
         heightCache[index] = height
     }
 
@@ -1010,6 +1036,7 @@ final class MessageListLayout: UICollectionViewLayout {
 
     /// Clear all cached heights (e.g., on session change).
     func clearHeightCache() {
+        deferredHeights.removeAll()
         heightCache.removeAll()
         precalcHeights.removeAll()
         estimatedHeights.removeAll()

@@ -291,6 +291,13 @@ func expect(_ label: String, _ condition: Bool) {
 
 typealias Coordinator = ThumbnailRequestCoordinator<String>
 
+extension ThumbnailRequestCoordinator {
+    func join(_ key: String, delivery: @escaping (Payload?) -> Void = { _ in }) -> (ticket: Ticket, isLeader: Bool) {
+        let result = join(key, makeRequest: { $0 }) { _, payload in delivery(payload) }
+        return (result.request, result.isLeader)
+    }
+}
+
 // 1. One leader per key; every later caller is a waiter.
 do {
     let c = Coordinator()
@@ -308,13 +315,11 @@ do {
 do {
     let c = Coordinator()
     var delivered: [String: String?] = [:]
-    let leader = c.join("slow")
-    c.attachLeaderDelivery("slow", ticket: leader.ticket) { delivered["leader"] = $0 }
+    _ = c.join("slow") { delivered["leader"] = $0 }
     var waiterTickets: [Coordinator.Ticket] = []
     for i in 1...20 {
-        let joined = c.join("slow")
+        let joined = c.join("slow") { delivered["w\(i)"] = $0 }
         waiterTickets.append(joined.ticket)
-        c.addWaiter("slow", ticket: joined.ticket) { delivered["w\(i)"] = $0 }
     }
     expect("all 21 requests share the one decode", c.waiterCount("slow") == 21)
     var stored: [String] = []
@@ -335,10 +340,10 @@ do {
 do {
     let c = Coordinator()
     var delivered: [String?] = []
-    let leader = c.join("k")
-    c.attachLeaderDelivery("k", ticket: leader.ticket) { delivered.append($0) }
-    let a = c.join("k"); c.addWaiter("k", ticket: a.ticket) { delivered.append($0) }
-    let b = c.join("k"); c.addWaiter("k", ticket: b.ticket) { _ in delivered.append("b") }
+    _ = c.join("k") { delivered.append($0) }
+    let a = c.join("k") { delivered.append($0) }
+    let b = c.join("k") { _ in delivered.append("b") }
+    c.cancel(ticket: b.ticket, key: "k")
     c.cancel(ticket: b.ticket, key: "k")
     expect("cancelling one waiter leaves the rest", c.waiterCount("k") == 2)
     _ = c.finish("k", payload: "x") { _ in }
@@ -351,12 +356,10 @@ do {
 //    shared decode still stores its result.
 do {
     let c = Coordinator()
-    let leader = c.join("k")
     var leaderCalled = false
-    c.attachLeaderDelivery("k", ticket: leader.ticket) { _ in leaderCalled = true }
+    let leader = c.join("k") { _ in leaderCalled = true }
     var waiterImage: String?
-    let waiter = c.join("k")
-    c.addWaiter("k", ticket: waiter.ticket) { waiterImage = $0 }
+    _ = c.join("k") { waiterImage = $0 }
     c.cancel(ticket: leader.ticket, key: "k")
     var stored: [String] = []
     _ = c.finish("k", payload: "kept") { stored.append($0) }
@@ -370,8 +373,7 @@ do {
 do {
     let c = Coordinator()
     var delivered: [String?] = []
-    let leader = c.join("k")
-    c.attachLeaderDelivery("k", ticket: leader.ticket) { delivered.append($0) }
+    _ = c.join("k") { delivered.append($0) }
     let before = c.currentGeneration
     expect("invalidate reports the in-flight key", c.invalidate() == 1)
     expect("the generation moved on", c.currentGeneration > before)
@@ -385,8 +387,7 @@ do {
 do {
     let c = Coordinator()
     var delivered: [String?] = []
-    let leader = c.join("k")
-    c.attachLeaderDelivery("k", ticket: leader.ticket) { delivered.append($0) }
+    _ = c.join("k") { delivered.append($0) }
     var stored: [String] = []
     _ = c.finish("k", payload: nil) { stored.append($0) }
     expect("a failed decode stores nothing", stored.isEmpty)
@@ -399,6 +400,21 @@ do {
     var seen = Set<Coordinator.Ticket>()
     for i in 0..<50 { seen.insert(c.join("k\(i % 5)").ticket) }
     expect("50 joins minted 50 distinct tickets", seen.count == 50)
+}
+
+// A previous decode may finish while the next request handle is being made.
+do {
+    let c = Coordinator()
+    var images: [String] = []
+    let old = c.join("same") { images.append($0 ?? "nil") }
+    let current = c.join("same", makeRequest: { ticket in
+        c.finish("same", payload: "previous") { _ in }
+        return ticket
+    }) { _, image in images.append(image ?? "nil") }
+    expect("finish during construction promotes caller to leader", current.isLeader)
+    c.cancel(ticket: old.ticket, key: "same")
+    c.finish("same", payload: "current") { _ in }
+    expect("late cancel cannot strand the replacement request", images == ["previous", "current"])
 }
 
 if fails > 0 { print("RESULT fail \(fails) check(s)") }
@@ -514,8 +530,14 @@ check("the fixed 100 ms retry is gone",
       !thumbnailSource.contains("asyncAfter(deadline: .now() + 0.1)")
       && !thumbnailSource.contains("inFlight.contains(key)"))
 check("waiters join one decode instead of polling the cache",
-      thumbnailSource.contains("coordinator.addWaiter(key, ticket: joined.ticket)")
-      && thumbnailSource.contains("coordinator.attachLeaderDelivery(key, ticket: joined.ticket)"))
+      thumbnailSource.components(separatedBy: "coordinator.join(key, makeRequest:").count == 3
+      && thumbnailSource.contains("pending[key]?.waiters[ticket] = { image in delivery(request, image) }")
+      && !thumbnailSource.contains(".addWaiter("))
+check("cancellation before continuation installation cannot consume the only resume",
+      [thumbnailSource, mediaHelperSource].allSatisfy { $0.contains("if pending != nil && !alreadyResumed { resumed = true; continuation = nil }") })
+check("both byte-backed caches have retained-cost limits and clear together",
+      ["cache.totalCostLimit = ", "decodedCache.totalCostLimit = ", "cache.removeAllObjects()", "decodedCache.removeAllObjects()",
+       "cache.setObject(image, forKey: key as NSString, cost: cost)"].allSatisfy { mediaHelperSource.contains($0) })
 check("every waiter is delivered from one finish",
       thumbnailSource.contains("coordinator.finish(key, payload: image)"))
 check("a request is cancellable",

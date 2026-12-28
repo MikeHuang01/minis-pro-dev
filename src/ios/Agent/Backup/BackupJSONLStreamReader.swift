@@ -238,6 +238,27 @@ final class BackupJSONLStreamReader<T: Codable> {
         self.shardURLs = matching.map { directory.appendingPathComponent($0) }
     }
 
+    /// The exporter's file index is a single, unwrapped JSONL file, not a
+    /// `t/v/d` stream. Do not discover neighboring shards or apply envelope
+    /// defaults (in particular the date strategy) to its records.
+    private init(indexFile: URL, chunkBytes: Int) {
+        shardURLs = [indexFile]
+        limits = Limits(maxLineBytes: Int.max, chunkBytes: max(1, chunkBytes))
+        diagnostics = BackupJSONLReaderDiagnostics()
+        decoder = JSONDecoder()
+    }
+
+    static func forEachIndexRecord(at url: URL, chunkBytes: Int = 64 * 1024,
+                                   _ visit: (T) -> Void) throws {
+        let reader = BackupJSONLStreamReader<T>(indexFile: url, chunkBytes: chunkBytes)
+        defer { reader.close() }
+        while let line = try reader.nextRawLine() {
+            guard !line.data.isEmpty,
+                  let entry = try? reader.decoder.decode(T.self, from: line.data) else { continue }
+            visit(entry)
+        }
+    }
+
     deinit {
         try? handle?.close()
     }
@@ -326,6 +347,9 @@ final class BackupJSONLStreamReader<T: Codable> {
             lineQueue.removeAll(keepingCapacity: true)
             queueCursor = 0
 
+            // An oversized line can span the rest of a shard. Cancellation
+            // must still work while discarding it, before the next newline.
+            try Task.checkCancellation()
             let chunk = try readChunk()
             if chunk.isEmpty {
                 // End of the current shard: flush an unterminated last line.
@@ -394,7 +418,11 @@ final class BackupJSONLStreamReader<T: Codable> {
     private func readChunk() throws -> Data {
         guard let handle else { return Data() }
         do {
+            #if canImport(ObjectiveC)
+            return try autoreleasepool { try handle.read(upToCount: limits.chunkBytes) ?? Data() }
+            #else
             return try handle.read(upToCount: limits.chunkBytes) ?? Data()
+            #endif
         } catch {
             throw BackupJSONLStreamError.readFailed(
                 file: currentFileName,

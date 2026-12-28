@@ -139,6 +139,20 @@ check("player.resume clears the latch before its isPaused guard",
 check("player has the explicit read-aloud override",
       player.contains("func clearPauseForExplicitReadAloud() {"))
 check("pumpPlayback logs a held unit", player.contains("TTS hold #"))
+check("the prefetch budget includes ready audio and stops replenishing on pause",
+      player.contains("guard !isPaused else { return }\n        let pending = queue.prefix(Self.maxPrefetch).filter")
+      && player.contains("for unit in pending {") && player.contains("static let maxPrefetch = 2"))
+let stopOne = player.components(separatedBy: "func stopSession(_ sessionId: String) {").last?
+    .components(separatedBy: "func resetActiveModel()").first ?? ""
+check("removing an owner also restarts a previously blocked queue without a player",
+      stopOne.contains("queue.removeAll { $0.ownerSessionId == sessionId }")
+      && stopOne.contains("\n        pumpPlayback()\n    }"))
+check("resume and playback transitions replenish the bounded window",
+      player.contains("guard player != nil || !queue.isEmpty else { return }")
+      && player.contains("defer {\n            pumpPrefetch()\n            refreshSynthesizingState()"))
+check("a rejected playback start cannot leave the queue awaiting a finish callback",
+      player.contains("guard p.prepareToPlay(), p.play() else {")
+      && player.contains("if let p = player, !p.play() {"))
 check("readReplyFromStart clears the pause after stopping this session",
       vm.contains("stopSpeechForThisSession()\n        // [T-tts-external-pause-stuck]")
       && vm.contains("VoiceOutputPlayer.shared.clearPauseForExplicitReadAloud()"))

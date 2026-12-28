@@ -1502,6 +1502,14 @@
         "zh-Hant": { "stringUnit": { "state": "translated", "value": "已註冊" } }
       }
     },
+    "Not registered": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Not registered" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未注册" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "未註冊" } }
+      }
+    },
     "Linux has not reported its first translation yet. Refresh only checks the status.": {
       "extractionState": "manual",
       "localizations": {

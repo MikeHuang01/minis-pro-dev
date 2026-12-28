@@ -317,47 +317,47 @@ struct LinuxDeviceCapabilities: View {
     @ObservedObject private var device = PermissionDeviceCapabilities.shared
     @AppStorage(DeviceRootExecution.enabledKey) private var runAsRoot: Bool = true
 
+    @ViewBuilder private func detailRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        Divider()
+        content()
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    }
+
     var body: some View {
-        HStack {
-            Text(AppLocalized("JIT support"))
-            Spacer()
-            Text(jitSupport).foregroundColor(.secondary).multilineTextAlignment(.trailing)
-        }
+        detailRow { LabeledContent(AppLocalized("JIT support"), value: jitSupport) }
         if device.isProbing && !device.isJailbroken {
-            HStack {
-                Text(AppLocalized("Checking…")).foregroundColor(.secondary)
-                Spacer()
-                ProgressView().controlSize(.small).accessibilityHidden(true)
+            detailRow {
+                HStack {
+                    Text(AppLocalized("Checking…")).foregroundColor(.secondary)
+                    Spacer()
+                    LinuxRowAccessory(symbol: "arrow.clockwise", busy: true)
+                }
             }
         }
         if device.isJailbroken {
-            HStack {
-                Text(AppLocalized("System File Access"))
-                Spacer()
-                Text(fileAccessText)
-                    .foregroundColor(.secondary)
-            }
-            HStack {
-                Text(AppLocalized("Root Execution"))
-                Spacer()
-                Text(rootText)
-                    .foregroundColor(.secondary)
-            }
+            detailRow { LabeledContent(AppLocalized("System File Access"), value: fileAccessText) }
+            detailRow { LabeledContent(AppLocalized("Root Execution"), value: rootText) }
             // [T-signing-entitlements] What the installer actually kept.
-            HStack(alignment: .top) {
-                Text(AppLocalized("Signature Entitlements"))
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
-                    entitlementLine("platform-application", SigningEntitlements.platformApplication)
-                    entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
+            detailRow {
+                LabeledContent(AppLocalized("Signature Entitlements")) {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
+                        entitlementLine("platform-application", SigningEntitlements.platformApplication)
+                        entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
+                    }
                 }
             }
             // [T-trollstore-root] Only offered once root was really observed.
             if device.rootExecution == true {
-                Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
-                    .disabled(device.isProbing)
+                detailRow {
+                    Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
+                        .toggleStyle(.switch)
+                        .disabled(device.isProbing)
+                }
             }
+            Divider()
             Button {
                 device.probe()
                 refreshSupport()
@@ -366,17 +366,12 @@ struct LinuxDeviceCapabilities: View {
                     Text(device.isProbing ? AppLocalized("Checking…") : AppLocalized("Probe Again"))
                         .foregroundStyle(.tint)
                     Spacer(minLength: 0)
-                    if device.isProbing {
-                        ProgressView().controlSize(.small).frame(minWidth: 22).accessibilityHidden(true)
-                    } else {
-                        LinuxRowAccessory(symbol: "arrow.clockwise")
-                    }
+                    LinuxRowAccessory(symbol: "arrow.clockwise", busy: device.isProbing)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.automatic)
+            .buttonStyle(LinuxActionStyle())
             .disabled(device.isProbing)
-            Group {
+            detailRow {
                 // [T-sandbox-detect] Say why everything reads "Unavailable" when the
                 // install itself is still sandboxed.
                 if DeviceEnvironmentInfo.current.isSandboxed {

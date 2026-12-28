@@ -53,10 +53,14 @@ let home = source("Views/ContentView/ContentView+SessionList.swift")
 let content = source("Views/ContentView/ContentView.swift")
 let settings = source("Views/Settings/SettingsSheet.swift")
 let usageSheet = content.components(separatedBy: "case .usage:").dropFirst().first?.components(separatedBy: "case .artifacts:").first ?? ""
-check(home.contains("HomeUsageCard {\n            guard activeToolSheet == nil else { return }\n            activeToolSheet = .usage")
+let usageRoot = content.components(separatedBy: "struct StandaloneUsageSheet: View {").dropFirst().first?.components(separatedBy: "struct ContentView: View {").first ?? ""
+check(home.contains("HomeUsageCard(activeToolSheet: $activeToolSheet)")
+      && content.contains("guard activeToolSheet.wrappedValue == nil else { return }\n            activeToolSheet.wrappedValue = .usage")
       && view.contains("Button(action: openUsage)") && !view.contains("pendingSettingsTarget = .usage")
-      && usageSheet.contains("UsageStatsView()") && !usageSheet.contains("SettingsSheet(")
-      && usageSheet.contains("Button(AppLocalized(\"Done\")) { activeToolSheet = nil }"),
+      && usageSheet.contains("StandaloneUsageSheet(activeToolSheet: $activeToolSheet)") && !usageSheet.contains("SettingsSheet(")
+      && usageRoot.contains("CompatNavigationStack {\n            UsageStatsView()") && !usageRoot.contains("SettingsSheet(")
+      && usageRoot.contains("Button(AppLocalized(\"Done\"), action: close)")
+      && usageRoot.contains("guard activeToolSheet == .usage else { return }\n        activeToolSheet = nil"),
       "the home usage card presents one independent sheet and closes directly to the list")
 check(content.contains("guard deepLink.pendingSettingsTarget == .usage, activeToolSheet != .settings else { return }")
       && content.contains("deepLink.pendingSettingsTarget = nil\n        guard activeToolSheet == nil, !rootfsMaintenance.isActive else { return }\n        activeToolSheet = .usage")

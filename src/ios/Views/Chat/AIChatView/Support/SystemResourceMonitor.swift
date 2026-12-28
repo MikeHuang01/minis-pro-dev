@@ -14,7 +14,6 @@ import Combine
 import GameController
 import PhotosUI
 import QuickLook
-import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -55,11 +54,11 @@ class SystemResourceMonitor: ObservableObject {
         sampleCPU() // prime the previous ticks
         updateMemory()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.sampleCPU()
-                self?.updateMemory()
-            }
+            guard let self, self.isRunning else { return }
+            self.sampleCPU()
+            self.updateMemory()
         }
+        timer?.tolerance = 0.2
     }
 
     func stop() {
@@ -75,10 +74,12 @@ class SystemResourceMonitor: ObservableObject {
 
     private func sampleCPU() {
         var loadInfo = host_cpu_load_info_data_t()
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &loadInfo) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, intPtr, &count)
+                host_statistics(host, HOST_CPU_LOAD_INFO, intPtr, &count)
             }
         }
         guard result == KERN_SUCCESS else { return }
@@ -110,7 +111,7 @@ class SystemResourceMonitor: ObservableObject {
         if result == KERN_SUCCESS {
             memUsed = UInt64(info.internal) + UInt64(info.compressed)
         }
-        memTotal = ProcessInfo.processInfo.physicalMemory
+        if memTotal == 0 { memTotal = ProcessInfo.processInfo.physicalMemory }
     }
 
     var formattedCPU: String {

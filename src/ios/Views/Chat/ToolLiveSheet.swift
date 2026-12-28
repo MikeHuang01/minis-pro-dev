@@ -967,7 +967,7 @@ struct ToolLiveSheet: View {
     /// Bumped on `ThumbnailCache.didChangeNotification` so the image load tasks
     /// re-run and replace a stale displayed bitmap.
     @State private var imageCacheTick = 0
-    @State private var snapshotTimer: Timer?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showTerminal = false
     /// [T-rerun-append-only] Failed-step retry asks first, then appends a fresh
     /// AI turn; it never rewinds or deletes the existing transcript.
@@ -1112,12 +1112,10 @@ struct ToolLiveSheet: View {
         .background(ComputerViewStyle.current == .cards
                     ? Color(UIColor.systemBackground) : Color(UIColor.systemGroupedBackground))
         .onAppear {
-            startBrowserTimer()
-            if isLive && isCurrentShell { resourceMonitor.start() }
+            if shouldMonitorShell { resourceMonitor.start() }
             MinisOpenURLBroker.shared.toolSheetVisible = true
         }
         .onDisappear {
-            stopBrowserTimer()
             resourceMonitor.stop()
             MinisOpenURLBroker.shared.toolSheetVisible = false
         }
@@ -1137,8 +1135,8 @@ struct ToolLiveSheet: View {
             activeSheet = .linkPreview(url)
             MinisOpenURLBroker.shared.consume()
         }
-        .onChange(of: isLive) { live in
-            if live && isCurrentShell { resourceMonitor.start() } else { resourceMonitor.stop() }
+        .onChange(of: shouldMonitorShell) { monitor in
+            if monitor { resourceMonitor.start() } else { resourceMonitor.stop() }
         }
         .onReceive(block.objectWillChange) { _ in
             blockUpdateTick += 1
@@ -1599,7 +1597,16 @@ struct ToolLiveSheet: View {
         } else if isLive {
             // Currently executing — show live content
             switch block.kind {
-            case .browserTool: browserContent
+            case .browserTool:
+                browserContent
+                    .task(id: scenePhase == .active && isLive ? block.id : nil) {
+                        guard scenePhase == .active, isLive else {
+                            browserSnapshot = nil
+                            return
+                        }
+                        browserSnapshot = nil
+                        await sampleLiveBrowser(pool: browserPool, thumbnail: false) { browserSnapshot = $0 }
+                    }
             case .fileWriteTool:
                 let liveText = block.streamingFileContent.flatMap { $0.isEmpty ? nil : $0 } ?? block.content
                 fileEditorContent(liveText, isStreaming: true)
@@ -3256,30 +3263,27 @@ struct ToolLiveSheet: View {
         return "\(mins)m \(secs)s"
     }
 
-    // MARK: - Browser snapshot timer
-
-    private func startBrowserTimer() {
-        guard case .browserTool = block.kind else { return }
-        takeBrowserSnapshot()
-        let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
-            takeBrowserSnapshot()
-        }
-        snapshotTimer = timer
+    private var shouldMonitorShell: Bool {
+        scenePhase == .active && isLive && isCurrentShell
     }
+}
 
-    private func stopBrowserTimer() {
-        snapshotTimer?.invalidate()
-        snapshotTimer = nil
-    }
-
-    private func takeBrowserSnapshot() {
-        guard let manager = browserPool?.activeManager else { return }
-        Task { @MainActor in
+// Bound work to a visible live view. A slow WebKit capture cannot queue up
+// more snapshots, and a cancelled view cannot publish a late result.
+@MainActor private func sampleLiveBrowser(pool: BrowserTabPool?, thumbnail: Bool,
+                                          receive: (UIImage) -> Void) async {
+    guard let pool else { return }
+    while !Task.isCancelled {
+        if let manager = pool.activeManager {
             let config = WKSnapshotConfiguration()
-            if let img = try? await manager.webView.takeSnapshot(configuration: config) {
-                browserSnapshot = img
+            if thumbnail { config.snapshotWidth = 100 }
+            if let image = try? await manager.webView.takeSnapshot(configuration: config),
+               !Task.isCancelled, manager === pool.activeManager {
+                receive(image)
             }
         }
+        do { try await Task.sleep(nanoseconds: thumbnail ? 5_000_000_000 : 3_000_000_000) }
+        catch { return }
     }
 }
 
@@ -3293,7 +3297,7 @@ private struct ToolPreviewThumbnail: View {
     @State private var snapshotThumbnail: UIImage?
     /// [R19.6 P6] Re-run the thumbnail task when the shared cache invalidates.
     @State private var thumbnailCacheTick = 0
-    @State private var snapshotTimer: Timer?
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var resourceMonitor = SystemResourceMonitor()
 
     /// True while the SUB AGENT IS RUNNING A TOOL — any tool, not just the
@@ -3416,11 +3420,11 @@ private struct ToolPreviewThumbnail: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
         .onAppear {
-            if isLive && isShell { resourceMonitor.start() }
+            if scenePhase == .active && isLive && isShell { resourceMonitor.start() }
         }
         .onDisappear { resourceMonitor.stop() }
-        .onChange(of: isLive) { live in
-            if live && isShell { resourceMonitor.start() } else { resourceMonitor.stop() }
+        .onChange(of: scenePhase == .active && isLive && isShell) { monitor in
+            if monitor { resourceMonitor.start() } else { resourceMonitor.stop() }
         }
         // [R19.5] Snapshot thumbnails are decoded asynchronously through
         // ThumbnailCache (never synchronously in `body`); a mediaRef change
@@ -3584,13 +3588,10 @@ private struct ToolPreviewThumbnail: View {
                 .frame(width: 100, height: 65)
             }
         }
-        .onAppear {
-            if isLive { startBrowserTimer() }
-            loadThumbnailIfNeeded()
-        }
-        .onDisappear { stopBrowserTimer() }
-        .onChange(of: isLive) { running in
-            if running { startBrowserTimer() } else { stopBrowserTimer() }
+        .onAppear { loadThumbnailIfNeeded() }
+        .task(id: scenePhase == .active && isLive ? block.id : nil) {
+            guard scenePhase == .active, isLive else { return }
+            await sampleLiveBrowser(pool: browserPool, thumbnail: true) { browserSnapshot = $0 }
         }
         .onChange(of: block.imageFilePath) { _ in
             loadThumbnailIfNeeded(force: true)
@@ -3608,31 +3609,6 @@ private struct ToolPreviewThumbnail: View {
             let thumb = await loadSharedThumbnail(for: url, maxSize: 200)
             guard !Task.isCancelled, let thumb, self.block.imageFilePath == path else { return }
             browserSnapshot = thumb
-        }
-    }
-
-    private func startBrowserTimer() {
-        guard isLive, snapshotTimer == nil else { return }
-        takeBrowserSnapshot()
-        let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
-            takeBrowserSnapshot()
-        }
-        snapshotTimer = timer
-    }
-
-    private func stopBrowserTimer() {
-        snapshotTimer?.invalidate()
-        snapshotTimer = nil
-    }
-
-    private func takeBrowserSnapshot() {
-        guard isLive else { return }
-        guard let manager = browserPool?.activeManager else { return }
-        Task { @MainActor in
-            let config = WKSnapshotConfiguration()
-            if let img = try? await manager.webView.takeSnapshot(configuration: config) {
-                browserSnapshot = img
-            }
         }
     }
 

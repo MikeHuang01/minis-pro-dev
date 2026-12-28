@@ -335,9 +335,10 @@ check("next launch capacity is separate from current reported usage",
       settingsTools.contains("192 MB default, 256 MB maximum")
       && settingsTools.contains("after restarting the app, not in the current process")
       && !regionMeterCode.contains("jitRegionMB"))
+let disclosure = between(settingsTools, "private struct LinuxCapabilitiesDisclosure: View {", "struct ToolsSettingsView: View {")
 check("the compact meter stays visible even after changing preference",
-      settingsTools.contains("\n                RuntimeJITRegionUsageView()\n                Button {")
-      && idx(settingsTools, "RuntimeJITRegionUsageView()") < idx(settingsTools, "if showDeviceCapabilities {")
+      settingsTools.contains("\n                RuntimeJITRegionUsageView()\n                LinuxCapabilitiesDisclosure(jitSupport:")
+      && !disclosure.contains("RuntimeJITRegionUsageView()")
       && !regionMeterCode.contains("if mode == LinuxAcceleration.jit")
       && regionMeterCode.contains("ISHKernel.jitRuntimeStatusReport()")
       && capability.contains("RegionUsage.parse(report)"))
@@ -346,8 +347,9 @@ check("the live meter refreshes on page appearance/mode or foreground, not polli
       && regionMeter.contains("willEnterForegroundNotification")
       && regionMeter.contains("Refresh JIT status")
       && !section.contains("Timer.publish") && !section.contains("DispatchSourceTimer"))
-check("the native refresh row owns the live reading and leaves code region in its own Form row",
-      regionMeterCode.contains(".buttonStyle(.automatic)")
+check("the refresh row owns the live reading and leaves code region in its own Form row",
+      regionMeterCode.contains(".buttonStyle(LinuxActionStyle())")
+      && regionMeterCode.contains(".listRowInsets(LinuxActionStyle.insets)")
       && regionMeterCode.contains(".accessibilityValue(Text(status))")
       && regionMeterCode.contains("\n        if case .active(let usage) = live {")
       && !regionMeterCode.contains(".frame(width: 44, height: 44)")
@@ -396,16 +398,31 @@ check("JIT support reads run away from UI and obsolete mode results cannot reque
       && supportProbe.contains("ISHKernel.jitSelfMapAvailable()")
       && supportProbe.contains("guard !Task.isCancelled, revision == jitSupportRevision")
       && supportProbe.contains("if accelMode == LinuxAcceleration.jit, !jitReady"))
+check("the final Form cell never swaps its corner mask or selects its entire expanded surface",
+      disclosure.contains("VStack(alignment: .leading, spacing: 0)")
+      && disclosure.contains(".buttonStyle(LinuxActionStyle())")
+      && disclosure.contains(".listRowInsets(LinuxActionStyle.insets)")
+      && !disclosure.contains(".buttonStyle(.automatic)")
+      && disclosure.contains("DisclosureGroup(isExpanded: expansion)")
+      && disclosure.contains("withTransaction(transaction) { showDeviceCapabilities = expanded }")
+      && disclosure.contains("transaction.disablesAnimations = true"))
+check("both mode selectors retain the native inline picker and checkmark",
+      ["$accelMode", "$runEnvironment"].allSatisfy { selection in
+          let picker = between(settingsTools, "Picker(selection: " + selection + ")", ".labelsHidden()")
+          return picker.contains(".pickerStyle(.inline)") && !picker.contains("checkmark") && !picker.contains(".tint(")
+      })
 check("disclosure and refresh actions share the accessory column, with checking feedback",
-      settingsTools.contains("LinuxRowAccessory(symbol: showDeviceCapabilities ?")
-      && settingsTools.contains("DisclosureGroup(isExpanded: $showDeviceCapabilities)")
-      && regionMeter.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\")")
-      && permissions.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\")")
+      disclosure.contains("LinuxRowAccessory(symbol: showDeviceCapabilities ?")
+      && section.contains(".frame(width: max(24, slot))")
+      && regionMeter.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\", busy: isRefreshing)")
+      && permissions.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\", busy: device.isProbing)")
+      && permissions.contains("Text(device.isProbing ? AppLocalized(\"Checking…\") : AppLocalized(\"Probe Again\"))")
+      && permissions.contains(".buttonStyle(LinuxActionStyle())")
       && permissions.contains("device.isProbing && !device.isJailbroken")
       && permissions.contains(".disabled(device.isProbing)")
       && permissions.contains("device.probe()") && permissions.contains("refreshSupport()"))
 check("device details are lazy and retain the original root gate, not an inferred JIT state",
-      settingsTools.contains("if showDeviceCapabilities {") && settingsTools.contains("LinuxDeviceCapabilities(jitSupport:")
+      disclosure.contains("if showDeviceCapabilities {\n                LinuxDeviceCapabilities(jitSupport:")
       && !permissions.contains("deviceCapabilitiesSection") && !permissions.contains("device.jitEnabled")
       && permissions.contains("if device.rootExecution == true {") && permissions.contains("DeviceRootExecution.enabledKey"))
 check("the meter owns the only live state; pending is not an allocation failure",

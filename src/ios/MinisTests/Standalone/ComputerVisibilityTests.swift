@@ -82,7 +82,8 @@ let checks = [
     ("bar receives the view model's state without capturing view model in callbacks", area.contains("previewState: vm.toolPreviewVisibility, onBrowserTakeover: { [vm] in")),
     ("state binds on switch and clears with chat", model.contains("toolPreviewVisibility.bind(sessionId: sessionId, previous: oldValue)") && clear.contains("toolPreviewVisibility.reset()")),
     ("per-session delete cleanup is in storage", store.contains("ToolPreviewPreferenceStore.remove(sessionId: id)")),
-    ("completed hidden previews do not poll", chat.contains("guard isLive, snapshotTimer == nil else { return }") && chat.contains("guard isLive else { return }") && chat.contains(".onDisappear { stopBrowserTimer() }")),
+    ("both preview sizes stop on disappearance, inactivity or completion", chat.components(separatedBy: ".task(id: scenePhase == .active && isLive ? block.id : nil)").count == 3 && !chat.contains("snapshotTimer")),
+    ("slow and stale browser snapshots do not accumulate", chat.contains("while !Task.isCancelled") && chat.contains("!Task.isCancelled, manager === pool.activeManager") && chat.contains("if thumbnail { config.snapshotWidth = 100 }")),
 ]
 for (label, ok) in checks {
     print(ok ? "PASS " + label : "FAIL " + label)

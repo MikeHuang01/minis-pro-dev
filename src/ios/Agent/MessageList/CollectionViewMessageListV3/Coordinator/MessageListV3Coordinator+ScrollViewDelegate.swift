@@ -51,8 +51,9 @@ extension CollectionViewMessageListV3.Coordinator {
         // MARK: - UIScrollViewDelegate
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            AppLogger(category: "ScrollDiag").info("[ScrollDiag][willBeginDragging] offset=\(String(format: "%.0f", scrollView.contentOffset.y)) contentSize=\(String(format: "%.0f", scrollView.contentSize.height)) visibleCells=\(viewController?.collectionView?.visibleCells.count ?? -1)")
+            dragGeneration &+= 1
             #if DEBUG
+            AppLogger(category: "ScrollDiag").info("[ScrollDiag][willBeginDragging] offset=\(String(format: "%.0f", scrollView.contentOffset.y)) contentSize=\(String(format: "%.0f", scrollView.contentSize.height)) visibleCells=\(viewController?.collectionView?.visibleCells.count ?? -1)")
             // [DecelDisplayLink] Safety: if the user grabs again mid-decel, stop
             // the previous link so it doesn't keep ticking under the new gesture.
             stopDecelDisplayLink()
@@ -123,8 +124,12 @@ extension CollectionViewMessageListV3.Coordinator {
                 #endif
                 decelStartTime = 0
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.settleAfterInteraction(scrollView)
+            let generation = dragGeneration
+            DispatchQueue.main.async { [weak self, weak scrollView] in
+                guard let self, let scrollView, self.dragGeneration == generation,
+                      self.viewController?.collectionView === scrollView,
+                      !scrollView.isDragging, !scrollView.isDecelerating else { return }
+                self.settleAfterInteraction(scrollView)
             }
         }
 
@@ -267,6 +272,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 if vm.isAtFirstTurn != atTop { vm.isAtFirstTurn = atTop }
                 vm.contentOffsetYSignal.send(scrollView.contentOffset.y)
             }
+            #if DEBUG
             // Detect offset jumps right after settle
             if settleJustFinished {
                 let delta = scrollView.contentOffset.y - lastLoggedOffset
@@ -288,6 +294,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 lastScrollFlushOffset = off
                 lastScrollFlush = now
             }
+            #endif
         }
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
             isAnimatingScrollToBottom = false
@@ -322,15 +329,17 @@ extension CollectionViewMessageListV3.Coordinator {
             // small trackpad scrolls on iPad from snapping back to the bottom
             // and jittering. [T-ios-trackpad-scroll-jitter]
             let atBottom = isWithinBottom(reacquireAutoScrollThreshold)
-            let nearBottom = isNearBottom()
             if atBottom {
                 scrollMode = .autoScrolling
             }
             guard let layout = viewController?.messageListLayout,
                   let cv = viewController?.collectionView else { return }
 
+            #if DEBUG
+            let nearBottom = isNearBottom()
             let deferredCount = layout.deferredHeightCount
             AppLogger(category: "Settle").debug("[Settle] BEGIN mode=\(scrollMode == .autoScrolling ? "auto" : "browse") nearBottom=\(nearBottom) offset=\(String(format: "%.1f", cv.contentOffset.y)) contentSize=\(String(format: "%.1f", cv.contentSize.height)) deferredHeights=\(deferredCount) hasPendingSnapshot=\(hasPendingSnapshot)")
+            #endif
 
             // Re-enable self-sizing so future layout passes use real heights.
             layout.deferSelfSizing = false
@@ -357,14 +366,20 @@ extension CollectionViewMessageListV3.Coordinator {
                 Self.forEachMarkdownTextView(in: cell) { $0.consumeDeferredCorrectionIfNeeded() }
             }
 
+            // A cell can short-circuit its hosting measure during a drag even
+            // without parking a shrink. Keep its invalidation, but let UIKit
+            // coalesce that pass unless there are actual heights to commit.
+            let needsHeightFlush = layout.deferredHeightCount > 0
+            #if DEBUG
             // [SettleJitter] Evidence capture (H1): the flush below re-flows
             // frames from corrected heights but restores only the numeric
             // offset — if cells ABOVE the viewport changed height, the same
             // offset now shows different content. Anchor on the top visible
             // cell's screen-relative y before/after to quantify the jump the
             // user actually sees at decel end.
-            let anchorIP = cv.indexPathsForVisibleItems.min()
+            let anchorIP = needsHeightFlush ? cv.indexPathsForVisibleItems.min() : nil
             let anchorPreY = anchorIP.flatMap { layout.layoutAttributesForItem(at: $0)?.frame.minY }
+            #endif
 
             let savedOffset = cv.contentOffset.y
             isFlushing = true
@@ -376,37 +391,40 @@ extension CollectionViewMessageListV3.Coordinator {
             isFlushing = false
 
             // Restore offset
-            if scrollMode == .userBrowsing {
+            if needsHeightFlush, scrollMode == .userBrowsing, abs(cv.contentOffset.y - savedOffset) > 0.5 {
                 cv.contentOffset.y = savedOffset
             }
+            if needsHeightFlush { cv.layoutIfNeeded() }
 
+            #if DEBUG
             // [SettleJitter] Post-flush: same anchor item, new frame. screenΔ
             // is the on-screen displacement of the content the user is looking
             // at (0 = no visible jitter from the settle flush).
             if let ip = anchorIP, let preY = anchorPreY {
-                cv.layoutIfNeeded()
                 let postY = layout.layoutAttributesForItem(at: ip)?.frame.minY ?? preY
                 let screenDelta = (postY - cv.contentOffset.y) - (preY - savedOffset)
-                #if DEBUG
                 // [T-ios-scroll-metrics-ring]
                 ScrollMetricsRecorder.shared.record(
                     kind: "settle", idx: ip.item, a: screenDelta, b: postY - preY,
                     offset: Double(cv.contentOffset.y),
                     note: String(format: "savedOff=%.0f", savedOffset))
-                #endif
                 if abs(screenDelta) > 0.5 {
                     AppLogger(category: "SettleJitter").info("[SettleJitter][settle-shift] anchor=idx\(ip.item) screenΔ=\(String(format: "%+.1f", screenDelta)) frameY \(String(format: "%.0f", preY))→\(String(format: "%.0f", postY)) offset \(String(format: "%.0f", savedOffset))→\(String(format: "%.0f", cv.contentOffset.y))")
                 }
             }
 
+            #endif
             vm?.setStreamingUIUpdatesSuspended(false)
 
             if hasPendingSnapshot {
+                let generation = dragGeneration
                 DispatchQueue.main.async { [weak self] in
-                    self?.flushPendingSnapshotIfNeeded(caller: "settle")
+                    guard let self, self.dragGeneration == generation else { return }
+                    self.flushPendingSnapshotIfNeeded(caller: "settle")
                 }
             }
 
+            #if DEBUG
             lastLoggedOffset = cv.contentOffset.y
             settleJustFinished = true
             // Auto-clear after 500ms
@@ -414,6 +432,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 self?.settleJustFinished = false
             }
             AppLogger(category: "Settle").debug("[Settle] END offset=\(String(format: "%.1f", cv.contentOffset.y)) contentSize=\(String(format: "%.1f", cv.contentSize.height))")
+            #endif
         }
 
         // MARK: - R19.2 P2: DB-backed up-scroll

@@ -370,6 +370,9 @@ extension CollectionViewMessageListV3 {
         /// callback after one cannot read as a large upward move.
         var lastDidScrollOffsetY: CGFloat = 0
 
+        /// A fresh drag supersedes work queued at the previous deceleration end.
+        var dragGeneration: UInt = 0
+
         /// The user-message id the up-button last jumped to, so a repeated tap
         /// walks one turn further back. Reset (nil) whenever the anchoring
         /// context changes — manual drag, jump-to-bottom, snapshot change, or

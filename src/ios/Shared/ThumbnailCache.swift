@@ -466,22 +466,12 @@ final class ThumbnailCache {
         }
 
         let key = cacheKey(path: path, maxSize: maxSize, fingerprint: fingerprint)
-        let joined = coordinator.join(key)
-        let request = ThumbnailRequest(key: key, ticket: joined.ticket, cache: self)
-
-        guard joined.isLeader else {
-            // A decode is already running for this key: wait for its result.
-            coordinator.addWaiter(key, ticket: joined.ticket) { image in
-                request.markFinished()
-                completion(image)
-            }
-            return request
-        }
-
-        coordinator.attachLeaderDelivery(key, ticket: joined.ticket) { image in
+        let joined = coordinator.join(key, makeRequest: { ThumbnailRequest(key: key, ticket: $0, cache: self) }) { request, image in
             request.markFinished()
             completion(image)
         }
+        let request = joined.request
+        guard joined.isLeader else { return request }
 
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak self, weak operation] in
@@ -633,7 +623,8 @@ final class ThumbnailCache {
             cancelled = true
             let pending = continuation
             let alreadyResumed = resumed
-            if !alreadyResumed { resumed = true; continuation = nil }
+            // A cancellation before arm() must leave resume(nil) available.
+            if pending != nil && !alreadyResumed { resumed = true; continuation = nil }
             let request = self.request
             lock.unlock()
             request?.cancel()
@@ -694,19 +685,12 @@ final class ThumbnailCache {
             request.markFinished()
             return request
         }
-        let joined = coordinator.join(key)
-        let request = ThumbnailRequest(key: key, ticket: joined.ticket, cache: self)
-        guard joined.isLeader else {
-            coordinator.addWaiter(key, ticket: joined.ticket) { image in
-                request.markFinished()
-                completion(image)
-            }
-            return request
-        }
-        coordinator.attachLeaderDelivery(key, ticket: joined.ticket) { image in
+        let joined = coordinator.join(key, makeRequest: { ThumbnailRequest(key: key, ticket: $0, cache: self) }) { request, image in
             request.markFinished()
             completion(image)
         }
+        let request = joined.request
+        guard joined.isLeader else { return request }
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak self, weak operation] in
             guard let self, let operation, !operation.isCancelled else { return }
@@ -1306,7 +1290,6 @@ final class ThumbnailRequestCoordinator<Payload> {
 
     private struct Pending {
         var waiters: [Ticket: (Payload?) -> Void]
-        var leaderDelivery: ((Payload?) -> Void)?
         var generation: UInt64
     }
 
@@ -1315,43 +1298,25 @@ final class ThumbnailRequestCoordinator<Payload> {
     private var generation: UInt64 = 0
     private let lock = NSLock()
 
-    /// Join the request for `key`. `isLeader` false means a decode is already
-    /// running and this caller will be called by `finish`.
-    func join(_ key: String) -> (ticket: Ticket, isLeader: Bool) {
-        lock.lock(); defer { lock.unlock() }
+    /// Allocate a handle before publishing it. Checking for an existing decode
+    /// and installing the callback must be atomic with respect to finish().
+    func join<Request>(_ key: String, makeRequest: (Ticket) -> Request,
+                       delivery: @escaping (Request, Payload?) -> Void) -> (request: Request, isLeader: Bool) {
+        lock.lock()
         let ticket = Ticket(raw: nextTicket)
         nextTicket &+= 1
-        if let existing = pending[key] {
-            // A waiter only — it must be registered by `addWaiter` so the caller
-            // can decide whether it is still interested.
-            _ = existing
-            return (ticket, false)
-        }
-        pending[key] = Pending(
-            waiters: [:], leaderDelivery: nil, generation: generation)
-        return (ticket, true)
+        lock.unlock()
+        let request = makeRequest(ticket)
+        lock.lock(); defer { lock.unlock() }
+        let isLeader = pending[key] == nil
+        if isLeader { pending[key] = Pending(waiters: [:], generation: generation) }
+        pending[key]?.waiters[ticket] = { image in delivery(request, image) }
+        return (request, isLeader)
     }
 
     /// [R19.6 P6] A ticket for a cache-hit request that is already finished and
     /// was never registered (byte-backed decode cache in NativeMediaImageCache).
     static func completedTicket() -> Ticket { Ticket(raw: 0) }
-
-    /// Register the leader's own callback.
-    func attachLeaderDelivery(_ key: String, ticket: Ticket, _ delivery: @escaping (Payload?) -> Void) {
-        lock.lock(); defer { lock.unlock() }
-        guard var entry = pending[key] else { return }
-        entry.leaderDelivery = delivery
-        pending[key] = entry
-        _ = ticket
-    }
-
-    /// Register a non-leader waiter.
-    func addWaiter(_ key: String, ticket: Ticket, _ delivery: @escaping (Payload?) -> Void) {
-        lock.lock(); defer { lock.unlock() }
-        guard var entry = pending[key] else { return }
-        entry.waiters[ticket] = delivery
-        pending[key] = entry
-    }
 
     /// The leader finished. `store` runs only when the generation captured at
     /// `join` still matches — i.e. no `invalidate()` in between. Every live
@@ -1366,8 +1331,7 @@ final class ThumbnailRequestCoordinator<Payload> {
             return 0
         }
         let canStore = entry.generation == generation && payload != nil
-        let callbacks: [(Payload?) -> Void] = Array(entry.waiters.values)
-            + (entry.leaderDelivery.map { [$0] } ?? [])
+        let callbacks = entry.waiters.values
         lock.unlock()
 
         if canStore, let payload { store(payload) }
@@ -1375,22 +1339,13 @@ final class ThumbnailRequestCoordinator<Payload> {
         return callbacks.count
     }
 
-    /// Abandon one waiter. Its callback is never invoked afterwards.
-    ///
-    /// A cancelled LEADER hands its delivery away: the decode keeps running (it
-    /// is shared), but whoever remains becomes the one that stores the result.
+    /// A stale or repeated cancellation cannot remove another request, even
+    /// when a new decode has already started under the same cache key.
     func cancel(ticket: Ticket, key: String) {
         lock.lock()
-        guard var entry = pending[key] else { lock.unlock(); return }
-        if entry.waiters.removeValue(forKey: ticket) != nil {
-            pending[key] = entry
-            lock.unlock()
-            return
-        }
-        // The ticket is the leader's.
-        entry.leaderDelivery = nil
-        pending[key] = entry
+        let removed = pending[key]?.waiters.removeValue(forKey: ticket)
         lock.unlock()
+        withExtendedLifetime(removed) {} // release captures outside the lock
     }
 
     /// Everything in flight is now stale. Returns the number of keys affected.
@@ -1414,7 +1369,7 @@ final class ThumbnailRequestCoordinator<Payload> {
     func waiterCount(_ key: String) -> Int {
         lock.lock(); defer { lock.unlock() }
         guard let entry = pending[key] else { return 0 }
-        return entry.waiters.count + (entry.leaderDelivery == nil ? 0 : 1)
+        return entry.waiters.count
     }
 
     var currentGeneration: UInt64 {

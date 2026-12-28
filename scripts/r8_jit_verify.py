@@ -68,6 +68,14 @@ chk('per-image speed claims require accepted paths, not a nonempty catalog',
     and 'model.runtime.registered.contains(image.recordedPath)' in aojit
     and 'guard generation == self.refreshGeneration else { return }' in aojit
     and aojit.count('AOJIT image availability could not be read.') == 1)
+ao_refresh = between(aojit, 'Button { model.refreshRuntime() } label: {', '.disabled(model.refreshingRuntime')
+chk('AOJIT refresh is icon-only with an accessible label and a stable progress slot',
+    'LinuxRowAccessory(symbol: "arrow.clockwise", busy: model.refreshingRuntime)' in ao_refresh
+    and '.accessibilityLabel(Text(AppLocalized("Refresh")))' in ao_refresh and '.accessibilityValue(Text(status))' in ao_refresh
+    and 'Label(AppLocalized("Refresh")' not in ao_refresh)
+chk('AOJIT distinguishes an incomplete report from a complete registry with a missing path',
+    'if model.runtime.registeredCount == nil {' in aojit and 'badge("Waiting", color: .secondary)' in aojit
+    and 'badge("Registered", color: .blue)' in aojit and 'badge("Not registered", color: .secondary)' in aojit)
 chk("runtime JIT card reports real use and full fallback",
     'ISHKernel.jitRuntimeStatusReport()' in runtime_section
     and 'RegionUsage.parse(report)' in capability
@@ -165,6 +173,10 @@ precondition(pending.registered.contains(image.recordedPath) && !pending.isAccep
 precondition(AOJITRuntimeStatus(report: prefix).awaitingTranslation)
 let partial = AOJITRuntimeStatus(report: prefix + "registered images: 2\n  registered /bin/busybox\n")
 precondition(partial.registeredCount == nil && partial.registered.isEmpty)
+let empty = AOJITRuntimeStatus(report: prefix + "registered images: 0\n")
+precondition(empty.awaitingTranslation && empty.registeredCount == 0 && empty.registered.isEmpty && !empty.isAccepted(image))
+let other = AOJITRuntimeStatus(report: prefix + "registered images: 1\n  registered /usr/bin/node\n")
+precondition(other.registeredCount == 1 && !other.registered.contains(image.recordedPath) && !other.isAccepted(image))
 let live = AOJITRuntimeStatus(report: "mode: JIT\nimages: 1 in use, 1 rejected (abi abcdef01)\n  ok /bin/busybox\n  rejected /lib/libz.so\n")
 precondition(!live.awaitingTranslation && live.imageCount == 1 && live.isAccepted(image))
 precondition(!live.isAccepted(AOJITImage(recordedPath: "/lib/libz.so")))

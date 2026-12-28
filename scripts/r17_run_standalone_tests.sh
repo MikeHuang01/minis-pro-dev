@@ -66,6 +66,12 @@ for name in \
   UserAskDictationTests \
   UserAskRetryTests \
   ComputerVisibilityTests \
+  ChatSearchEngineTests \
+  RotateScrollJankTests \
+  ScheduledResumeAndHeadlessMountTests \
+  ShareOneLinkTests \
+  SubAgentTerminationTests \
+  TTSExternalPauseStuckTests \
   ToolPreviewCloseTests \
   SessionLimitsPerParentTests \
   GuestResourceTests \

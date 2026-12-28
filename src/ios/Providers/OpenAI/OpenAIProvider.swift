@@ -784,9 +784,12 @@ final class OpenAIProvider: LLMProvider {
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
 
         if !(200..<300).contains(statusCode) {
-            var body = ""
-            for try await line in byteStream.lines { body += line }
-            session.finishTasksAndInvalidate()
+            // The line sequence can throw while reading an error body (a
+            // cancelled relay, malformed UTF-8, or a transport reset). Keep
+            // teardown on that path too; otherwise this one-shot stream's
+            // session survives until URLSession's internal timeout.
+            defer { session.finishTasksAndInvalidate() }
+            let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
 
@@ -798,6 +801,7 @@ final class OpenAIProvider: LLMProvider {
                 providerId: providerInstanceId, request: request, statusCode: statusCode,
                 headers: ProviderDefinitionRuntime.httpHeaders(from: response))
         } catch {
+            byteStream.cancel()
             session.finishTasksAndInvalidate()
             throw error
         }
@@ -815,6 +819,7 @@ final class OpenAIProvider: LLMProvider {
                         let payload = after.first == " " ? String(after.dropFirst()) : String(after)
                         if payload == "[DONE]" {
                             continuation.yield(.finished(stopReason: nil))
+                            byteStream.cancel()
                             break
                         }
                         guard let eventData = payload.data(using: .utf8),
@@ -841,6 +846,7 @@ final class OpenAIProvider: LLMProvider {
                     _ = try definitionStream?.finish()
                     continuation.finish()
                 } catch {
+                    byteStream.cancel()
                     definitionStream?.cancel()
                     continuation.finish(throwing: self.mapError(error))
                 }
@@ -852,6 +858,7 @@ final class OpenAIProvider: LLMProvider {
             continuation.onTermination = { _ in
                 task.cancel()
                 definitionStream?.cancel()
+                byteStream.cancel()
                 session.finishTasksAndInvalidate()
             }
         }
@@ -1168,8 +1175,7 @@ final class OpenAIProvider: LLMProvider {
 
         if !(200..<300).contains(statusCode) {
             defer { session.finishTasksAndInvalidate() }
-            var body = ""
-            for try await line in byteStream.lines { body += line }
+            let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
 
@@ -1179,6 +1185,7 @@ final class OpenAIProvider: LLMProvider {
                 providerId: providerInstanceId, request: request, statusCode: statusCode,
                 headers: ProviderDefinitionRuntime.httpHeaders(from: response))
         } catch {
+            byteStream.cancel()
             session.finishTasksAndInvalidate()
             throw error
         }
@@ -1191,6 +1198,7 @@ final class OpenAIProvider: LLMProvider {
                     _ = try definitionStream?.finish()
                     continuation.finish()
                 } catch {
+                    byteStream.cancel()
                     definitionStream?.cancel()
                     continuation.finish(throwing: error)
                 }
@@ -1202,11 +1210,29 @@ final class OpenAIProvider: LLMProvider {
             continuation.onTermination = { _ in
                 task.cancel()
                 definitionStream?.cancel()
+                byteStream.cancel()
                 session.finishTasksAndInvalidate()
             }
         }
 
         return (lineStream, statusCode)
+    }
+
+    // Limit only the diagnostic assembled for a failed HTTP response. Never
+    // truncate a successful model stream. Count empty lines against the budget
+    // too, so a relay sending keepalives cannot hold the error path forever.
+    private static func readStreamError(_ stream: Compat14AsyncBytes) async throws -> String {
+        defer { stream.cancel() }
+        var remaining = 256 * 1024
+        var bytes = Data()
+        for try await line in stream.lines {
+            try Task.checkCancellation()
+            let part = line.utf8.prefix(remaining)
+            bytes.append(contentsOf: part)
+            remaining -= max(1, part.count)
+            if remaining == 0 { break }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     // MARK: - Request Building

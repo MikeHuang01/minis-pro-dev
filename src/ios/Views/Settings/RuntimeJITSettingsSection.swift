@@ -31,15 +31,42 @@ struct RuntimeJITToggle: View {
     }
 }
 
-/// A shared symbol column keeps native Form rows on the same trailing axis.
+/// The inset-grouped Form uses a 20pt content margin and a 24pt accessory
+/// slot at the default text size. Size the slot, not the individual glyph.
 struct LinuxRowAccessory: View {
     let symbol: String
+    var busy = false
+    @ScaledMetric(relativeTo: .body) private var slot: CGFloat = 24
+
+    init(symbol: String, busy: Bool = false) {
+        self.symbol = symbol
+        self.busy = busy
+    }
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.body).foregroundStyle(.tint)
-            .frame(minWidth: 22)
-            .accessibilityHidden(true)
+        ZStack {
+            if busy {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: symbol).font(.body).foregroundStyle(.tint)
+            }
+        }
+        .frame(width: max(24, slot))
+        .accessibilityHidden(true)
+    }
+}
+
+/// A Form's automatic button style selects the whole UIKit cell, including
+/// its old square highlight during a resize. Keep feedback on the label.
+struct LinuxActionStyle: ButtonStyle {
+    static let insets = EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20)
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.45 : 1)
     }
 }
 
@@ -50,8 +77,6 @@ struct RuntimeJITRegionUsageView: View {
     @State private var isRefreshing = false
 
     var body: some View {
-        // Let Form supply the row hit area, margins and separator. A 44pt button
-        // inside the row pushed the glyph inward and enlarged the row itself.
         Button {
             Task { await refresh() }
         } label: {
@@ -63,15 +88,11 @@ struct RuntimeJITRegionUsageView: View {
                         Text(status)
                     }
                 }
-                if isRefreshing {
-                    ProgressView().controlSize(.small).frame(minWidth: 22).accessibilityHidden(true)
-                } else {
-                    LinuxRowAccessory(symbol: "arrow.clockwise")
-                }
+                LinuxRowAccessory(symbol: "arrow.clockwise", busy: isRefreshing)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.automatic)
+        .buttonStyle(LinuxActionStyle())
+        .listRowInsets(LinuxActionStyle.insets)
         .disabled(isRefreshing)
         .accessibilityLabel(Text(AppLocalized("Refresh JIT status")))
         .accessibilityValue(Text(status))

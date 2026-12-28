@@ -253,7 +253,8 @@ extension AIChatViewModel {
     static func awaitChildIdle(_ child: AIChatViewModel, seconds: TimeInterval) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while child.isProcessing, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            do { try await Task.sleep(nanoseconds: 250_000_000) }
+            catch { return false } // A cancelled sleep throws immediately on every retry.
         }
         return !child.isProcessing
     }
@@ -273,6 +274,7 @@ extension AIChatViewModel {
     static func awaitHelperWrapUp(_ child: AIChatViewModel, childId: String) async -> Bool {
         child.helperWrapUpRequested = true
         if await awaitChildIdle(child, seconds: helperWrapUpToolPatience) { return true }
+        guard !Task.isCancelled else { return false }
         if child.isProcessing {
             logger.warning("[delegate_task] child \(childId.prefix(8)) still inside a tool after \(Int(helperWrapUpToolPatience))s — stopping the tool so the wrap-up turn can start")
             child.stopCurrentCommand()
@@ -1035,19 +1037,28 @@ extension AIChatViewModel {
                 do { try await Task.sleep(nanoseconds: UInt64(minutes) * 60 * 1_000_000_000); return true }
                 catch { return false }
             }
-            let timedOut: Bool = await withTaskGroup(of: Bool.self) { group -> Bool in
-                group.addTask { await watcher.value; return false }
-                group.addTask { await budget.value }
-                let first = await group.next() ?? false
-                budget.cancel(); watcher.cancel(); group.cancelAll()
-                return first
+            // Cancelling an await on an unstructured task's value does not
+            // cancel that task. Release both waits even if the child VM is reused.
+            let timedOut: Bool = await withTaskCancellationHandler {
+                await withTaskGroup(of: Bool.self) { group -> Bool in
+                    group.addTask { await watcher.value; return false }
+                    group.addTask { await budget.value }
+                    let first = await group.next() ?? false
+                    budget.cancel(); watcher.cancel(); group.cancelAll()
+                    return first
+                }
+            } onCancel: {
+                budget.cancel()
+                watcher.cancel()
             }
+            guard !Task.isCancelled else { return }
             var cancelledForTimeout = false
             if timedOut, child.isProcessing {
                 // [T-agent-wrapup-turn] Ask for the deliverable first; cancel
                 // only if the wrap-up turn does not finish within the grace.
                 logger.warning("[delegate_task] BACKGROUND budget over after \(minutes)m — asking child \(childId.prefix(8)) to wrap up")
                 if await !Self.awaitHelperWrapUp(child, childId: childId) {
+                    guard !Task.isCancelled else { return }
                     logger.warning("[delegate_task] BACKGROUND TIMEOUT (+grace) — cancelling child \(childId.prefix(8))")
                     cancelledForTimeout = true
                     // [T-subagent-timeout-reason] Before cancel(): the loop-end
@@ -1064,11 +1075,13 @@ extension AIChatViewModel {
                     // checks the current value first and gives up after the
                     // grace period regardless.
                     if await !Self.awaitChildIdle(child, seconds: Self.helperWrapUpGraceSeconds) {
+                        guard !Task.isCancelled else { return }
                         logger.warning("[delegate_task] child \(childId.prefix(8)) still processing after cancel — closing the job anyway")
                     }
                 }
             }
             // Idempotent with the registry's loop-end observer.
+            guard !Task.isCancelled else { return }
             let text = await AgentJobRegistry.lastAssistantText(sessionId: childId)
             let state: AgentJobState = cancelledForTimeout ? .timeout : (child.userDidCancel ? .cancelled : .done)
             registry.finish(job.id, state: state, result: text)

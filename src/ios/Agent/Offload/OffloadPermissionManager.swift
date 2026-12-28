@@ -1049,7 +1049,7 @@ final class OffloadPermissionManager: ObservableObject {
     private var sessionGrants: [String: Set<String>] = [:]
     /// Prompts are serialised: two parallel medium/high tool calls must not
     /// fight over the single sheet (the loser's continuation would leak).
-    private var promptWaiters: [CheckedContinuation<Void, Never>] = []
+    private let promptSlots = PromptSlotQueue()
     private var promptTimeoutTask: Task<Void, Never>?
 
     private let defaults = UserDefaults.standard
@@ -1236,7 +1236,9 @@ final class OffloadPermissionManager: ObservableObject {
             guard context.canReachUser else {
                 return denied(unattendedMessage(display.label), risk: risk, category: category)
             }
-            await acquirePromptSlot()
+            guard await promptSlots.acquire() else {
+                return denied(declinedMessage(display.label), risk: risk, category: category)
+            }
             let response = await requestApproval(
                 risk: risk, category: category, displayLabel: display.label,
                 description: display.description, summary: classification.summary,
@@ -1333,11 +1335,17 @@ final class OffloadPermissionManager: ObservableObject {
             // prompt in front of us ("this session" / "always") may already
             // cover this one. Without the re-check every queued call showed
             // the same sheet again right after it was answered.
-            await acquirePromptSlot()
+            guard await promptSlots.acquire() else {
+                return denied(declinedMessage(display.label), risk: risk, category: category)
+            }
+            guard !Task.isCancelled else {
+                promptSlots.release()
+                return denied(declinedMessage(display.label), risk: risk, category: category)
+            }
             if sessionGrants[sessionKey]?.contains(key) == true
                 || legacyCommand.map({ permissionLevel(for: $0) == .bypass }) == true
                 || category.map({ overrideLevel(for: $0) == .bypass }) == true {
-                wakeNextPromptWaiter()
+                promptSlots.release()
                 return .allow(risk: risk, category: category)
             }
 
@@ -1402,7 +1410,7 @@ final class OffloadPermissionManager: ObservableObject {
             // answer, and hand the slot to the next waiter.
             if Task.isCancelled {
                 continuation.resume(returning: .deny)
-                self.wakeNextPromptWaiter()
+                self.promptSlots.release()
                 return
             }
             self.pendingRequest = request
@@ -1427,10 +1435,32 @@ final class OffloadPermissionManager: ObservableObject {
         return response
     }
 
-    private func acquirePromptSlot() async {
-        if pendingRequest == nil && promptWaiters.isEmpty { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            promptWaiters.append(continuation)
+    // Reserve the slot through the async handoff, even before the next request
+    // is visible. Cancellation removes only its own waiter, never the owner.
+    @MainActor final class PromptSlotQueue {
+        private var occupied = false
+        private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+        func acquire() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            if !occupied { occupied = true; return true }
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled { continuation.resume(returning: false) }
+                    else { waiters.append((id, continuation)) }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    guard let self, let index = self.waiters.firstIndex(where: { $0.id == id }) else { return }
+                    self.waiters.remove(at: index).continuation.resume(returning: false)
+                }
+            }
+        }
+
+        func release() {
+            if waiters.isEmpty { occupied = false }
+            else { waiters.removeFirst().continuation.resume(returning: true) }
         }
     }
 
@@ -1440,13 +1470,7 @@ final class OffloadPermissionManager: ObservableObject {
         promptTimeoutTask?.cancel()
         promptTimeoutTask = nil
         request.continuation.resume(returning: response)
-        wakeNextPromptWaiter()
-    }
-
-    private func wakeNextPromptWaiter() {
-        guard pendingRequest == nil, !promptWaiters.isEmpty else { return }
-        let next = promptWaiters.removeFirst()
-        next.resume()
+        promptSlots.release()
     }
 
     // MARK: - UI response

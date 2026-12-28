@@ -148,6 +148,7 @@ check("Tools search, scheduled-task, tool-loading and system-change rows use who
       && between(tools, "struct SystemChangesView: View {", "private func reload()").contains(".buttonStyle(SettingsRowButtonStyle())"))
 let permissionsBackgroundRow = between(permissions, "SettingsActionButton {\n                    isBackgroundSheetPresented = true", "Section {\n                Toggle(AppLocalized(\"Allow minis-config\")")
 let permissionsApprovalRows = between(permissions, "private var approvalModeSection: some View {", "// MARK: - Section 2")
+let linuxStyle = between(read("Views/Settings/RuntimeJITSettingsSection.swift"), "struct LinuxActionStyle: ButtonStyle {", "struct RuntimeJITRegionUsageView: View {")
 check("Permissions Background, approval-mode and device-capability rows use whole-row feedback",
       permissionsBackgroundRow.contains("SettingsActionButton {")
       && !permissionsBackgroundRow.contains("SettingsTransitionFill")
@@ -156,8 +157,10 @@ check("Permissions Background, approval-mode and device-capability rows use whol
       && permissionsBackgroundRow.contains("voiceCatalog.isReadyForCurrentLanguage")
       && permissionsApprovalRows.contains(".buttonStyle(SettingsRowButtonStyle())")
       && permissionsApprovalRows.contains(".listRowInsets(EdgeInsets())")
-      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(.automatic)")
-      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".contentShape(Rectangle())")
+      && between(permissions, "device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(LinuxActionStyle())")
+      && linuxStyle.contains(".frame(maxWidth: .infinity, minHeight: 44)")
+      && linuxStyle.contains(".contentShape(Rectangle())")
+      && linuxStyle.contains("configuration.isPressed") && !linuxStyle.contains(".background(")
       && !permissions.contains("PlainButtonStyle()")
       && !permissions.contains(".buttonStyle(.plain)"))
 

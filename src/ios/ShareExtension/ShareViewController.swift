@@ -58,21 +58,25 @@ class ShareViewController: UIViewController {
     }
 
     /// Runs the item processing, giving up waiting after `processingLimit`.
-    /// Returns true when the limit was hit. The load that is still suspended
-    /// is left alone: the extension process ends with the request.
+    /// Never wait for a stalled provider after the deadline. Cancel its loop
+    /// so a late result cannot start the next attachment or finalize twice.
     private func processWithLimit(_ vm: ShareViewModel, _ items: [NSExtensionItem]) async -> Bool {
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             var resumed = false   // main actor only
-            Task { @MainActor in
+            var timeout: Task<Void, Never>?
+            let processing = Task { @MainActor in
                 await vm.processExtensionItems(items)
                 guard !resumed else { return }
                 resumed = true
+                timeout?.cancel()
                 continuation.resume(returning: false)
             }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(Self.processingLimit * 1_000_000_000))
+            timeout = Task { @MainActor in
+                do { try await Task.sleep(nanoseconds: UInt64(Self.processingLimit * 1_000_000_000)) }
+                catch { return }
                 guard !resumed else { return }
                 resumed = true
+                processing.cancel()
                 continuation.resume(returning: true)
             }
         }

@@ -539,13 +539,15 @@ static void *monitorThreadMain(void *arg) {
                         double freeMB = -1.0;
                         vm_statistics64_data_t vmStat;
                         mach_msg_type_number_t statCount = HOST_VM_INFO64_COUNT;
-                        if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                        host_t sampleHost = mach_host_self();
+                        if (host_statistics64(sampleHost, HOST_VM_INFO64,
                                               (host_info64_t)&vmStat, &statCount) == KERN_SUCCESS) {
                             vm_size_t pageSize = 0;
-                            if (host_page_size(mach_host_self(), &pageSize) != KERN_SUCCESS) pageSize = 16384;
+                            if (host_page_size(sampleHost, &pageSize) != KERN_SUCCESS) pageSize = 16384;
                             double freeBytes = ((double)vmStat.free_count + (double)vmStat.inactive_count) * (double)pageSize;
                             freeMB = freeBytes / 1024.0 / 1024.0;
                         }
+                        mach_port_deallocate(mach_task_self(), sampleHost);
 
                         // App memory pressure water-line (per-process headroom
                         // before jetsam) + system pressure level from the source.

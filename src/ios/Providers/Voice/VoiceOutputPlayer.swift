@@ -194,7 +194,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
     /// yet) AND nothing is currently playing (so it reads as "loading", not as a
     /// background prefetch behind active playback).
     private func refreshSynthesizingState() {
-        let generating = queue.contains { $0.task != nil && $0.audio == nil && !$0.failed }
+        let generating = queue.prefix(Self.maxPrefetch).contains { $0.task != nil && $0.audio == nil && !$0.failed }
         let next = generating && player == nil
         if next != isSynthesizing { isSynthesizing = next }
     }
@@ -252,7 +252,8 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
     static let synthRetryBackoff = 0.4
     /// Sub-chunk size when a too-long / rejected batch is split for a final retry.
     static let synthSplitChunkChars = 60
-    /// Max concurrent synthesize requests running ahead of playback.
+    /// Bound both requests and completed WAVs, not just concurrent requests.
+    /// The current AVAudioPlayer is outside this two-unit lookahead window.
     private static let maxPrefetch = 2
 
     // MARK: - Dynamic window
@@ -275,7 +276,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
     private var bufferedAudioSeconds: Double {
         var total = 0.0
         if let p = player { total += max(0, p.duration - p.currentTime) }
-        for u in queue where u.audio != nil && !u.failed {
+        for u in queue.prefix(Self.maxPrefetch) where u.audio != nil && !u.failed {
             total += Self.wavDuration(u.audio!)
         }
         return total
@@ -301,7 +302,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
     /// Whether the queue currently has any audio playing/ready (used by the caller
     /// to apply the "speak the first batch ASAP" rule when idle).
     var hasPendingAudio: Bool {
-        player != nil || queue.contains { $0.audio != nil && !$0.failed }
+        player != nil || queue.prefix(Self.maxPrefetch).contains { $0.audio != nil && !$0.failed }
     }
 
     private static func wavDuration(_ wav: Data) -> Double {
@@ -328,7 +329,6 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             unit.seq, String(sessionId.prefix(8)), trimmed.count, queue.count, bufferedAudioSeconds,
             secPerChar, synthSecPerChar, synthLatency, recommendedMinChars,
             String(trimmed.prefix(30))))
-        pumpPrefetch()
         pumpPlayback()
     }
 
@@ -374,13 +374,10 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             playingSeq = -1
             playingSessionId = nil
             isPaused = false
-            pumpPlayback()   // continue with other sessions' queued content
         }
-        refreshSynthesizingState()
-        if queue.isEmpty && player == nil {
-            isPlaying = false
-            releaseSessionIfSafe()
-        }
+        // A cancelled synth may have occupied the head before any player
+        // existed. Its cancelled task will not drive another session's queue.
+        pumpPlayback()
     }
 
     /// Clear the sticky fail-over cursor + active-model label. Call when the user
@@ -406,7 +403,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
         player?.volume = ReadAloudVolume.clamp(volume)
     }
 
-    /// Pause the currently-playing cloud audio (queue keeps filling in background).
+    /// Pause playback and suspend new prefetches. Already started requests may finish.
     /// Sets `isPaused` even when there's no live `player` yet — an external
     /// recording can silence/stop our AVAudioPlayer BEFORE the pause signal
     /// arrives, and we still need `isPaused` latched so `pumpPlayback` won't
@@ -431,7 +428,16 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
         guard isPaused else { return }
         isPaused = false
         loggedPauseHold = false
-        if let p = player { p.play() } else { pumpPlayback() }
+        // An external interruption can pause an idle cloud player while the
+        // System synthesizer owns the shared reply intent. Do not end it.
+        guard player != nil || !queue.isEmpty else { return }
+        if let p = player, !p.play() {
+            p.delegate = nil
+            player = nil
+            playingSeq = -1
+            playingSessionId = nil
+        }
+        pumpPlayback()
     }
 
     /// [T-tts-external-pause-stuck] Explicit read-aloud (long-press "read reply",
@@ -458,11 +464,12 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
 
     // MARK: - Pipeline
 
-    /// Start synthesize for the earliest not-yet-generated units, up to maxPrefetch.
+    /// Only the front window may retain generated audio or a live task. As
+    /// units leave the queue, later text becomes eligible in enqueue order.
     private func pumpPrefetch() {
-        let inFlight = queue.filter { $0.task != nil && $0.audio == nil && !$0.failed }.count
-        var slots = Self.maxPrefetch - inFlight
-        guard slots > 0 else { return }
+        guard !isPaused else { return }
+        let pending = queue.prefix(Self.maxPrefetch).filter { $0.task == nil && $0.audio == nil && !$0.failed }
+        guard !pending.isEmpty else { return }
 
         // Ordered fail-over candidates from the configured output group (override
         // first, then each usable group member). System voices are INCLUDED now —
@@ -493,9 +500,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             activeModelLabel = nil
         }
 
-        for unit in queue where unit.task == nil && unit.audio == nil && !unit.failed {
-            guard slots > 0 else { break }
-            slots -= 1
+        for unit in pending {
             let charCount = unit.text.count
             let seq = unit.seq
             unit.task = Task { [weak self] in
@@ -510,6 +515,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
                     if Task.isCancelled { return }
                     let synthTime = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1e9
                     await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         unit.audio = data
                         // Stick to the model that just worked; surface it on the capsule.
                         if self.stickyCandidateKey != used.key {
@@ -520,12 +526,12 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
                         self.recordSynthMetrics(chars: charCount, synthTime: synthTime, wav: data)
                         VoiceLog.log("TTS synth done #\(seq): \(data.count) bytes in \(String(format: "%.2f", synthTime))s")
                         self.pumpPlayback()
-                        self.pumpPrefetch()
                     }
-                } catch is CancellationError {
-                    return
                 } catch {
                     await MainActor.run {
+                        // A provider may cancel independently; only a task we
+                        // removed ourselves can exit without advancing the queue.
+                        guard !Task.isCancelled else { return }
                         // All retries + split fallback exhausted — give up on THIS
                         // unit (mark failed so playback skips it and continues with
                         // the next), and tell the user some content can't be read.
@@ -536,12 +542,10 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
                         MinisToast.show(AppLocalized("Voice synthesis failed — some content may not be read aloud."),
                                         systemImage: CompatSymbol.resolve("exclamationmark.triangle.fill"))
                         self.pumpPlayback()
-                        self.pumpPrefetch()
                     }
                 }
             }
         }
-        refreshSynthesizingState()
     }
 
     // MARK: - Synthesis with retry / split fallback
@@ -608,6 +612,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             if Task.isCancelled { throw CancellationError() }
             var ok = false
             for attempt in 0...synthRetriesSameText {
+                try Task.checkCancellation()
                 do {
                     let d = try await provider.synthesize(VoiceOutputRequest(input: chunk, model: model, voice: voice, resolvedModel: resolvedModel))
                     pieces.append(d); ok = true; break
@@ -655,6 +660,16 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
 
     /// Play the front unit if it's ready and nothing is currently playing.
     private func pumpPlayback() {
+        defer {
+            pumpPrefetch()
+            refreshSynthesizingState()
+        }
+        while queue.first?.failed == true { queue.removeFirst() }
+        if queue.isEmpty && player == nil {
+            if isPlaying { isPlaying = false }
+            releaseSessionIfSafe()
+            return
+        }
         // Honor an external-audio pause: while paused (e.g. another app is
         // recording) we must NOT start the next queued unit, even though there
         // is no live `player` — otherwise a unit whose synthesis completes
@@ -668,17 +683,7 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             return
         }
         guard player == nil else { return }            // already playing
-        guard let front = queue.first else {           // queue drained
-            if isPlaying { isPlaying = false }
-            return
-        }
-        // Skip a failed front unit.
-        if front.failed {
-            queue.removeFirst()
-            pumpPlayback()
-            return
-        }
-        guard let audio = front.audio else { return }  // front not generated yet
+        guard let front = queue.first, let audio = front.audio else { return }
 
         queue.removeFirst()
         playingSeq = front.seq
@@ -694,8 +699,10 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             // [T-readaloud-volume] The read-aloud volume; setVolume() changes it
             // on the playing unit in real time.
             p.volume = VoiceOutputPreferences.readAloudVolume
-            p.prepareToPlay()
-            p.play()
+            guard p.prepareToPlay(), p.play() else {
+                p.delegate = nil
+                throw VoiceProviderError.parseError("Unable to start audio playback")
+            }
             player = p
             isPlaying = true
             VoiceLog.log(String(format: "TTS ▶︎ play #%d owner=%@ dur=%.2fs rate=%.2f volume=%.2f queueAhead=%d bufferedAfter=%.2fs",
@@ -706,7 +713,6 @@ final class VoiceOutputPlayer: NSObject, ObservableObject {
             playingSessionId = nil
             pumpPlayback()                              // try next
         }
-        pumpPrefetch()
     }
 
     private func activatePlaybackSession() throws {
@@ -730,18 +736,13 @@ extension VoiceOutputPlayer: AVAudioPlayerDelegate {
             // Detect an UNDER-RUN: audio finished but the next unit isn't ready yet
             // (still generating) → a gap. Logged so the dynamic window can be tuned.
             let nextReady = self.queue.first?.audio != nil
-            let generating = self.queue.contains { $0.task != nil && $0.audio == nil && !$0.failed }
+            let generating = self.queue.prefix(Self.maxPrefetch).contains { $0.task != nil && $0.audio == nil && !$0.failed }
             if !self.queue.isEmpty && !nextReady && generating {
                 VoiceLog.log("TTS ⚠︎ UNDER-RUN after #\(finishedSeq): next unit not ready (queue=\(self.queue.count), still synthesizing)")
             } else {
                 VoiceLog.log("TTS ■ finished #\(finishedSeq) (queue=\(self.queue.count) buffered=\(String(format: "%.2f", self.bufferedAudioSeconds))s)")
             }
             self.pumpPlayback()
-            // Nothing left and nothing generating → release the session (guarded
-            // so it never deactivates a recording session).
-            if self.queue.isEmpty && self.player == nil && !generating {
-                self.releaseSessionIfSafe()
-            }
         }
     }
 }

@@ -65,6 +65,11 @@ final class NativeMediaImageCache {
     private init() {
         cache.countLimit = 50
         decodedCache.countLimit = 64
+        // These mirrors outlive evictions from ThumbnailCache. A count alone
+        // admits dozens of 2048² bitmaps (~16 MiB each). Keep small-image
+        // reuse but charge the actual decoded row stride, not compressed bytes.
+        cache.totalCostLimit = 24 * 1024 * 1024
+        decodedCache.totalCostLimit = 24 * 1024 * 1024
         // Hydrate from UserDefaults. Stored as ["src": "wxh"] (string-encoded
         // so the dictionary serialises cleanly through plist encoding).
         var loaded: [String: CGSize] = [:]
@@ -90,15 +95,20 @@ final class NativeMediaImageCache {
             guard all else { return }
             self?.invalidateSharedDecodedImages()
         }
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
-        ) { [weak self] _ in
-            self?.invalidateSharedDecodedImages()
+        // Byte-backed loads can run before ThumbnailCache.shared is created.
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.invalidateSharedDecodedImages()
+            }
         }
     }
 
     func image(for key: String) -> UIImage? { cache.object(forKey: key as NSString) }
-    func set(_ image: UIImage, for key: String) { cache.setObject(image, forKey: key as NSString) }
+    func set(_ image: UIImage, for key: String) {
+        let cost = ThumbnailCache.cost(of: image)
+        guard cost <= cache.totalCostLimit else { cache.removeObject(forKey: key as NSString); return }
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
 
     // MARK: - [R19.6 P6] Shared byte-backed decode cache
 
@@ -136,13 +146,15 @@ final class NativeMediaImageCache {
 
     func storeSharedDecodedImage(_ image: UIImage, for key: String) {
         let cost = ThumbnailCache.cost(of: image)
+        guard cost <= decodedCache.totalCostLimit else { decodedCache.removeObject(forKey: key as NSString); return }
         decodedCache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
-    /// Drop every byte-backed entry and invalidate in-flight decodes.
+    /// Release both bitmap mirrors, keeping size hints for stable layout.
     func invalidateSharedDecodedImages() {
-        decodedCache.removeAllObjects()
         _ = decodedCoordinator.invalidate()
+        cache.removeAllObjects()
+        decodedCache.removeAllObjects()
     }
 
     fileprivate func cancelSharedDecode(ticket: ThumbnailRequestCoordinator<UIImage>.Ticket, key: String) {
@@ -167,19 +179,16 @@ final class NativeMediaImageCache {
             completion(cached)
             return request
         }
-        let joined = decodedCoordinator.join(key)
-        let request = DataDecodeRequest(key: key, ticket: joined.ticket, owner: self)
-        guard joined.isLeader else {
-            decodedCoordinator.addWaiter(key, ticket: joined.ticket) { image in
-                request.markFinished()
-                completion(image)
-            }
-            return request
-        }
-        decodedCoordinator.attachLeaderDelivery(key, ticket: joined.ticket) { image in
+        // Install the waiter in the same critical section as joining. A fast
+        // leader used to finish between join() and addWaiter(), losing a wakeup.
+        let joined = decodedCoordinator.join(key, makeRequest: {
+            DataDecodeRequest(key: key, ticket: $0, owner: self)
+        }) { request, image in
             request.markFinished()
             completion(image)
         }
+        let request = joined.request
+        guard joined.isLeader else { return request }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let done = DispatchSemaphore(value: 0)
@@ -519,7 +528,9 @@ private final class SharedDecodeBox: @unchecked Sendable {
         cancelled = true
         let pending = continuation
         let alreadyResumed = resumed
-        if !alreadyResumed { resumed = true; continuation = nil }
+        // Cancellation can run before arm(). In that case leave the delivery
+        // open: the post-arm cancellation check must still resume it with nil.
+        if pending != nil && !alreadyResumed { resumed = true; continuation = nil }
         let req = request
         lock.unlock()
         req?.cancel()

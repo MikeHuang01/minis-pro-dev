@@ -8,7 +8,7 @@
 //     breathing room, so the last line touched the bar;
 //   * before the bar's geometry landed (first frame of a turn) the inset was
 //     built with a bar height of 0.
-// The fix reserves the shadow bleed only while a bar is on screen and uses the
+// The fix includes the shadow in one shared 12pt gap and uses the
 // bar's shipped minimum height until its measurement arrives. Hiding the bar
 // must leave no leftover gap, and a reader who scrolled up must never be pulled
 // back to the bottom.
@@ -38,11 +38,9 @@ let shadowBleed: CGFloat = 8
 let minimumBarHeight: CGFloat = 38
 let thumbnailBarHeight: CGFloat = 65
 
-func floatingBarClearance(measured: CGFloat, bleed: CGFloat = shadowBleed) -> CGFloat {
-    measured > 0 ? measured + bleed : 0
-}
+let composerGap: CGFloat = 12
 func bottomPad(inputBar: CGFloat, barMeasured: CGFloat, absorbed: CGFloat = 0) -> CGFloat {
-    inputBar + floatingBarClearance(measured: barMeasured) + (barMeasured > 0 ? 24 : 12) - absorbed
+    inputBar + barMeasured + composerGap - absorbed
 }
 func insetBarHeight(measured: CGFloat, hasBar: Bool) -> CGFloat {
     guard hasBar else { return 0 }
@@ -53,17 +51,17 @@ print("[1] Bar hidden → plain composer inset keeps natural clearance")
 check("no bar: inset keeps only 12pt composer clearance",
       near(bottomPad(inputBar: 110, barMeasured: 0), 122))
 check("no bar: no shadow bleed is reserved",
-      near(floatingBarClearance(measured: 0), 0))
+      near(bottomPad(inputBar: 0, barMeasured: 0), composerGap))
 check("hidden bar reports 0 even if a stale measurement lingers",
       near(insetBarHeight(measured: 40, hasBar: false), 0))
 
 print("[2] Bar visible → bar + shadow bleed + breathing room")
-check("collapsed bar (38pt): inset clears bar, bleed and natural 24pt gap",
-      near(bottomPad(inputBar: 110, barMeasured: minimumBarHeight), 110 + 38 + 8 + 24))
-check("bar adds its height, shadow bleed and extra breathing room",
-      bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0) == 38 + shadowBleed + 12)
+check("collapsed bar (38pt): 4pt remains above the shadow",
+      near(bottomPad(inputBar: 110, barMeasured: minimumBarHeight) - 110 - 38 - shadowBleed, 4))
+check("showing the bar adds exactly its height",
+      bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0) == 38)
 check("with preview thumbnail the taller bar is used",
-      near(bottomPad(inputBar: 110, barMeasured: thumbnailBarHeight), 110 + 65 + 8 + 24))
+      near(bottomPad(inputBar: 110, barMeasured: thumbnailBarHeight), 110 + 65 + 12))
 check("thumbnail toggle changes the inset by exactly the bar growth",
       near(bottomPad(inputBar: 110, barMeasured: 65) - bottomPad(inputBar: 110, barMeasured: 38), 27))
 
@@ -73,13 +71,13 @@ check("has bar but measured 0 → minimum height",
 check("measured height wins once it lands",
       near(insetBarHeight(measured: thumbnailBarHeight, hasBar: true), thumbnailBarHeight))
 check("first-frame inset already clears the bar",
-      near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 0, hasBar: true)), 110 + 38 + 8 + 24))
+      near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 0, hasBar: true)), 110 + 38 + 12))
 
 print("[4] Composer shrink absorption still composes with the bar clearance")
 check("absorbed shrink is subtracted from the total",
-      near(bottomPad(inputBar: 110, barMeasured: 38, absorbed: 12), 110 + 38 + 8 + 24 - 12))
+      near(bottomPad(inputBar: 110, barMeasured: 38, absorbed: 12), 110 + 38 + 12 - 12))
 check("bar disappearing releases bar-specific space, leaving 12pt natural gap",
-      near(bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0), 38 + 8 + 12)
+      near(bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0), 38)
       && near(bottomPad(inputBar: 110, barMeasured: 0) - 110, 12))
 check("thumbnail disappearing ignores stale measurement even during a composer shrink",
       near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 65, hasBar: false), absorbed: 15), 107))
@@ -89,13 +87,14 @@ check("thumbnail disappearing ignores stale measurement even during a composer s
 var stackCasesOK = true
 for strip in [CGFloat(0), 21, 26.5] {
     for waiting in [CGFloat(0), 32] {
-        for bar in [CGFloat(0), minimumBarHeight, thumbnailBarHeight] {
+        for bar in [CGFloat(0), minimumBarHeight, thumbnailBarHeight, 86.5] {
             let editor: CGFloat = 110
             let stack = editor + strip + waiting
             let baseline = bottomPad(inputBar: editor, barMeasured: bar) - editor
             let settled = bottomPad(inputBar: stack, barMeasured: bar) - stack
             let shrunk = bottomPad(inputBar: stack + 15, barMeasured: bar, absorbed: 15) - stack
             stackCasesOK = stackCasesOK && near(baseline, settled) && near(baseline, shrunk)
+                && near(settled - bar, 12) && near(shrunk - bar, 12)
         }
     }
 }
@@ -126,13 +125,12 @@ check("the normal observer and the re-entry fallback both measure the complete c
       && measuredStack.contains("let newH = frame.size.height")
       && measuredStack.contains("composerLiveHeight.report(newH)")
       && measuredStack.contains("inputBarHeight = newH") && area.contains("inputBarHeight: inputBarHeight,"))
-check("shadow bleed is a named constant",
-      list.contains("static let floatingBarShadowBleed: CGFloat = 8"))
-check("clearance is added only when the bar is present",
-      list.contains("let floatingBarClearance = floatingBarHeight > 0\n            ? floatingBarHeight + Self.floatingBarShadowBleed\n            : 0"))
+check("the shared clearance includes the shadow",
+      list.contains("static let composerGap: CGFloat = 12") && composerGap > shadowBleed)
+check("the overlay has no additional inter-surface spacing",
+      chat.contains("VStack(spacing: 0) {\n                            floatingToolPreview"))
 check("bottomPad keeps the composer height, natural clearance and shrink absorption",
-      list.contains("let composerGap: CGFloat = floatingBarHeight > 0 ? 24 : 12")
-      && list.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + composerGap - coord.composerShrink.absorbed"))
+      list.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarHeight + Self.composerGap - coord.composerShrink.absorbed"))
 check("growing inset re-pins only for a follower or a near-bottom reader (history is never yanked)",
       list.contains("if coord.scrollMode == .autoScrolling || wasNearBottomBefore {"))
 check("bar growth re-pins without the shrink glide (glide only when the inset shrank)",

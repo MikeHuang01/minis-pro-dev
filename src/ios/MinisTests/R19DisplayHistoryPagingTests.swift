@@ -1,12 +1,13 @@
 import XCTest
 import Foundation
 import SQLite3
+import UIKit
 @testable import Minis
 
 /// R19.2 P2/D1 — real-SQLite tests for display-history paging and in-place
 /// parts-update failure retention.
 ///
-/// Every test uses a real temporary `ChatStore(baseURL:)` backed by a real
+/// Storage tests use a real temporary `ChatStore(baseURL:)` backed by a real
 /// SQLite file, so the keyset SQL, the turn-aligning read, and the injected
 /// write failure are exercised against actual storage — not a mock.
 ///
@@ -75,6 +76,120 @@ final class R19DisplayHistoryPagingTests: XCTestCase {
     }
 
     // MARK: - Paging
+
+    // UIKit passes the measured height back with the ORIGINAL frame of the
+    // row; the latter stays unchanged until the user stops scrolling.
+    private func proposeHeight(_ height: CGFloat, in layout: MessageListLayout, at index: Int = 0) -> Bool {
+        let path = IndexPath(item: index, section: 0)
+        let old = UICollectionViewLayoutAttributes(forCellWith: path)
+        let new = UICollectionViewLayoutAttributes(forCellWith: path)
+        old.size = CGSize(width: 320, height: 100)
+        new.size = CGSize(width: 320, height: height)
+        return layout.shouldInvalidateLayout(forPreferredLayoutAttributes: new, withOriginalAttributes: old)
+    }
+
+    func testTerminalScrollbackWrapAndClearKeepLogicalIndices() {
+        for capacity in [0, 1, 3, 2000] {
+            var ring = ScrollbackRing<Int>(capacity: capacity)
+            for i in 0..<4021 { ring.append(i) }
+            XCTAssertEqual(ring.startIndex, 0)
+            XCTAssertEqual(ring.endIndex, capacity)
+            XCTAssertEqual(Array(ring), Array((4021 - capacity)..<4021))
+            XCTAssertEqual(Array(ring[(capacity / 2)..<capacity]), Array((4021 - capacity + capacity / 2)..<4021))
+            ring.removeAll()
+            XCTAssertTrue(ring.isEmpty)
+            ring.append(7)
+            XCTAssertEqual(Array(ring), capacity == 0 ? [] : [7])
+        }
+    }
+
+    func testRelayoutReusesOnlyUnchangedFrames() throws {
+        final class Rows: NSObject, UICollectionViewDataSource {
+            var count = 3
+            func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { count }
+            func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+                collectionView.dequeueReusableCell(withReuseIdentifier: "test", for: indexPath)
+            }
+        }
+        let layout = MessageListLayout()
+        let cv = UICollectionView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), collectionViewLayout: layout)
+        let rows = Rows()
+        cv.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "test")
+        cv.dataSource = rows
+        cv.reloadData()
+        for i in 0..<3 { layout.setMeasuredHeight(100, at: i) }
+        layout.prepare()
+        let first = IndexPath(item: 0, section: 0)
+        let last = IndexPath(item: 2, section: 0)
+        let prefix = try XCTUnwrap(layout.layoutAttributesForItem(at: first))
+        let oldTail = try XCTUnwrap(layout.layoutAttributesForItem(at: last))
+        let originalY = oldTail.frame.minY
+        layout.setMeasuredHeight(120, at: 1)
+        layout.prepare()
+        let tail = try XCTUnwrap(layout.layoutAttributesForItem(at: last))
+        XCTAssertTrue(layout.layoutAttributesForItem(at: first) === prefix)
+        XCTAssertFalse(tail === oldTail)
+        XCTAssertEqual(tail.frame.minY, originalY + 20)
+        XCTAssertEqual(oldTail.frame.minY, originalY)
+        rows.count = 1
+        cv.reloadData()
+        layout.prepare()
+        XCTAssertNil(layout.layoutAttributesForItem(at: last))
+        withExtendedLifetime(rows) {}
+    }
+
+    func testParkedHeightFollowsRowAcrossPrependAndDeletion() {
+        let layout = MessageListLayout()
+        let row = MessageListItem.wholeMessage(UUID())
+        let earlier = MessageListItem.wholeMessage(UUID())
+        layout.deferSelfSizing = true
+        layout.setMeasuredHeight(100, at: 0)
+        XCTAssertFalse(proposeHeight(78, in: layout))
+        XCTAssertFalse(proposeHeight(65, in: layout))
+        XCTAssertEqual(layout.deferredHeightCount, 1)
+        layout.updateCacheForSnapshot(oldIds: [row], newIds: [earlier, row])
+        XCTAssertEqual(layout.cachedHeight(at: 1), 100)
+        layout.deferSelfSizing = false
+        layout.applyDeferredHeights()
+        XCTAssertNil(layout.cachedHeight(at: 0))
+        XCTAssertEqual(layout.cachedHeight(at: 1), 65)
+        XCTAssertEqual(layout.deferredHeightCount, 0)
+
+        layout.deferSelfSizing = true
+        layout.setMeasuredHeight(100, at: 0)
+        XCTAssertFalse(proposeHeight(75, in: layout))
+        layout.updateCacheForSnapshot(oldIds: [earlier, row], newIds: [row])
+        XCTAssertEqual(layout.deferredHeightCount, 0)
+        layout.deferSelfSizing = false
+        layout.applyDeferredHeights()
+        XCTAssertEqual(layout.cachedHeight(at: 0), 65)
+    }
+
+    func testParkedHeightCannotOverwriteNewerState() {
+        let layout = MessageListLayout()
+        layout.deferSelfSizing = true
+        layout.setMeasuredHeight(100, at: 0)
+        for next in [CGFloat(100), 101, 140] {
+            XCTAssertFalse(proposeHeight(75, in: layout))
+            XCTAssertEqual(layout.deferredHeightCount, 1)
+            XCTAssertEqual(proposeHeight(next, in: layout), next > 102)
+            XCTAssertEqual(layout.deferredHeightCount, 0)
+        }
+        XCTAssertFalse(proposeHeight(65, in: layout))
+        layout.setMeasuredHeight(120, at: 0)
+        layout.applyDeferredHeights()
+        XCTAssertEqual(layout.cachedHeight(at: 0), 120)
+        layout.setMeasuredHeight(100, at: 0)
+        XCTAssertFalse(proposeHeight(70, in: layout))
+        layout.invalidateHeight(at: 0)
+        layout.applyDeferredHeights()
+        XCTAssertNil(layout.cachedHeight(at: 0))
+        layout.setMeasuredHeight(100, at: 0)
+        XCTAssertFalse(proposeHeight(70, in: layout))
+        layout.clearHeightCache()
+        layout.applyDeferredHeights()
+        XCTAssertNil(layout.cachedHeight(at: 0))
+    }
 
     func testTailPageIsBoundedAndTurnAligned() async throws {
         let sid = await makeSession()

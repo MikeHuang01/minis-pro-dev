@@ -88,6 +88,37 @@ enum ToolSheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+// Bind only the modal selection, not the whole session list or a Settings
+// deep link. Both list layouts and the hosted regression use this initializer.
+extension HomeUsageCard {
+    init(activeToolSheet: Binding<ToolSheet?>) {
+        self.init {
+            guard activeToolSheet.wrappedValue == nil else { return }
+            activeToolSheet.wrappedValue = .usage
+        }
+    }
+}
+
+struct StandaloneUsageSheet: View {
+    @Binding var activeToolSheet: ToolSheet?
+
+    func close() {
+        guard activeToolSheet == .usage else { return }
+        activeToolSheet = nil
+    }
+
+    var body: some View {
+        CompatNavigationStack {
+            UsageStatsView()
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button(AppLocalized("Done"), action: close)
+                    }
+                }
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject private var rootfsMaintenance = RootfsMaintenanceGate.shared
     /// Prefix for draft session IDs. Each new chat gets a unique suffix
@@ -675,14 +706,7 @@ struct ContentView: View {
         case .settings:
             SettingsSheet(showTerminal: $showTerminal)
         case .usage:
-            CompatNavigationStack {
-                UsageStatsView()
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            Button(AppLocalized("Done")) { activeToolSheet = nil }
-                        }
-                    }
-            }
+            StandaloneUsageSheet(activeToolSheet: $activeToolSheet)
         case .artifacts:
             ArtifactsGalleryView { activeToolSheet = nil }
         case .rootfsManagement:

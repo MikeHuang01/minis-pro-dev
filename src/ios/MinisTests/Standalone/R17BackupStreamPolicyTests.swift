@@ -147,5 +147,18 @@ do {
     print("  FAIL batch stream threw: \(error)")
 }
 
+// Rescue indexes use plain records, not envelopes. Ignore siblings, tolerate
+// individual malformed lines and retain the last mapping for duplicate paths.
+do {
+    let index = splitDir.appendingPathComponent("files.index.jsonl")
+    let values = [R17EnvelopeValue(seq: 1, text: "路径🙂"), R17EnvelopeValue(seq: 1, text: "末尾")]
+    let lines = try values.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+    try Data(lines.joined(separator: "\r\n\ninvalid\n").utf8).write(to: index)
+    try Data(lines[0].utf8).write(to: splitDir.appendingPathComponent("files.index-0002.jsonl"))
+    var seen: [R17EnvelopeValue] = []
+    try BackupJSONLStreamReader<R17EnvelopeValue>.forEachIndexRecord(at: index, chunkBytes: 2) { seen.append($0) }
+    r17Check("plain file index retains order, skips bad rows and excludes siblings", seen == values)
+} catch { r17Failures += 1; print("  FAIL plain index threw: \(error)") }
+
 print(r17Failures == 0 ? "R17BackupStreamPolicyTests passed" : "R17BackupStreamPolicyTests FAILED (\(r17Failures))")
 exit(r17Failures == 0 ? 0 : 1)

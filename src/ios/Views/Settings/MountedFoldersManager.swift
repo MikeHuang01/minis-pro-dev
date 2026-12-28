@@ -557,8 +557,8 @@ final class MountedFoldersManager {
     /// the app once "fixed" it.
     ///
     /// Bounded by construction: `resolveAndCommit` already races each bookmark
-    /// against a 5s timeout and records `.failed` rather than hanging, so the
-    /// worst case here is 5s per configured mount and never unbounded. Callers
+    /// against an 8s timeout and records `.failed` rather than joining a
+    /// blocked file-provider call. Callers
     /// that want a hard ceiling regardless of mount count should use
     /// `ensureActivated(timeout:)`.
     func ensureActivated() async {
@@ -630,18 +630,14 @@ final class MountedFoldersManager {
         let started = Date()
         // Start the pass without awaiting it, then wait on the completion flag.
         //
-        // The obvious shape — racing `await pass.value` against `Task.sleep`
-        // in a task group — does NOT work here and was measured failing: this
-        // type is `@MainActor`, so awaiting the activation task keeps handing
-        // main-actor turns back to it and the sleep never gets to win. A
-        // 0.3s deadline over 1.0s of work returned after 1.03s, i.e. the
-        // timeout was silently inert and the caller waited for the full pass
-        // anyway. Polling a flag never awaits the work, so the deadline is
-        // real (measured 0.32s for the same case).
+        // A task group would still join its child awaiting pass.value. The
+        // waiter's cancellation must not cancel the shared pass, nor keep
+        // polling with an already-cancelled sleep on the main actor.
         Task { await self.ensureActivated() }
         let deadline = Date().addingTimeInterval(max(0, timeout))
         while !didCompleteActivationPass && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)   // 50ms
+            do { try await Task.sleep(nanoseconds: 50_000_000) }
+            catch { return }
         }
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         if didCompleteActivationPass {
@@ -716,40 +712,22 @@ final class MountedFoldersManager {
                                          readableWithoutScope: readableWithoutScope)
         }
 
-        let timeoutTask = Task.detached(priority: .utility) { () -> ResolvedMountBookmark? in
-            try? await Task.sleep(nanoseconds: timeoutNanos)
-            return nil
-        }
-
-        // Race: whichever finishes first wins. We deliberately don't cancel
-        // the resolve task on timeout — `URL(resolvingBookmarkData:)` is a
-        // synchronous XPC call and cannot be cancelled; let it finish in the
-        // background and drop its result.
-        let outcome: Result<ResolvedMountBookmark, Error>? = await withTaskGroup(
-            of: ResolveOutcome.self
-        ) { group in
-            group.addTask {
-                do { return .resolved(try await resolveTask.value) }
-                catch { return .failed(error) }
+        // A group awaiting detached task handles waits for BOTH on exit, even
+        // after cancelAll(). Instead transfer ownership exactly once. The
+        // worker may outlive the deadline but cannot publish a late result.
+        let outcome: Result<ResolvedMountBookmark, Error>? = await withCheckedContinuation { continuation in
+            let race = BookmarkRace(continuation)
+            let timer = Task.detached(priority: .utility) {
+                do { try await Task.sleep(nanoseconds: timeoutNanos) }
+                catch { return }
+                race.take()?.resume(returning: nil)
             }
-            group.addTask {
-                _ = await timeoutTask.value
-                return .timedOut
-            }
-            defer { group.cancelAll() }
-            guard let first = await group.next() else { return nil }
-            switch first {
-            case .resolved(let v): return .success(v)
-            case .failed(let e): return .failure(e)
-            case .timedOut: return nil
-            }
-        }
-        if outcome == nil {
-            // The resolve task cannot be cancelled. If it eventually succeeds it
-            // will have started a security scope that no entry owns — release
-            // it when it lands instead of leaking it for the process lifetime.
-            Task.detached(priority: .utility) {
-                if let resolved = try? await resolveTask.value, resolved.scopeStarted {
+            Task.detached(priority: .userInitiated) {
+                let result = await resolveTask.result
+                timer.cancel()
+                if let waiter = race.take() {
+                    waiter.resume(returning: result)
+                } else if case .success(let resolved) = result, resolved.scopeStarted {
                     resolved.url.stopAccessingSecurityScopedResource()
                 }
             }
@@ -805,10 +783,20 @@ final class MountedFoldersManager {
         let readableWithoutScope: Bool
     }
 
-    private enum ResolveOutcome {
-        case resolved(ResolvedMountBookmark)
-        case failed(Error)
-        case timedOut
+    private final class BookmarkRace: @unchecked Sendable {
+        typealias Waiter = CheckedContinuation<Result<ResolvedMountBookmark, Error>?, Never>
+        private let lock = NSLock()
+        private var waiter: Waiter?
+
+        init(_ waiter: Waiter) { self.waiter = waiter }
+
+        func take() -> Waiter? {
+            lock.lock()
+            defer { lock.unlock() }
+            let winner = waiter
+            waiter = nil
+            return winner
+        }
     }
 
     /// Main-actor tail of `resolveAndCommit`: record the already-acquired

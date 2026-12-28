@@ -57,6 +57,7 @@ final class ShareViewModel {
         pendingItems.removeAll()
         candidates.removeAll()
         mediaPipelineGeneration &+= 1
+        let generation = mediaPipelineGeneration
 
         // Create the transfer directory once, before any copy needs it.
         if let dir = SharedContainerStore.sharedFileDirectory {
@@ -68,6 +69,7 @@ final class ShareViewModel {
             currentGroup = group
 
             for provider in attachments {
+                guard !Task.isCancelled, generation == mediaPipelineGeneration else { return }
                 if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                     await processURL(provider)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
@@ -81,6 +83,7 @@ final class ShareViewModel {
                 }
             }
         }
+        guard !Task.isCancelled, generation == mediaPipelineGeneration else { return }
         finalizeItems()
     }
 
@@ -121,6 +124,7 @@ final class ShareViewModel {
     }
 
     private func add(_ source: ShareItemRules.Candidate.Source, _ value: String) {
+        guard !Task.isCancelled else { return }
         candidates.append(.init(source: source, value: value, group: currentGroup))
     }
 
@@ -152,7 +156,7 @@ final class ShareViewModel {
 
     private func processURL(_ provider: NSItemProvider) async {
         guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier),
-              let url = item as? URL else { return }
+              !Task.isCancelled, let url = item as? URL else { return }
 
         // file:// URLs are local files — treat as file attachment, not inline text
         if url.isFileURL {
@@ -174,8 +178,9 @@ final class ShareViewModel {
     }
 
     private func processImage(_ provider: NSItemProvider) async {
-        guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) else { return }
         let generation = mediaPipelineGeneration
+        guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier),
+              !Task.isCancelled, generation == mediaPipelineGeneration else { return }
 
         // Reduce the provider's payload to a value the detached task may carry
         // BEFORE leaving the main actor. Decoding and re-encoding a full-size
@@ -287,7 +292,7 @@ final class ShareViewModel {
 
     private func processVideo(_ provider: NSItemProvider) async {
         guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.movie.identifier),
-              let url = item as? URL else { return }
+              !Task.isCancelled, let url = item as? URL else { return }
 
         let ext = url.pathExtension.lowercased()
         let suffix = ext.isEmpty ? "mov" : ext
@@ -299,7 +304,7 @@ final class ShareViewModel {
 
     private func processFile(_ provider: NSItemProvider) async {
         guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.item.identifier),
-              let url = item as? URL else { return }
+              !Task.isCancelled, let url = item as? URL else { return }
 
         let fileName = "shared-\(UUID().uuidString.prefix(8))_\(url.lastPathComponent)"
         if await Self.copy(from: url, toFileName: fileName) {
@@ -326,6 +331,7 @@ final class ShareViewModel {
             // A file the image pipeline could not read is still a valid
             // attachment; fall through to the plain copy instead of dropping it.
             if let jpegName { return jpegName }
+            guard !Task.isCancelled else { return nil }
         }
 
         let fileName = "shared-\(UUID().uuidString.prefix(8))_\(url.lastPathComponent)"

@@ -198,6 +198,13 @@ check("TextKit highlights are drawn, never written into the text", !tk.contains(
 let toolbar = source("Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift")
 check("… menu item is static (no search state in the menu key)",
       toolbar.contains("UIAction(title: AppLocalized(\"Search in Chat\")") && !toolbar.contains("searchActive"))
+let chatMenuBody = toolbar.components(separatedBy: "fileprivate static func buildMenu(key:").last ?? ""
+let originalRows = ["Open Terminal", "Open Browser", "Browse Chat Files", "Skills in Session", "MCPs in Session", "Memories in Session", "Speak Responses", "Keep Screen On", "Enable Fast Mode", "Token Usage"]
+let rowStarts = originalRows.compactMap { chatMenuBody.range(of: "AppLocalized(\"\($0)\")")?.lowerBound }
+check("preserve full vertical menu titles and keep usage after model controls",
+      rowStarts.count == originalRows.count && rowStarts == rowStarts.sorted()
+      && !chatMenuBody.contains("preferredElementSize")
+      && chatMenuBody.components(separatedBy: "coordinator.parent.onTokenUsage()").count == 2)
 check("composer hidden while searching, kept in layout",
       source("Views/Chat/AIChatView/AIChatView.swift").contains(".modifier(ChatSearchComposerHider(hidden: isChatSearchActive))"))
 let catalog = source("Localizable.xcstrings")

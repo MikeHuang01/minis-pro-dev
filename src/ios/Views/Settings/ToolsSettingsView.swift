@@ -451,6 +451,50 @@ struct ContextManagementView: View {
     }
 }
 
+/// Keep one stable last cell and let it self-size. Inserting sibling cells
+/// after a pressed last row made Form replace its bottom mask and animate
+/// its footer independently of the probe result on iOS 16.
+private struct LinuxCapabilitiesDisclosure: View {
+    let jitSupport: String
+    let refreshSupport: () -> Void
+    @State private var showDeviceCapabilities = false
+
+    private var expansion: Binding<Bool> {
+        Binding(get: { showDeviceCapabilities }, set: { expanded in
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showDeviceCapabilities = expanded }
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expansion.wrappedValue = !showDeviceCapabilities
+            } label: {
+                HStack(spacing: 8) {
+                    Text(AppLocalized("Device Capabilities")).foregroundColor(.primary)
+                    Spacer(minLength: 0)
+                    LinuxRowAccessory(symbol: showDeviceCapabilities ? "chevron.down" : "chevron.forward")
+                        .imageScale(.small).fontWeight(.semibold)
+                }
+            }
+            .buttonStyle(LinuxActionStyle())
+            .accessibilityRepresentation {
+                DisclosureGroup(isExpanded: expansion) {
+                    EmptyView()
+                } label: {
+                    Text(AppLocalized("Device Capabilities"))
+                }
+            }
+            if showDeviceCapabilities {
+                LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
+            }
+        }
+        .listRowInsets(LinuxActionStyle.insets)
+    }
+}
+
 struct ToolsSettingsView: View {
     /// [T-env-tag-refresh] Re-renders the Runtime Environment picker when the
     /// device-environment probe lands after this page was opened.
@@ -472,7 +516,6 @@ struct ToolsSettingsView: View {
     @State private var jitSupportRevision: UInt = 0
     @State private var checkSetupAfterSelection = false
     @State private var showJITSetup = false
-    @State private var showDeviceCapabilities = false
     /// Only the lightweight route is stored here. The destination view is
     /// created by the sheet builder after the user taps one of its rows.
     @State private var runtimeDestination: RuntimeEnvironmentDestination?
@@ -533,32 +576,7 @@ struct ToolsSettingsView: View {
                     }
                 }
                 RuntimeJITRegionUsageView()
-                Button {
-                    // iOS 16 animates the old bottom corners through the first
-                    // inserted row. Commit the new section shape atomically.
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { showDeviceCapabilities.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(AppLocalized("Device Capabilities")).foregroundColor(.primary)
-                        Spacer(minLength: 0)
-                        LinuxRowAccessory(symbol: showDeviceCapabilities ? "chevron.down" : "chevron.forward")
-                            .imageScale(.small).fontWeight(.semibold)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.automatic)
-                .accessibilityRepresentation {
-                    DisclosureGroup(isExpanded: $showDeviceCapabilities) {
-                        EmptyView()
-                    } label: {
-                        Text(AppLocalized("Device Capabilities"))
-                    }
-                }
-                if showDeviceCapabilities {
-                    LinuxDeviceCapabilities(jitSupport: jitStatusText, refreshSupport: refreshJITSupport)
-                }
+                LinuxCapabilitiesDisclosure(jitSupport: jitStatusText, refreshSupport: refreshJITSupport)
             } header: {
                 Text(AppLocalized("Linux Acceleration"))
             } footer: {

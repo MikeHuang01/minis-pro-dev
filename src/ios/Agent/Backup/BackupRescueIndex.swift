@@ -89,13 +89,14 @@ struct BackupRescueIndex: Codable {
                       fileIndexURL: URL,
                       sessions: [SessionSummary]) -> BackupRescueIndex {
         var categoryByPath: [String: String] = [:]
-        if let data = try? Data(contentsOf: fileIndexURL) {
-            let decoder = JSONDecoder()
-            for line in data.split(separator: 0x0A) where !line.isEmpty {
-                guard let e = try? decoder.decode(BackupFileIndexEntry.self, from: Data(line))
-                else { continue }
-                categoryByPath[e.path] = e.category
+        // Avoid retaining the entire file and a slice per row alongside the
+        // category map. Keep the previous all-unknown fallback on I/O error.
+        do {
+            try BackupJSONLStreamReader<BackupFileIndexEntry>.forEachIndexRecord(at: fileIndexURL) { entry in
+                categoryByPath[entry.path] = entry.category
             }
+        } catch {
+            categoryByPath.removeAll()
         }
 
         let blobs = blobIndex.map {

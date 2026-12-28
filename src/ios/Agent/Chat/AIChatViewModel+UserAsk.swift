@@ -164,7 +164,7 @@ extension AIChatViewModel {
 
     /// Human-readable, untrusted conversation text. It is intentionally NOT the
     /// hidden internal reminder and is never classified as an app nudge.
-    static let userAskRetryDraftKey = "Please ask the last unanswered question again with user_ask. Ask only; do not run commands or make changes. This message is not an answer or authorization."
+    static let userAskRetryDraftKey: StaticString = "Please ask the last unanswered question again with user_ask. Ask only; do not run commands or make changes. This message is not an answer or authorization."
 
     /// Start following `isProcessing` for the Retry offer (idempotent, held
     /// by UserAskRetryStore), and refresh it now. Called once the session has

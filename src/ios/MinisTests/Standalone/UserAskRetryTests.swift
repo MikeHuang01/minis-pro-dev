@@ -129,7 +129,7 @@ print("\n4. Source guards")
 check("the card prepares a visible, non-executing composer draft",
       card.contains("prepareUserAskRetryDraft(leadToolUseId: id)")
       && userAsk.contains("inputText = AppLocalized(Self.userAskRetryDraftKey)")
-      && userAsk.contains("static let userAskRetryDraftKey = ")
+      && userAsk.contains("static let userAskRetryDraftKey: StaticString = ")
       && !userAsk.contains("inputText = RawMessage.userAskRetryNudgeText")
       && userAsk.contains("requestUserAskRetryFocusSignal.send()")
       && userAsk.contains("ensureModelHistoryLoaded(reason: \"prepareUserAskRetryDraft\")")

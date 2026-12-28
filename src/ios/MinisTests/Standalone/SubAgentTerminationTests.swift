@@ -280,7 +280,9 @@ check("closing request: helpers only, once, not after a stop or a refusal, not o
       && closing.contains("assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty"))
 check("…withdraws the tools and sends the hidden nudge, persisted",
       closing.contains("tools = []") && closing.contains("RawMessage.helperClosingNudgeText")
-      && closing.contains("await persistAgentMessage(nudge)") && closing.contains("helperClosingAttempted = true"))
+      && closing.contains("let nudgeIdx = agentHistory.count") && closing.contains("agentHistory.append(nudge)")
+      && closing.contains("await persistAgentMessage(nudge, historyIndex: nudgeIdx), nudgeIdx < agentHistory.count")
+      && closing.contains("agentHistory[nudgeIdx].dbMessageId = pid") && closing.contains("helperClosingAttempted = true"))
 check("…sits on the no-tool exit, before the run ends",
       (loop.range(of: "Agent loop ending — no tool calls.")?.lowerBound ?? loop.endIndex)
         < (loop.range(of: "// [T-subagent-termination] A sub agent whose turn ended with")?.lowerBound ?? loop.startIndex))
@@ -333,8 +335,16 @@ check("cancelled wrap-up cannot stop a newer command or cancel a reused child",
       && runner.contains("if await !Self.awaitHelperWrapUp(child, childId: childId) {\n                    guard !Task.isCancelled else { return }"))
 check("background mode: same, before cancel()",
       bgCut.contains("child.helperStoppedForTimeout = true\n                    child.cancel()"))
-check("the flag is reset when a run starts, fresh and resumed",
-      runner.components(separatedBy: "child.helperStoppedForTimeout = false   // [T-subagent-timeout-reason] fresh run\n        let outcome = child.submitProgrammaticPrompt(").count - 1 == 2)
+let runStatements = runner.components(separatedBy: "\n").map {
+    $0.components(separatedBy: "//")[0].trimmingCharacters(in: .whitespaces)
+}.filter { !$0.isEmpty }
+let resetSubmissions = zip(runStatements, runStatements.dropFirst()).compactMap { pair -> String? in
+    pair.0 == "child.helperStoppedForTimeout = false" ? pair.1 : nil
+}
+check("the flag is reset immediately before both fresh and resumed submissions",
+      resetSubmissions.count == 2
+      && resetSubmissions[0].hasPrefix("let outcome = child.submitProgrammaticPrompt(prompt,")
+      && resetSubmissions[1].hasPrefix("let outcome = child.submitProgrammaticPrompt(Self.helperResumeNotice,"))
 check("the termination record is told who stopped it",
       termSrc.contains("stoppedForTimeout: child.helperStoppedForTimeout, budgetExpired: budgetExpired,"))
 check("classify checks the timeout stop before userCancelled",

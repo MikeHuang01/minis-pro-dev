@@ -70,13 +70,14 @@ struct RuntimeJITCapability: Equatable {
 
     /// A selection or a successful capability probe is never proof of execution.
     enum LiveState: Equatable, Sendable {
-        case waiting, gadgets, aotOnly, unknown
+        case waiting, pendingInitialization, gadgets, aotOnly, unknown
         case active(RegionUsage)
 
         static func read(_ report: String, booted: Bool) -> Self {
             guard booted else { return .waiting }
             let first = report.prefix(while: { !$0.isNewline })
             switch String(first) {
+            case "mode: pending initialization": return .pendingInitialization
             case "mode: off (gadgets only)": return .gadgets
             case "mode: AOT images only (no executable memory)": return .aotOnly
             case "mode: JIT", "mode: JIT, position-independent":

@@ -1319,7 +1319,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 // footer height applied to a new text block), leading to overlap.
                 if !inserted.isEmpty, let layout = snapshotLayout {
                     for item in inserted {
-                        if let idx = newItems.firstIndex(of: item) {
+                        if let idx = snapshot.indexOfItem(item) {
                             layout.invalidateHeight(at: idx)
                         }
                     }

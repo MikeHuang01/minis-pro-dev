@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import SwiftUI
+import AVFoundation
 
 // MARK: - VoiceProviderResolver
 //
@@ -653,5 +654,120 @@ enum VoiceProviderResolver {
             return "\(entry.model.displayName) · \(inst.label)"
         }
         return entry.model.displayName
+    }
+}
+
+// The shell command uses the same validated Voice Input selection as chat.
+// Never resolve a general chat provider or a raw URL from command arguments.
+@objc(MinisSpeechProviderBridge)
+@MainActor public final class MinisSpeechProviderBridge: NSObject {
+    @objc public static func acquireCommandMic() -> Bool {
+        let coordinator = AudioSessionCoordinator.shared
+        guard !coordinator.isCapturing, !VoiceModePreference.shared.isCapturing else { return false }
+        BackgroundKeepAliveManager.shared.suspendSilentAudioForMedia(caller: "apple-speech")
+        guard coordinator.beginAndWait(.commandCapture), AudioSessionCoordinator.lastApplyError == nil else {
+            releaseCommandMic()
+            return false
+        }
+        return true
+    }
+
+    @objc public static func releaseCommandMic() {
+        AudioSessionCoordinator.shared.end(.commandCapture)
+        BackgroundKeepAliveManager.shared.resumeSilentAudioForMedia(caller: "apple-speech")
+    }
+
+    @objc public static func chatHasMicrophone() -> Bool {
+        AudioSessionCoordinator.shared.chatHasMicrophone || VoiceModePreference.shared.isCapturing
+    }
+
+    @objc public static func configuredInputLabel() -> String? {
+        guard let entry = VoiceProviderResolver.resolvedInputEntry(),
+              !VoiceProviderResolver.isSystemEntry(entry.providerInstanceId) else { return nil }
+        return VoiceProviderResolver.inputModelLabel()
+    }
+
+    private let entry: ModelEntry
+    private let provider: any VoiceInputCapable
+    @objc(initWithSelection:) public init?(_ selected: Bool) {
+        guard selected, let entry = VoiceProviderResolver.resolvedInputEntry(),
+              !VoiceProviderResolver.isSystemEntry(entry.providerInstanceId),
+              let provider = VoiceProviderResolver.inputProvider(for: entry) else { return nil }
+        self.entry = entry
+        self.provider = provider
+        super.init()
+    }
+
+    // Decode only the audio track, not metadata, video, or arbitrary bytes from
+    // a user-supplied path. Bound the decoded payload even for dishonest headers.
+    private nonisolated static func wav(_ url: URL) throws -> Data {
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .audio).first else { throw VoiceProviderError.noAudioData }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw VoiceProviderError.noAudioData }
+        reader.add(output)
+        guard reader.startReading() else { throw VoiceProviderError.noAudioData }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        var bytes = Data(count: 44)
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { throw VoiceProviderError.noAudioData }
+            let n = CMBlockBufferGetDataLength(block), offset = bytes.count
+            guard n > 0, n <= 44 + 32000 * 600 - offset else { throw VoiceProviderError.noAudioData }
+            bytes.count += n
+            let status = bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: n, destination: raw.baseAddress!.advanced(by: offset))
+            }
+            guard status == 0 else { throw VoiceProviderError.noAudioData }
+        }
+        guard reader.status == .completed, bytes.count > 44 else { throw VoiceProviderError.noAudioData }
+        var header = Data("RIFF".utf8)
+        func put<T: FixedWidthInteger>(_ x: T) {
+            withUnsafeBytes(of: x.littleEndian) { header.append(contentsOf: $0) }
+        }
+        put(UInt32(bytes.count - 8)); header.append(contentsOf: "WAVEfmt ".utf8)
+        put(UInt32(16)); put(UInt16(1)); put(UInt16(1)); put(UInt32(16000)); put(UInt32(32000))
+        put(UInt16(2)); put(UInt16(16)); header.append(contentsOf: "data".utf8); put(UInt32(bytes.count - 44))
+        bytes.replaceSubrange(0..<44, with: header)
+        return bytes
+    }
+
+    @objc(transcribeURL:language:progress:completion:)
+    public func transcribe(_ url: URL, language: String?, progress: Progress,
+                    completion: @escaping (String?, String?, String?) -> Void) {
+        let job = Task { @MainActor in
+            defer { progress.cancellationHandler = nil }
+            guard !progress.isCancelled else { return }
+            let decoder = Task.detached(priority: .userInitiated) { try Self.wav(url) }
+            let audio: Data
+            do {
+                audio = try await withTaskCancellationHandler(operation: { try await decoder.value }, onCancel: { decoder.cancel() })
+            } catch {
+                completion(nil, nil, "Cannot decode this audio or it exceeds 10 minutes. No audio was sent.")
+                return
+            }
+            guard !progress.isCancelled, !Task.isCancelled else { return }
+            guard VoiceProviderResolver.resolvedInputEntry()?.id == self.entry.id else {
+                completion(nil, nil, "Voice Input changed. No audio was sent.")
+                return
+            }
+            let request = VoiceInputRequest(audioData: audio, model: self.entry.model.id,
+                                            language: language, resolvedModel: self.entry.model)
+            do {
+                let result = try await self.provider.transcribe(request)
+                guard !progress.isCancelled else { return }
+                completion(result.text, result.language, nil)
+            } catch {
+                // Provider error bodies can contain private headers or audio.
+                completion(nil, nil, "Voice Input transcription failed. The configured provider may have received audio.")
+            }
+        }
+        progress.cancellationHandler = { job.cancel() }
+        if progress.isCancelled { job.cancel() }
     }
 }

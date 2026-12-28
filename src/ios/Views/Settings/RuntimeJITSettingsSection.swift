@@ -248,49 +248,76 @@ struct RuntimeJITRegionUsageView: View {
     @State private var isRefreshing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(AppLocalized("JIT runtime"))
-                Spacer(minLength: 6)
-                Text(status).foregroundColor(statusColor).multilineTextAlignment(.trailing)
-                Button {
-                    Task { await refresh() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+        // Let Form supply the row hit area, margins and separator. A 44pt button
+        // inside the row pushed the glyph inward and enlarged the row itself.
+        Button {
+            Task { await refresh() }
+        } label: {
+            HStack(spacing: 8) {
+                reading(AppLocalized("JIT runtime")) {
+                    HStack(spacing: 6) {
+                        Circle().fill(statusColor).frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                        Text(status)
+                    }
                 }
-                .buttonStyle(.borderless)
-                .disabled(isRefreshing)
-                .accessibilityLabel(Text(AppLocalized("Refresh JIT status")))
+                Image(systemName: "arrow.clockwise")
+                    .font(.body).foregroundStyle(.tint)
+                    .frame(minWidth: 22)
+                    .accessibilityHidden(true)
             }
-            if case .active(let usage) = live {
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.automatic)
+        .disabled(isRefreshing)
+        .accessibilityLabel(Text(AppLocalized("Refresh JIT status")))
+        .accessibilityValue(Text(status))
+        .task(id: mode) { await refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task { await refresh() }
+        }
+
+        if case .active(let usage) = live {
+            VStack(alignment: .leading, spacing: 5) {
                 if usage.isFull {
-                    Text(String(format: AppLocalized("%d MB capacity · allocation failed"), usage.capacityMB))
+                    reading(AppLocalized("Code Region")) {
+                        Text(String(format: AppLocalized("%d MB capacity · allocation failed"), usage.capacityMB))
+                    }
                     Text(AppLocalized("A code block fell back to the gadget engine. Exact usage is unavailable until restart."))
                         .font(.footnote).foregroundColor(.secondary)
                 } else {
                     let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)
-                    HStack {
-                        Text(AppLocalized("Code Region"))
-                        Spacer(minLength: 6)
+                    reading(AppLocalized("Code Region")) {
                         Text(String(format: AppLocalized("%.1f / %d MB · %.0f%%"), usage.usedMB, usage.capacityMB, fraction * 100))
-                            .monospacedDigit().multilineTextAlignment(.trailing)
+                            .monospacedDigit()
                     }
                     ProgressView(value: fraction).accessibilityHidden(true)
                 }
-            } else if live == .gadgets || live == .aotOnly {
-                HStack {
-                    Text(AppLocalized("Code Region"))
-                    Spacer(minLength: 6)
-                    Text(AppLocalized("Not allocated")).foregroundColor(.secondary)
-                }
+            }
+        } else if live == .gadgets || live == .aotOnly {
+            reading(AppLocalized("Code Region")) {
+                Text(AppLocalized("Not allocated"))
             }
         }
-        .padding(.bottom, 6)
-        .task(id: mode) { await refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            Task { await refresh() }
+    }
+
+    // Measure the unwrapped pair before accepting the horizontal layout. Longer
+    // translations and Dynamic Type can then use the full width on two lines.
+    private func reading<Value: View>(_ title: String, @ViewBuilder value: () -> Value) -> some View {
+        let label = Text(title).font(.body).foregroundColor(.primary)
+        let detail = value().font(.subheadline).foregroundColor(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                label.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 12)
+                detail.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                label
+                detail
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -300,6 +327,7 @@ struct RuntimeJITRegionUsageView: View {
         case .gadgets: return AppLocalized("Off · gadget engine")
         case .aotOnly: return AppLocalized("Off · AOT only")
         case .waiting: return AppLocalized("Waiting for Linux")
+        case .pendingInitialization: return AppLocalized("Awaiting JIT initialization")
         case .unknown: return AppLocalized("Status unavailable")
         case nil: return AppLocalized("Checking…")
         }

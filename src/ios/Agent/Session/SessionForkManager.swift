@@ -70,6 +70,16 @@ final class SessionForkManager {
 
     // MARK: - Duplicate Local Session
 
+    /// Copy local replay metadata verbatim, never adopt the current provider.
+    static func localCopy(of msg: RawMessage, id: String, sessionId: String) -> RawMessage {
+        RawMessage(id: id, sessionId: sessionId, role: msg.role, parts: msg.parts,
+                   createdAt: msg.createdAt, tokenUsage: msg.tokenUsage,
+                   reasoningContent: msg.reasoningContent, streamInterruptCount: msg.streamInterruptCount,
+                   modelId: msg.modelId, modelDisplayName: msg.modelDisplayName,
+                   providerType: msg.providerType, reasoningEchoJSON: msg.reasoningEchoJSON,
+                   providerInstanceId: msg.providerInstanceId)
+    }
+
     /// Duplicate a local session (same as fork but reads from main tables).
     func duplicateSession(sessionId: String) async -> ChatSession? {
         let store = ChatStore.shared
@@ -119,16 +129,7 @@ final class SessionForkManager {
         var messageAppendFailed = false
         for msg in messages {
             let newId = UUID().uuidString
-            let newMsg = RawMessage(
-                id: newId,
-                sessionId: newSession.id,
-                role: msg.role,
-                parts: msg.parts,
-                createdAt: msg.createdAt,
-                tokenUsage: msg.tokenUsage,
-                reasoningContent: msg.reasoningContent,
-                streamInterruptCount: msg.streamInterruptCount
-            )
+            let newMsg = Self.localCopy(of: msg, id: newId, sessionId: newSession.id)
             if await store.appendMessage(newMsg) {
                 oldToNewMessageId[msg.id] = newId
                 copiedMessageCount += 1

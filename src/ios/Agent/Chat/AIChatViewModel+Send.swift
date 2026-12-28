@@ -844,7 +844,10 @@ extension AIChatViewModel {
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
         // R19.5 P2: needs the complete model history (Continue injection etc.).
-        if deferUntilModelHistoryReady({ [weak self] in self?.resume() }) { return }
+        if deferUntilModelHistoryReady({ [weak self] in self?.resume() }, onFailure: { [weak self] in
+            guard let self, !self.isProcessing, self.canResume else { return }
+            self.errorMessage = AppLocalized("Could not start the interrupted task. Tap Resume to try again.")
+        }) { return }
         settlePendingStop(before: "resume")  // [T-stop-cleanup-before-new-turn]
         // The footer is only offered while idle. Treat the tap as an atomic
         // claim before any async work so duplicate taps cannot inject multiple
@@ -935,6 +938,8 @@ extension AIChatViewModel {
         // Inject a "Continue" user message only when history ends with assistant
         // (Case 2a: text streaming cancel). For Case 1 (tool cancel), history already
         // ends with tool_result (user role) and is valid for the next API call.
+        let resumeGeneration = sessionGeneration
+        let resumeSession = sessionId
         if agentHistory.last?.role == .assistant {
             let continueMsg = AgentMessage(role: .user, parts: [
                 .text("<system-reminder>The user stopped the previous response but now wants to continue. Pick up exactly where you left off.</system-reminder>")
@@ -942,8 +947,10 @@ extension AIChatViewModel {
             let continueIdx = agentHistory.count
             agentHistory.append(continueMsg)
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let pid = await self.persistAgentMessage(continueMsg, historyIndex: continueIdx), continueIdx < self.agentHistory.count {
+                guard let self, self.sessionId == resumeSession, self.sessionGeneration == resumeGeneration else { return }
+                if let pid = await self.persistAgentMessage(continueMsg, historyIndex: continueIdx),
+                   self.sessionId == resumeSession, self.sessionGeneration == resumeGeneration,
+                   continueIdx < self.agentHistory.count {
                     self.agentHistory[continueIdx].dbMessageId = pid
                 }
             }
@@ -957,7 +964,10 @@ extension AIChatViewModel {
         clearSupersededErrors(reason: "resume", keeping: lastMsg)
         let existingMsgIdx = messages.count - 1
         let existingBlockCount = lastMsg.blocks.count
-        let resumeGeneration = sessionGeneration
+        // A second Stop collects from prevCommittedBlockCount. The original
+        // fragment is already in history; never append it a second time, even
+        // when Stop lands while waiting for the session slot or first token.
+        prevCommittedBlockCount = existingBlockCount
         let resumeMessageId = lastMsg.id
         let existingBlockContents = lastMsg.blocks.map(\.content)
         isProcessing = true

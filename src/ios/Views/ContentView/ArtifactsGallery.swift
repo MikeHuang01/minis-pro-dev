@@ -82,7 +82,7 @@ enum ArtifactKind: String, CaseIterable {
     init(ext: String) {
         switch ext {
         case "html", "htm", "svg": self = .page
-        case "md", "markdown", "txt", "pdf", "doc", "docx", "rtf", "csv", "xlsx", "pptx", "key", "pages", "numbers":
+        case "md", "markdown", "txt", "pdf", "doc", "docx", "rtf", "csv", "tsv", "xlsx", "pptx", "key", "pages", "numbers":
             self = .document
         case "png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "tiff":
             self = .image
@@ -567,6 +567,10 @@ private struct ArtifactDetailView: View {
             Group {
                 if record.kind == .page {
                     ArtifactWebView(url: record.hostURL)
+                } else if DelimitedTextDocument.supports(record.hostURL) {
+                    DelimitedTextPreview(url: record.hostURL)
+                } else if ArchivePreview.supports(record.hostURL.lastPathComponent) {
+                    ArchivePreview(url: record.hostURL)
                 } else {
                     ArtifactQuickLook(url: record.hostURL)
                 }

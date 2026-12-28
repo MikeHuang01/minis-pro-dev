@@ -42,7 +42,7 @@ func floatingBarClearance(measured: CGFloat, bleed: CGFloat = shadowBleed) -> CG
     measured > 0 ? measured + bleed : 0
 }
 func bottomPad(inputBar: CGFloat, barMeasured: CGFloat, absorbed: CGFloat = 0) -> CGFloat {
-    inputBar + floatingBarClearance(measured: barMeasured) + 24 - absorbed
+    inputBar + floatingBarClearance(measured: barMeasured) + (barMeasured > 0 ? 24 : 12) - absorbed
 }
 func insetBarHeight(measured: CGFloat, hasBar: Bool) -> CGFloat {
     guard hasBar else { return 0 }
@@ -50,8 +50,8 @@ func insetBarHeight(measured: CGFloat, hasBar: Bool) -> CGFloat {
 }
 
 print("[1] Bar hidden → plain composer inset keeps natural clearance")
-check("no bar: inset keeps 24pt natural clearance",
-      near(bottomPad(inputBar: 110, barMeasured: 0), 134))
+check("no bar: inset keeps only 12pt composer clearance",
+      near(bottomPad(inputBar: 110, barMeasured: 0), 122))
 check("no bar: no shadow bleed is reserved",
       near(floatingBarClearance(measured: 0), 0))
 check("hidden bar reports 0 even if a stale measurement lingers",
@@ -60,8 +60,8 @@ check("hidden bar reports 0 even if a stale measurement lingers",
 print("[2] Bar visible → bar + shadow bleed + breathing room")
 check("collapsed bar (38pt): inset clears bar, bleed and natural 24pt gap",
       near(bottomPad(inputBar: 110, barMeasured: minimumBarHeight), 110 + 38 + 8 + 24))
-check("bar adds its height and bleed to the 24pt no-bar clearance",
-      bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0) == 38 + shadowBleed)
+check("bar adds its height, shadow bleed and extra breathing room",
+      bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0) == 38 + shadowBleed + 12)
 check("with preview thumbnail the taller bar is used",
       near(bottomPad(inputBar: 110, barMeasured: thumbnailBarHeight), 110 + 65 + 8 + 24))
 check("thumbnail toggle changes the inset by exactly the bar growth",
@@ -78,9 +78,11 @@ check("first-frame inset already clears the bar",
 print("[4] Composer shrink absorption still composes with the bar clearance")
 check("absorbed shrink is subtracted from the total",
       near(bottomPad(inputBar: 110, barMeasured: 38, absorbed: 12), 110 + 38 + 8 + 24 - 12))
-check("bar disappearing releases only bar-specific space, leaving 24pt natural gap",
-      near(bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0), 38 + 8)
-      && near(bottomPad(inputBar: 110, barMeasured: 0) - 110, 24))
+check("bar disappearing releases bar-specific space, leaving 12pt natural gap",
+      near(bottomPad(inputBar: 110, barMeasured: 38) - bottomPad(inputBar: 110, barMeasured: 0), 38 + 8 + 12)
+      && near(bottomPad(inputBar: 110, barMeasured: 0) - 110, 12))
+check("thumbnail disappearing ignores stale measurement even during a composer shrink",
+      near(bottomPad(inputBar: 110, barMeasured: insetBarHeight(measured: 65, hasBar: false), absorbed: 15), 107))
 
 // MARK: - Source pins
 let list = source("Agent/MessageList/CollectionViewMessageListV3/CollectionViewMessageListV3.swift")
@@ -99,7 +101,8 @@ check("shadow bleed is a named constant",
 check("clearance is added only when the bar is present",
       list.contains("let floatingBarClearance = floatingBarHeight > 0\n            ? floatingBarHeight + Self.floatingBarShadowBleed\n            : 0"))
 check("bottomPad keeps the composer height, natural clearance and shrink absorption",
-      list.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 24 - coord.composerShrink.absorbed"))
+      list.contains("let composerGap: CGFloat = floatingBarHeight > 0 ? 24 : 12")
+      && list.contains("let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + composerGap - coord.composerShrink.absorbed"))
 check("growing inset re-pins only for a follower or a near-bottom reader (history is never yanked)",
       list.contains("if coord.scrollMode == .autoScrolling || wasNearBottomBefore {"))
 check("bar growth re-pins without the shrink glide (glide only when the inset shrank)",
@@ -150,6 +153,11 @@ check("bar still sits in the composer overlay stack above the input bar",
       chat.contains("floatingToolPreview\n                                // [T-in-chat-search] Leaves with the composer while searching."))
 
 print("[8] Safe retry for an interrupted plain-text tail")
+let banner = between(footer, "private var resumeBanner: some View {", "/// [T-usage-capsule-time]") ?? ""
+check("compact interruption controls keep independent 44pt minimum tap targets outside the visible capsules",
+      banner.components(separatedBy: ".padding(.horizontal, 12).padding(.vertical, 6)").count == 3
+      && banner.components(separatedBy: ".clipShape(Capsule())\n                    .frame(minWidth: 44, minHeight: 44)\n                    .contentShape(Rectangle())").count == 3
+      && banner.contains(".padding(.horizontal, 10).padding(.vertical, 2)"))
 check("Resume remains separate and Retry is shown only for a non-empty all-text assistant reply",
       footer.contains("static func canSafelyRetryPlainReply(_ message: ChatMessage) -> Bool")
       && footer.contains("message.blocks.allSatisfy")

@@ -311,6 +311,60 @@ final class BackupMessageRoundTripTests: XCTestCase {
 
     // MARK: - reasoningEcho gate
 
+    func testLocalResponsesEchoSurvivesSQLiteCopyAndCompactedTailButNotExport() async throws {
+        await createSession()
+        let echo = ReasoningEcho(providerKind: "openai-responses", modelId: "model-a",
+                                 upstreamIdentity: "relay-a", mintingInstanceId: "account-a",
+                                 items: [.openaiReasoning(id: "rs_1", encryptedContent: "opaque+/=", summary: ["s"]),
+                                         .openaiReasoning(id: "rs_2", encryptedContent: nil, summary: [])])
+        let wire = try XCTUnwrap(echo.persistableJSON)
+        var row = RawMessage(id: mid, sessionId: sid, role: .assistant, parts: parts("answer"), createdAt: Date())
+        row.reasoningEchoJSON = wire
+        row.providerInstanceId = "account-a"
+        let written = await store.appendMessage(row)
+        XCTAssertTrue(written)
+        let reopened = ChatStore(baseURL: root.appendingPathComponent("MinisChat", isDirectory: true))
+        let rows = await reopened.loadMessages(sessionId: sid)
+        let stored = try XCTUnwrap(rows.first)
+        let copied = SessionForkManager.localCopy(of: stored, id: "new-id", sessionId: "new-sid")
+        XCTAssertEqual(copied.reasoningEchoJSON, wire)
+        XCTAssertEqual(copied.providerInstanceId, "account-a")
+        var assistant = copied.toAgentMessage { _ in URL(fileURLWithPath: "/unused") }
+        assistant.dbMessageId = copied.id
+        var marker = CompactMarker(id: "mk", sessionId: copied.sessionId, summary: "summary",
+                                   firstKeptSortOrder: 0, compactedCount: 1, createdAt: Date(),
+                                   uiBoundarySortOrder: nil, boundaryMessageId: "before",
+                                   firstKeptMessageId: nil, lastCompactedMessageId: "before")
+        marker.version = 2
+        var before = AgentMessage(role: .user, parts: [.text("pre")])
+        before.dbMessageId = "before"
+        let helpers = AIChatViewModel.EffectiveHistoryHelpers(
+            walkBack: { i, _, _ in .init(priorIdx: 0, userTextTurnsFound: 1, messageCount: i + 1, stopReason: "reachedStart") },
+            nthFromLastUserText: { _ in nil }, trimWarmUp: { warm, _, _ in (warm, true) })
+        var drop: [String: Int] = [:]
+        let compacted = AIChatViewModel.effectiveHistory([before, AgentMessage(role: .user, parts: [.text("q")]), assistant],
+                                                        marker: marker, warmUpDrop: &drop, helpers: helpers)
+        let restored = try XCTUnwrap(compacted.last?.reasoningEcho)
+        XCTAssertEqual(restored.items.count, 2)
+        guard case .openaiReasoning(let id, let blob, let summary)? = restored.items.first else {
+            return XCTFail("missing item")
+        }
+        XCTAssertEqual(id, "rs_1")
+        XCTAssertEqual(blob, "opaque+/=")
+        XCTAssertEqual(summary, ["s"])
+        XCTAssertTrue(restored.permitsEncryptedReplay(upstream: "relay-a", instance: "account-a"))
+        XCTAssertFalse(restored.permitsEncryptedReplay(upstream: "relay-b", instance: "account-a"))
+        XCTAssertFalse(restored.permitsEncryptedReplay(upstream: "relay-a", instance: "account-b"))
+        XCTAssertFalse(restored.permitsEncryptedReplay(upstream: "relay-a", instance: nil))
+        let exported = try XCTUnwrap(BackupMessageRecord(message: stored, updatedAt: Date()).reasoningEchoJSON)
+        XCTAssertFalse(exported.contains("opaque"))
+        XCTAssertTrue(exported.contains("rs_1"))
+        XCTAssertNil(BackupMessageRecord.validatedReasoningEchoForRestore(wire))
+        XCTAssertEqual(BackupMessageRecord.validatedReasoningEchoForRestore(exported), exported)
+        let head = try XCTUnwrap(ReasoningEcho(persistedJSON: exported))
+        XCTAssertFalse(head.permitsEncryptedReplay(upstream: "relay-a", instance: "account-a"))
+    }
+
     func testReasoningEchoGateAcceptsPersistableHead() {
         let echo = makeEchoJSON(providerKind: "openai-responses", modelId: "gpt-5.6-sol",
                                 upstream: "relay-a", id: "rs_1")
@@ -318,8 +372,7 @@ final class BackupMessageRoundTripTests: XCTestCase {
     }
 
     func testReasoningEchoGateRejectsEncryptedPayload() {
-        // `encrypted_content` must never be resurrected from a package: the app
-        // only ever persists the id/summary head.
+        // An untrusted package must never introduce a local opaque payload.
         let withEncrypted = """
         {"providerKind":"openai-responses","modelId":"gpt-5.6-sol",
          "upstreamIdentity":"relay-a",

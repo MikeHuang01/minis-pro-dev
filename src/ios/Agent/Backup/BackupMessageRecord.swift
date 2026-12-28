@@ -62,7 +62,7 @@ struct BackupMessageRecord: Codable {
     var providerType: String?
     var providerInstanceId: String?
     // [T-responses-echo-persist] The persistable reasoning head (never the
-    // encrypted payload — see `ReasoningEcho.persistableJSON`). Restored only
+    // encrypted payload — see `ReasoningEcho.portableHeadJSON`). Restored only
     // when it validates; see `validatedReasoningEchoForRestore`.
     var reasoningEchoJSON: String?
 
@@ -161,7 +161,7 @@ struct BackupMessageRecord: Codable {
             modelDisplayName: message.modelDisplayName,
             providerType: message.providerType,
             providerInstanceId: message.providerInstanceId,
-            reasoningEchoJSON: message.reasoningEchoJSON)
+            reasoningEchoJSON: Self.portableEcho(message.reasoningEchoJSON))
     }
 }
 
@@ -195,6 +195,22 @@ extension BackupMessageRecord {
 // MARK: - reasoningEcho restore gate (pure, unit-testable)
 
 extension BackupMessageRecord {
+    private static func portableEcho(_ json: String?) -> String? {
+        guard let json, let echo = ReasoningEcho(persistedJSON: json) else { return nil }
+        // Preserve original head-only package bytes. Regenerate local items
+        // without the opaque value or its device-specific instance binding.
+        if echo.mintingInstanceId != nil || !isHeadOnly(json) { return echo.portableHeadJSON }
+        return json
+    }
+
+    private static func isHeadOnly(_ json: String) -> Bool {
+        // Check decoded keys too: a JSON escape can hide an encrypted field
+        // from a substring-only check.
+        guard let root = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let items = root["items"] as? [[String: Any]] else { return false }
+        return items.allSatisfy { $0["encryptedContent"] == nil && $0["encrypted_content"] == nil }
+    }
+
     /// Decide whether the carried `reasoningEchoJSON` may be written back.
     ///
     /// The rules mirror what the provider layer already enforces at request
@@ -203,8 +219,7 @@ extension BackupMessageRecord {
     ///  1. Nothing to restore when the field is absent (old package) — the
     ///     caller then preserves whatever the local row already holds.
     ///  2. Reject anything that looks like a persisted ENCRYPTED payload. The
-    ///     app only ever persists the id/summary head
-    ///     (`ReasoningEcho.persistableJSON` never writes `encrypted_content`),
+    ///     app only ever exports the id/summary head,
     ///     so `encrypted_content` in a package means a foreign/hand-edited
     ///     package and must not be trusted back into the DB.
     ///  3. Reject anything that does not parse as a `ReasoningEcho` head. That
@@ -222,7 +237,8 @@ extension BackupMessageRecord {
             return nil
         }
         // (3) Must parse under the current protocol.
-        guard ReasoningEcho(persistedJSON: json) != nil else { return nil }
+        guard isHeadOnly(json), let echo = ReasoningEcho(persistedJSON: json),
+              echo.mintingInstanceId == nil else { return nil }
         return json
     }
 }

@@ -112,6 +112,46 @@ var reportCases = 0
 var parseCases = 0
 var keyCases = 0
 
+// Exercise the shipping aggregation, not a separate test implementation.
+do {
+    let noon = isoDate("2026-03-08T12:00:00Z")!
+    let boundary = Int64(noon.timeIntervalSince1970 * 1000)
+    var query = UsageQuery(range: .today, timeZone: TimeZone(identifier: "America/New_York")!, now: noon)
+    query.liveInstances = ["live": (type: "openai", name: "same name")]
+    func fixture(_ id: String?, _ offset: Int64, _ json: String = "{\"inputTokens\":10}") -> UsageRow {
+        UsageRow(atMs: boundary + offset, sessionId: "s", modelId: "same model", sessionModelId: nil,
+                 modelDisplayName: nil, providerType: "openai", providerInstanceId: id, usageText: json)
+    }
+    let rows = [fixture("live", -1), fixture("live", 0), fixture("gone", 1, "{\"cacheReadTokens\":90}"),
+                fixture(nil, 2), fixture("", 3), fixture("live", 4, "{\"inputTokens\":5,\"copied\":true}"),
+                fixture("gone", 5, "bad json")]
+    func verifyScope(_ expected: Int64, _ label: String) {
+        let report = UsageAggregator.report(rows: rows, query: query)
+        expect(report.totals.total == expected && report.groups.reduce(Int64(0)) { $0 + $1.total } == expected,
+               "scope: groups and totals " + label)
+        expect(report.series.count == 23 && report.series.reduce(Int64(0)) { $0 + $1.total } == expected,
+               "scope: local DST buckets " + label)
+        expect(UsageAggregator.todayTotal(rows: rows, query: query) == expected, "scope: widget and home " + label)
+    }
+    verifyScope(130, "default")
+    query.countingScope.sinceMs = boundary
+    verifyScope(120, "inclusive cutoff")
+    expect(UsageAggregator.boundedRangeStart(query) == noon, "scope: SQL starts at the period cutoff")
+    query.countingScope.hideDeletedProviders = true
+    verifyScope(30, "only known removed instances excluded")
+    expect(UsageAggregator.report(rows: rows, query: query).totals.hitDen == 0,
+           "scope: excluded cache rows do not affect cohorts")
+    query.groupBy = .model
+    verifyScope(30, "model grouping")
+    query.countingScope.sinceMs = nil
+    verifyScope(40, "restore all time without changing provider filter")
+    query.liveInstances["gone"] = (type: "openai", name: "same name")
+    verifyScope(130, "restored provider")
+    query.range = .all
+    query.countingScope.sinceMs = boundary + 100
+    expect(UsageAggregator.report(rows: rows, query: query).range == nil, "scope: empty new period")
+}
+
 for c in cases {
     let kind = c["kind"] as? String ?? ""
     let name = c["name"] as? String ?? "?"

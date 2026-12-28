@@ -673,19 +673,22 @@ extension AIChatViewModel {
     /// loadSession is still finishing its bounded Phase A, the replay waits for
     /// that load to install the lazy state first.
     @discardableResult
-    func deferUntilModelHistoryReady(_ replay: @escaping () -> Void) -> Bool {
+    func deferUntilModelHistoryReady(_ replay: @escaping () -> Void, onFailure: (() -> Void)? = nil) -> Bool {
         guard let sessionId, !isModelHistoryLoaded else { return false }
         guard !isProcessing, !isCompacting, !isTruncatingForRetry, remoteDeviceId == nil else { return false }
+        let bindingGeneration = sessionGeneration
         let accepted = LazyModelHistoryRegistry.shared.addDeferred(
             for: self,
             sessionId: sessionId,
             composerSend: false,
             action: { [weak self] ok in
+                // Loading may outlive the original binding, even on A → B → A.
+                guard let self, self.sessionId == sessionId, self.sessionGeneration == bindingGeneration else { return }
                 guard ok else {
                     logger.info("[SessionLoad][P2] deferred action dropped — model history load failed sid=\(sessionId.prefix(8))")
+                    onFailure?()
                     return
                 }
-                _ = self
                 replay()
             }
         )
@@ -1675,7 +1678,11 @@ extension AIChatViewModel {
             let hasToolUse = lastEntry.parts.contains {
                 if case .toolUse = $0 { return true }; return false
             }
-            isInterrupted = hasToolUse
+            // A deferred Continue replays AFTER this verdict. Clearing the
+            // flag here makes its idle/canResume guard reject a genuine Stop.
+            isInterrupted = hasToolUse || InterruptedTailPolicy.isStoppedText(lastEntry.parts) {
+                if case .text(let value) = $0 { return value }; return nil
+            }
         } else {
             isInterrupted = false
         }
@@ -1738,7 +1745,10 @@ extension AIChatViewModel {
             let hasToolUse = raw.parts.contains {
                 if case .toolUse = $0 { return true }; return false
             }
-            return InterruptedTailPolicy.isInterrupted(
+            let stoppedText = InterruptedTailPolicy.isStoppedText(raw.parts) {
+                if case .text(let value) = $0 { return value }; return nil
+            }
+            return stoppedText || InterruptedTailPolicy.isInterrupted(
                 role: raw.role.rawValue,
                 allToolResults: false, isContinueMessage: false, hasToolUse: hasToolUse
             )
@@ -1751,13 +1761,19 @@ extension AIChatViewModel {
     /// full model history. Applies the SAME gates as the history-based path
     /// (live activity tracker, pending user_ask, re-detection stamp).
     private func recheckCanResumeFromPersistedTail(sessionId: String) async {
-        guard !isProcessing, !isCompacting, !isTruncatingForRetry else { return }
+        guard self.sessionId == sessionId, !isProcessing, !isCompacting, !isTruncatingForRetry else { return }
+        let bindingGeneration = sessionGeneration
+        let loadGeneration = DisplayHistoryLoadTracker.shared.current(for: self)
+        let device = remoteDeviceId
         let tail: RawMessage?
         if let deviceId = remoteDeviceId {
             tail = await ChatStore.shared.lastRemoteMessageRow(sessionId: sessionId, deviceId: deviceId)
         } else {
             tail = await ChatStore.shared.lastMessageRow(sessionId: sessionId)
         }
+        guard self.sessionId == sessionId, sessionGeneration == bindingGeneration, remoteDeviceId == device,
+              DisplayHistoryLoadTracker.shared.current(for: self) == loadGeneration,
+              !isProcessing, !isCompacting, !isTruncatingForRetry else { return }
         let isInterrupted = tail.map { Self.interruptedVerdict(for: $0) } ?? false
         if isInterrupted {
             if SessionActivityTracker.shared.isActive(sessionId) {
@@ -1891,6 +1907,13 @@ extension AIChatViewModel {
         let session = await ChatStore.shared.createSession(modelId: model.id, source: sessionSource, memoryEnabled: initialMemory)
         MemoryInjectionPolicy.moveDraftOverrides(from: draftMemoryScope, to: session.id)
         sessionId = session.id
+        // A newly created store has no earlier pages. The draft already owns
+        // its entire history, including any Stop text not yet flushed to disk.
+        // Do not start a competing full DB reload on the first Continue tap.
+        // Existing sessions still take the ordinary bounded/lazy load path.
+        LazyModelHistoryRegistry.shared.resetCleared(
+            for: self, sessionId: session.id, generation: DisplayHistoryLoadTracker.shared.current(for: self)
+        )
         memoryPreferenceOwner = session.id
         if sessionMemoryEnabled != initialMemory {
             await ChatStore.shared.setMemoryEnabled(sessionId: session.id, enabled: sessionMemoryEnabled)
@@ -2315,8 +2338,7 @@ extension AIChatViewModel {
         )
         // [T-responses-echo-persist] Carry the native reasoning head to disk.
         // Taken off the AgentMessage itself, so every persist site gets it
-        // without a new parameter. `persistableJSON` drops `encrypted_content`
-        // and returns nil when there is nothing worth storing.
+        // without a new parameter. Bound opaque items remain device-local.
         raw.reasoningEchoJSON = msg.reasoningEcho?.persistableJSON
         // [T-token-attribution-snapshot] Resolved from the entry the caller
         // says served this turn — the provider TYPE is stored as its rawValue
@@ -3212,14 +3234,19 @@ extension AIChatViewModel {
     /// so compact logic can later resolve boundaries by id.
     @discardableResult
     func persistAgentMessage(_ msg: AgentMessage, historyIndex: Int? = nil, tokenUsage: TokenUsage? = nil, snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:], thoughtSignatures: [String: String] = [:], reasoningContent: String? = nil, streamInterruptCount: Int = 0, modelEntryId: String? = nil, pastedParts: [String: [ContentPart]] = [:]) async -> String? {
-        let sid = self.sessionId ?? "nil"
+        guard let sid = self.sessionId else { return nil }
+        let saveGeneration = sessionGeneration
         logger.info("[Persist] enter sid=\(sid.prefix(8)) role=\(msg.role.rawValue) parts=\(msg.parts.count)")
         guard let raw = await buildRawMessage(msg, tokenUsage: tokenUsage, snapshots: snapshots, thoughtSignatures: thoughtSignatures, reasoningContent: reasoningContent, streamInterruptCount: streamInterruptCount, modelEntryId: modelEntryId, pastedParts: pastedParts) else {
             logger.warning("[Persist] buildRawMessage returned nil sid=\(sid.prefix(8)) role=\(msg.role.rawValue) — NOT WRITTEN")
             return nil
         }
         logger.info("[Persist] built raw.sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue)")
+        // Finish a valid write to the original session, even when the user
+        // navigates away. Never attach its result to another binding (A→B→A).
+        guard raw.sessionId == sid else { return nil }
         let appended = await ChatStore.shared.appendMessage(raw)
+        guard sessionId == sid, sessionGeneration == saveGeneration else { return nil }
         guard appended else {
             logger.error("[Persist] appendMessage FAILED sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue) — row rolled back; caller keeps message without dbMessageId")
             // Keep the exact encoded row (including its stable id) for an
@@ -3240,6 +3267,7 @@ extension AIChatViewModel {
         }
         // Post-write DB sanity check: query count + max(sort_order) for this session
         let stats = await ChatStore.shared.sessionWriteStats(sessionId: raw.sessionId)
+        guard sessionId == sid, sessionGeneration == saveGeneration else { return nil }
         logger.info("[Persist] post-write sid=\(raw.sessionId.prefix(8)) dbCount=\(stats.count) dbMaxSortOrder=\(stats.maxSortOrder)")
         // Bump baseline so iCloud sync doesn't mistake our own persisted messages for remote ones.
         // The count is capped at what the store now holds: past ChatStore's prune

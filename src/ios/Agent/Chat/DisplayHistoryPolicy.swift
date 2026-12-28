@@ -363,6 +363,18 @@ enum DisplayHistoryPagePolicy {
 /// Fed from the LAST PERSISTED row of a session (paged tail query), never from
 /// the bounded UI window or from a partially loaded `agentHistory`.
 enum InterruptedTailPolicy {
+    // Stop commits the visible text and a separate, hidden final part. Never
+    // match a substring in ordinary text (e.g. a quotation of the reminder).
+    static let stoppedTextMarker = "<system-reminder>The user stopped this response. Content may be incomplete.</system-reminder>"
+
+    static func isStoppedText<Part>(_ parts: [Part], text: (Part) -> String?) -> Bool {
+        guard parts.count > 1, let last = parts.last, text(last) == stoppedTextMarker else { return false }
+        return parts.dropLast().allSatisfy { part in
+            guard let value = text(part) else { return false }
+            return !value.isEmpty && value != stoppedTextMarker
+        }
+    }
+
     static func isInterrupted(role: String,
                               allToolResults: Bool,
                               isContinueMessage: Bool,

@@ -380,8 +380,8 @@ extension CollectionViewMessageListV3 {
         /// [T-scheduled-banner] See `CollectionViewMessageListV3.extraTopInset`.
         var extraTopInset: CGFloat = 0
 
-        /// Base contentInset.bottom = inputBarHeight + bar clearance + 24pt
-        /// natural composer breathing room.
+        /// Base contentInset.bottom = inputBarHeight + bar clearance +
+        /// breathing room (12pt plain composer, 24pt with a floating bar).
         /// Set by updateUIViewController; the actual cv.contentInset.bottom
         /// equals this plus the current sub-viewport compensation (if any).
         /// `applySubViewportCompensation` is the only place that writes

@@ -1038,6 +1038,7 @@ final class OpenAIAgentProvider: AgentProvider {
                                         // hop between two entries on the SAME relay
                                         // can still replay this.
                                         upstreamIdentity: self.reasoningUpstreamIdentity,
+                                        mintingInstanceId: self.provider.providerInstanceId,
                                         items: captured
                                     )
                                     continuation.yield(.reasoningEcho(echo))
@@ -2034,15 +2035,9 @@ final class OpenAIAgentProvider: AgentProvider {
                 //       back to the API.
                 // when it sees a function_call with no reasoning ahead of it.
                 //
-                // `upstreamIdentity == nil` is history from before this field
-                // existed: fall back to the old model-id test so behaviour is
-                // unchanged for it rather than newly permissive.
-                let sameUpstream: Bool = {
-                    if let recorded = echo.upstreamIdentity {
-                        return recorded == self.reasoningUpstreamIdentity
-                    }
-                    return echo.modelId == self.model.id
-                }()
+                // A model id or shared base URL is not an account identity.
+                let sameUpstream = echo.permitsEncryptedReplay(
+                    upstream: self.reasoningUpstreamIdentity, instance: self.provider.providerInstanceId)
                 for item in echo.items {
                     if case .openaiReasoning(let id, let encrypted, let summary) = item {
                         // `summary` is a required field on input reasoning items

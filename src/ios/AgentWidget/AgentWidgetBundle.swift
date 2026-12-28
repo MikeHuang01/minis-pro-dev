@@ -5,6 +5,7 @@ import WidgetKit
 struct AgentWidgetBundle: WidgetBundle {
     var body: some Widget {
         ChatsWidget()
+        DailyUsageWidget()
         if #available(iOSApplicationExtension 16.2, *) {
             AgentLiveActivityWidget()
         }

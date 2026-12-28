@@ -48,6 +48,8 @@ final class WidgetSnapshotCoordinator {
             (.sessionDidCreate, "sessionDidCreate", true),
             (.sessionAgentLoopDidEnd, "sessionAgentLoopDidEnd", true),
             (.sessionsDeletedElsewhere, "sessionsDeletedElsewhere", true),
+            (.NSCalendarDayChanged, "usage-day", true),
+            (.NSSystemTimeZoneDidChange, "usage-timezone", true),
             (ProtectedDataGate.didOpen, "protectedDataOpen", true),
             (UIApplication.didBecomeActiveNotification, "foreground", true)
         ]
@@ -89,12 +91,22 @@ final class WidgetSnapshotCoordinator {
                 Task { @MainActor [weak self] in self?.scheduleWrite(reason: "activity-change") }
             })
 
+        cancellables.append(ProviderConfigStore.shared.$config
+            .map { Set($0.instances.map(\.id)) }.removeDuplicates().dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard UsageCountingSettings.shared.scope.hideDeletedProviders else { return }
+                    self?.scheduleWrite(reason: "usage-providers", urgent: true)
+                }
+            })
+
         if !WidgetSnapshotStore.hideContent {
             scheduleWrite(reason: "app-start", urgent: true)
         }
     }
 
     func scheduleWrite(reason: String, urgent: Bool = false) {
+        if reason.hasPrefix("usage-") { HomeUsageSummary.shared.publish(nil) }
         // Keep the first pending regular refresh rather than extending the
         // debounce window on every streamed message. A stream therefore cannot
         // starve updates; subsequent writes are throttled to 15-second spacing.
@@ -179,13 +191,31 @@ final class WidgetSnapshotCoordinator {
             logger.warning("[Widget] snapshot skipped (protected data not readable) reason=\(reason)")
             return
         }
-        guard let url = WidgetSnapshotStore.snapshotURL else {
-            logger.warning("[Widget] snapshot skipped (no App Group container) reason=\(reason)")
-            return
-        }
-
         guard let sessions = await ChatStore.shared.widgetSnapshotSessions() else {
             logger.warning("[Widget] snapshot skipped (session store unusable) reason=\(reason)")
+            return
+        }
+        guard writeGate.isCurrent(generation) else { return }
+        // Bounded to today, coalesced by the existing snapshot scheduler. Keep
+        // aggregation off both the main actor and the chat DB actor. The home
+        // card still works on installs without the App Group container.
+        var query = UsageQuery(range: .today, timeZone: .current, now: Date())
+        query.countingScope = UsageCountingSettings.shared.scope
+        if query.countingScope.hideDeletedProviders {
+            query.liveInstances = Dictionary(ProviderConfigStore.shared.instances.map {
+                ($0.id, (type: $0.providerType.rawValue, name: $0.label))
+            }, uniquingKeysWith: { first, _ in first })
+        }
+        let rows = await ChatStore.shared.fetchUsageRows(since: UsageAggregator.boundedRangeStart(query))
+        guard writeGate.isCurrent(generation) else { return }
+        let total = await Task.detached(priority: .utility) { [query] in
+            UsageAggregator.todayTotal(rows: rows, query: query)
+        }.value
+        guard writeGate.isCurrent(generation), ProtectedDataGate.isAvailable else { return }
+        let usageToday = WidgetUsageTotal(dayStart: Calendar.current.startOfDay(for: query.now), tokens: total)
+        HomeUsageSummary.shared.publish(usageToday)
+        guard let url = WidgetSnapshotStore.snapshotURL else {
+            logger.warning("[Widget] snapshot skipped (no App Group container) reason=\(reason)")
             return
         }
         // The value may have changed while the actor query was in flight. Read
@@ -247,7 +277,7 @@ final class WidgetSnapshotCoordinator {
                                         reason: WidgetUnfinished.reasonPaused,
                                         updatedAt: Int64(session.updatedAt.timeIntervalSince1970 * 1000))
             }
-        let snapshot = WidgetSnapshot(hideContent: hideContent, recent: Array(recent), unfinished: unfinished)
+        let snapshot = WidgetSnapshot(hideContent: hideContent, recent: Array(recent), unfinished: unfinished, usageToday: usageToday)
 
         // A newer request (most importantly a privacy toggle) supersedes this
         // query. Never allow an older result to overwrite its snapshot.
@@ -423,6 +453,7 @@ private actor WidgetSnapshotDiskWriter {
         let result = gate.commit(data: data, snapshot: snapshot, generation: generation, to: url)
         if case .written = result {
             WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.usageWidgetKind)
         }
         return result
     }
@@ -474,6 +505,7 @@ private actor WidgetSnapshotDiskWriter {
 
     func reloadTimelines() {
         WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.chatsWidgetKind)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.usageWidgetKind)
     }
 }
 

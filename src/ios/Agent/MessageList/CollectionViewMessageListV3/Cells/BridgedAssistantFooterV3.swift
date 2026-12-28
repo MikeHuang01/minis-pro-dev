@@ -349,8 +349,9 @@ struct BridgedAssistantFooterV3: View {
                         Text(AppLocalized("Resume")).font(.caption.weight(.semibold))
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(Color.orange).clipShape(Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -364,8 +365,9 @@ struct BridgedAssistantFooterV3: View {
                         Text(AppLocalized("Retry")).font(.caption.weight(.semibold))
                     }
                     .foregroundColor(ChatColors.primaryText)
-                    .padding(.horizontal, 12).padding(.vertical, 11)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(ChatColors.primaryText.opacity(0.15)).clipShape(Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -373,7 +375,10 @@ struct BridgedAssistantFooterV3: View {
                 .accessibilityHint(AppLocalized("Retry this text-only response without repeating tools"))
             }
         }
-        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+        // The transparent part of each 44pt hit target already provides most
+        // of the vertical margin around the compact, legacy-sized capsules.
+        .padding(.horizontal, 10).padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.orange.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 10))
     }
 

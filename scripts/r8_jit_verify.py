@@ -119,6 +119,8 @@ if swift:
 typealias Live = RuntimeJITCapability.LiveState
 let sample = "mode: JIT\ncode region: 7.2 of 256 MB used\n"
 precondition(Live.read(sample, booted: false) == .waiting)
+precondition(Live.read("mode: pending initialization\n", booted: true) == .pendingInitialization)
+precondition(Live.read("mode: pending initialization\n", booted: false) == .waiting)
 precondition(Live.read(sample, booted: true) == .active(.init(usedMB: 7.2, capacityMB: 256, isFull: false)))
 precondition(Live.read("mode: off (gadgets only)", booted: true) == .gadgets)
 precondition(Live.read("mode: AOT images only (no executable memory)", booted: true) == .aotOnly)

@@ -346,6 +346,22 @@ struct UsageRow {
 enum UsageRange: String { case today, last7Days, last30Days, all }
 enum UsageGroupBy: String { case provider, model }
 
+/// Device-local counting preferences. The cut-off uses the same unit as UsageRow;
+/// neither option rewrites messages, billing records, or provider configuration.
+struct UsageCountingScope: Equatable, Sendable {
+    var sinceMs: Int64? = nil
+    var hideDeletedProviders = false
+
+    func includes(_ row: UsageRow, in query: UsageQuery) -> Bool {
+        if let sinceMs, row.atMs < sinceMs { return false }
+        // Missing attribution is NOT evidence of deletion. Do not infer a
+        // provider from today's model, name, type, or enabled/disabled state.
+        guard hideDeletedProviders, let id = row.providerInstanceId,
+              !UsageMetrics.trimASCII(id).isEmpty else { return true }
+        return query.liveInstances[id] != nil
+    }
+}
+
 struct UsageQuery {
     var range: UsageRange
     var timeZone: TimeZone
@@ -363,6 +379,7 @@ struct UsageQuery {
     /// (AIChatViewModel+Persistence reload comment), so its page turns this
     /// off. The shared-vector harness keeps the spec default (true).
     var countsLegacyTurnFinalRows = true
+    var countingScope = UsageCountingScope()
 }
 
 struct UsageGroup {
@@ -430,6 +447,15 @@ enum UsageAggregator {
     /// row. The store uses it to fetch only rows that can fall in range; the
     /// report still filters exactly.
     static func boundedRangeStart(_ q: UsageQuery) -> Date? {
+        let rangeStart = calendarRangeStart(q)
+        guard let cutoff = q.countingScope.sinceMs else { return rangeStart }
+        let periodStart = date(cutoff)
+        return max(rangeStart ?? periodStart, periodStart)
+    }
+
+    // Keep buckets aligned to local midnight, not to the minute the user
+    // started counting. The exact row cut-off is checked before grouping.
+    private static func calendarRangeStart(_ q: UsageQuery) -> Date? {
         let cal = calendar(q)
         let todayStart = cal.startOfDay(for: q.now)
         switch q.range {
@@ -445,6 +471,21 @@ enum UsageAggregator {
         cal.timeZone = q.timeZone
         cal.firstWeekday = q.firstWeekday
         return cal
+    }
+
+    /// Same population as the page, without building regex model keys, groups
+    /// or chart buckets for the home card and widget.
+    static func todayTotal(rows: [UsageRow], query q: UsageQuery) -> Int64 {
+        let cal = calendar(q)
+        let start = cal.startOfDay(for: q.now)
+        let lo = ms(start), hi = ms(dayStart(cal, start, plusDays: 1))
+        var total: Int64 = 0
+        for row in rows where row.atMs >= lo && row.atMs < hi && q.countingScope.includes(row, in: q) {
+            if case .row(let usage) = UsageMetrics.parseStored(row.usageText), !usage.copied {
+                total += usage.total
+            }
+        }
+        return total
     }
 
     static func report(rows: [UsageRow], query q: UsageQuery) -> UsageReport {
@@ -468,6 +509,7 @@ enum UsageAggregator {
         //    affect neither the ALL range's start nor the cohorts (spec §5).
         var counted: [Counted] = []
         for (i, row) in rows.enumerated() {
+            guard q.countingScope.includes(row, in: q) else { continue }
             switch UsageMetrics.parseStored(row.usageText) {
             case .noUsage: report.skipped.noUsage += 1
             case .invalid: report.skipped.invalid += 1
@@ -486,9 +528,9 @@ enum UsageAggregator {
         let tomorrow = dayStart(cal, todayStart, plusDays: 1)
         let start: Date?
         switch q.range {
-        case .today: start = boundedRangeStart(q); report.calendarDays = 1
-        case .last7Days: start = boundedRangeStart(q); report.calendarDays = 7
-        case .last30Days: start = boundedRangeStart(q); report.calendarDays = 30
+        case .today: start = calendarRangeStart(q); report.calendarDays = 1
+        case .last7Days: start = calendarRangeStart(q); report.calendarDays = 7
+        case .last30Days: start = calendarRangeStart(q); report.calendarDays = 30
         case .all:
             if let first = counted.map(\.row.atMs).min() {
                 let s = cal.startOfDay(for: date(first))

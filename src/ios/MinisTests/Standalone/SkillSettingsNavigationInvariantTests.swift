@@ -133,12 +133,31 @@ check("R19.6 the definitions manager is a SettingsDestination value route and ev
       && destinationSwitch.contains("case .providerDefinitions:\n            return settingsPage(ProviderDefinitionViews())")
       && settings.contains(".settingsNavigationResponse()"))
 check("the root push animates exactly once, while the default deep-link append remains nonanimated",
-      settings.contains("guard navPath.isEmpty else { return }\n        appendSettingsDestination(destination, animated: true)")
+      settings.contains("pushTapped(destination, from: [], source: rootSource)")
+      && settings.contains("if navPath == path {\n            appendSettingsDestination(destination, animated: true)")
       && appendAction.contains("animated: Bool = false")
       && appendAction.contains("Transaction(animation: animated ? .default : nil)")
       && appendAction.contains("transaction.disablesAnimations = !animated")
       && appendAction.contains("withTransaction(transaction)")
       && appendAction.contains("navPath.append(destination)"))
+check("only a fresh tap on the verified top page may repair a mismatched path",
+      settings.contains("elapsed >= 0.5, !hasPendingRoute")
+      && settings.contains("route == path.last")
+      && settings.contains("marker.isDescendant(of: page)")
+      && settings.contains("top === nav.visibleViewController")
+      && settings.contains("nav.viewControllers.count == path.count + 1")
+      && settings.contains("nav.transitionCoordinator == nil, top.transitionCoordinator == nil")
+      && settings.contains("nav.presentedViewController == nil, top.presentedViewController == nil")
+      && settings.contains("guard repair != .ignore else { return }")
+      && settings.contains("if repair == .rebind {")
+      && settings.contains("withAnimation { navPath = path + [destination] }")
+      && settings.contains(".id(navigationGeneration)"))
+let host = source("Views/ContentView/ContentView.swift")
+check("only the outer presentation releases the guard, not a pushed page or a covered settings list",
+      settings.components(separatedBy: "presentationInFlight = false").count == 3
+      && settings.contains("static func endPresentation() {\n        presentationInFlight = false")
+      && (section(host, from: ".sheet(item: $activeToolSheet, onDismiss: {", to: "toolSheetContent(sheet)") ?? "")
+          .contains("SettingsSheet.endPresentation()"))
 let directPathAppends = settings.components(separatedBy: "navPath.append(").count - 1
 let pendingRoute = section(settings,
                             from: "private func applyPendingDeepLink() {",
@@ -185,12 +204,13 @@ check("the visible Skills row keeps its label/icon and uses the stable identity"
       && agentSection.contains("id: \"settings.agent.skills\""))
 check("the Skills destination pushes only once onto the current Settings path",
       destination.contains("case .skills:\n            return settingsPage(SkillsManagementView { skillId in")
-      && destination.contains("guard navPath.last == .skills else { return }")
-      && destination.contains("appendSettingsDestination(.skillDetail(id: skillId), animated: true)"))
+      && destination.contains("pushTapped(.skillDetail(id: skillId), from: [.skills], source: skillsSource)")
+      && destination.contains("SettingsTapMarker(source: skillsSource, route: dest)"))
 check("skill detail and read-only files use distinct typed destinations, without duplicate sheet or Done",
       destination.contains("case .skillDetail(let skillId):\n            return settingsPage(SkillDetailView(skillId: skillId) { path in")
-      && destination.contains("guard navPath.last == .skillDetail(id: skillId) else { return }")
-      && destination.contains("appendSettingsDestination(.skillFile(id: skillId, path: path), animated: true)")
+      && destination.contains("pushTapped(.skillFile(id: skillId, path: path),")
+      && destination.contains("from: [.skills, .skillDetail(id: skillId)], source: detailSource)")
+      && destination.contains("SettingsTapMarker(source: detailSource, route: dest)")
       && destination.contains("case .skillFile(let id, let path):\n            return settingsPage(SkillFileScreen(skillId: id, relativePath: path))")
       && !destination.contains(".sheet(") && !destination.contains("navPath.removeLast()"))
 check("a Skills deep link appends SettingsDestination.skills",

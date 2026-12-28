@@ -204,14 +204,15 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         // measured height (38pt collapsed, 65pt with the preview thumbnail);
         // the shadow bleed is added only when a bar is actually present, so
         // hiding the bar (or switching the status bar off) shrinks the inset
-        // back to the plain composer inset, retaining its 24pt natural gap.
+        // back to the plain composer inset.
         let floatingBarClearance = floatingBarHeight > 0
             ? floatingBarHeight + Self.floatingBarShadowBleed
             : 0
-        // Keep a natural 24pt clearance below the composer even without a
-        // floating tool bar. When present, its measured frame and shadow bleed
-        // are added on top, so hiding it removes only bar-specific space.
-        let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + 24 - coord.composerShrink.absorbed
+        // Leave room for the composer's own shadow, but release the extra
+        // breathing room as soon as the floating bar goes away. Keep the
+        // existing measured clearance for both regular and thumbnail bars.
+        let composerGap: CGFloat = floatingBarHeight > 0 ? 24 : 12
+        let bottomPad: CGFloat = inputBarHeight + floatingBarClearance + composerGap - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
             let cv = vc.collectionView!

@@ -13,6 +13,8 @@
 #include "kernel/native_offload.h"
 #include <unistd.h>
 #include <math.h>
+#import "Minis-Swift.h"
+#include "kernel/task.h"
 
 static NSString *const TOOL_NAME = @"apple-speech";
 
@@ -34,7 +36,11 @@ static NSString *const HELP_TEXT =
      "  --source <mic|path>  Source is system mic (default) or audio file path\n"
      "  --duration <seconds> Recording duration for mic source (default: 10, max: 60)\n"
      "  --language <locale>  Recognition locale (default: auto, e.g. en-US, zh-CN)\n"
-     "  --on-device          Force on-device recognition\n"
+     "  --engine <engine>    system (default), provider, or auto\n"
+     "                       provider uploads audio to the configured Voice Input model.\n"
+     "                       auto uses system first; if unavailable it may upload to that model.\n"
+     "                       Provider requests may incur charges. Files: max 10 minutes for provider.\n"
+     "  --on-device          Require local system recognition; never upload or fall back.\n"
      "\n"
      "EXAMPLES:\n"
      "  apple-speech transcribe --duration 5\n"
@@ -42,6 +48,7 @@ static NSString *const HELP_TEXT =
      "  apple-speech transcribe --source /var/minis/attachments/meeting.m4a\n"
      "  apple-speech transcribe --language zh-CN --duration 15\n"
      "  apple-speech transcribe --on-device\n"
+     "  apple-speech transcribe --engine provider --source /var/minis/attachments/meeting.m4a\n"
      "  apple-speech languages\n"
      "  apple-speech status\n";
 
@@ -91,7 +98,12 @@ static int cmd_status(int stdout_fd, BOOL compact, BOOL quiet) {
     SFSpeechRecognizerAuthorizationStatus authStatus = [SFSpeechRecognizer authorizationStatus];
     SFSpeechRecognizer *recognizer = [[SFSpeechRecognizer alloc] init];
 
+    __block NSString *model = nil;
+    if (NSThread.isMainThread) model = [MinisSpeechProviderBridge configuredInputLabel];
+    else dispatch_sync(dispatch_get_main_queue(), ^{ model = [MinisSpeechProviderBridge configuredInputLabel]; });
     NSDictionary *data = @{
+        @"voice_input_model": model ?: [NSNull null],
+        @"default_engine": @"system",
         @"authorization_status": auth_status_string(authStatus),
         @"is_available": @(recognizer.isAvailable),
         @"locale": recognizer.locale.localeIdentifier ?: @"unknown",
@@ -129,51 +141,127 @@ static int cmd_languages(int stdout_fd, BOOL compact, BOOL quiet) {
     return NOFF_EXIT_SUCCESS;
 }
 
-// Serial queue to prevent concurrent authorization dialogs
-static dispatch_queue_t authQueue(void) {
-    static dispatch_queue_t q = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        q = dispatch_queue_create("com.openminis.speech.auth", DISPATCH_QUEUE_SERIAL);
-    });
-    return q;
+// The offload runs on the calling guest task, not on the app's main thread.
+// Query only that task's signal set: a handler-wide abort would stop unrelated
+// transcriptions. Do not consume the signal; guest exit accounting owns it.
+static BOOL speech_interrupted(void) {
+    if (!current || !current->sighand) return NO;
+    struct sighand *sh = current->sighand;
+    lock(&sh->lock);
+    sigset_t_ pending = current->pending & ~current->blocked;
+    unlock(&sh->lock);
+    return sigset_has(pending, SIGINT_) || sigset_has(pending, SIGTERM_)
+        || sigset_has(pending, SIGKILL_) || sigset_has(pending, SIGQUIT_)
+        || sigset_has(pending, SIGHUP_);
+}
+
+typedef NS_ENUM(int, SpeechWait) { SpeechReady, SpeechTimedOut, SpeechStopped };
+static SpeechWait speech_wait(dispatch_semaphore_t sem, NSTimeInterval seconds) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + seconds;
+    for (;;) {
+        if (speech_interrupted()) return SpeechStopped;
+        NSTimeInterval left = deadline - NSProcessInfo.processInfo.systemUptime;
+        if (left <= 0) return SpeechTimedOut;
+        if (!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(fmin(0.08, left) * NSEC_PER_SEC)))) {
+            return speech_interrupted() ? SpeechStopped : SpeechReady;
+        }
+    }
+}
+
+// All capture state and optional callbacks live on the main queue. Closing a
+// job is idempotent: early results, stop, permission errors, interrupted audio
+// and the normal duration limit converge here, never on a stale timer.
+@interface MinisSpeechJob : NSObject
+@property(nonatomic, strong) AVAudioEngine *engine;
+@property(nonatomic, strong) AVAudioRecorder *recorder;
+@property(nonatomic, strong) NSURL *recordingURL;
+@property(nonatomic, strong) SFSpeechAudioBufferRecognitionRequest *input;
+@property(nonatomic, strong) SFSpeechRecognitionTask *recognition;
+@property(nonatomic, strong) MinisSpeechProviderBridge *provider;
+@property(nonatomic, strong) NSProgress *progress;
+@property(nonatomic, strong) dispatch_semaphore_t sem;
+@property(nonatomic, copy) NSString *text;
+@property(nonatomic, copy) NSString *failure;
+@property(nonatomic, copy) NSString *language;
+@property(nonatomic, copy) NSArray *segments;
+@property(nonatomic) BOOL final;
+@property(nonatomic) BOOL tap;
+@property(nonatomic) BOOL mic;
+@property(nonatomic) BOOL closed;
+- (void)stopMic;
+- (void)finish;
+- (void)fail:(NSString *)reason;
+@end
+
+@implementation MinisSpeechJob
+- (instancetype)init {
+    if ((self = [super init])) {
+        _progress = [NSProgress progressWithTotalUnitCount:1];
+        _sem = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+- (void)stopMic {
+    if (!self.mic) return;
+    self.mic = NO;
+    if (self.engine) noff_try_objc(^{ [self.engine stop]; });
+    if (self.tap) noff_try_objc(^{ [self.engine.inputNode removeTapOnBus:0]; });
+    self.tap = NO;
+    if (self.input) noff_try_objc(^{ [self.input endAudio]; });
+    self.input = nil;
+    self.engine = nil;
+    if (self.recorder) noff_try_objc(^{ [self.recorder stop]; });
+    self.recorder = nil;
+    [MinisSpeechProviderBridge releaseCommandMic];
+}
+- (void)finish {
+    if (self.closed) return;
+    self.closed = YES;
+    [self stopMic];
+    if (self.recognition) [self.recognition cancel];
+    self.recognition = nil;
+    [self.progress cancel];
+    if (self.recordingURL) [[NSFileManager defaultManager] removeItemAtURL:self.recordingURL error:nil];
+    self.recordingURL = nil;
+}
+- (void)fail:(NSString *)reason {
+    if (self.closed) return;
+    self.failure = reason;
+    [self stopMic];
+    dispatch_semaphore_signal(self.sem);
+}
+@end
+
+static int speech_error(int fd, BOOL compact, BOOL quiet, int status, NSString *code, NSString *message) {
+    noff_emit_json(fd, noff_json_error(TOOL_NAME, @"transcribe", code, message), compact, quiet);
+    return status;
+}
+
+// Foundation-free policy, also exercised directly by the standalone test.
+enum SpeechRoute { SpeechDeny, SpeechSystem, SpeechProvider };
+static enum SpeechRoute speech_route(bool provider, bool automatic, bool localOnly,
+                                     bool authorized, bool available) {
+    if (provider) return localOnly ? SpeechDeny : SpeechProvider;
+    if (!authorized) return SpeechDeny;
+    if (available) return SpeechSystem;
+    return automatic && !localOnly ? SpeechProvider : SpeechDeny;
 }
 
 static int cmd_transcribe(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
-    // Check authorization
-    __block SFSpeechRecognizerAuthorizationStatus authStatus = [SFSpeechRecognizer authorizationStatus];
-
-    if (authStatus == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
-        dispatch_sync(authQueue(), ^{
-            // Re-check inside queue in case another thread already resolved it
-            authStatus = [SFSpeechRecognizer authorizationStatus];
-            if (authStatus != SFSpeechRecognizerAuthorizationStatusNotDetermined) return;
-
-            dispatch_semaphore_t authSem = dispatch_semaphore_create(0);
-            __block SFSpeechRecognizerAuthorizationStatus newStatus;
-            [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-                newStatus = status;
-                dispatch_semaphore_signal(authSem);
-            }];
-            dispatch_semaphore_wait(authSem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-            authStatus = newStatus;
-        });
+    if (NSThread.isMainThread) return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_NOT_AVAILABLE,
+        NOFF_ERR_NOT_AVAILABLE, @"Transcription requires a background command thread.");
+    NSString *engine = noff_find_arg(argc, argv, "--engine");
+    if (!noff_has_flag(argc, argv, "--engine")) engine = @"system";
+    int engineFlags = 0;
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--engine")) engineFlags++;
+    if (engineFlags > 1 || !engine || ![@[@"system", @"provider", @"auto"] containsObject:engine]) {
+        return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_INVALID_ARGS, NOFF_ERR_INVALID_ARGS,
+                            @"--engine must be system, provider or auto.");
     }
-
-    if (authStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-        NSDictionary *err = noff_json_error(TOOL_NAME, @"transcribe",
-                                             NOFF_ERR_AUTHORIZATION_DENIED,
-                                             [NSString stringWithFormat:@"Speech recognition not authorized (status: %@). "
-                                              "To grant access, open Settings > Privacy & Security > Speech Recognition "
-                                              "and enable Minis.",
-                                              auth_status_string(authStatus)]);
-        noff_emit_json(stdout_fd, err, compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
-    }
-
     // Parse options
     NSString *sourceArg = noff_find_arg(argc, argv, "--source");
-    if (noff_has_flag(argc, argv, "--source") && !sourceArg) {
+    if (noff_has_flag(argc, argv, "--source") && (sourceArg.length == 0 || [sourceArg hasPrefix:@"--"])) {
         NSDictionary *err = noff_json_error(TOOL_NAME, @"transcribe",
                                              NOFF_ERR_INVALID_ARGS,
                                              @"--source requires a value: mic or an audio file path.");
@@ -209,250 +297,192 @@ static int cmd_transcribe(int argc, char **argv, int stdout_fd, BOOL compact, BO
 
     NSString *durationStr = noff_find_arg(argc, argv, "--duration");
     NSTimeInterval duration = durationStr ? [durationStr doubleValue] : 10.0;
-    if (duration <= 0) duration = 10.0;
+    if (!isfinite(duration) || duration <= 0) duration = 10.0;
     if (duration > 60) duration = 60.0;
     NSString *langStr = noff_find_arg(argc, argv, "--language");
     BOOL onDevice = noff_has_flag(argc, argv, "--on-device");
-
-    // Create recognizer
-    SFSpeechRecognizer *recognizer;
-    if (langStr) {
-        NSLocale *locale = [NSLocale localeWithLocaleIdentifier:langStr];
-        recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
-    } else {
-        recognizer = [[SFSpeechRecognizer alloc] init];
+    BOOL useProvider = [engine isEqualToString:@"provider"];
+    BOOL automatic = [engine isEqualToString:@"auto"];
+    if (useProvider && speech_route(true, false, onDevice, false, false) == SpeechDeny) {
+        return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_INVALID_ARGS, NOFF_ERR_INVALID_ARGS,
+                            @"--on-device keeps audio local and cannot be used with --engine provider.");
     }
-
-    if (!recognizer || !recognizer.isAvailable) {
-        NSDictionary *err = noff_json_error(TOOL_NAME, @"transcribe",
-                                             NOFF_ERR_NOT_AVAILABLE,
-                                             @"Speech recognizer not available for the specified locale.");
-        noff_emit_json(stdout_fd, err, compact, quiet);
-        return NOFF_EXIT_NOT_AVAILABLE;
+    if ([langStr.lowercaseString isEqualToString:@"auto"]) langStr = nil;
+    NSURL *sourceURL = micSource ? nil : [NSURL fileURLWithPath:resolvedFilePath];
+    double fileDuration = 0;
+    if (sourceURL) {
+        // SFSpeechURLRecognitionRequest raises asynchronously on a missing track.
+        NSNumber *regular = nil;
+        [sourceURL getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+        if (!regular.boolValue) return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_INVALID_ARGS,
+                                                   NOFF_ERR_INVALID_ARGS, @"Expected a regular audio file.");
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:sourceURL options:nil];
+        fileDuration = CMTimeGetSeconds(asset.duration);
+        if (![asset tracksWithMediaType:AVMediaTypeAudio].count || !isfinite(fileDuration) || fileDuration <= 0) {
+            return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_NOT_AVAILABLE, NOFF_ERR_NOT_AVAILABLE,
+                                @"Audio file contains no decodable audio track.");
+        }
     }
-
-    // Shared recognition result state
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSString *finalText = nil;
-    __block NSArray *finalSegments = nil;
-    __block BOOL isFinal = NO;
-    __block NSError *recognitionError = nil;
-    __block BOOL timedOut = NO;
-
-    if (!micSource) {
-        NSURL *fileURL = [NSURL fileURLWithPath:resolvedFilePath];
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
-        Float64 fileDuration = CMTimeGetSeconds(asset.duration);
-
-        // [T-ios-speech-no-audio-track] Refuse a file with no decodable audio
-        // track. SFSpeechURLRecognitionRequest hands the track array to
-        // -[AVAssetReaderAudioMixOutput initWithAudioTracks:], which raises
-        // NSInvalidArgumentException when it is empty. That happens on Speech's
-        // own dispatch queue, so it unwinds to _objc_terminate and kills the
-        // process — @try/@catch here would not see it. The path is
-        // user/agent-supplied, so a wrong or truncated file is ordinary input.
-        //
-        // The duration was already computed above for the timeout; it is also
-        // half of what makes a file usable, so it is checked here rather than
-        // merely clamped.
-        NSArray<AVAssetTrack *> *audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        if (audioTracks.count == 0 || !isfinite(fileDuration) || fileDuration <= 0.0) {
-            NSDictionary *err = noff_json_error(TOOL_NAME, @"transcribe",
-                                                 NOFF_ERR_NOT_AVAILABLE,
-                                                 @"Audio file contains no decodable audio track.");
-            noff_emit_json(stdout_fd, err, compact, quiet);
-            return NOFF_EXIT_NOT_AVAILABLE;
-        }
-
-        NSTimeInterval waitTimeout = 120.0;
-        if (isfinite(fileDuration) && fileDuration > 0.0) {
-            waitTimeout = fmin(300.0, fmax(30.0, fileDuration + 20.0));
-        }
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            SFSpeechURLRecognitionRequest *request =
-                [[SFSpeechURLRecognitionRequest alloc] initWithURL:fileURL];
-            request.shouldReportPartialResults = YES;
-
-            if (onDevice && recognizer.supportsOnDeviceRecognition) {
-                request.requiresOnDeviceRecognition = YES;
-            }
-
-            [recognizer recognitionTaskWithRequest:request
-                                     resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
-                if (error) {
-                    recognitionError = error;
-                    dispatch_semaphore_signal(sem);
-                    return;
-                }
-                if (result) {
-                    finalText = result.bestTranscription.formattedString;
-                    NSMutableArray *segs = [NSMutableArray array];
-                    for (SFTranscriptionSegment *seg in result.bestTranscription.segments) {
-                        [segs addObject:@{
-                            @"substring": seg.substring ?: @"",
-                            @"timestamp": @(seg.timestamp),
-                            @"duration": @(seg.duration),
-                            @"confidence": @(seg.confidence),
-                        }];
-                    }
-                    finalSegments = segs;
-                    isFinal = result.isFinal;
-                    if (result.isFinal) {
-                        dispatch_semaphore_signal(sem);
-                    }
-                }
+    if (speech_interrupted()) return 130;
+    SFSpeechRecognizer *recognizer = nil;
+    if (!useProvider) {
+        SFSpeechRecognizerAuthorizationStatus auth = SFSpeechRecognizer.authorizationStatus;
+        if (auth == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
+            dispatch_semaphore_t permission = dispatch_semaphore_create(0);
+            [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus result) {
+                dispatch_semaphore_signal(permission);
             }];
+            if (speech_wait(permission, 30) == SpeechStopped) return 130;
+            auth = SFSpeechRecognizer.authorizationStatus;
+        }
+        // A denial is NOT permission to upload this audio somewhere else.
+        BOOL authorized = auth == SFSpeechRecognizerAuthorizationStatusAuthorized;
+        if (!authorized)
+            return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_AUTH_DENIED, NOFF_ERR_AUTHORIZATION_DENIED,
+                                @"Speech recognition not authorized. Enable Speech Recognition for Minis in Settings.");
+        recognizer = langStr ? [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:langStr]]
+                             : [[SFSpeechRecognizer alloc] init];
+        BOOL available = recognizer.isAvailable && (!onDevice || recognizer.supportsOnDeviceRecognition);
+        enum SpeechRoute route = speech_route(false, automatic, onDevice, authorized, available);
+        if (route == SpeechDeny) return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_NOT_AVAILABLE,
+            NOFF_ERR_NOT_AVAILABLE, @"Speech recognizer not available for the specified locale or on-device requirement.");
+        useProvider = route == SpeechProvider;
+    }
+    MinisSpeechJob *job = [MinisSpeechJob new];
+    if (useProvider) {
+        if (fileDuration > 600) return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_INVALID_ARGS,
+                                                   NOFF_ERR_INVALID_ARGS, @"Split this audio into files of at most 10 minutes. No audio was sent.");
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            job.provider = [[MinisSpeechProviderBridge alloc] initWithSelection:YES];
         });
-
-        long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC)));
-        timedOut = (waitResult != 0);
-    } else {
-        // Set up audio engine and recognition request (mic source)
-        dispatch_async(dispatch_get_main_queue(), ^{
-            AVAudioSession *audioSession = [AVAudioSession sharedInstance];
-            NSError *sessionError = nil;
-            [audioSession setCategory:AVAudioSessionCategoryRecord
-                                 mode:AVAudioSessionModeMeasurement
-                              options:AVAudioSessionCategoryOptionDuckOthers
-                                error:&sessionError];
-            [audioSession setActive:YES withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                              error:&sessionError];
-
-            AVAudioEngine *audioEngine = [[AVAudioEngine alloc] init];
-            SFSpeechAudioBufferRecognitionRequest *request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
-            request.shouldReportPartialResults = YES;
-
-            if (onDevice && recognizer.supportsOnDeviceRecognition) {
-                request.requiresOnDeviceRecognition = YES;
+        if (!job.provider) return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_NOT_AVAILABLE,
+                                              @"no_voice_input_model", @"Configure a provider in Settings > Model Groups > Voice Input. No audio was sent.");
+    }
+    if (micSource) {
+        AVAudioSession *session = AVAudioSession.sharedInstance;
+        if (session.recordPermission == AVAudioSessionRecordPermissionUndetermined) {
+            dispatch_semaphore_t permission = dispatch_semaphore_create(0);
+            [session requestRecordPermission:^(BOOL allowed) { dispatch_semaphore_signal(permission); }];
+            if (speech_wait(permission, 30) == SpeechStopped) return 130;
+        }
+        if (session.recordPermission != AVAudioSessionRecordPermissionGranted)
+            return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_AUTH_DENIED, NOFF_ERR_AUTHORIZATION_DENIED,
+                                @"Microphone access denied. No audio was sent.");
+    }
+    if (speech_interrupted()) return 130;
+    __weak MinisSpeechJob *weakJob = job;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (micSource) {
+            job.mic = [MinisSpeechProviderBridge acquireCommandMic];
+            if (!job.mic) { [job fail:@"Microphone is unavailable or already in use."]; return; }
+        }
+        if (useProvider) {
+            if (!micSource) return;
+            NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"wav"];
+            job.recordingURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+            NSDictionary *settings = @{AVFormatIDKey:@(kAudioFormatLinearPCM), AVSampleRateKey:@16000,
+                                      AVNumberOfChannelsKey:@1, AVLinearPCMBitDepthKey:@16};
+            BOOL ok = noff_try_objc(^{
+                job.recorder = [[AVAudioRecorder alloc] initWithURL:job.recordingURL settings:settings error:nil];
+                if (![job.recorder recordForDuration:duration]) [job fail:@"Unable to record audio."];
+            });
+            if (!ok) [job fail:@"Microphone input is unavailable."];
+            return;
+        }
+        SFSpeechRecognitionRequest *request;
+        if (micSource) {
+            job.input = [SFSpeechAudioBufferRecognitionRequest new];
+            request = job.input;
+        } else {
+            request = [[SFSpeechURLRecognitionRequest alloc] initWithURL:sourceURL];
+        }
+        request.shouldReportPartialResults = YES;
+        if (onDevice) request.requiresOnDeviceRecognition = YES;
+        job.language = recognizer.locale.localeIdentifier;
+        recognizer.queue = NSOperationQueue.mainQueue;
+        job.recognition = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+            MinisSpeechJob *active = weakJob;
+            if (!active || active.closed || active.failure || active.final) return;
+            if (error) { [active fail:error.localizedDescription ?: @"Recognition failed."]; return; }
+            if (!result) return;
+            active.text = result.bestTranscription.formattedString;
+            NSMutableArray *segments = [NSMutableArray array];
+            for (SFTranscriptionSegment *seg in result.bestTranscription.segments) {
+                [segments addObject:@{@"substring":seg.substring ?: @"", @"timestamp":@(seg.timestamp),
+                                      @"duration":@(seg.duration), @"confidence":@(seg.confidence)}];
             }
-
-            [recognizer recognitionTaskWithRequest:request
-                                     resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
-                if (error) {
-                    recognitionError = error;
-                    dispatch_semaphore_signal(sem);
-                    return;
-                }
-                if (result) {
-                    finalText = result.bestTranscription.formattedString;
-                    NSMutableArray *segs = [NSMutableArray array];
-                    for (SFTranscriptionSegment *seg in result.bestTranscription.segments) {
-                        [segs addObject:@{
-                            @"substring": seg.substring ?: @"",
-                            @"timestamp": @(seg.timestamp),
-                            @"duration": @(seg.duration),
-                            @"confidence": @(seg.confidence),
-                        }];
-                    }
-                    finalSegments = segs;
-                    isFinal = result.isFinal;
-                    if (result.isFinal) {
-                        dispatch_semaphore_signal(sem);
-                    }
-                }
+            active.segments = segments;
+            active.final = result.isFinal;
+            if (active.final) { [active stopMic]; dispatch_semaphore_signal(active.sem); }
+        }];
+        if (!micSource) return;
+        BOOL ok = noff_try_objc(^{
+            job.engine = [AVAudioEngine new];
+            AVAudioInputNode *node = job.engine.inputNode;
+            AVAudioFormat *format = [node inputFormatForBus:0];
+            if (format.channelCount == 0 || format.sampleRate <= 0) { [job fail:@"Microphone input unavailable."]; return; }
+            SFSpeechAudioBufferRecognitionRequest *input = job.input;
+            [node installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+                [input appendAudioPCMBuffer:buffer];
             }];
+            job.tap = YES;
+            [job.engine prepare];
+            if (![job.engine startAndReturnError:nil]) [job fail:@"Failed to start microphone input."];
+        });
+        if (!ok) [job fail:@"Failed to attach the microphone tap."];
+    });
 
-            AVAudioInputNode *inputNode = audioEngine.inputNode;
-            // [T-ios-speech-installtap-nsexception] Use the INPUT bus format, not
-            // outputFormatForBus:. The two disagree when the hardware route runs
-            // at a non-48k rate (e.g. after a Bluetooth / TTS route change) and
-            // installTap then rejects the format. This mirrors
-            // VoiceActivityDetector.setupEngineAndVAD, which documents the input
-            // bus as the one installTap actually accepts.
-            AVAudioFormat *recordingFormat = [inputNode inputFormatForBus:0];
-
-            // A 0-channel / 0 Hz format means the input node isn't usable — the
-            // session isn't active, the route is mid-change, or (the reported
-            // case) we're running in the BACKGROUND where the mic isn't ours.
-            // installTapOnBus: does not return an NSError for this: it RAISES
-            // from _AVAE_CheckAndReturnErr, which no NSError** check can catch,
-            // and the uncaught exception killed the process (TestFlight 1.11
-            // build 13, background task). Fail the tool instead.
-            if (recordingFormat.channelCount == 0 || recordingFormat.sampleRate <= 0) {
-                recognitionError = [NSError errorWithDomain:@"MinisSpeech" code:-3 userInfo:@{
-                    NSLocalizedDescriptionKey: @"Microphone input unavailable (0 channels / 0 Hz). "
-                                                @"The app may be in the background or another app holds the mic."
-                }];
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            // Even with a valid-looking format installTapOnBus: can still raise
-            // (engine/route in a bad state). Wrap it — an ObjC exception here is
-            // otherwise fatal.
-            __block BOOL tapInstalled = NO;
-            tapInstalled = noff_try_objc(^{
-                [inputNode installTapOnBus:0 bufferSize:1024 format:recordingFormat
-                                     block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-                    [request appendAudioPCMBuffer:buffer];
+    SpeechWait outcome = SpeechReady;
+    if (micSource) {
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + duration;
+        for (;;) {
+            NSTimeInterval left = deadline - NSProcessInfo.processInfo.systemUptime;
+            if (left <= 0) { outcome = SpeechTimedOut; break; }
+            outcome = speech_wait(job.sem, fmin(0.2, left));
+            if (outcome != SpeechTimedOut || left <= 0.2) break;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                if (!job.mic) return;
+                if (NSProcessInfo.processInfo.systemUptime < deadline && ([MinisSpeechProviderBridge chatHasMicrophone] ||
+                    (job.engine && !job.engine.running) || (job.recorder && !job.recorder.recording)))
+                    [job fail:@"Microphone interrupted. No further audio will be sent."];
+            });
+        }
+        dispatch_sync(dispatch_get_main_queue(), ^{ [job stopMic]; });
+    }
+    if (outcome != SpeechStopped && !speech_interrupted()) {
+        if (useProvider && (!micSource || outcome == SpeechTimedOut)) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                if (job.failure) { dispatch_semaphore_signal(job.sem); return; }
+                [job.provider transcribeURL:sourceURL ?: job.recordingURL language:langStr progress:job.progress
+                                 completion:^(NSString *text, NSString *language, NSString *failure) {
+                    MinisSpeechJob *active = weakJob;
+                    if (!active || active.closed) return;
+                    active.language = language;
+                    active.text = text;
+                    active.final = text != nil;
+                    active.failure = failure;
+                    dispatch_semaphore_signal(active.sem);
                 }];
             });
-            if (!tapInstalled) {
-                recognitionError = [NSError errorWithDomain:@"MinisSpeech" code:-4 userInfo:@{
-                    NSLocalizedDescriptionKey: @"Failed to attach the microphone tap "
-                                                @"(audio engine rejected the input format)."
-                }];
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            [audioEngine prepare];
-            NSError *startError = nil;
-            [audioEngine startAndReturnError:&startError];
-            if (startError) {
-                recognitionError = startError;
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            // Stop after duration
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                [audioEngine stop];
-                [inputNode removeTapOnBus:0];
-                [request endAudio];
-
-                // Give recognition a moment to finalize
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                               dispatch_get_main_queue(), ^{
-                    dispatch_semaphore_signal(sem);
-                });
-            });
-        });
-
-        // Wait for duration + processing time
-        long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((duration + 10) * NSEC_PER_SEC)));
-        timedOut = (waitResult != 0);
+            outcome = speech_wait(job.sem, 300);
+        } else if (!useProvider && (!micSource || outcome == SpeechTimedOut)) {
+            outcome = speech_wait(job.sem, micSource ? 2 : fmin(300, fmax(30, fileDuration + 20)));
+        }
+    } else outcome = SpeechStopped;
+    if (outcome == SpeechStopped || outcome == SpeechTimedOut) [job.progress cancel];
+    dispatch_sync(dispatch_get_main_queue(), ^{ [job finish]; });
+    if (outcome == SpeechStopped || speech_interrupted()) return 130;
+    if (!job.text && (job.failure || outcome == SpeechTimedOut)) {
+        return speech_error(stdout_fd, compact, quiet, NOFF_EXIT_ERROR, NOFF_ERR_INTERNAL_ERROR,
+                            job.failure ?: @"Recognition timed out before receiving results.");
     }
-
-    if (timedOut && !finalText) {
-        NSDictionary *err = noff_json_error(TOOL_NAME, @"transcribe",
-                                             NOFF_ERR_INTERNAL_ERROR,
-                                             @"Recognition timed out before receiving results.");
-        noff_emit_json(stdout_fd, err, compact, quiet);
-        return NOFF_EXIT_ERROR;
-    }
-
-    if (recognitionError && !finalText) {
-        NSDictionary *err = noff_json_error(TOOL_NAME, @"transcribe",
-                                             NOFF_ERR_INTERNAL_ERROR,
-                                             recognitionError.localizedDescription ?: @"Recognition failed");
-        noff_emit_json(stdout_fd, err, compact, quiet);
-        return NOFF_EXIT_ERROR;
-    }
-
     NSDictionary *data = @{
-        @"text": finalText ?: @"",
-        @"segments": finalSegments ?: @[],
-        @"locale": recognizer.locale.localeIdentifier ?: @"unknown",
-        @"is_final": @(isFinal),
-        @"source": micSource ? @"mic" : (sourceArg ?: @"mic"),
-        @"source_type": micSource ? @"mic" : @"audio_file",
-        @"duration_seconds": @(micSource ? duration : 0),
-        @"on_device": @(onDevice && recognizer.supportsOnDeviceRecognition),
+        @"text":job.text ?: @"", @"segments":job.segments ?: @[],
+        @"locale":job.language ?: langStr ?: @"unknown", @"is_final":@(job.final),
+        @"source":micSource ? @"mic" : sourceArg, @"source_type":micSource ? @"mic" : @"audio_file",
+        @"duration_seconds":@(micSource ? duration : 0), @"on_device":@(onDevice),
+        @"engine_requested":engine, @"engine_used":useProvider ? @"provider" : @"system",
     };
-
     noff_emit_json(stdout_fd, noff_json_envelope(TOOL_NAME, @"transcribe", data), compact, quiet);
     return NOFF_EXIT_SUCCESS;
 }

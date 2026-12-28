@@ -99,6 +99,7 @@ struct ModelPickerConfig {
     var showCreateGroup: Bool = false
     var createGroupDirection: VoiceDirection?
     var dismissOnSelect: Bool = true
+    var showsCurrentModelLocator: Bool = false
 
     var currentEntryId: (@MainActor () -> String?)?
     var currentGroupId: (@MainActor () -> String?)?
@@ -260,6 +261,49 @@ struct ModelPickerConfig {
     }
 }
 
+/// The checked group, not whichever provider happens to serve it, is the
+/// session's selection. Direct entries use the provider-qualified row ID.
+enum ModelPickerLocation: Hashable {
+    case group(String), entry(String)
+
+    static func resolve(group: String?, entry: String?, hasGroup: (String) -> Bool,
+                        hasEntry: (String) -> Bool) -> Self? {
+        if let group { return hasGroup(group) ? .group(group) : nil }
+        guard let entry, hasEntry(entry) else { return nil }
+        return .entry(entry)
+    }
+}
+
+private extension ModelEntry {
+    // Group members can have the same String ID as a provider's direct row.
+    var pickerLocation: ModelPickerLocation { .entry(id) }
+}
+
+private struct ModelLocatorButton: View {
+    @Environment(\.dismissSearch) private var dismissSearch
+    @Environment(\.isSearching) private var isSearching
+    let locate: () -> Void
+
+    var body: some View {
+        Button {
+            if isSearching { dismissSearch() }
+            locate()
+        } label: {
+            Image(systemName: "scope")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: Circle())
+                .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(AppLocalized("Show current model")))
+        .accessibilityIdentifier("picker.showCurrentModel")
+        .padding(16)
+    }
+}
+
 // MARK: - UnifiedModelPicker
 
 struct UnifiedModelPicker: View {
@@ -283,6 +327,9 @@ struct UnifiedModelPicker: View {
     @State private var selectedEntryIds: Set<String> = []
     @State private var expandedGroupIds: Set<String> = []
     @State private var collapsedInstanceIds: Set<String> = []
+    @State private var visibleSelection: ModelPickerLocation?
+    @State private var pendingLocation: ModelPickerLocation?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var collapseSeeded = false
     @State private var showCreateGroupSheet = false
     /// Presents the full Model Groups management page (Settings → Model Groups)
@@ -594,7 +641,59 @@ struct UnifiedModelPicker: View {
 
     // MARK: - Body
 
-    var body: some View {
+    /// Resolve against the unfiltered, already-built sections. Never run a
+    /// second search or sort here, and do not offer a jump to a removed row.
+    private var currentLocation: ModelPickerLocation? {
+        guard config.showsCurrentModelLocator, !isMulti else { return nil }
+        return ModelPickerLocation.resolve(group: config.currentGroupId?(), entry: config.currentEntryId?(),
+            hasGroup: { id in config.showGroups && store.modelGroups.contains { $0.id == id } },
+            hasEntry: { id in
+                sections?.contains { section in
+                    id.hasPrefix(section.instance.id + "/") && section.entries.contains { $0.id == id }
+                } == true
+            })
+    }
+
+    // Only the checked row tracks its lifecycle, not every model in a large
+    // catalog. A folded provider already renders its selected entry first.
+    @ViewBuilder private func selectionMarker(_ location: ModelPickerLocation, selected: Bool) -> some View {
+        if config.showsCurrentModelLocator && selected && !isMulti {
+            Color.clear.allowsHitTesting(false)
+                .onAppear { visibleSelection = location }
+                .onDisappear { if visibleSelection == location { visibleSelection = nil } }
+        }
+    }
+
+    @ViewBuilder private var locatableList: some View {
+        if config.showsCurrentModelLocator && !isMulti {
+            ScrollViewReader { proxy in
+                pickerList
+                    .overlay(alignment: .bottomTrailing) {
+                        if let target = currentLocation, target != visibleSelection {
+                            ModelLocatorButton {
+                                searchDebounceTask?.cancel()
+                                searchText = ""
+                                debouncedSearch = ""
+                                pendingLocation = target
+                            }
+                        }
+                    }
+                    // Wait for the cleared search to restore the uncapped rows.
+                    .onChange(of: pendingLocation) { request in
+                        guard let request else { return }
+                        pendingLocation = nil
+                        guard request == currentLocation, searchText.isEmpty, debouncedSearch.isEmpty else { return }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(request, anchor: .center)
+                        }
+                    }
+            }
+        } else {
+            pickerList
+        }
+    }
+
+    private var pickerList: some View {
         List {
             if let note = config.headerNote {
                 Section {
@@ -616,6 +715,7 @@ struct UnifiedModelPicker: View {
                 Section {
                     ForEach(visibleGroups) { group in
                         groupRow(group)
+                            .id(ModelPickerLocation.group(group.id))
                         if expandedGroupIds.contains(group.id) {
                             groupMemberRows(group)
                         }
@@ -699,6 +799,10 @@ struct UnifiedModelPicker: View {
                 }
             }
         }
+    }
+
+    var body: some View {
+        locatableList
         .compatSearchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search models")
         // [T-picker-search-debounce] Drive the debounced query (GH#271).
         //
@@ -1006,6 +1110,7 @@ struct UnifiedModelPicker: View {
             .accessibilityIdentifier("picker.expand.\(group.id)")
             .padding(.trailing, 8)
         }
+        .background { selectionMarker(.group(group.id), selected: isSelected) }
         .modifier(SelectionRowFill())
         .listRowInsets(EdgeInsets())
     }
@@ -1442,7 +1547,8 @@ struct UnifiedModelPicker: View {
         }()
         let visibleEntries = isCollapsed ? collapsedEntry : item.entries
         Section {
-            ForEach(visibleEntries) { entry in
+            // Use a scoped ForEach identity, not eager .id on every row.
+            ForEach(visibleEntries, id: \.pickerLocation) { entry in
                 entryRow(entry)
             }
             if isCollapsed && item.entries.count > 1 {
@@ -1545,6 +1651,7 @@ struct UnifiedModelPicker: View {
             quickTestButton(entry)
                 .padding(.trailing, 10)
         }
+        .background { selectionMarker(.entry(entry.id), selected: isSelected) }
         .modifier(SelectionRowFill())
         .opacity(disabled ? 0.6 : 1)
         .listRowInsets(EdgeInsets())

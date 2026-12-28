@@ -1242,7 +1242,10 @@ extension ChatStore {
             }()
             return allToolResults || isContinueMessage
         } else if role == .assistant {
-            return parts.contains {
+            let stoppedText = InterruptedTailPolicy.isStoppedText(parts) {
+                if case .text(let value) = $0 { return value }; return nil
+            }
+            return stoppedText || parts.contains {
                 if case .toolUse = $0 { return true }; return false
             }
         }

@@ -2,6 +2,78 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
+/// Do not hand chat titles/previews to a widget that only needs a number.
+private struct DailyUsageEntry: TimelineEntry {
+    let date: Date
+    let tokens: Int64?
+}
+
+private struct DailyUsageProvider: TimelineProvider {
+    func placeholder(in context: Context) -> DailyUsageEntry {
+        DailyUsageEntry(date: Date(), tokens: nil)
+    }
+
+    private func entry(at now: Date) -> DailyUsageEntry {
+        DailyUsageEntry(date: now, tokens: WidgetSnapshotStore.load().usageToday?.currentTotal(at: now))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (DailyUsageEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : entry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<DailyUsageEntry>) -> Void) {
+        guard !context.isPreview else {
+            completion(Timeline(entries: [placeholder(in: context)], policy: .never))
+            return
+        }
+        let now = Date()
+        var entries = [entry(at: now)]
+        // Never carry yesterday's total over midnight, even if the app is
+        // suspended and iOS has deferred its next background refresh.
+        if let midnight = Calendar.current.dateInterval(of: .day, for: now)?.end {
+            entries.append(DailyUsageEntry(date: midnight, tokens: nil))
+        }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(900))))
+    }
+}
+
+struct DailyUsageWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: WidgetSnapshotStore.usageWidgetKind, provider: DailyUsageProvider()) { entry in
+            DailyUsageWidgetView(entry: entry)
+                .widgetURL(URL(string: "minis://settings/usage"))
+        }
+        .configurationDisplayName(LocalizedStringKey("Token Usage"))
+        .description(LocalizedStringKey("Today"))
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+private struct DailyUsageWidgetView: View {
+    let entry: DailyUsageEntry
+
+    var body: some View {
+        if #available(iOSApplicationExtension 17.0, *) {
+            content.containerBackground(for: .widget) { Color(UIColor.systemBackground) }
+        } else {
+            content.padding(12).background(Color(UIColor.systemBackground))
+        }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Token Usage", systemImage: "chart.line.uptrend.xyaxis")
+                .font(.subheadline.weight(.semibold)).foregroundColor(.accentColor)
+            Spacer(minLength: 0)
+            Text("Today").font(.caption).foregroundColor(.secondary)
+            Text(verbatim: entry.tokens.map { $0.formatted() } ?? "—")
+                .font(.system(.title, design: .rounded).weight(.bold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.55).privacySensitive()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
 struct ChatsWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot

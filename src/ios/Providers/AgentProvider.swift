@@ -172,9 +172,8 @@ enum AgentContentPart: @unchecked Sendable {
 }
 
 /// Native reasoning payload captured from the provider response, used to
-/// preserve chain-of-thought across multi-turn requests. Lives **in memory
-/// only** (not persisted) — restart loses encrypted content, which is
-/// acceptable because the visible text + tool history is unchanged.
+/// preserve opaque Responses items across turns and local session reloads.
+/// Never interpret their contents or include them in portable backups.
 ///
 /// Each echo is tagged with the producing model so cross-model switches
 /// (e.g. gpt-5.5 → deepseek) can be detected and the encrypted payload
@@ -184,9 +183,7 @@ struct ReasoningEcho: @unchecked Sendable {
     /// Stable provider family tag; matches `OpenAIAgentProvider.responsesAPIProviderKind`
     /// etc. Different families never share schemas.
     let providerKind: String
-    /// Concrete model id (e.g. "gpt-5.5", "o3-mini"). Encrypted payloads are
-    /// only safe to echo back to the **same** model id within the same
-    /// provider family.
+    /// Producing model for attribution, not an authorization for replay.
     let modelId: String
     /// [T-responses-reasoning-inherit issue #368] The upstream that minted these
     /// items (`OpenAIAgentProvider.reasoningUpstreamIdentity` — the custom base
@@ -194,10 +191,10 @@ struct ReasoningEcho: @unchecked Sendable {
     /// that endpoint, so this — not `modelId` — is what decides whether a replay
     /// is safe.
     ///
-    /// Defaulted so every existing construction site and all in-flight history
-    /// keep compiling; an echo with no recorded upstream is replayed on the
-    /// model-id match alone, i.e. the pre-#368 behaviour.
+    /// Older rows without a recorded upstream retain only their head.
     var upstreamIdentity: String? = nil
+    /// Two provider instances may share a URL but use different accounts.
+    var mintingInstanceId: String? = nil
     /// Reasoning items captured in original emission order — must be
     /// re-inserted into the next request's input array in the same order
     /// (Responses API rejects out-of-order reasoning items).
@@ -214,33 +211,48 @@ struct ReasoningEcho: @unchecked Sendable {
 extension ReasoningEcho {
     /// Wire form written to `messages.reasoning_echo`.
     ///
-    /// `encryptedContent` is intentionally absent: it is large, endpoint-bound,
-    /// and cannot be decrypted by any endpoint but the one that minted it, so
-    /// persisting it across a restart would cost bytes for a payload we must
-    /// drop the moment the upstream differs. What DOES need to survive is the
-    /// server-minted `id` — the only value that may legally appear as
-    /// `reasoning.id` in a later request — plus `upstreamIdentity`, without
-    /// which the replay gate cannot tell a same-relay resume from a hop.
+    /// Original rows have only id/summary and remain readable. A local opaque
+    /// value is eligible only with an explicit endpoint and instance identity.
     private struct Wire: Codable {
         struct Item: Codable {
             let id: String
             let summary: [String]
+            let encryptedContent: String?
         }
         let providerKind: String
         let modelId: String
         let upstreamIdentity: String?
+        let mintingInstanceId: String?
         let items: [Item]
+    }
+
+    private static func hasOrigin(_ upstream: String?, _ instance: String?) -> Bool {
+        upstream?.isEmpty == false && instance?.isEmpty == false
+    }
+
+    func permitsEncryptedReplay(upstream: String, instance: String?) -> Bool {
+        guard Self.hasOrigin(upstreamIdentity, mintingInstanceId),
+              let recorded = upstreamIdentity, recorded == upstream else { return false }
+        return mintingInstanceId == instance
     }
 
     /// JSON for persistence, or nil when there is nothing worth storing.
     var persistableJSON: String? {
+        encodedEcho(local: true)
+    }
+
+    var portableHeadJSON: String? { encodedEcho(local: false) }
+
+    private func encodedEcho(local: Bool) -> String? {
+        let bound = local && Self.hasOrigin(upstreamIdentity, mintingInstanceId)
         let wire = Wire(
             providerKind: providerKind,
             modelId: modelId,
             upstreamIdentity: upstreamIdentity,
+            mintingInstanceId: bound ? mintingInstanceId : nil,
             items: items.compactMap { item in
-                if case .openaiReasoning(let id, _, let summary) = item {
-                    return Wire.Item(id: id, summary: summary)
+                if case .openaiReasoning(let id, let opaque, let summary) = item {
+                    return Wire.Item(id: id, summary: summary, encryptedContent: bound ? opaque : nil)
                 }
                 return nil
             }
@@ -250,17 +262,18 @@ extension ReasoningEcho {
         return String(data: data, encoding: .utf8)
     }
 
-    /// Rebuild from `persistableJSON`. Items come back with no
-    /// `encryptedContent`, which is the documented degradation above.
+    /// Accept older head-only rows, never infer the origin from the current model.
     init?(persistedJSON json: String?) {
         guard let json, let data = json.data(using: .utf8),
               let wire = try? JSONDecoder().decode(Wire.self, from: data),
               !wire.items.isEmpty else { return nil }
+        let bound = Self.hasOrigin(wire.upstreamIdentity, wire.mintingInstanceId)
         self.init(
             providerKind: wire.providerKind,
             modelId: wire.modelId,
             upstreamIdentity: wire.upstreamIdentity,
-            items: wire.items.map { .openaiReasoning(id: $0.id, encryptedContent: nil, summary: $0.summary) }
+            mintingInstanceId: wire.mintingInstanceId,
+            items: wire.items.map { .openaiReasoning(id: $0.id, encryptedContent: bound ? $0.encryptedContent : nil, summary: $0.summary) }
         )
     }
 }
@@ -278,8 +291,7 @@ struct AgentMessage: @unchecked Sendable {
     /// Opaque reasoning content from thinking models (e.g. Kimi, DeepSeek, QwQ).
     /// Must be echoed back on assistant messages for multi-turn conversations.
     var reasoningContent: String?
-    /// Native reasoning payload (Responses-API encrypted items, etc.). In
-    /// memory only — see `ReasoningEcho` for cross-model isolation rules.
+    /// Local reasoning payload. See `ReasoningEcho` for origin isolation.
     var reasoningEcho: ReasoningEcho?
     /// DB message id (RawMessage.id) once this message has been persisted.
     /// Populated by persistAgentMessage after buildRawMessage succeeds, or by

@@ -23,7 +23,16 @@ struct LocalDiscoveryToggle: View {
                 SettingsRowIcon(symbol: "dot.radiowaves.left.and.right", color: Color(UIColor.systemTeal))
                 #endif
             }
+            #if os(iOS)
+            // Match SettingsRowButtonStyle without adding 22 pt to the switch.
+            .font(.body)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 11)
+            #endif
         }
+        #if os(iOS)
+        .padding(.horizontal, 16)
+        #endif
         .accessibilityHint(Self.explanation)
     }
 

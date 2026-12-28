@@ -245,6 +245,9 @@ extension ContentView {
             #if DEBUG
             let _ = SidebarIdentityTracer.note(groups, site: "sidebar")
             #endif
+            if !isSelecting, !isSearching, !groups.isEmpty {
+                homeUsageCard
+            }
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 Section {
                     // Folder card as the section's FIRST ROW, not its header:
@@ -328,6 +331,13 @@ extension ContentView {
         )
     }
 
+    private var homeUsageCard: AnyView {
+        AnyView(HomeUsageCard()
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .compatListRowSeparator(.hidden)
+            .modifier(SelectionDisabledIfAvailable()))
+    }
+
     /// Selection-bound List for split (iPad) layout.
     /// ScrollViewReader: same mini-bar jump wiring as stackList.
     private var splitList: some View {
@@ -348,6 +358,9 @@ extension ContentView {
             #if DEBUG
             let _ = SidebarIdentityTracer.note(groups, site: "selection")
             #endif
+            if !isSelecting, !isSearching, !groups.isEmpty {
+                homeUsageCard
+            }
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 Section {
                     // Folder card as first row — see the sidebar list's

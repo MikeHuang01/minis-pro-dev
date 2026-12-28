@@ -467,14 +467,11 @@ struct RawMessage: Identifiable, Codable, Hashable {
     /// the upstream that minted them.
     ///
     /// Stored as JSON in `messages.reasoning_echo` rather than as typed columns
-    /// because it is a small, provider-shaped payload that only the provider
+    /// because it is a provider-shaped payload that only the provider
     /// layer interprets.
     ///
-    /// `encrypted_content` is deliberately NOT persisted: it is large (base64),
-    /// endpoint-bound, and worthless once the session may resume against a
-    /// different upstream. Dropping it degrades to an id-only replay, which the
-    /// live endpoint accepts (measured 200 with `store:false`) and which
-    /// `upstreamIdentity` already makes safe.
+    /// Opaque items are local to the original provider instance and endpoint.
+    /// Older rows still provide an id-only head. Backups omit the payload.
     ///
     /// nil on rows written before this column existed, and on turns that
     /// genuinely produced no reasoning.

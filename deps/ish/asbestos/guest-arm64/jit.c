@@ -3492,10 +3492,18 @@ int jit_control(const char *cmd, size_t len) {
     return -1;
 }
 
+// A status read must not force the first translation or mistake zero-initialized
+// fields for a completed fallback decision. Published once, including early exits.
+static _Atomic bool jit_init_finished;
+
 // /proc/ish/jit: what runs and whether the AOT images are being used.
 size_t jit_describe(char *buf, size_t size) {
     size_t n = 0;
 #define OUT(...) do { if (n < size) n += (size_t) snprintf(buf + n, size - n, __VA_ARGS__); } while (0)
+    if (!atomic_load_explicit(&jit_init_finished, memory_order_acquire)) {
+        OUT("mode: pending initialization\n");
+        return n < size ? n : size;
+    }
     const char *mode = !jit_on ? "off (gadgets only)" :
                        aot_only ? "AOT images only (no executable memory)" :
                        pic_on ? "JIT, position-independent" : "JIT";
@@ -3586,7 +3594,7 @@ void jit_report(void) {
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 
-static void jit_init(void) {
+static void jit_init_impl(void) {
     if (env_off("ISH_JIT"))
         return;
     // Without a code region (-Djit_emit=false, or no executable memory at
@@ -3640,6 +3648,11 @@ static void jit_init(void) {
     if (aot_only && !aot_nimages)
         return;
     jit_on = true;
+}
+
+static void jit_init(void) {
+    jit_init_impl();
+    atomic_store_explicit(&jit_init_finished, true, memory_order_release);
 }
 
 // Per-thread scratch: the units of the block being compiled and the emitter.

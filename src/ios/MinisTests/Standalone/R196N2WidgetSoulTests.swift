@@ -710,6 +710,17 @@ do {
     let data = try JSONEncoder().encode(sample)
     let decoded = try JSONDecoder().decode(WidgetSnapshot.self, from: data)
     verify(decoded == sample, "snapshot round-trip keeps generatedAt, states and unfinished")
+    verify(decoded.usageToday == nil, "legacy snapshots have no invented usage")
+    let now = Date()
+    let total = WidgetUsageTotal(dayStart: Calendar.current.startOfDay(for: now), tokens: 173)
+    let withTotal = WidgetSnapshot(hideContent: sample.hideContent, recent: sample.recent,
+                                   unfinished: sample.unfinished, usageToday: total)
+    let roundTripped = try JSONDecoder().decode(WidgetSnapshot.self, from: JSONEncoder().encode(withTotal))
+    verify(!decoded.hasSamePublishedContent(as: withTotal), "new usage invalidates snapshot dedupe")
+    verify(roundTripped.redacted().usageToday?.currentTotal(at: now) == 173,
+           "redaction retains only anonymous usage totals alongside redacted chats")
+    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: now)!
+    verify(roundTripped.usageToday?.currentTotal(at: tomorrow) == nil, "do not carry yesterday's usage over midnight")
 
     let refreshed = WidgetSnapshot(generatedAt: sample.generatedAt + 1, hideContent: sample.hideContent,
                                    recent: sample.recent, unfinished: sample.unfinished)

@@ -436,7 +436,7 @@ extension CollectionViewMessageListV3.Coordinator {
         func requestOlderDisplayPageFromDB(scrollView: UIScrollView, vm: AIChatViewModel) {
             guard !displayHistoryPageLoadInFlight else { return }
             let generation = displayHistoryPageLoadGeneration
-            let anchor = viewportAnchor(scrollView: scrollView)
+            let requestedSession = vm.sessionId
 
             // Resolve the cursor of the oldest rendered row. Prefer the cursor
             // remembered from the previous page; otherwise derive it from the
@@ -476,8 +476,8 @@ extension CollectionViewMessageListV3.Coordinator {
                 let loaded = await vm.loadOlderDisplayPageFromDB(before: cursor)
                 // Identity checks BEFORE any mutation.
                 guard self.displayHistoryPageLoadGeneration == generation else { return }
-                guard self.vm === vm,
-                      vm.sessionId != nil else {
+                guard self.vm === vm, requestedSession != nil,
+                      vm.sessionId == requestedSession, !vm.isLoadingSession else {
                     self.displayHistoryPageLoadInFlight = false
                     return
                 }
@@ -493,6 +493,9 @@ extension CollectionViewMessageListV3.Coordinator {
                     self.displayHistoryExhausted = !loaded.hasEarlier
                     return
                 }
+                // A fast drag can travel several screens during the SQLite read.
+                // Preserve the position at insertion, not the one at request time.
+                let anchor = self.viewportAnchor(scrollView: scrollView)
                 self.displayHistoryOlderPages = loaded.messages + self.displayHistoryOlderPages
                 self.displayHistoryOldestCursor = loaded.oldestCursor
                 self.displayHistoryExhausted = !loaded.hasEarlier
@@ -540,13 +543,22 @@ extension CollectionViewMessageListV3.Coordinator {
         /// Put `anchor` back at the same viewport offset after rows were inserted
         /// above it. Deferred one runloop so layout has placed the new cells.
         func restoreViewport(anchor: (MessageListItem, CGFloat)?, scrollView: UIScrollView) {
-            guard let anchor, let newIndex = previousSnapshotIds.firstIndex(of: anchor.0) else { return }
+            guard let anchor else { return }
+            let generation = displayHistoryPageLoadGeneration
             let cv = viewController?.collectionView
-            DispatchQueue.main.async {
-                guard let cv else { return }
+            DispatchQueue.main.async { [weak self, weak cv] in
+                guard let self, let cv, cv === scrollView, cv === self.viewController?.collectionView,
+                      self.displayHistoryPageLoadGeneration == generation,
+                      self.scrollMode != .autoScrolling else { return }
                 cv.layoutIfNeeded()
-                guard let cell = cv.cellForItem(at: IndexPath(item: newIndex, section: 0)) else { return }
-                scrollView.contentOffset.y = cell.frame.minY - anchor.1
+                guard let newIndex = self.previousSnapshotIds.firstIndex(of: anchor.0),
+                      newIndex < cv.numberOfItems(inSection: 0),
+                      let attributes = cv.layoutAttributesForItem(at: IndexPath(item: newIndex, section: 0)) else { return }
+                // The original cell may already be offscreen after a large prepend.
+                let target = attributes.frame.minY - anchor.1
+                if target.isFinite, abs(target - scrollView.contentOffset.y) > 0.5 {
+                    scrollView.contentOffset.y = target
+                }
             }
         }
 }

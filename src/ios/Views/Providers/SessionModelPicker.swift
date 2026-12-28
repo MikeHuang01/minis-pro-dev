@@ -51,6 +51,7 @@ struct SessionModelPicker: View {
             mode: .single,
             groupScope: .all,
             dismissOnSelect: false,
+            showsCurrentModelLocator: true,
             currentEntryId: { [self] in currentEntryId },
             currentGroupId: { [self] in currentGroupId },
             onSelect: { entry in handleEntryTap(entry) },

@@ -81,6 +81,14 @@ check("no delayed manual navigation remains in the settings root",
       !settings.contains("DispatchQueue.main.asyncAfter") && !settings.contains("guard heldSettingsRowID"))
 check("settings root Bot press fill stays in the requested 267–400 ms window",
       actionButton.contains("reduceMotion ? 120_000_000 : 320_000_000"))
+let discovery = read("Agent/Network/LocalDiscoveryToggle.swift")
+check("the discovery switch uses the root rows' insets and 47 pt label, not a padded switch",
+      settings.contains("LocalDiscoveryToggle()\n                .listRowInsets(EdgeInsets())")
+      && discovery.contains("Toggle(isOn: Binding(")
+      && discovery.contains("SettingsRowIcon(symbol: \"dot.radiowaves.left.and.right\"")
+      && discovery.contains(".frame(maxWidth: .infinity, alignment: .leading)\n            .padding(.vertical, 11)")
+      && discovery.contains(".padding(.horizontal, 16)")
+      && discovery.contains(".accessibilityHint(Self.explanation)"))
 let skillRow = between(skills, "ForEach(filteredSkills) { skill in", ".onDelete { offsets in")
 check("skill detail and chevron use native buttons; toggle remains independent",
       skillRow.components(separatedBy: "Button {").count >= 3

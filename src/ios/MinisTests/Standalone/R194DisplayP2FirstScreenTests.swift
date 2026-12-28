@@ -61,6 +61,20 @@ do {
     check("gate: retry truncation rejects the commit", !accepts(truncating: true))
 }
 
+// A first-turn Stop previously disappeared on the first full-history commit.
+// Exercise the shipping predicate with both the legacy wire marker and negatives.
+do {
+    let marker = "<system-reminder>The user stopped this response. Content may be incomplete.</system-reminder>"
+    func stopped(_ parts: [String?]) -> Bool {
+        InterruptedTailPolicy.isStoppedText(parts) { $0 }
+    }
+    check("stop: interrupted plain answer survives full history load", stopped(["44. 愚", marker]))
+    check("stop: multiple visible text parts survive", stopped(["43. 水滴石穿", "44. 愚", marker]))
+    check("stop: no completed answer acquires a Resume button", !stopped(["44. 愚公移山"]) && !stopped(["a", "b"]))
+    check("stop: quoting marker inline or before other text is not a Stop", !stopped(["Quote: " + marker]) && !stopped([marker, "done"]))
+    check("stop: no placeholder or tool is mistaken for text", !stopped([]) && !stopped([marker]) && !stopped(["", marker]) && !stopped([nil, marker]))
+}
+
 // MARK: - 2. Source contracts of the shipping wiring
 
 let ios = URL(fileURLWithPath: #filePath)
@@ -349,7 +363,7 @@ do {
           between(send, "func retry() {", "settlePendingStop(before: \"retry\")")
               .contains("deferUntilModelHistoryReady({ [weak self] in self?.retry() })")
           && between(send, "func resume() {", "settlePendingStop(before: \"resume\")")
-              .contains("deferUntilModelHistoryReady({ [weak self] in self?.resume() })")
+              .contains("deferUntilModelHistoryReady({ [weak self] in self?.resume() }, onFailure:")
           && between(send, "func resumeUnansweredUserTurn(afterHiddenNudge: Bool = false) {", "settlePendingStop(before: \"resumeUnansweredUserTurn\")")
               .contains("deferUntilModelHistoryReady({ [weak self] in self?.resumeUnansweredUserTurn(afterHiddenNudge: afterHiddenNudge) })"))
     check("consumer rerun: retryFromMessage / deleteFromMessage / retryFromToolBlock gated at the top",

@@ -65,6 +65,8 @@ for name in \
   SessionMemoryViewLayoutTests \
   UserAskDictationTests \
   GuestResourceTests \
+  ArchivePreviewTests \
+  SpeechOffloadTests \
   FileEditConcurrencyTests \
   ChatBottomClearanceTests \
   ComposerShrinkAbsorptionTests \
@@ -74,6 +76,14 @@ for name in \
 do
   run_swift "$name"
 done
+
+run_cmd DelimitedTextTests bash -c '
+  set -eu
+  d="$(mktemp -d)"
+  cp src/ios/MinisTests/Standalone/DelimitedTextTests.swift "$d/main.swift"
+  swiftc src/ios/Views/ContentView/DelimitedTextDocument.swift "$d/main.swift" -o "$d/test"
+  "$d/test"
+'
 
 # Source cards compile the production Foundation-only parser with its harness.
 echo "::group::R16WebSourcesUITests"

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 
 // [T-usage-step2] The global usage page (Settings → Token Usage), built on the
 // shared aggregation layer (UsageAggregator / UsageReport in
@@ -30,6 +31,73 @@ import SwiftUI
 // ledger — so the ledger can never be double-counted on this page.
 
 // MARK: - ViewModel
+
+@MainActor
+final class UsageCountingSettings: ObservableObject {
+    static let shared = UsageCountingSettings()
+    private static let sinceKey = "usageStats.countingSinceMs.v1"
+    private static let hideKey = "usageStats.hideDeletedProviders.v1"
+    @Published private(set) var scope: UsageCountingScope
+
+    private init() {
+        let d = UserDefaults.standard
+        scope = UsageCountingScope(sinceMs: (d.object(forKey: Self.sinceKey) as? NSNumber)?.int64Value,
+                                   hideDeletedProviders: d.bool(forKey: Self.hideKey))
+    }
+
+    func setStart(_ date: Date?) {
+        let cutoff = date.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        guard scope.sinceMs != cutoff else { return }
+        if let cutoff { UserDefaults.standard.set(cutoff, forKey: Self.sinceKey) }
+        else { UserDefaults.standard.removeObject(forKey: Self.sinceKey) }
+        scope.sinceMs = cutoff
+        WidgetSnapshotCoordinator.shared.scheduleWrite(reason: "usage-period", urgent: true)
+    }
+
+    func setHideDeleted(_ value: Bool) {
+        guard scope.hideDeletedProviders != value else { return }
+        UserDefaults.standard.set(value, forKey: Self.hideKey)
+        scope.hideDeletedProviders = value
+        WidgetSnapshotCoordinator.shared.scheduleWrite(reason: "usage-providers", urgent: true)
+    }
+}
+
+/// The home list observes this small value rather than observing the whole
+/// widget coordinator or the provider store. No per-row DB reads on scroll.
+@MainActor
+final class HomeUsageSummary: ObservableObject {
+    static let shared = HomeUsageSummary()
+    @Published private(set) var value: WidgetUsageTotal?
+    func publish(_ next: WidgetUsageTotal?) {
+        if value != next { value = next }
+    }
+}
+
+struct HomeUsageCard: View {
+    @ObservedObject private var summary = HomeUsageSummary.shared
+
+    var body: some View {
+        Button {
+            DeepLinkCoordinator.shared.pendingSettingsTarget = .usage
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "chart.line.uptrend.xyaxis").foregroundColor(.accentColor)
+                Text(LKey("Today"))
+                Text(LKey("Token Usage")).foregroundColor(.secondary)
+                Spacer(minLength: 4)
+                Text(verbatim: summary.value?.currentTotal(at: Date()).map(UsageFormat.tokens) ?? "—")
+                    .monospacedDigit().privacySensitive()
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
 
 @MainActor
 final class UsageStatsViewModel: ObservableObject {
@@ -103,6 +171,7 @@ final class UsageStatsViewModel: ObservableObject {
         // Pro R19 persists one assistant row per agent-loop iteration, so a
         // missing `scope` does not mean "final reply only" here.
         query.countsLegacyTurnFinalRows = false
+        query.countingScope = UsageCountingSettings.shared.scope
         query.loadLiveProviders()
         return query
     }
@@ -153,7 +222,11 @@ final class UsageStatsViewModel: ObservableObject {
         // The first-run empty state needs to know whether ANY range has a
         // counted row; ALL answers that directly (no counted row → no range).
         var any = result.range != nil && (result.activeDays > 0 || result.totals.total > 0)
-        if query.range == .all {
+        if query.countingScope != UsageCountingScope() {
+            // A period with zero qualifying rows is not a first-run database.
+            // Never reuse the unfiltered EXISTS cache for a filtered population.
+            any = true
+        } else if query.range == .all {
             any = result.range != nil
             if any { cachedHasAnyUsage = true }
         } else if any {
@@ -245,6 +318,8 @@ enum UsageFormat {
 
 struct UsageStatsView: View {
     @StateObject private var vm = UsageStatsViewModel()
+    @ObservedObject private var counting = UsageCountingSettings.shared
+    @State private var confirmNewPeriod = false
     @State private var selectedBucket: Date?
     @State private var showAllGroups = false
 
@@ -273,13 +348,15 @@ struct UsageStatsView: View {
                         Section {
                             Text(AppLocalized("No usage in this period"))
                                 .foregroundColor(.secondary)
-                            Button {
-                                vm.range = .all
-                            } label: {
-                                Text(LKey("Show all time"))
+                            if vm.range != .all {
+                                Button {
+                                    vm.range = .all
+                                } label: {
+                                    Text(LKey("Show all time"))
+                                }
+                                .buttonStyle(SettingsRowButtonStyle())
+                                .listRowInsets(EdgeInsets())
                             }
-                            .buttonStyle(SettingsRowButtonStyle())
-                            .listRowInsets(EdgeInsets())
                         }
                     } else {
                         overviewSection(report)
@@ -288,6 +365,7 @@ struct UsageStatsView: View {
                     }
                     notesSection(report)
                 }
+                countingSection
             }
 
         }
@@ -296,10 +374,61 @@ struct UsageStatsView: View {
         .task { await vm.load() }
         .onChange(of: vm.range) { _ in selectedBucket = nil; showAllGroups = false }
         .onChange(of: vm.groupBy) { _ in showAllGroups = false }
+        .onChange(of: counting.scope) { _ in
+            selectedBucket = nil
+            showAllGroups = false
+            vm.refresh()
+        }
+        .onReceive(ProviderConfigStore.shared.$config.map { Set($0.instances.map(\.id)) }
+            .removeDuplicates().dropFirst()) { _ in vm.refresh() }
+        .alert(AppLocalized("Start a new period?"), isPresented: $confirmNewPeriod) {
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(AppLocalized("Start a new period")) { counting.setStart(Date()) }
+        } message: {
+            Text(AppLocalized("Only usage from now on is counted. Nothing is deleted: “Count all usage again” brings the earlier usage back."))
+        }
         // Today's range ends at local midnight: a new day, or a new time zone,
         // moves every bucket (design §7.4).
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in vm.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in vm.refresh() }
+    }
+
+    private var countingSection: some View {
+        Section {
+            Button { confirmNewPeriod = true } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(LKey("Start a new period")).foregroundColor(.accentColor)
+                    Text(countingSubtitle).font(.caption).foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SettingsRowButtonStyle())
+            .listRowInsets(EdgeInsets())
+            if counting.scope.sinceMs != nil {
+                Button(AppLocalized("Count all usage again")) { counting.setStart(nil) }
+            }
+            Toggle(isOn: Binding(get: { counting.scope.hideDeletedProviders }, set: { counting.setHideDeleted($0) })) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(LKey("Hide deleted providers"))
+                    Text(AppLocalized("Leave out usage of providers you removed in Settings → Manage Providers."))
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+        } header: {
+            Text(LKey("Counting"))
+        } footer: {
+            Text(AppLocalized("Usage is worked out from your chats each time this page opens. These choices only change what is counted on this device; no chat or figure is deleted."))
+        }
+    }
+
+    private var countingSubtitle: String {
+        guard let ms = counting.scope.sinceMs else {
+            return AppLocalized("Count from now on, e.g. at the start of a billing cycle.")
+        }
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        return String(format: AppLocalized("Counting since %@. Tap to start again from now."),
+                      date.formatted(date: .abbreviated, time: .standard))
     }
 
     // MARK: Overview

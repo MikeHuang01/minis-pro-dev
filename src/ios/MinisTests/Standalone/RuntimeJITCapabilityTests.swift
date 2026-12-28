@@ -428,6 +428,19 @@ check("the live meter refreshes on page appearance/mode or foreground, not polli
       && regionMeter.contains("willEnterForegroundNotification")
       && regionMeter.contains("Refresh JIT status")
       && !section.contains("Timer.publish") && !section.contains("DispatchSourceTimer"))
+check("the native refresh row owns the live reading and leaves code region in its own Form row",
+      regionMeterCode.contains(".buttonStyle(.automatic)")
+      && regionMeterCode.contains(".accessibilityValue(Text(status))")
+      && regionMeterCode.contains("\n        if case .active(let usage) = live {")
+      && !regionMeterCode.contains(".frame(width: 44, height: 44)")
+      && !regionMeterCode.contains(".padding(.bottom,"))
+check("status and region keep full-size text and can stack at large text sizes",
+      regionMeterCode.contains("ViewThatFits(in: .horizontal)")
+      && regionMeterCode.contains("detail.fixedSize(horizontal: true, vertical: false)")
+      && regionMeterCode.contains(".fixedSize(horizontal: false, vertical: true)")
+      && regionMeterCode.contains("reading(AppLocalized(\"JIT runtime\"))")
+      && regionMeterCode.components(separatedBy: "reading(AppLocalized(\"Code Region\"))").count == 4
+      && !regionMeterCode.contains(".minimumScaleFactor("))
 check("only a booted kernel with valid region data can report JIT enabled",
       regionMeter.contains("ISHKernel.shared.isBooted")
       && capability.contains("value.capacityMB > 0") && capability.contains("value.usedMB.isFinite")
@@ -456,6 +469,12 @@ check("the kernel runtime report is the live source, not the preference value",
       kernel.contains("+ (NSString *)jitRuntimeStatusReport")
       && capability.contains("static func parse(_ report: String) -> RegionUsage?"))
 let jitRuntimeSource = repoSource("deps/ish/asbestos/guest-arm64/jit.c")
+check("pending init is not a gadget fallback, even while the first translation is starting",
+      jitRuntimeSource.contains("atomic_load_explicit(&jit_init_finished, memory_order_acquire)")
+      && jitRuntimeSource.contains("jit_init_impl();\n    atomic_store_explicit(&jit_init_finished, true, memory_order_release)")
+      && jitRuntimeSource.contains("mode: pending initialization")
+      && capability.contains("case \"mode: pending initialization\": return .pendingInitialization")
+      && regionMeter.contains("case .pendingInitialization:"))
 check("the JIT report exposes mode and a sticky full marker, not a live fallback count",
       jitRuntimeSource.contains("const char *mode = !jit_on ? \"off (gadgets only)\"")
       && jitRuntimeSource.contains("region_full ? \" (full: blocks compiled since run as gadgets)\" : \"\"")
@@ -463,7 +482,7 @@ check("the JIT report exposes mode and a sticky full marker, not a live fallback
 let regionCopyKeys = [
     "JIT runtime", "Code Region", "%.1f / %d MB · %.0f%%", "Not allocated", "Checking…",
     "%d MB capacity · allocation failed", "Off · gadget engine", "Off · AOT only", "JIT · partial fallback",
-    "Waiting for Linux", "Status unavailable", "Refresh JIT status", "Next launch",
+    "Waiting for Linux", "Awaiting JIT initialization", "Status unavailable", "Refresh JIT status", "Next launch",
     "A code block fell back to the gadget engine. Exact usage is unavailable until restart.",
     "Code region: 192 MB default, 256 MB maximum. A change takes effect after restarting the app, not in the current process.",
 ]

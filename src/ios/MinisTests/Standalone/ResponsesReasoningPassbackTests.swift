@@ -109,7 +109,7 @@ func buildResponsesInput(
            echo.providerKind == responsesKind {
             let sameUpstream: Bool = {
                 if let recorded = echo.upstreamIdentity { return recorded == currentUpstream }
-                return echo.modelId == currentModelId
+                return false
             }()
             for item in echo.items {
                 if case .openaiReasoning(let id, let encrypted, let summary) = item {
@@ -205,10 +205,7 @@ func itemTypes(_ input: [[String: Any]]) -> [String] {
     input.map { ($0["type"] as? String) ?? ($0["role"] as? String) ?? "?" }
 }
 
-// MARK: - Port: persistence round trip
-// buildRawMessage (AIChatViewModel+Persistence.swift:1499) has no echo
-// parameter and ChatStore.toAgentMessage (ChatStore.swift:5979) restores only
-// `reasoningContent`, so a DB round trip drops the echo by construction.
+// MARK: - Simulate a legacy database with no echo column
 func afterDatabaseRoundTrip(_ m: Msg) -> Msg {
     Msg(role: m.role, parts: m.parts, reasoningEcho: nil)
 }
@@ -272,7 +269,7 @@ do {
 print("\n══ [3] cold start / session reopen — the synthetic head ══")
 do {
     let reloaded = toolTurn(model: "gpt-5.3", upstream: relayA).map(afterDatabaseRoundTrip)
-    check("the DB round trip drops the echo (unchanged, by design)", reloaded[1].reasoningEcho == nil)
+    check("legacy pre-echo rows have no head", reloaded[1].reasoningEcho == nil)
     let input = buildResponsesInput(reloaded, currentModelId: "gpt-5.3", currentUpstream: relayA)
     checkEq("a synthetic reasoning head is emitted",
             itemTypes(input), ["user", "reasoning", "function_call", "function_call_output"])
@@ -321,11 +318,11 @@ do {
     check("…carrying no foreign blob", f[1]["encrypted_content"] == nil)
     check("upstream accepts", upstreamRejection(f) == nil)
 
-    // Legacy echo with no recorded upstream keeps the old model-id semantics.
+    // A model ID alone does not prove the identity of an upstream.
     let legacy = buildResponsesInput(toolTurn(model: "gpt-5.3", upstream: nil),
                                      currentModelId: "gpt-5.3", currentUpstream: relayA)
-    check("legacy echo (no upstream recorded) still replays on a model-id match",
-          legacy[1]["encrypted_content"] as? String == "gAAAAAB_opaque")
+    check("legacy echo cannot send a blob on model-id alone",
+          legacy[1]["encrypted_content"] == nil)
     let legacyHop = buildResponsesInput(toolTurn(model: "gpt-5.3", upstream: nil),
                                         currentModelId: "other-model", currentUpstream: relayA)
     check("…and drops the blob on a model-id mismatch, as before",
@@ -375,7 +372,9 @@ do {
         check("…and gates only on the provider family there",
               gateCondition.contains("echo.providerKind == Self.responsesAPIProviderKind"))
         check("…and decides the blob by upstream instead",
-              agent.contains("return recorded == self.reasoningUpstreamIdentity"))
+              agent.contains("echo.permitsEncryptedReplay(")
+              && agent.contains("instance: self.provider.providerInstanceId")
+              && proto.contains("recorded == upstream") && proto.contains("return mintingInstanceId == instance"))
         check("the blob is conditional, the item is not",
               agent.contains("if sameUpstream, let encrypted, !encrypted.isEmpty {"))
         // [T-responses-no-synthetic-item-id] The load-bearing invariant of
@@ -497,7 +496,7 @@ do {
 
     // Port of ReasoningEcho.persistableJSON / init(persistedJSON:)
     // (Providers/AgentProvider.swift).
-    struct WireItem: Codable { let id: String; let summary: [String] }
+    struct WireItem: Codable { let id: String; let summary: [String]; let encryptedContent: String? }
     struct Wire: Codable {
         let providerKind: String; let modelId: String
         let upstreamIdentity: String?; let items: [WireItem]
@@ -505,14 +504,13 @@ do {
     let wire = Wire(providerKind: captured.providerKind, modelId: captured.modelId,
                     upstreamIdentity: captured.upstreamIdentity,
                     items: captured.items.compactMap {
-                        if case .openaiReasoning(let id, _, let sum) = $0 {
-                            return WireItem(id: id, summary: sum)
+                        if case .openaiReasoning(let id, let opaque, let sum) = $0 {
+                            return WireItem(id: id, summary: sum, encryptedContent: opaque)
                         }
                         return nil
                     })
     let json = String(data: try! JSONEncoder().encode(wire), encoding: .utf8)!
-    check("the blob is NOT persisted (large, endpoint-bound, undecryptable elsewhere)",
-          !json.contains("gAAAA_blob"))
+    check("local opaque string survives the wire round trip", json.contains("gAAAA_blob"))
     check("the server-minted id IS persisted", json.contains("rs_real_9"))
     check("…as is the upstream that minted it", json.contains("openai-official"))
 
@@ -520,7 +518,7 @@ do {
     let restored = ReasoningEcho(
         providerKind: back.providerKind, modelId: back.modelId,
         upstreamIdentity: back.upstreamIdentity,
-        items: back.items.map { .openaiReasoning(id: $0.id, encryptedContent: nil, summary: $0.summary) })
+        items: back.items.map { .openaiReasoning(id: $0.id, encryptedContent: $0.encryptedContent, summary: $0.summary) })
 
     var reopened = toolTurn(model: "gpt-5.6-sol", upstream: "openai-official")
         .map(afterDatabaseRoundTrip)
@@ -528,7 +526,9 @@ do {
     let input = buildResponsesInput(reopened, currentModelId: "gpt-5.6-sol",
                                     currentUpstream: "openai-official")
     checkEq("a reopened session replays the REAL id", input[1]["id"] as? String, "rs_real_9")
-    check("…and sends no encrypted_content for it", input[1]["encrypted_content"] == nil)
+    check("…and sends its original opaque item", input[1]["encrypted_content"] as? String == "gAAAA_blob")
+    let other = buildResponsesInput(reopened, currentModelId: "gpt-5.6-sol", currentUpstream: "relay-B")
+    check("a different upstream never receives the reopened payload", other[1]["encrypted_content"] == nil)
     checkEq("…and the upstream accepts it", upstreamRejection(input), nil)
 
     // Source wiring — the three points that must move together.
@@ -541,8 +541,10 @@ do {
           store.contains("column: \"reasoning_echo\", definition: \"TEXT\")"))
     check("it is written on persist", persist.contains("raw.reasoningEchoJSON = msg.reasoningEcho?.persistableJSON"))
     check("…and restored on load", store.contains("msg.reasoningEcho = ReasoningEcho(persistedJSON: reasoningEchoJSON)"))
-    check("the codec refuses to persist encrypted_content",
-          agentP.contains("encryptedContent") && !agentP.contains("let encryptedContent: String?\n            let summary"))
+    check("the production codec binds the local item to its origin on write and read",
+          agentP.contains("encryptedContent: bound ? opaque : nil")
+          && agentP.contains("encryptedContent: bound ? $0.encryptedContent : nil")
+          && source("Agent/Session/SessionForkManager.swift").contains("reasoningEchoJSON: msg.reasoningEchoJSON"))
 }
 
 print("\n══ [8] id-only echo items are kept, not discarded ══")

@@ -50,7 +50,15 @@ check("DB pages are PREPENDED above the window, never replacing it",
 
 check("the viewport anchor is preserved across a prepend",
       scroll.contains("func viewportAnchor(") && scroll.contains("func restoreViewport(")
-      && scroll.contains("scrollView.contentOffset.y = cell.frame.minY - anchor.1"))
+      && scroll.contains("let anchor = self.viewportAnchor(scrollView: scrollView)")
+      && scroll.contains("cv.layoutAttributesForItem(at:")
+      && scroll.contains("let target = attributes.frame.minY - anchor.1")
+      && scroll.contains("scrollView.contentOffset.y = target"))
+check("the DB result anchors the current reader after the await and never repins a replaced session",
+      scroll.contains("vm.sessionId == requestedSession, !vm.isLoadingSession")
+      && scroll.components(separatedBy: "await vm.loadOlderDisplayPageFromDB(before: cursor)").last?.contains("let anchor = self.viewportAnchor") == true
+      && scroll.contains("self.scrollMode != .autoScrolling")
+      && snap.contains("if let idx = snapshot.indexOfItem(item)"))
 
 check("an in-memory fallback exists and never truncates vm.messages",
       scroll.contains("func loadEarlierDisplayPageInMemory(")

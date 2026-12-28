@@ -69,6 +69,56 @@ enum SettingsDestination: Hashable {
     case mcpServerDetail(serverId: String)
 }
 
+/// Read-only evidence for an explicit tap when the typed path disagrees with
+/// the screen. Never pop, present, install delegates or react to onAppear:
+/// a parent can appear during an interactive swipe that is later cancelled.
+final class SettingsTapSource {
+    weak var marker: UIView?
+    var route: SettingsDestination?
+    enum Repair: Equatable { case ignore, rebind, replace }
+
+    @MainActor func repair(for path: [SettingsDestination], current: [SettingsDestination],
+                           destination: SettingsDestination, elapsed: TimeInterval, hasPendingRoute: Bool) -> Repair {
+        guard current != path, elapsed >= 0.5, !hasPendingRoute,
+              confirmsVisiblePage(path) else { return .ignore }
+        return current == path + [destination] ? .rebind : .replace
+    }
+
+    @MainActor private func confirmsVisiblePage(_ path: [SettingsDestination]) -> Bool {
+        guard route == path.last, let marker, let window = marker.window, !window.isHidden else { return false }
+        var responder: UIResponder? = marker
+        while let current = responder {
+            defer { responder = current.next }
+            guard let nav = current as? UINavigationController else { continue }
+            guard let top = nav.topViewController, top === nav.visibleViewController,
+                  let page = top.viewIfLoaded, marker.isDescendant(of: page),
+                  nav.viewControllers.count == path.count + 1,
+                  nav.transitionCoordinator == nil, top.transitionCoordinator == nil,
+                  nav.presentedViewController == nil, top.presentedViewController == nil,
+                  !nav.isBeingDismissed, !top.isMovingFromParent else { return false }
+            return true
+        }
+        return false
+    }
+}
+
+private struct SettingsTapMarker: UIViewRepresentable {
+    let source: SettingsTapSource
+    let route: SettingsDestination?
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        source.marker = view
+        source.route = route
+    }
+}
+
 /// One full-width native button, like Permissions → Background. Only a real
 /// activation continues the same fill; cancelling a scroll never starts a hold.
 struct SettingsActionButton<Label: View>: View {
@@ -123,6 +173,11 @@ struct SettingsSheet: View {
     /// `Compat14PathStack`, each root section, each row, and `settingsDestination`
     /// now hand SwiftUI AnyView so metadata decoding never walks that giant tree.
     @State private var navPath: [SettingsDestination] = []
+    @State private var rootSource = SettingsTapSource()
+    @State private var skillsSource = SettingsTapSource()
+    @State private var detailSource = SettingsTapSource()
+    @State private var navigationGeneration = 0
+    @State private var lastSettingsPush: TimeInterval = -.infinity
     @State private var showFeedbackDialog = false
     /// [T-ios26-settings-hang] Present-time probe: `init` runs when the sheet
     /// is created, `onAppear` once its body has been built and laid out, so the
@@ -199,6 +254,7 @@ struct SettingsSheet: View {
         let bodyStartedAt = CFAbsoluteTimeGetCurrent()
         let root = Compat14PathStack(path: $navPath) {
             settingsList
+            .background(SettingsTapMarker(source: rootSource, route: nil))
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -247,14 +303,10 @@ struct SettingsSheet: View {
             .onReceive(DeepLinkCoordinator.shared.$pendingSettingsTarget.dropFirst()) { _ in
                 applyPendingDeepLink()
             }
-            .onDisappear {
-                // [T-settings-represent-guard] The sheet is really gone: let the
-                // next genuine open through.
-                Self.presentationInFlight = false
-            }
         } destination: { dest in
             settingsDestination(dest)
         }
+        .id(navigationGeneration)
         // R19.7: also erase the root before applying appearance modifiers.
         // The first R19.7 build proved destination erasure worked (930 B → 126 B)
         // but the body symbol stayed 950 B because the eight opaque sections and
@@ -303,14 +355,13 @@ struct SettingsSheet: View {
             return settingsPage(UsageStatsView())
         case .skills:
             return settingsPage(SkillsManagementView { skillId in
-                guard navPath.last == .skills else { return }
-                appendSettingsDestination(.skillDetail(id: skillId), animated: true)
-            })
+                pushTapped(.skillDetail(id: skillId), from: [.skills], source: skillsSource)
+            }.background(SettingsTapMarker(source: skillsSource, route: dest)))
         case .skillDetail(let skillId):
             return settingsPage(SkillDetailView(skillId: skillId) { path in
-                guard navPath.last == .skillDetail(id: skillId) else { return }
-                appendSettingsDestination(.skillFile(id: skillId, path: path), animated: true)
-            })
+                pushTapped(.skillFile(id: skillId, path: path),
+                           from: [.skills, .skillDetail(id: skillId)], source: detailSource)
+            }.background(SettingsTapMarker(source: detailSource, route: dest)))
         case .skillFile(let id, let path):
             return settingsPage(SkillFileScreen(skillId: id, relativePath: path))
         case .soul:
@@ -384,11 +435,36 @@ struct SettingsSheet: View {
     /// Ignore a second root tap during the push. The stack still owns the
     /// transition and the interactive back swipe; deep links restore silently.
     private func pushSettings(_ destination: SettingsDestination) {
-        guard navPath.isEmpty else { return }
-        appendSettingsDestination(destination, animated: true)
+        pushTapped(destination, from: [], source: rootSource)
+    }
+
+    private func pushTapped(_ destination: SettingsDestination, from path: [SettingsDestination],
+                            source: SettingsTapSource) {
+        if navPath == path {
+            appendSettingsDestination(destination, animated: true)
+            return
+        }
+        // A push may already be queued but not visible to UIKit yet. Only a
+        // later, verified tap on the actual top page can repair a stale path.
+        let pending = deepLink.pendingSettingsTarget != nil || deepLink.showEnvironmentVariables ||
+            deepLink.showPermissions || UserDefaults.standard.string(forKey: "pendingSettingsReopen") != nil
+        let now = ProcessInfo.processInfo.systemUptime
+        let repair = source.repair(for: path, current: navPath, destination: destination,
+                                   elapsed: now - lastSettingsPush, hasPendingRoute: pending)
+        guard repair != .ignore else { return }
+        NSLog("[SettingsSheet] tapped visible page at depth %d; stale route depth %d", path.count, navPath.count)
+        lastSettingsPush = now
+        if repair == .rebind {
+            // Assigning the identical path is a no-op. Rebind only this
+            // demonstrably out-of-sync stack, never the sheet or app.
+            navigationGeneration &+= 1
+        } else {
+            withAnimation { navPath = path + [destination] }
+        }
     }
 
     private func appendSettingsDestination(_ destination: SettingsDestination, animated: Bool = false) {
+        lastSettingsPush = ProcessInfo.processInfo.systemUptime
         var transaction = Transaction(animation: animated ? .default : nil)
         transaction.disablesAnimations = !animated
         withTransaction(transaction) {
@@ -654,6 +730,7 @@ struct SettingsSheet: View {
             // [FEAT-261019-10] minis-bonjour on/off (default on); independent
             // of Network Routing.
             LocalDiscoveryToggle()
+                .listRowInsets(EdgeInsets())
         })
     }
 

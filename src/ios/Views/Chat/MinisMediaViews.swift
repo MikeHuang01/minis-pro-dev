@@ -390,7 +390,7 @@ private func minisFileIcon(for ext: String) -> String {
     case "numbers": return "tablecells"
     case "key": return "doc.text.image"
     case "rtf", "rtfd": return "doc.richtext"
-    case "zip", "tar", "gz", "bz2": return "doc.zipper"
+    case "zip", "tar", "gz", "tgz", "jar", "aar", "apk", "bz2": return "doc.zipper"
     case "sh", "bash", "zsh": return "terminal"
     case "html", "css": return "globe"
     case "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "svg": return "photo"
@@ -429,7 +429,11 @@ private struct MinisFileChipView: View {
         }
         .sheet(isPresented: $showShareSheet) {
             if let fileURL = resolveMinisFileURL(url: url) {
-                MinisShareSheet(url: fileURL)
+                if DelimitedTextDocument.supports(fileURL) || ArchivePreview.supports(fileURL.lastPathComponent) {
+                    MinisTextPreviewView(fileURL: fileURL)
+                } else {
+                    MinisShareSheet(url: fileURL)
+                }
             }
         }
     }
@@ -938,7 +942,13 @@ struct MinisTextPreviewView: View {
         NavigationView {
             ZStack {
                 ChatColors.secondaryBg.ignoresSafeArea()
-                if isLoading {
+                if DelimitedTextDocument.supports(fileURL) {
+                    DelimitedTextPreview(url: fileURL, onPrintableText: { text = $0 })
+                        .id(filePreviewFingerprint(fileURL))
+                } else if ArchivePreview.supports(fileURL.lastPathComponent) {
+                    ArchivePreview(url: fileURL)
+                        .id(filePreviewFingerprint(fileURL))
+                } else if isLoading {
                     ProgressView()
                 } else {
                     MinisTextView(text: text)
@@ -962,7 +972,7 @@ struct MinisTextPreviewView: View {
                         } label: {
                             Label(LKey("Print"), systemImage: CompatSymbol.resolve("printer"))
                         }
-                        .disabled(text.isEmpty)
+                        .disabled(text.isEmpty || ArchivePreview.supports(fileURL.lastPathComponent))
                         Button { showShareSheet = true } label: {
                             Label(LKey("Share"), systemImage: CompatSymbol.resolve("square.and.arrow.up"))
                         }
@@ -979,6 +989,7 @@ struct MinisTextPreviewView: View {
         // appearance, so an in-place rewrite shows current bytes.
         // [T-ios-file-preview-stale-cache]
         .compatTask(id: filePreviewFingerprint(fileURL)) {
+            guard !DelimitedTextDocument.supports(fileURL), !ArchivePreview.supports(fileURL.lastPathComponent) else { return }
             await loadFileContent()
         }
     }
@@ -1002,7 +1013,7 @@ struct MinisTextPreviewView: View {
 
 // MARK: - UITextView wrapper (TextKit 2 lazy layout)
 
-private struct MinisTextView: UIViewRepresentable {
+struct MinisTextView: UIViewRepresentable {
     let text: String
 
     func makeUIView(context: Context) -> UITextView {

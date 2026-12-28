@@ -33,13 +33,15 @@ final class AudioSessionCoordinator {
         case replyTTS = 1
         case mediaAttachment = 2
         case capture = 3
+        case commandCapture = 4
     }
 
     private let logger = AppLogger(category: "AudioSession")
     private var active: Set<Intent> = []
 
     /// True while the mic is capturing — reply TTS is suppressed in this state.
-    var isCapturing: Bool { active.contains(.capture) }
+    var isCapturing: Bool { active.contains(.capture) || active.contains(.commandCapture) }
+    var chatHasMicrophone: Bool { active.contains(.capture) }
 
     // MARK: - Public API
 
@@ -150,7 +152,7 @@ final class AudioSessionCoordinator {
 
     private func profile(for intent: Intent) -> (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions) {
         switch intent {
-        case .capture:
+        case .capture, .commandCapture:
             return (.record, .measurement, [])
         case .mediaAttachment:
             return (.playback, .default, [.duckOthers])

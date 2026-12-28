@@ -565,6 +565,10 @@ private struct FilePreviewSheet: View {
         let resolved = item.isSymlink ? item.url.resolvingSymlinksInPath() : item.url
         if resolved.pathExtension.lowercased() == "pdf" {
             MinisPDFPreviewView(url: resolved)
+        } else if !item.isDirectory && DelimitedTextDocument.supports(resolved) {
+            DelimitedTextPreview(url: resolved)
+        } else if !item.isDirectory && ArchivePreview.supports(resolved.lastPathComponent) {
+            ArchivePreview(url: resolved)
         } else {
             switch richPreviewKind(for: item) {
             case .markdown:

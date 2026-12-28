@@ -35,6 +35,10 @@ let catalog = readIOS("Localizable.xcstrings")
 let persistBody = section(persistence, from: "func persistAgentMessage(_ msg: AgentMessage, historyIndex: Int? = nil", to: "func retryPendingMessageSave() async {")
 let retryBody = code(section(persistence, from: "func retryPendingMessageSave() async {", to: "/// [T-error-persist-ios] Persist (or clear"))
 let codePersist = code(persistBody)
+check("late writes do not mutate a rebound session's retry queue or baseline",
+      codePersist.contains("let saveGeneration = sessionGeneration")
+      && codePersist.contains("guard raw.sessionId == sid else { return nil }")
+      && occurrences("guard sessionId == sid, sessionGeneration == saveGeneration else { return nil }", in: codePersist) == 2)
 
 check("pending failure stores the exact encoded row and its stable id",
       vm.contains("let raw: RawMessage") && vm.contains("let historyIndex: Int?")

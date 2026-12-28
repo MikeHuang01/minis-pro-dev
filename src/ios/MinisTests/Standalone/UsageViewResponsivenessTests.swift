@@ -47,6 +47,18 @@ check(view.contains(".onReceive(NotificationCenter.default.publisher(for: .NSCal
       && view.contains(".onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in vm.refresh() }"),
       "calendar and time-zone refreshes invalidate positive page cache")
 check(view.contains("fetchUsageRows(since: UsageAggregator.boundedRangeStart(query))"), "bounded ranges only fetch their eligible rows")
+let widgetWriter = source("Agent/WidgetSnapshotWriter.swift")
+let widget = source("AgentWidget/ChatsWidget.swift")
+let home = source("Views/ContentView/ContentView+SessionList.swift")
+check(view.contains("counting.setStart(Date())") && view.contains("counting.setStart(nil)")
+      && view.contains(".onChange(of: counting.scope)") && view.contains("query.countingScope = UsageCountingSettings.shared.scope")
+      && view.contains("query.countingScope != UsageCountingScope()"), "counting preferences are reversible and bypass unfiltered empty-state cache")
+check(widgetWriter.contains("query.countingScope = UsageCountingSettings.shared.scope")
+      && widgetWriter.contains("UsageAggregator.todayTotal(rows: rows, query: query)")
+      && widgetWriter.contains("HomeUsageSummary.shared.publish(usageToday)")
+      && widgetWriter.contains("WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotStore.usageWidgetKind)")
+      && widget.contains("minis://settings/usage") && widget.contains(".privacySensitive()")
+      && home.components(separatedBy: "homeUsageCard").count == 4, "home and widget publish the same scoped, day-bounded total")
 check(session.contains("Label {") && session.contains("Text(LKey(\"Cache classification\"))")
       && session.contains(".font(.caption2)") && session.contains(".fixedSize(horizontal: false, vertical: true)"),
       "session cache title stays normal size with an aligned wrapping footnote")

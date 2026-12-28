@@ -9,6 +9,22 @@ final class R198ModelPickerTests: XCTestCase {
         ModelEntry(providerInstanceId: provider, model: .claudeHaiku45)
     }
 
+    func testLocatorPrefersGroupAndNeverTargetsAnotherProvidersCopy() {
+        let a = entry("first"), b = entry("second")
+        func target(_ group: String?, _ id: String?) -> ModelPickerLocation? {
+            ModelPickerLocation.resolve(group: group, entry: id,
+                                        hasGroup: { $0 == "bound" }, hasEntry: { $0 == b.id })
+        }
+        XCTAssertEqual(target("bound", b.id), .group("bound"))
+        XCTAssertEqual(target("bound", nil), .group("bound"))
+        XCTAssertNil(target("deleted", b.id))
+        XCTAssertEqual(target(nil, b.id), .entry(b.id))
+        XCTAssertNil(target(nil, a.id))
+        XCTAssertNil(target(nil, nil))
+        XCTAssertFalse(ModelPickerConfig().showsCurrentModelLocator)
+        XCTAssertFalse(ModelPickerConfig(mode: .multi).showsCurrentModelLocator)
+    }
+
     func testSameModelOnDifferentProvidersSurvivesRoundTrip() throws {
         let first = entry("first"), second = entry("second")
         let sub = SessionModelSource.directEntry(modelEntryId: first.id)

@@ -70,6 +70,11 @@ check("model name and ID are stacked with no extra vertical spacing", row.contai
 check("main content stays leading-aligned at Bot's 20pt inset", row.contains(".padding(.leading, 20)"))
 check("eye and delete controls have at least 32pt hit areas", row.components(separatedBy: ".frame(minWidth: 32, minHeight: 32)").count >= 3)
 check("context menu remains attached to the row", row.contains(".contextMenu"))
+let disclosure = view.components(separatedBy: "if !hiddenEntries.isEmpty {").last?.components(separatedBy: "if hiddenModelsExpanded {").first ?? ""
+check("hidden model row has one full-height hit target without extra Form insets",
+      disclosure.contains(".padding(.horizontal, 20)") && disclosure.contains(".listRowInsets(EdgeInsets())")
+      && disclosure.contains(".frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)\n                .contentShape(Rectangle())")
+      && !disclosure.contains(".padding(.vertical"))
 check("hidden entry puts a secondary eye.slash before adjacent title/count and chevron after spacer", view.contains("eye.slash") && view.contains("Hidden models (%d)") && view.contains("Spacer(minLength: 0)") && view.contains("chevron.up"))
 check("Add Custom Model is a blue full-row native button with 20pt inset", view.contains("Button(AppLocalized(\"Add Custom Model\"))") && view.contains(".foregroundColor(.accentColor)") && view.contains(".padding(.horizontal, 20)"))
 check("no global navigation notification is posted by eye toggle", !row.contains("minisSettingsNavigationResolved"))

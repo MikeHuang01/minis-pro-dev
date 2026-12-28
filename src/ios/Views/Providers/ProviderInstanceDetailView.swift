@@ -1129,9 +1129,10 @@ struct ProviderInstanceDetailView: View {
                     hiddenModelsExpanded.toggle()
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 12) {
                     Image(systemName: CompatSymbol.resolve("eye.slash"))
-                        .font(.caption)
+                        .font(.subheadline)
+                        .frame(minWidth: 30)
                         .foregroundColor(.secondary)
                     Text(String(format: AppLocalized("Hidden models (%d)"), hiddenEntries.count))
                         .font(.subheadline)
@@ -1141,12 +1142,14 @@ struct ProviderInstanceDetailView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.secondary)
                 }
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets())
             .accessibilityIdentifier("provider-hidden-models-toggle")
             .accessibilityValue("\(hiddenEntries.count)")
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
 
             if hiddenModelsExpanded {
                 ForEach(hiddenEntries) { entry in

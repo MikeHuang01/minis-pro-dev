@@ -606,8 +606,7 @@ extension RawMessage {
         // this, `reasoningEcho` was in-memory only, so every turn rehydrated
         // from the DB reached the Responses builder with no echo and no real
         // item id — the hole the synthetic `rs_syn_` id was invented to plug
-        // and then 404'd on. Items come back without `encrypted_content` by
-        // design (see ReasoningEcho.persistableJSON).
+        // and then 404'd on. New local rows also retain the opaque item.
         msg.reasoningEcho = ReasoningEcho(persistedJSON: reasoningEchoJSON)
         return msg
     }

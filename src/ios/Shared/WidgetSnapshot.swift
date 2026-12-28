@@ -1,5 +1,17 @@
 import Foundation
 
+/// Only the aggregate and the civil day travel to the extension, never any
+/// usage row, model, provider identity, or period boundary.
+struct WidgetUsageTotal: Codable, Equatable, Sendable {
+    let dayStart: Date
+    let tokens: Int64
+
+    func currentTotal(at date: Date, calendar: Calendar = .current) -> Int64? {
+        guard calendar.startOfDay(for: date) == dayStart else { return nil }
+        return tokens
+    }
+}
+
 /// The App Group data contract shared by the app and the WidgetKit extension.
 ///
 /// The main app writes this file; the extension never opens the chat database
@@ -14,22 +26,25 @@ struct WidgetSnapshot: Codable, Equatable, Sendable {
     let hideContent: Bool
     let recent: [WidgetChat]
     let unfinished: [WidgetUnfinished]
+    let usageToday: WidgetUsageTotal?
 
     init(
         generatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         hideContent: Bool,
         recent: [WidgetChat],
-        unfinished: [WidgetUnfinished] = []
+        unfinished: [WidgetUnfinished] = [],
+        usageToday: WidgetUsageTotal? = nil
     ) {
         self.v = Self.currentVersion
         self.generatedAt = generatedAt
         self.hideContent = hideContent
         self.recent = recent
         self.unfinished = unfinished
+        self.usageToday = usageToday
     }
 
     private enum CodingKeys: String, CodingKey {
-        case v, generatedAt, hideContent, recent, unfinished
+        case v, generatedAt, hideContent, recent, unfinished, usageToday
     }
 
     init(from decoder: Decoder) throws {
@@ -41,6 +56,7 @@ struct WidgetSnapshot: Codable, Equatable, Sendable {
         self.hideContent = try container.decodeIfPresent(Bool.self, forKey: .hideContent) ?? true
         self.recent = try container.decodeIfPresent([WidgetChat].self, forKey: .recent) ?? []
         self.unfinished = try container.decodeIfPresent([WidgetUnfinished].self, forKey: .unfinished) ?? []
+        self.usageToday = try container.decodeIfPresent(WidgetUsageTotal.self, forKey: .usageToday)
     }
 
     static var empty: WidgetSnapshot {
@@ -51,6 +67,7 @@ struct WidgetSnapshot: Codable, Equatable, Sendable {
     /// visible snapshot did not change skips the disk write and timeline reload.
     func hasSamePublishedContent(as other: WidgetSnapshot) -> Bool {
         hideContent == other.hideContent && recent == other.recent && unfinished == other.unfinished
+            && usageToday == other.usageToday
     }
 
     /// A second privacy boundary for extension code.  Even if an old file was
@@ -60,7 +77,8 @@ struct WidgetSnapshot: Codable, Equatable, Sendable {
             generatedAt: generatedAt,
             hideContent: true,
             recent: recent.map { $0.redacted() },
-            unfinished: unfinished
+            unfinished: unfinished,
+            usageToday: usageToday
         )
     }
 }
@@ -151,6 +169,7 @@ enum WidgetSnapshotStore {
     static let hideContentKey = "widgetHideContent"
     static let snapshotFileName = "widget-snapshot.json"
     static let chatsWidgetKind = "MinisChatsWidget"
+    static let usageWidgetKind = "MinisUsageWidget"
 
     static var sharedDefaults: UserDefaults? {
         UserDefaults(suiteName: appGroupID)

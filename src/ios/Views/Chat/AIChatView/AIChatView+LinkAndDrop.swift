@@ -183,7 +183,7 @@ extension AIChatView {
                     previewAudioFile = fileURL
                 } else if minisMarkdownExtensions.contains(ext) {
                     previewMarkdownFile = fileURL
-                } else if minisTextExtensions.contains(ext) {
+                } else if minisTextExtensions.contains(ext) || ArchivePreview.supports(fileURL.lastPathComponent) {
                     previewTextFile = fileURL
                 } else if minisHTMLExtensions.contains(ext) {
                     previewHTMLFile = fileURL

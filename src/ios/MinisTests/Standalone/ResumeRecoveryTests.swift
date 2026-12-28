@@ -21,11 +21,26 @@ let resume = send.range(of: "func resume() {").flatMap { start in
         .map { String(send[start.lowerBound..<$0.lowerBound]) }
 } ?? ""
 check("resume source files readable", !send.isEmpty && !compact.isEmpty && !persistence.isEmpty)
+check("a promoted draft keeps its complete in-memory history before the next suspension",
+      persistence.contains("LazyModelHistoryRegistry.shared.resetCleared(\n            for: self, sessionId: session.id, generation: DisplayHistoryLoadTracker.shared.current(for: self)"))
+check("stop text marker survives preview, lazy history commit and paused badge scan",
+      source("Agent/Chat/AIChatViewModel+TurnCompletion.swift").components(separatedBy: ".text(InterruptedTailPolicy.stoppedTextMarker)").count == 3
+      && persistence.contains("isInterrupted = hasToolUse || InterruptedTailPolicy.isStoppedText(lastEntry.parts)")
+      && persistence.contains("InterruptedTailPolicy.isStoppedText(raw.parts)")
+      && source("Agent/Chat/ChatStore+Messages.swift").contains("InterruptedTailPolicy.isStoppedText(parts)"))
 check("resume still requires idle interrupted turn", resume.contains("guard !isProcessing, canResume else"))
+check("failed history reads surface an error and a rebound VM cannot replay an old tap",
+      persistence.contains("guard let self, self.sessionId == sessionId, self.sessionGeneration == bindingGeneration else { return }")
+      && persistence.contains("onFailure?()\n                    return")
+      && resume.contains("onFailure: { [weak self] in\n            guard let self, !self.isProcessing, self.canResume else { return }"))
 check("duplicate tap is logged without duplicate mutation", resume.contains("[Resume] ignored: processing=")
       && resume.range(of: "guard !isProcessing, canResume else")!.lowerBound < resume.range(of: "canResume = false")!.lowerBound)
 check("missing/unsupported transcript tails surface an error", resume.contains("no message to resume")
       && resume.contains("cannot be resumed from its current message"))
+check("a second Stop cannot recommit the original fragment while Continue is waiting",
+      resume.contains("prevCommittedBlockCount = existingBlockCount")
+      && resume.contains("self.sessionId == resumeSession, self.sessionGeneration == resumeGeneration")
+      && resume.contains("if agentHistory.last?.role == .assistant {"))
 check("slot cancellation restores the resume affordance", resume.contains("guard let slotLease = await self.acquireSessionSlot(resumeSid) else {")
       && resume.contains("self.canResume = true\n                self.errorMessage = AppLocalized(\"Could not start the interrupted task."))
 check("user Stop wins during resume slot wait", resume.contains("if self.userDidCancel {\n                    self.finishStoppedTurn()\n                    return\n                }")
@@ -51,7 +66,7 @@ check("resume UI is wired from footer through coordinator to VM",
       && source("Agent/MessageList/CollectionViewMessageListV3/Cells/BridgedAssistantFooterV3.swift").contains("Button(action: onResume)"))
 let footer = source("Agent/MessageList/CollectionViewMessageListV3/Cells/BridgedAssistantFooterV3.swift")
 check("resume control is at least 44pt high with accessible target",
-      footer.contains(".padding(.horizontal, 12).padding(.vertical, 11)")
+      footer.contains(".frame(minWidth: 44, minHeight: 44)")
       && footer.contains(".accessibilityHint(AppLocalized(\"Continue the interrupted response\"))"))
 check("new compaction divider uses localized 64-bit count", compact.contains("String(format: AppLocalized(\"%lld messages compacted\"), Int64(marker.compactedCount))"))
 check("reloaded compaction divider uses localized 64-bit count", persistence.contains("String(format: AppLocalized(\"%lld messages compacted\"), Int64(marker.compactedCount))"))

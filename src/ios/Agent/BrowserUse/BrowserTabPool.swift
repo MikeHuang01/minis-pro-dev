@@ -701,7 +701,7 @@ final class BrowserTabPool: ObservableObject {
         // domain. Reject a cross-domain popup and never silently navigate the
         // opener's current tab as a substitute.
         guard privacyIsValid(), allowsBrowserAction(.windowOpen), tabs.count < Self.maxTabs,
-              url.map({ browserPrivacyMode.isOrdinary || BrowserPrivacyPolicy.isWebScheme($0.absoluteString) }) ?? true,
+               url.map({ browserPrivacyMode.isOrdinary || BrowserLogSanitizer.isWebScheme($0.absoluteString) }) ?? true,
               BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
             logger.info("Suppressing window.open: domain boundary or tab capacity")
             return nil
@@ -856,7 +856,7 @@ final class BrowserTabPool: ObservableObject {
             // the slot can release before that hop runs. Never hand a slot to a
             // cancelled caller merely because its tombstone is still queued.
             while !waiters.isEmpty {
-                let waiter = waiters.removeFirst()
+                var waiter = waiters.removeFirst()
                 waiter.deadline.cancel()
                 guard !waiter.cancelled else { continue }
                 waiter.result.resume(returning: true)

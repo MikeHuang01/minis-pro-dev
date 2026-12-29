@@ -205,8 +205,8 @@ extension CollectionViewMessageListV3.Coordinator {
                         guard let self,
                               self.streamingTopScroll.isCurrentFollow(expectedFollow),
                               self.viewModelBindingGeneration == expectedBinding else { return }
-                        self?.pendingStreamingLayout = nil
-                        self?.doFlushStreamingLayout()
+                        self.pendingStreamingLayout = nil
+                        self.doFlushStreamingLayout()
                     }
                     pendingStreamingLayout = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)

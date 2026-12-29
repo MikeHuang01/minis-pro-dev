@@ -123,7 +123,8 @@ struct R20RootfsInstallEngine {
                 close(dirFD)
             }
         } else {
-            if lstat(journalURL.path, &stat()) == 0 {
+            var st = stat()
+            if lstat(journalURL.path, &st) == 0 {
                 try fileManager.removeItem(at: journalURL)
             }
         }

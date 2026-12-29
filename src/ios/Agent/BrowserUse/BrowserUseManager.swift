@@ -2169,7 +2169,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
     func loadURL(_ urlString: String) {
         guard browserCanRun else { return }
-        guard !browserPrivacyMode.isEphemeral || BrowserPrivacyPolicy.isWebScheme(urlString) else { return }
+         guard !browserPrivacyMode.isEphemeral || BrowserLogSanitizer.isWebScheme(urlString) else { return }
         var normalized = urlString
         if !normalized.contains("://") {
             normalized = "https://\(normalized)"

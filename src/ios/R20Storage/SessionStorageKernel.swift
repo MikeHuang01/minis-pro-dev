@@ -123,7 +123,7 @@ enum R20SQLite {
         let rc = sqlite3_step(stmt)
         let finalize = sqlite3_finalize(stmt)
         guard rc == SQLITE_DONE, finalize == SQLITE_OK else {
-            throw .database("\(operation) (step=\(rc), finalize=\(finalize)): \(db.map { String(cString: sqlite3_errmsg($0)) } ?? "")")
+            throw R20StorageError.database("\(operation) (step=\(rc), finalize=\(finalize)): \(db.map { String(cString: sqlite3_errmsg($0)) } ?? "")")
         }
     }
 

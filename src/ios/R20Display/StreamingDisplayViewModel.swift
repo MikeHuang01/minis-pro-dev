@@ -129,7 +129,7 @@ extension AIChatViewModel {
     /// Pure display is active only while the app is foreground and this VM is
     /// on screen. Off-screen/background agents keep running; only rendering
     /// pauses and retains the newest snapshot.
-    nonisolated var isStreamingDisplayActive: Bool {
+    var isStreamingDisplayActive: Bool {
         // UIApplication state and on-screen session claims are authoritative on
         // iOS. The injected test override exists only under XCTest so isolated
         // policy tests don't depend on the app host's foreground scene.

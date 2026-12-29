@@ -61,7 +61,7 @@ final class R20ReadOnlyDatabase: @unchecked Sendable {
         if Task.isCancelled { throw R20StorageError.cancelled }
     }
 
-    private func statement(_ sql: String) throws -> (OpaquePointer, OpaquePointer) {
+    fileprivate func statement(_ sql: String) throws -> (OpaquePointer, OpaquePointer) {
         try checkCancelled()
         lock.lock()
         guard let db, !cancelled else {

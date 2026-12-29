@@ -73,7 +73,6 @@ extension AIChatView {
             onSkills: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showSessionSkills = true } },
             onMCPs: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showSessionMCPs = true } },
              onMemories: { showSessionMemory = true },
-             onBurn: { showR20BurnOptions = true },
             setSpeakEnabled: { enabled in
                 cached.vm.speakEnabled = enabled
                 // Keep the persisted "Read replies" preference in lockstep.
@@ -85,6 +84,7 @@ extension AIChatView {
                     cached.vm.stopSpeech()
                 }
             },
+            onBurn: { showR20BurnOptions = true },
             setEnhancedCache: { newValue in
                 if newValue && !UserDefaults.standard.bool(forKey: "enhancedCacheConfirmed") {
                     showEnhancedCacheAlert = true

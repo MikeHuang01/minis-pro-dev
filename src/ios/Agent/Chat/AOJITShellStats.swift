@@ -103,7 +103,7 @@ enum AOJITShellStats {
             starts += 1
             return (others, starts)
         }
-        return Token(before: Snapshot(), start: Date(), othersAtStart: others,
+        return Token(before: Snapshot(report: ""), start: Date(), othersAtStart: others,
                      startsAtStart: startsNow, commandByteLength: 0, diagnosticSampled: sampled)
     }
 

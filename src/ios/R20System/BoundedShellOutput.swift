@@ -389,7 +389,7 @@ final class R20MainQueueCoalescer {
         dirty = false
         if terminal { closed = true }
         lock.unlock()
-        if shouldCommit { commit() }
+        if shouldCommit { commit?() }
     }
 
     /// Overridden/assigned by the caller to perform the actual identity-checked

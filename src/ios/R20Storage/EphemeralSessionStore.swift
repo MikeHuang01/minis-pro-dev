@@ -362,7 +362,7 @@ actor R20EphemeralStore {
     /// Post-body durable fence reconciliation. A boolean false means the body
     /// did not commit the successor clear; the old epoch remains current.
     private func reconcileWriteEpoch(for proposed: SessionHandle, rootID: String, lifecycleGeneration: UInt64, store: ChatStore) async throws -> Bool {
-        let committed = (try? await store.committedPrivateWriteGeneration(sessionId: rootID)) ?? nil
+        let committed = await store.committedPrivateWriteGeneration(sessionId: rootID)
         guard let root = active[rootID], root.lifecycleGeneration == lifecycleGeneration else {
             return false
         }
@@ -566,7 +566,7 @@ actor R20EphemeralStore {
             return current.record
         }
         let updated = try await authority.settleTurn(lifecycle, runGeneration: runGeneration, at: time)
-        guard let after = active[handle.id], after.writeHandle == handle, !after.closing,
+        guard var after = active[handle.id], after.writeHandle == handle, !after.closing,
               after.committedRunGeneration == runGeneration else { throw R20StorageError.generationStale }
         after.record = updated
         active[handle.id] = after
@@ -617,9 +617,12 @@ actor R20EphemeralStore {
             guard handle == root.writeHandle else { throw R20StorageError.generationStale }
             return try await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: reason, at: time, handleError: true)
         }
-        if let retired = retiredWriteGenerations[handle.id], retired >= handle.generation,
-           let ticket = pendingFinalization[handle.id] ?? (try? await authority.pendingCleanup())?.first(where: { $0.rootID == handle.id }) {
-            return ticket
+        if let retired = retiredWriteGenerations[handle.id], retired >= handle.generation {
+            var ticket = pendingFinalization[handle.id]
+            if ticket == nil {
+                ticket = (try? await authority.pendingCleanup())?.first(where: { $0.rootID == handle.id })
+            }
+            if let ticket { return ticket }
         }
         if let ticket = pendingFinalization[handle.id], ticket.generation == handle.generation || ticket.generation == handle.generation - 1 {
             return ticket
@@ -630,11 +633,12 @@ actor R20EphemeralStore {
         throw R20StorageError.generationStale
     }
 
-    private func requestDeletionInternal(rootID: String, lifecycleGeneration: UInt64, reason: R20CleanupReason, at time: Date, handleError: Bool) async throws {
+    @discardableResult
+    private func requestDeletionInternal(rootID: String, lifecycleGeneration: UInt64, reason: R20CleanupReason, at time: Date, handleError: Bool) async throws -> R20CleanupEntry {
         guard var root = active[rootID], root.lifecycleGeneration == lifecycleGeneration else {
-            if pendingFinalization[rootID]?.generation == lifecycleGeneration { return }
+            if let ticket = pendingFinalization[rootID], ticket.generation == lifecycleGeneration { return ticket }
             if active[rootID] != nil { throw R20StorageError.generationStale }
-            return
+            return R20CleanupEntry(rootID: rootID, generation: lifecycleGeneration, reason: reason, enqueuedAt: time)
         }
         let lifecycleHandle = SessionHandle(domain: .ephemeral, id: rootID, generation: lifecycleGeneration)
         let writeHandle = root.writeHandle
@@ -651,7 +655,7 @@ actor R20EphemeralStore {
                 await closeAndDiscard(rootID: rootID, lifecycleGeneration: lifecycleGeneration)
             }
             if handleError { throw error }
-            return
+            return R20CleanupEntry(rootID: rootID, generation: lifecycleGeneration, reason: reason, enqueuedAt: time)
         }
         if active[rootID]?.activeOperations ?? 0 > 0 {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -671,6 +675,7 @@ actor R20EphemeralStore {
             closedRootIDs.insert(rootID)
             if handleError { throw error }
         }
+        return ticket
     }
 
     private func closeAndDiscard(rootID: String, lifecycleGeneration: UInt64) async {

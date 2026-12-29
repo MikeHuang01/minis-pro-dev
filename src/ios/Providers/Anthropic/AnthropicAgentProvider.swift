@@ -649,7 +649,8 @@ final class AnthropicAgentProvider: AgentProvider {
                                 } else {
                                     throw NormalizationError.conflictingResult(id: id)
                                 }
-                            } else if committed && !old.committed {
+                            }
+                            if committed && !old.committed {
                                 resultByID[id] = (part, true)
                             }
                         } else { resultByID[id] = (part, committed) }

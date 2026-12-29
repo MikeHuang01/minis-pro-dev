@@ -299,7 +299,8 @@ final class BrowserLeasePolicy {
         let currentKey = found.key
         var current = found
         guard let alias = current.aliases[token.id] ?? Optional(token),
-              alias.tab == current.key, let activeRole = current.active[alias.id] else { return .noop }
+              alias.tab == current.key else { return .invalidated }
+        guard let activeRole = current.active[alias.id] else { return .invalidated }
         // A token already used to release is removed from `aliases`; keep the
         // remapped tokens alive through view replacement and promotion only.
         current.active.removeValue(forKey: alias.id)

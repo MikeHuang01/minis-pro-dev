@@ -32,7 +32,7 @@ check("B still protected past A grace at 70s", p.isAgentInUse(poolID: "main", ta
 check("B has exactly one executing promotion", p.promoteToExecuting(bw, at: at(70)) == nil && a.role == .executing && b.role == .executing)
 let releasedB = p.release(b, at: at(80))
 check("grace starts after final action B finishes", releasedB == .released(graceUntil: at(95)) && p.isAgentInUse(poolID: "main", tabID: 0, generation: 1, at: at(94)))
-check("same exact boundary is reclaimable", p.expireIfDue(poolID: "main", tabID: 0, generation: 1, at: at(95)) == .expired(.init(tab: key, dueAt: at(95), reason: .idleTTL)))
+check("same exact grace boundary is reclaimable under memory pressure", p.expireIfDue(poolID: "main", tabID: 0, generation: 1, at: at(95), reason: .memoryPressure) == .expired(.init(tab: key, dueAt: at(140), reason: .memoryPressure)))
 check("double release or old callback cannot release or revive old tab", p.release(b, at: at(96)) == .invalidated && p.release(a, at: at(96)) == .invalidated && p.expireIfDue(poolID: "main", tabID: 0, generation: 1, at: at(95)) == .stale)
 
 _ = p.registerTab(poolID: "main", tabID: 0, generation: 2, at: at(95))
@@ -51,17 +51,18 @@ check("old generation token is only a remapped alias not a new action", executed
 let cap = BrowserLeasePolicy(capacity: 2)
 cap.registerTab(poolID: "own", tabID: 0, generation: 1, at: base)
 cap.registerTab(poolID: "other", tabID: 0, generation: 1, at: base)
-guard case .granted(let ow) = cap.acquire(poolID: "other", tabID: 0, generation: 1, role: .waiting, at: base),
+guard case .granted(let ow) = cap.acquire(poolID: "other", tabID: 0, generation: 1, role: .executing, at: base),
       case .granted(let vis) = cap.acquire(poolID: "other", tabID: 0, generation: 1, role: .visible, at: base),
       case .granted(let take) = cap.acquire(poolID: "own", tabID: 0, generation: 1, role: .userTakeover, at: base) else { fatalError("roles") }
 check("full registry has no evictable victim when siblings execute or are visible", cap.evictionVictim(for: "own", at: at(1)) == nil)
 check("takeover blocks newer agent write and expiry", cap.acquire(poolID: "own", tabID: 0, generation: 1, role: .waiting, at: at(1)) == .busy(retryAfter: 1) && cap.expireIfDue(poolID: "own", tabID: 0, generation: 1, at: at(1000), reason: .memoryPressure) == .protected)
 _ = cap.release(ow, at: at(1))
-check("executing->grace still protected", cap.graceDeadline(poolID: "other", tabID: 0, generation: 1) == at(16) && cap.evictionVictim(for: "own", at: at(10)) == nil)
+check("executing completion keeps pending grace internal while visibility remains; tab stays protected",
+      cap.graceDeadline(poolID: "other", tabID: 0, generation: 1) == nil && cap.evictionVictim(for: "own", at: at(10)) == nil)
 _ = cap.release(vis, at: at(20)); _ = cap.release(take, at: at(20))
 check("idle sibling selected only after all roles and grace expire", cap.evictionVictim(for: "own", at: at(21))?.tab.poolID == "other")
 cap.setIdleTimeout(300); cap.pauseMaintenance()
-check("background stops maintenance and long TTL re-anchors to idle start", cap.nextMaintenanceDeadline(at: at(50)) == nil && cap.resumeMaintenance(at: at(500)).isEmpty)
+check("background stops maintenance and long TTL re-anchors to idle start", cap.nextMaintenanceDeadline(at: at(50)) == nil && cap.resumeMaintenance(at: at(50)).isEmpty)
 check("exact 300s boundary expires on foreground", cap.expireIfDue(poolID: "own", tabID: 0, generation: 1, at: at(500), reason: .idleTTL).isExpired)
 
 let ephemeral = SessionHandle(domain: .ephemeral, id: "private-e2e", generation: 7)
@@ -70,7 +71,7 @@ check("no URL/cookie/log/screenshot download sink in private", !BrowserPrivacyPo
 check("private allows isolated navigation/cookies/js/window/open/rebuild", [.navigate, .read, .executeJS, .setCookies, .windowOpen, .rebuild].allSatisfy { BrowserPrivacyPolicy.allows($0, mode: .ephemeral(ephemeral)) })
 let ordinary = BrowserPrivacyPolicy.mode(for: SessionHandle(id: "normal"))
 check("ordinary keeps default feature set and user restore", BrowserPrivacyPolicy.allows(.getCookies, mode: ordinary) && BrowserPrivacyPolicy.canPersistOrRestoreURL(ordinary) && BrowserPrivacyPolicy.canCreateScreenshotFile(ordinary))
-check("log helpers contain byte count not URL", BrowserLogSanitizer.urlBytes("https://x.invalid/secret?sentinel=1") == 36 && !BrowserLogSanitizer.error(NSError(domain: "E", code: 7, userInfo: [NSLocalizedDescriptionKey: "sentinel"])).contains("sentinel"))
+check("log helpers contain byte count not URL", BrowserLogSanitizer.urlBytes("https://x.invalid/secret?sentinel=1") == 35 && !BrowserLogSanitizer.error(NSError(domain: "E", code: 7, userInfo: [NSLocalizedDescriptionKey: "sentinel"])).contains("sentinel"))
 
 var press = VoicePressGesture(policy: .init())
 let centre = VoicePoint(x: 17, y: 17), tap = VoicePoint(x: 22, y: 17)

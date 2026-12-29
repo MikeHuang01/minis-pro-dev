@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 // R20 VM bridge. Storage implementations and the visible controls remain
 // separate modules; both resolve through this one policy and domain handle.
@@ -195,7 +196,10 @@ extension AIChatViewModel {
         guard let lease = r20EphemeralStore else { return false }
         do {
             return try await lease.withStore(for: handle) { store, _ in
-                guard self.r20CanCommit(handle), self.r20SessionHandle == handle else { return false }
+                let stillOwned = await MainActor.run {
+                    self.r20CanCommit(handle) && self.r20SessionHandle == handle
+                }
+                guard stillOwned else { return false }
                 return await store.r20CommitToolBatch(plan: plan, assistant: assistant, results: results) == .committed
             } && r20CanCommit(handle)
         } catch {

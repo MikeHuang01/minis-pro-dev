@@ -505,6 +505,46 @@ final class R20StorageTests: XCTestCase {
         XCTAssertEqual(page.messages.last?.id, "m-24")
         XCTAssertTrue(page.hasMore)
     }
+
+    // MARK: - Private open path stays free of invalid SQLite file controls
+
+    /// `SQLITE_FCNTL_TEMPFILENAME` only WRITES a newly generated temp name into
+    /// a `char **` out-argument; it never configures a per-handle temp
+    /// directory, and SQLite dereferences the pointer as an lvalue. Passing nil
+    /// crashed every test that reached the private `ChatStore.openDatabase()`
+    /// path. Keep the source contract alongside the behavioural ephemeral tests.
+    func testPrivateStoreOpenDoesNotCallTempfilenameFileControlWithNil() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let schemaURL = testFile.deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Agent/Chat/ChatStore+Schema.swift")
+        let schema = try String(contentsOf: schemaURL, encoding: .utf8)
+        let start = try XCTUnwrap(schema.range(of: "func openDatabase()"))
+        let end = try XCTUnwrap(schema.range(of: "func createTables()", range: start.upperBound..<schema.endIndex))
+        let openBody = schema[start.lowerBound..<end.lowerBound]
+
+        // Look only at executable lines, so the explanatory comment above the
+        // open path (which names the forbidden opcode) is not a false match.
+        let codeLines = openBody.split(separator: "\n").map { raw -> String in
+            let line = String(raw)
+            guard let comment = line.range(of: "//") else { return line }
+            // The file contains no string literal with "//"; trimming at the
+            // first comment marker is sufficient for these statements.
+            return String(line[..<comment.lowerBound])
+        }
+        let executable = codeLines.joined(separator: "\n")
+        XCTAssertFalse(executable.contains("sqlite3_file_control"),
+                       "private open must not pass SQLITE_FCNTL_TEMPFILENAME nil; it cannot set a temp directory")
+        XCTAssertFalse(executable.contains("SQLITE_FCNTL_TEMPFILENAME"))
+        XCTAssertFalse(executable.contains("sqlite3_temp_directory"),
+                       "per-handle setup must not mutate process-wide temp state")
+        // WAL/FULL and a private temp_store policy remain the documented setup.
+        XCTAssertTrue(openBody.contains("try openDatabaseChecked()"),
+                      "private open must still verify WAL, foreign_keys and synchronous=FULL")
+        XCTAssertTrue(executable.contains("PRAGMA temp_store=FILE"),
+                      "explicit SQLite temp storage policy must remain")
+        XCTAssertTrue(executable.contains("createDirectory(at: temporary"))
+    }
 }
 
 final class R20TestClock: @unchecked Sendable {

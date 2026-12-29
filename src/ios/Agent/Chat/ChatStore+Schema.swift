@@ -38,12 +38,15 @@ extension ChatStore {
                 let parent = dbURL.deletingLastPathComponent()
                 let temporary = parent.appendingPathComponent("tmp", isDirectory: true)
                 try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-                // Stay in WAL/FULL with per-handle private temp storage. The
-                // process-wide sqlite3_temp_directory is deliberately untouched:
-                // changing it here would redirect ordinary databases and shared
-                // in-process helpers to a private location.
-                sqlite3_file_control(db, "main", SQLITE_FCNTL_TEMPFILENAME, nil)
-                sqlite3_exec(db, "PRAGMA temp_store=FILE", nil, nil, nil)
+                // Keep WAL/FULL. SQLite temp files (sort spills, temp b-trees)
+                // stay in the app's private sandbox and are unlinked on close.
+                // Do NOT use sqlite3_file_control(SQLITE_FCNTL_TEMPFILENAME):
+                // that opcode only WRITES the name of a new temp file into a
+                // char** argument (nil crashes), and it cannot set a per-handle
+                // temp directory. The process-wide sqlite3_temp_directory is
+                // deliberately untouched because changing it here would
+                // redirect ordinary databases and shared in-process helpers.
+                _ = sqlite3_exec(db, "PRAGMA temp_store=FILE", nil, nil, nil)
             } catch {
                 logger.error("Private database hardening failed: \(error.localizedDescription)")
                 if let db { sqlite3_close(db) }

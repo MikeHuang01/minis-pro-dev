@@ -12,8 +12,10 @@
 //    2. `apt-get -s …` simulation, whose Inst/Remv/Purg lines are listed,
 //    3. second confirmation,
 //    4. the real `apt-get -y …`, streamed into a log view.
-//  "Update sources" (`apt-get update`) changes no package, so it has nothing
-//  to simulate: it is confirmed once and then streamed into the same log.
+//  "Update sources" changes no package, so it has nothing to simulate: it is
+//  confirmed once and then streamed into the same log. Unlike install/remove,
+//  it refreshes only the official Procursus source in an isolated apt config;
+//  Sileo/user/third-party sources and their cached lists are left untouched.
 //  There is deliberately no "upgrade everything" entry point.
 //
 //  Commands run through `DeviceShellExecutor.run` on a background queue (the
@@ -99,7 +101,18 @@ enum DevicePackageAction: Equatable {
         case .remove(let name):
             return apt + " remove " + DeviceShellExecutor.shellQuote(name)
         case .updateSources:
-            return "apt-get update"
+            return DevicePackageRefreshPolicy.updateScript
+        }
+    }
+
+    /// Short summary for the log header. The update action runs a small shell
+    /// script; showing the whole script as if it were the apt command is noise.
+    var commandSummary: String {
+        switch self {
+        case .updateSources:
+            return "apt-get update (official Procursus source only)"
+        default:
+            return realCommand
         }
     }
 
@@ -430,7 +443,13 @@ final class DevicePackageOperation: ObservableObject {
 
     var hasPendingResult: Bool { (stage == .running || stage == .finished) && !showSheet }
 
-    var succeeded: Bool { stage == .finished && exitCode == 0 && !timedOut }
+    var succeeded: Bool {
+        guard stage == .finished else { return false }
+        if case .updateSources? = action {
+            return DevicePackageRefreshPolicy.success(exitCode: exitCode, timedOut: timedOut, output: fullLog)
+        }
+        return exitCode == 0 && !timedOut
+    }
 
     var fullLog: String { logLines.joined(separator: "\n") }
 
@@ -502,7 +521,7 @@ final class DevicePackageOperation: ObservableObject {
     private func runReal() {
         guard let action = action else { return }
         stage = .running
-        logLines = ["$ " + action.realCommand]
+        logLines = ["$ " + action.commandSummary]
         let handle = DeviceShellProcessHandle()
         self.handle = handle
         let completionHook = onComplete
@@ -585,7 +604,7 @@ final class DevicePackageOperation: ObservableObject {
         case .remove?:
             return AppLocalized("Minis will first simulate the removal and list every package that would change. Nothing is modified until you confirm again.")
         case .updateSources?:
-            return AppLocalized("Runs apt-get update to refresh the package lists from your repositories. No package is installed or removed.")
+            return AppLocalized("Refreshes only the signed official Procursus package lists. Third-party sources are skipped; nothing is installed or removed.")
         case nil:
             return ""
         }
@@ -896,6 +915,15 @@ private struct DevicePackageOperationSheet: View {
 
     private var statusText: String {
         if operation.timedOut { return AppLocalized("Timed out. The command was stopped.") }
+        if operation.succeeded {
+            if case .updateSources? = operation.action {
+                return AppLocalized("Official package lists refreshed.")
+            }
+            return AppLocalized("Finished successfully.")
+        }
+        if case .updateSources? = operation.action, operation.exitCode == 0 {
+            return AppLocalized("Refresh not confirmed. Check the log.")
+        }
         if operation.exitCode == 0 { return AppLocalized("Finished successfully.") }
         return AppLocalized("Failed with exit code \(operation.exitCode).")
     }

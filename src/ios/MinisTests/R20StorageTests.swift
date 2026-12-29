@@ -43,7 +43,6 @@ final class R20StorageTests: XCTestCase {
         let a = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:00", content: "同秒 A")
         let b = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:00", content: "同秒 B")
         let c = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:00", content: "同秒 C")
-        let d = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:01", content: "另一秒 D")
         let local = "手写开头\n" + (R20DailyMemory.merging(local: "", incoming: [a, b]) ?? "") + "\n手写无头段\n"
         try Data(local.utf8).write(to: url)
         let originalBytes = try Data(contentsOf: url)
@@ -59,7 +58,16 @@ final class R20StorageTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), once)
         XCTAssertEqual(try fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date, firstMtime)
         let merged = try String(contentsOf: url, encoding: .utf8)
-        XCTAssertEqual(R20DailyMemory.wireEntries(from: merged).filter { $0.timestamp == c.timestamp }.map(\.content), ["同秒 A", "同秒 B", "同秒 C"])
+        // The parser is deliberately lossless: the line break framing each
+        // block stays in the preceding body, and unheaded handwritten prose
+        // belongs to the dated block above it until the next exact header.
+        // Same-second entries therefore keep their own bodies and order.
+        XCTAssertEqual(
+            R20DailyMemory.wireEntries(from: merged).filter { $0.timestamp == c.timestamp }.map(\.content),
+            ["同秒 A\n", "同秒 B\n手写无头段\n", "同秒 C"]
+        )
+        // The handwritten preamble remains a separate unheaded block.
+        XCTAssertEqual(R20DailyMemory.wireEntries(from: merged).first?.content, "手写开头\n")
     }
 
     func testDailyMergeRefusesToOverwriteUnreadableLocalContent() throws {
@@ -140,10 +148,19 @@ final class R20StorageTests: XCTestCase {
         let remoteAfter = await store.getSession(remote.id)
         XCTAssertNil(remoteAfter)
         let dbHandle = await store.db
-        let queued = try R20SQLite.scalarInt64(dbHandle, "SELECT COUNT(*) FROM sync_dirty_records WHERE record_id = ?", operation: "remote delete dirty count") { stmt in
-            guard r20BindText(stmt, 1, remote.id) == SQLITE_OK else { throw R20StorageError.database("bind") }
+        // appendMessage already queued upsert marks for the remote session and
+        // message before the remote deletion arrived. Applying that deletion
+        // must not add any outbound delete work for either of them.
+        let remoteDeletes = try R20SQLite.scalarInt64(dbHandle, "SELECT COUNT(*) FROM sync_dirty_records WHERE record_id IN (?, ?) AND operation = 'delete'", operation: "remote delete dirty count") { stmt in
+            guard r20BindText(stmt, 1, remote.id) == SQLITE_OK, r20BindText(stmt, 2, messageRemote.id) == SQLITE_OK else { throw R20StorageError.database("bind") }
         }
-        XCTAssertEqual(queued, 0)
+        XCTAssertEqual(remoteDeletes, 0)
+        // The local user deletion in the same zone did queue outbound deletes,
+        // proving the query above observes the real dirty queue.
+        let localDeletes = try R20SQLite.scalarInt64(dbHandle, "SELECT COUNT(*) FROM sync_dirty_records WHERE record_id = ? AND operation = 'delete'", operation: "local delete dirty count") { stmt in
+            guard r20BindText(stmt, 1, local.id) == SQLITE_OK else { throw R20StorageError.database("bind") }
+        }
+        XCTAssertGreaterThan(localDeletes, 0)
         await store.closeDatabase()
     }
 
@@ -185,9 +202,12 @@ final class R20StorageTests: XCTestCase {
         let parents = await store.sessionParentMap()
         let plan = R20DeletePlanning.plan(roots: ["A"], parentOf: parents, requestedIntent: .deleteEverywhere)
         XCTAssertEqual(plan.sessionIDs, ["A"])
+        XCTAssertEqual(plan.quarantinedSessionIDs, ["B", "C"])
         XCTAssertFalse(plan.sessionIDs.contains("C"))
         let result = try await store.deleteSessionsChecked(["A"], intent: .deleteEverywhere)
         XCTAssertEqual(result.sessionIDs, ["A"])
+        let preservedParent = await store.getSession("B")
+        XCTAssertNotNil(preservedParent)
         let preserved = await store.getSession("C")
         XCTAssertNotNil(preserved)
         await store.closeDatabase()
@@ -309,6 +329,12 @@ final class R20StorageTests: XCTestCase {
         XCTAssertEqual(lease.handle.domain, .ephemeral)
         XCTAssertEqual(lease.rootURL.deletingLastPathComponent().deletingLastPathComponent(), base)
         XCTAssertNotEqual(lease.rootURL, ordinaryBase)
+        // A second, shorter-lived root that is never explicitly authorized:
+        // sweep alone must discover its deadline and reclaim it.
+        let sweepOnlyID = UUID().uuidString
+        let sweepOnlyLease = try await service.ensureSession(requestedID: sweepOnlyID, durationSeconds: 60, at: now)
+        XCTAssertNotEqual(sweepOnlyLease.rootURL, lease.rootURL)
+        XCTAssertEqual(sweepOnlyLease.rootURL.deletingLastPathComponent().deletingLastPathComponent(), base)
         let m = message("private-msg", session: sameID, order: 0, text: "只有本机临时", time: now)
         let committed = try await service.append(m, for: lease.handle, at: now)
         XCTAssertTrue(committed)
@@ -338,8 +364,13 @@ final class R20StorageTests: XCTestCase {
         XCTAssertNotEqual(try Data(contentsOf: ordinaryBase.appendingPathComponent("minis.db")), Data())
         _ = ordinaryBefore
         let swept = await service.sweep(at: exactDeadline)
-        XCTAssertTrue(swept.finalized.contains(sameID))
+        // authorize(at: exactDeadline) above already fenced and purged the
+        // first root before denying the expired handle. Sweep must not report
+        // it as newly finalized, but it must reclaim the untouched second root.
+        XCTAssertFalse(swept.finalized.contains(sameID))
+        XCTAssertEqual(swept.finalized, [sweepOnlyID])
         XCTAssertFalse(fm.fileExists(atPath: temporaryPath))
+        XCTAssertFalse(fm.fileExists(atPath: sweepOnlyLease.rootURL.path))
         XCTAssertTrue(fm.fileExists(atPath: ordinaryBase.appendingPathComponent("minis.db").path))
         await ordinary.closeDatabase()
         await service.shutdownForTests()
@@ -394,34 +425,59 @@ final class R20StorageTests: XCTestCase {
         let lease = try await service.ensureSession(durationSeconds: 60, at: now)
         let firstTurn = try await service.beginTurn(for: lease.handle, at: now)
         XCTAssertEqual(firstTurn.runGeneration, 1)
-        let secondTurn = try await service.beginTurn(for: lease.handle, at: now)
+        // Only an idle/draft root may start a turn: settle the first run before
+        // opening the next generation.
+        let firstTerminal = now.addingTimeInterval(5)
+        let firstSettled = try await service.settleTurn(for: lease.handle, runGeneration: 1, at: firstTerminal)
+        XCTAssertEqual(firstSettled.state, .idle)
+        XCTAssertEqual(firstSettled.expiresAt, firstTerminal.addingTimeInterval(60))
+        let secondTurn = try await service.beginTurn(for: lease.handle, at: now.addingTimeInterval(6))
         XCTAssertEqual(secondTurn.runGeneration, 2)
-        do { _ = try await service.append(message("stale-run", session: lease.handle.id, order: 0, text: "late", time: now), for: lease.handle, runGeneration: 1, at: now); XCTFail("stale run must reject") } catch {}
-        let accepted = try await service.append(message("live-run", session: lease.handle.id, order: 1, text: "live", time: now), for: lease.handle, runGeneration: 2, at: now)
+        let secondStart = now.addingTimeInterval(6)
+        do { _ = try await service.append(message("stale-run", session: lease.handle.id, order: 0, text: "late", time: secondStart), for: lease.handle, runGeneration: 1, at: secondStart); XCTFail("stale run must reject") } catch {}
+        let accepted = try await service.append(message("live-run", session: lease.handle.id, order: 1, text: "live", time: secondStart), for: lease.handle, runGeneration: 2, at: secondStart)
         XCTAssertTrue(accepted)
         let terminal = now.addingTimeInterval(20)
         let settled = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal)
         XCTAssertEqual(settled.state, .idle)
         XCTAssertEqual(settled.expiresAt, terminal.addingTimeInterval(60))
-        do { _ = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal.addingTimeInterval(1)); XCTFail("settle must be idempotent no-op") } catch {}
+        // Repeating the exact matching terminal is an idempotent no-op: it
+        // returns the already-idle record without extending grace again.
+        let repeated = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal.addingTimeInterval(1))
+        XCTAssertEqual(repeated, settled)
+        // A different run generation cannot settle the current idle root.
+        do { _ = try await service.settleTurn(for: lease.handle, runGeneration: 1, at: terminal.addingTimeInterval(1)); XCTFail("stale terminal must reject") } catch {}
         await service.shutdownForTests()
     }
 
     func testAtomicFileFailureLeavesOriginalIntact() throws {
         let target = root.appendingPathComponent("atomic.txt")
         try Data("old-version".utf8).write(to: target)
-        // A directory in place of the file prevents replacement; cleanup of the
-        // staging file must not damage the existing target.
         let original = try Data(contentsOf: target)
-        do {
-            let link = root.appendingPathComponent("alias-link")
-            try fm.createSymbolicLink(at: link, withDestinationURL: target)
-            let dir = try R20StoragePaths.safeRelativeComponents("alias-link/../atomic.txt")
-            XCTAssertThrowsError(try R20StoragePaths.safeRelativeComponents(dir.joined(separator: "/")))
-            try R20AtomicFile.write(Data("new-version".utf8), to: target)
-            XCTAssertEqual(try Data(contentsOf: target), Data("new-version".utf8))
-            XCTAssertNotEqual(try Data(contentsOf: target), original)
+        let link = root.appendingPathComponent("alias-link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        // Parent traversal is rejected outright, before any path resolution.
+        XCTAssertThrowsError(try R20StoragePaths.safeRelativeComponents("alias-link/../atomic.txt")) { error in
+            XCTAssertEqual(error as? R20StorageError, R20StorageError.unsafePath("empty, dot or parent component"))
         }
+        // A successful atomic write replaces the bytes and keeps the alias
+        // pointing at the same final file.
+        try R20AtomicFile.write(Data("new-version".utf8), to: target)
+        XCTAssertEqual(try Data(contentsOf: target), Data("new-version".utf8))
+        XCTAssertNotEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try Data(contentsOf: link), Data("new-version".utf8))
+
+        // A non-empty directory in place of the file prevents rename. The
+        // original target must stay intact and the staging file must be cleaned.
+        let blocked = root.appendingPathComponent("blocked")
+        try fm.createDirectory(at: blocked, withIntermediateDirectories: true)
+        let nested = blocked.appendingPathComponent("nested.txt")
+        try Data("keep-me".utf8).write(to: nested)
+        XCTAssertThrowsError(try R20AtomicFile.write(Data("must-not-replace".utf8), to: blocked))
+        XCTAssertEqual(try Data(contentsOf: nested), Data("keep-me".utf8))
+        XCTAssertTrue(fm.fileExists(atPath: blocked.path))
+        let leftovers = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".blocked.") && $0.hasSuffix(".tmp") }
+        XCTAssertTrue(leftovers.isEmpty)
     }
 
     func testBoundedPaginationHandlesTenThousandRowsWithoutFullLoad() throws {

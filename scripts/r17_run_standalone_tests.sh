@@ -60,6 +60,7 @@ for name in \
   BackupRestoreLocalizationTests \
   R198ScheduleManagerTests \
   UsageViewResponsivenessTests \
+  RuntimeJITCapabilityTests \
   ResumeRecoveryTests \
   RetryRecoveryFailureTests \
   SessionMemoryViewLayoutTests \

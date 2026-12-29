@@ -4845,6 +4845,75 @@
         }
       }
     },
+    "Refresh not confirmed. Check the log." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh not confirmed. Check the log."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未确认刷新完成，请查看日志。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未確認重新整理完成，請查看日誌。"
+          }
+        }
+      }
+    },
+    "Official package lists refreshed." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Official package lists refreshed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "官方软件包列表已刷新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "官方套件列表已重新整理。"
+          }
+        }
+      }
+    },
+    "Refreshes only the signed official Procursus package lists. Third-party sources are skipped; nothing is installed or removed." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refreshes only the signed official Procursus package lists. Third-party sources are skipped; nothing is installed or removed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅刷新已签名的 Procursus 官方软件包列表，跳过第三方软件源；不会安装或移除任何软件包。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "僅重新整理已簽署的 Procursus 官方套件列表，略過第三方軟體來源；不會安裝或移除任何套件。"
+          }
+        }
+      }
+    },
     "Trace Provider Definition" : {
       "extractionState": "manual",
       "localizations": {

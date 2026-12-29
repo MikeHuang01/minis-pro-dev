@@ -783,6 +783,11 @@ final class AOJITSettingsModel: ObservableObject {
     @Published var runtime = AOJITRuntimeStatus(report: "")
     @Published private(set) var didRefresh = false
     @Published private(set) var refreshingRuntime = false
+    /// [T-refresh-feedback] Bumped once per accepted "Awaiting first
+    /// translation" refresh. The row's glyph answers every bump with one
+    /// eased turn, so a status read that returns almost immediately still
+    /// shows the tap was received instead of looking like a dead icon.
+    @Published private(set) var runtimeRefreshToken = 0
     private var refreshGeneration: UInt64 = 0
     @Published var installedPackageVersions: [String: String] = [:]
     @Published var fixing: String?
@@ -821,6 +826,7 @@ final class AOJITSettingsModel: ObservableObject {
     func refreshRuntime() {
         guard didRefresh, !refreshingRuntime, enabled else { return }
         refreshingRuntime = true
+        runtimeRefreshToken &+= 1
         let generation = refreshGeneration
         Task { @MainActor in
             let report = await Task.detached(priority: .utility) { ISHKernel.aojitStatusReport() }.value
@@ -1075,7 +1081,11 @@ struct AOJITSettingsSection: View {
                             Text(status)
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer(minLength: 4)
-                            LinuxRowAccessory(symbol: "arrow.clockwise", busy: model.refreshingRuntime)
+                            // [T-refresh-feedback] The same glyph stays in
+                            // place and turns once per accepted refresh; the
+                            // row stays disabled while the status read is in
+                            // flight, so a second tap cannot double-run it.
+                            LinuxRefreshGlyph(token: model.runtimeRefreshToken)
                         }
                     }
                     .buttonStyle(LinuxActionStyle())

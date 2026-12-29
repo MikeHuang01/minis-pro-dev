@@ -286,10 +286,28 @@ enum R20PlatformSecurity {
             throw R20StorageError.securityAttribute("backup exclusion not readable")
         }
         let attrs = try? fm.attributesOfItem(atPath: url.path)
-        guard let protection = attrs?[.protectionKey] as? FileProtectionType,
-              protection == .completeUntilFirstUserAuthentication else {
+        let protection = attrs?[.protectionKey] as? FileProtectionType
+        #if targetEnvironment(simulator)
+        // The Simulator accepts the protection attribute on write but does not
+        // persist or report a protection class back. Keep enforcing what it can
+        // actually prove: backup exclusion was verified above and the hardened
+        // POSIX mode must read back as exactly 0700. A protection class the
+        // Simulator does report still has to match the requested class.
+        if let protection {
+            guard protection == .completeUntilFirstUserAuthentication else {
+                throw R20StorageError.securityAttribute("file protection not verified")
+            }
+        } else {
+            let posix = (attrs?[.posixPermissions] as? NSNumber)?.intValue
+            guard posix == 0o700 else {
+                throw R20StorageError.securityAttribute("file protection not verified")
+            }
+        }
+        #else
+        guard protection == .completeUntilFirstUserAuthentication else {
             throw R20StorageError.securityAttribute("file protection not verified")
         }
+        #endif
         #else
         _ = url
         _ = fm

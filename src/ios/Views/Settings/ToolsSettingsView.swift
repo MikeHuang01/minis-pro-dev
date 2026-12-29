@@ -470,30 +470,60 @@ struct ContextManagementView: View {
 /// Keep one stable last cell and let it self-size. Inserting sibling cells
 /// after a pressed last row made Form replace its bottom mask and animate
 /// its footer independently of the probe result on iOS 16.
+///
+/// [T-capabilities-feedback] Tapping this row used to flicker and then snap
+/// open: the expansion ran through a transaction with every animation
+/// disabled; the chevron swapped glyphs; and the first expansion triggered a
+/// background probe whose rows popped in with no transition. The header is
+/// now always the same Button in the same VStack (only the details are
+/// conditional), the chevron keeps one glyph and rotates 90°, and the reveal
+/// is a single eased `withAnimation` (details fade in; same curve on the
+/// chevron). Reduce Motion falls back to the plain no-animation transaction.
+/// The details stay lazy: nothing probes until the first expansion, and
+/// LinuxDeviceCapabilities eases rows that arrive from that background probe.
 private struct LinuxCapabilitiesDisclosure: View {
     let jitSupport: String
     let refreshSupport: () -> Void
     @State private var showDeviceCapabilities = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// A plain Binding: the accessibility representation below drives it and
+    /// every user path goes through `setExpanded(_:)` to share one animation.
     private var expansion: Binding<Bool> {
-        Binding(get: { showDeviceCapabilities }, set: { expanded in
+        Binding(get: { showDeviceCapabilities }, set: { setExpanded($0) })
+    }
+
+    /// One curve for the disclosure's own changes (header, spinner
+    /// removals, the row growing). Never a repeating or bouncing animation.
+    private static let revealAnimation: Animation = .easeInOut(duration: 0.24)
+
+    private func setExpanded(_ expanded: Bool) {
+        guard expanded != showDeviceCapabilities else { return }
+        if reduceMotion {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) { showDeviceCapabilities = expanded }
-        })
+        } else {
+            withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                expansion.wrappedValue = !showDeviceCapabilities
+                setExpanded(!showDeviceCapabilities)
             } label: {
                 HStack(spacing: 8) {
                     Text(AppLocalized("Device Capabilities")).foregroundColor(.primary)
                     Spacer(minLength: 0)
-                    LinuxRowAccessory(symbol: showDeviceCapabilities ? "chevron.down" : "chevron.forward")
-                        .imageScale(.small).fontWeight(.semibold)
+                    Image(systemName: "chevron.forward")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.tint)
+                        .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
+                        .frame(width: 24)
+                        .accessibilityHidden(true)
                 }
+                .animation(reduceMotion ? nil : Self.revealAnimation, value: showDeviceCapabilities)
             }
             .buttonStyle(LinuxActionStyle())
             .accessibilityRepresentation {
@@ -503,8 +533,14 @@ private struct LinuxCapabilitiesDisclosure: View {
                     Text(AppLocalized("Device Capabilities"))
                 }
             }
+            // The expanded details are a fade-only layer in the same cell:
+            // no move/slide, so the row's height is driven by the single
+            // eased layout while opacity follows the same curve. VoiceOver's
+            // accessibility representation above also goes through
+            // `setExpanded(_:)` via `expansion`, so it gets that same curve.
             if showDeviceCapabilities {
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
+                    .transition(.opacity)
             }
         }
         .listRowInsets(LinuxActionStyle.insets)
@@ -718,11 +754,29 @@ struct ToolsSettingsView: View {
                 }
             }
 
+            // [T-settings-order-bot] Match Bot's tool order: Web Search →
+            // User Interaction → Scheduled Tasks. User Interaction used to sit
+            // after Model Optimization at the very bottom, which separated the
+            // three tool cards Bot shows together.
+            userAskSections
+
             Section {
                 toolRow(AppLocalized("Scheduled Tasks"), tool: "minis-scheduled", icon: "clock", isOn: $scheduledEnabled)
                     .onChange(of: scheduledEnabled) { enabled in
                         AgentToolSwitch.apply(enabled: enabled)
                     }
+                // [T-settings-order-bot] Burn After Reading sits directly
+                // under Scheduled Tasks in the same card, exactly where Bot
+                // keeps it, and stays visible whether or not Scheduled Tasks
+                // is on. It used to be a separate card stranded below Model
+                // Optimization, which broke the User Interaction →
+                // Scheduled Tasks → Burn After Reading order and left the
+                // burn row looking unrelated to the tool card above it.
+                NavigationLink {
+                    BurnSettingsView()
+                } label: {
+                    Label(R20UIStrings.burnTitle, systemImage: "flame.fill")
+                }
                 if scheduledEnabled {
                     Button {
                         showScheduledTasks = true
@@ -736,18 +790,11 @@ struct ToolsSettingsView: View {
                 Text(AppLocalized("Lets the assistant schedule prompts to run later or on a schedule (minis-scheduled). When off, the assistant is not told about it, existing tasks pause (they are kept), and the Scheduled Tasks button on the chat list is hidden."))
             }
 
-            Section {
-                NavigationLink {
-                    BurnSettingsView()
-                } label: {
-                    Label(R20UIStrings.burnTitle, systemImage: "flame.fill")
-                }
-            }
-
             // [T-model-optimization-per-model] Per-model entry point. The
             // switch itself lives in the model picker (where the model is),
             // and this row is the discoverable way to reach every model that
             // has one, plus a sentence about what it changes.
+            // [T-settings-order-bot] Kept as the last card on the page.
             Section {
                 NavigationLink {
                     ModelOptimizationSettingsView()
@@ -768,7 +815,6 @@ struct ToolsSettingsView: View {
             } footer: {
                 Text(AppLocalized("DeepSeek and Claude models can each be switched between Optimization Logic and the App Default request path."))
             }
-            userAskSections
             // [T-sub-agents-v1] No Agents section here, and deliberately not
             // even a read-only pointer row: the switch belongs to the Sub Agents
             // page, next to the definitions it governs.

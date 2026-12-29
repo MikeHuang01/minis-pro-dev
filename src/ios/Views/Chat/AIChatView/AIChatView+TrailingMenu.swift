@@ -70,8 +70,8 @@ extension AIChatView {
             onOpenTerminal: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showTerminal = true } },
             onOpenBrowser: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showBrowserSheet = true } },
             onBrowseFiles: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showFileBrowser = true } },
-            onSkills: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showSessionSkills = true } },
-            onMCPs: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showSessionMCPs = true } },
+            onSkills: { showSessionSkills = true },
+            onMCPs: { showSessionMCPs = true },
              onMemories: { showSessionMemory = true },
             setSpeakEnabled: { enabled in
                 cached.vm.speakEnabled = enabled

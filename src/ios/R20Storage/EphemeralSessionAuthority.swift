@@ -312,6 +312,9 @@ actor EphemeralSessionAuthority {
             throw error
         }
         var record = R20EphemeralRecord(rootID: id, generation: generation, phase: .active, expiresAt: deadline, createdAt: time, updatedAt: time)
+        // Keep the lease's own duration: settleTurn anchors the post-turn
+        // grace deadline on this value rather than on the default preset.
+        record.durationSeconds = duration
         record.writeGeneration = max(1, SessionGenerationStore.shared.current(domain: .ephemeral, id: id).generation)
         do {
             try writeRecord(record)

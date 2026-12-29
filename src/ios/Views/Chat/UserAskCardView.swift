@@ -587,17 +587,18 @@ struct UserAskCardView: View {
                     _ = await vm.prepareUserAskRetryDraft(leadToolUseId: id)
                 }
             } label: {
-                Text(retry.isPreparingDraft(id) ? AppLocalized("Checking…") : AppLocalized("Ask again"))
+                Image(systemName: CompatSymbol.resolve("arrow.clockwise"))
                     .font(.system(size: t.meta, weight: .semibold))
                     .lineLimit(1)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .frame(width: 20, height: 20)
                     .foregroundColor(ChatColors.secondaryText)
                     .background(Capsule().fill(Color.gray.opacity(0.16)))
-                    .contentShape(Rectangle().inset(by: -10))
+                    .contentShape(Rectangle().inset(by: -8))
             }
             .buttonStyle(.plain)
             .disabled(retry.isPreparingDraft(id) || retry.claims.draftIds.contains(id))
             .fixedSize()
+            .accessibilityLabel(Text(retry.isPreparingDraft(id) ? AppLocalized("Checking…") : AppLocalized("Ask again")))
             .accessibilityIdentifier("userAskRetry")
         }
     }
@@ -613,9 +614,9 @@ struct UserAskCardView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
-        .background(Color.accentColor.opacity(0.07))
+        .background(Color.blue.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.accentColor.opacity(0.35), lineWidth: 0.8))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.blue.opacity(0.15), lineWidth: 0.5))
     }
 }
 

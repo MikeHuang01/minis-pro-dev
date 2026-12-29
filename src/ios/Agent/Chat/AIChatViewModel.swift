@@ -1473,8 +1473,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // The UI toggle is an intent, not an override of the device gate,
             // burn suppression or expiry. Only the raw preference changes.
             guard memoryPreferenceReady, !isHelper,
-                  r20MemoryPolicy.mode != .disabled(.burnSuppression),
-                  r20MemoryPolicy.mode != .disabled(.expired) else { return }
+                   r20MemoryPolicy.mode != .disabled(.burnSuppression),
+                   r20MemoryPolicy.mode != .disabled(.expired) else { return }
             let changed = sessionMemoryEnabled != newValue
             memoryPreferenceOwner = sessionId
             sessionMemoryEnabled = newValue

@@ -174,8 +174,10 @@ check("claim is per session and tool; review, discard and Send remain distinct",
       && userAsk.contains("markDraftsSent(inSession: sid, leadToolUseId: leadToolUseId)")
       && card.contains("defer { retry.endPreparing(id) }"))
 check("Ask again is compact, explicitly not answered, and offers no command shortcut",
-      card.contains("AppLocalized(\"Ask again\")") && card.contains("Text(AppLocalized(\"Retried\"))")
-      && !card.contains("retryNotSentUserAsk(leadToolUseId: id)"))
+       card.contains("AppLocalized(\"Ask again\")") && card.contains("Text(AppLocalized(\"Retried\"))")
+       && card.contains("Image(systemName: CompatSymbol.resolve(\"arrow.clockwise\"))")
+       && card.contains(".accessibilityLabel(Text(retry.isPreparingDraft(id) ? AppLocalized(\"Checking…\") : AppLocalized(\"Ask again\")))")
+       && !card.contains("retryNotSentUserAsk(leadToolUseId: id)"))
 check("Retry is offered after a load and whenever a run starts or ends",
       card.contains("let sub = vm.$isProcessing.removeDuplicates()") && userAsk.contains("UserAskRetryStore.shared.track(self)")
       && source("Agent/Chat/AIChatViewModel+Persistence.swift").contains("trackUserAskRetry()"))

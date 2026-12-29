@@ -96,7 +96,18 @@ enum BrowserLogSanitizer {
     static func count(_ value: String?) -> Int { value?.count ?? 0 }
     static func error(_ error: Error) -> String {
         let ns = error as NSError
-        return "domain=\(ns.domain) code=\(ns.code)"
+        // A domain is caller-supplied text. Even system domains are emitted as
+        // fixed labels, and an unknown domain (which may itself be a URL or
+        // page-controlled text) is never echoed. Only numeric codes survive.
+        let label: String
+        switch ns.domain {
+        case NSCocoaErrorDomain: label = "cocoa"
+        case NSPOSIXErrorDomain: label = "posix"
+        case NSOSStatusErrorDomain: label = "osstatus"
+        case NSURLErrorDomain: label = "url"
+        default: label = "other"
+        }
+        return "domain=\(label) code=\(ns.code)"
     }
     static func isWebScheme(_ value: String?) -> Bool {
         guard let value else { return false }

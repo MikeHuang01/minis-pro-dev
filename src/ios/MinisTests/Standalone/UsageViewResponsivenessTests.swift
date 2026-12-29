@@ -47,6 +47,14 @@ check(view.contains(".onReceive(NotificationCenter.default.publisher(for: .NSCal
       && view.contains(".onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in vm.refresh() }"),
       "calendar and time-zone refreshes invalidate positive page cache")
 check(view.contains("fetchUsageRows(since: UsageAggregator.boundedRangeStart(query))"), "bounded ranges only fetch their eligible rows")
+check(view.contains("private var cachedRows: [String: [UsageRow]]")
+      && view.contains("private var cachedReports: [ReportCacheKey: UsageReport]")
+      && view.contains("alternateQuery.groupBy = query.groupBy == .provider ? .model : .provider")
+      && view.contains("cachedReports[alternateKey] = alternate")
+      && view.contains("cachedRows.removeAll(keepingCapacity: true)"),
+      "provider/model toggles reuse rows and precompute both reports until an explicit refresh")
+check(view.contains("resolveHasAnyUsage(result: cached, query: query, generation: generation)"),
+      "cached report switches preserve first-run empty-state semantics")
 let widgetWriter = source("Agent/WidgetSnapshotWriter.swift")
 let widget = source("AgentWidget/ChatsWidget.swift")
 let home = source("Views/ContentView/ContentView+SessionList.swift")

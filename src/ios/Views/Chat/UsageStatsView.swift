@@ -124,6 +124,18 @@ final class UsageStatsViewModel: ObservableObject {
     private var loadCoordinator: Task<Void, Never>?
     private var loadGeneration = 0
     private var cachedHasAnyUsage: Bool?
+    /// Rows and reports are cached for the lifetime of the current page. A
+    /// provider/model toggle reuses the same bounded SQLite result and only
+    /// recomputes the lightweight grouping on the detached worker.
+    private struct ReportCacheKey: Hashable {
+        let range: String
+        let groupBy: String
+        let exactModelIds: Bool
+        let sinceMs: Int64?
+        let hideDeletedProviders: Bool
+    }
+    private var cachedRows: [String: [UsageRow]] = [:]
+    private var cachedReports: [ReportCacheKey: UsageReport] = [:]
     private let reloadDebounceNanoseconds: UInt64 = 120_000_000
 
     init() {
@@ -143,6 +155,8 @@ final class UsageStatsViewModel: ObservableObject {
     /// cache. Range/group taps use `reload()` and keep a known `true` answer.
     func refresh() {
         cachedHasAnyUsage = nil
+        cachedRows.removeAll(keepingCapacity: true)
+        cachedReports.removeAll(keepingCapacity: true)
         reload()
     }
 
@@ -214,12 +228,54 @@ final class UsageStatsViewModel: ObservableObject {
         // (inside the ChatStore actor, briefly); parsing and aggregating them
         // runs off that actor, so a running agent's message writes and sync
         // marking no longer queue behind a big history on every range switch.
-        let rows = await ChatStore.shared.fetchUsageRows(since: UsageAggregator.boundedRangeStart(query))
+        let since = UsageAggregator.boundedRangeStart(query)
+        let key = ReportCacheKey(range: query.range.rawValue, groupBy: query.groupBy.rawValue,
+                                 exactModelIds: query.exactModelId,
+                                 sinceMs: query.countingScope.sinceMs,
+                                 hideDeletedProviders: query.countingScope.hideDeletedProviders)
+        if let cached = cachedReports[key] {
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            report = cached
+            hasAnyUsage = await resolveHasAnyUsage(result: cached, query: query, generation: generation)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            return
+        }
+        let rows: [UsageRow]
+        if let cached = cachedRows[query.range.rawValue] {
+            rows = cached
+        } else {
+            let fetched = await ChatStore.shared.fetchUsageRows(since: since)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            cachedRows[query.range.rawValue] = fetched
+            rows = fetched
+        }
         guard !Task.isCancelled, generation == loadGeneration else { return }
-        let result = await Self.aggregate(rows, query)
+        // Build both presentations from one row snapshot. The selected report
+        // is published below; the alternate is ready before the next tap, so a
+        // provider/model toggle never starts another SQLite read or expensive
+        // full-history parse.
+        var alternateQuery = query
+        alternateQuery.groupBy = query.groupBy == .provider ? .model : .provider
+        async let selectedResult = Self.aggregate(rows, query)
+        async let alternateResult = Self.aggregate(rows, alternateQuery)
+        let (result, alternate) = await (selectedResult, alternateResult)
         guard !Task.isCancelled, generation == loadGeneration else { return }
         // The first-run empty state needs to know whether ANY range has a
         // counted row; ALL answers that directly (no counted row → no range).
+        let any = await resolveHasAnyUsage(result: result, query: query, generation: generation)
+        guard !Task.isCancelled, generation == loadGeneration else { return }
+        cachedReports[key] = result
+        let alternateKey = ReportCacheKey(range: alternateQuery.range.rawValue,
+                                          groupBy: alternateQuery.groupBy.rawValue,
+                                          exactModelIds: alternateQuery.exactModelId,
+                                          sinceMs: alternateQuery.countingScope.sinceMs,
+                                          hideDeletedProviders: alternateQuery.countingScope.hideDeletedProviders)
+        cachedReports[alternateKey] = alternate
+        report = result
+        hasAnyUsage = any
+    }
+
+    private func resolveHasAnyUsage(result: UsageReport, query: UsageQuery, generation: Int) async -> Bool {
         var any = result.range != nil && (result.activeDays > 0 || result.totals.total > 0)
         if query.countingScope != UsageCountingScope() {
             // A period with zero qualifying rows is not a first-run database.
@@ -234,11 +290,8 @@ final class UsageStatsViewModel: ObservableObject {
             any = cachedHasAnyUsage
         } else {
             any = await hasAnyUsageAcrossAllTime(generation: generation)
-            guard !Task.isCancelled, generation == loadGeneration else { return }
         }
-        guard !Task.isCancelled, generation == loadGeneration else { return }
-        report = result
-        hasAnyUsage = any
+        return any
     }
 
     /// Share the first all-time check across overlapping loads. Cancelling a

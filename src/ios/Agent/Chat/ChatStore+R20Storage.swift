@@ -110,7 +110,7 @@ enum R20DeletePlanning {
         // Direct roots remain deletable, but recursive expansion stops at cycle
         // members so corrupt A→B→A never mass-deletes an unrelated attached tree.
         let requested = Set(roots.filter { !$0.isEmpty })
-        let safeRoots = walk.ordered.filter { !badNodes.contains($0) && (!reachableFromBackEdges.contains($0) || requested.contains($0)) }
+        let safeRoots = walk.ordered.filter { requested.contains($0) || (!badNodes.contains($0) && !reachableFromBackEdges.contains($0)) }
         let safeWalk = R20TreePolicy.walk(roots: safeRoots, children: { node in
             (children[node] ?? []).filter { child in
                 !reachableFromBackEdges.contains(child) || requested.contains(child)

@@ -21,9 +21,10 @@ extension AIChatView {
     }
 
     var r20BlankCards: some View {
-        R20BlankSessionCards(vm: vm, usesPrivateUI: r20UsesPrivateUI,
+        R20BlankSessionCards(vm: vm,
                              setBurn: r20ChangeBurnMode, setDuration: r20ChangeBurnDuration,
-                             onSkills: { showSessionSkills = true }, onMCPs: { showSessionMCPs = true })
+                             onSkills: { showSessionSkills = true }, onMCPs: { showSessionMCPs = true },
+                             onMemory: { showSessionMemory = true })
             .padding(.horizontal, 24)
     }
 
@@ -62,11 +63,11 @@ private struct R20BlankSessionCards: View {
     @ObservedObject var vm: AIChatViewModel
     @ObservedObject private var skillStore = SkillStore.shared
     @ObservedObject private var mcpStore = MCPStore.shared
-    let usesPrivateUI: Bool
     let setBurn: (Bool) -> Void
     let setDuration: (TimeInterval) -> Void
     let onSkills: () -> Void
     let onMCPs: () -> Void
+    let onMemory: () -> Void
 
     var body: some View {
         let burn = vm.r20BurnEnabled
@@ -79,40 +80,71 @@ private struct R20BlankSessionCards: View {
                 }.tint(.orange)
                     .frame(minHeight: 44)
                 if burn {
+                    Text(R20UIStrings.text("停止对话 \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) 后焚毁", "Burn after \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) of inactivity"))
+                        .font(.footnote).foregroundColor(.secondary)
+                        .padding(.leading, 28).padding(.bottom, 10)
+                }
+                if burn {
                     Divider()
-                    BurnDurationPicker(value: vm.r20BurnDurationSeconds,
-                                       title: R20UIStrings.text("删除时长", "Delete after"), onSelect: setDuration)
-                    Text(R20UIStrings.burnDescription(vm.r20BurnDurationSeconds))
-                        .font(.footnote)
-                        .foregroundColor(.orange)
+                    HStack(spacing: 8) {
+                        Label(R20UIStrings.text("时长", "Duration"), systemImage: "clock")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Menu {
+                            ForEach(BurnPreferences.presetDurations, id: \.self) { duration in
+                                Button { setDuration(duration) } label: {
+                                    if vm.r20BurnDurationSeconds == duration {
+                                        Label(R20UIStrings.duration(duration), systemImage: "checkmark")
+                                    } else { Text(R20UIStrings.duration(duration)) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(R20UIStrings.duration(vm.r20BurnDurationSeconds)).foregroundColor(.orange)
+                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.orange)
+                            }.contentShape(Rectangle())
+                        }
+                    }
+                    .frame(minHeight: 44)
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(burn ? Color.orange.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground))
+            .background(burn ? LinearGradient(colors: [Color.orange.opacity(0.16), Color.yellow.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing) : LinearGradient(colors: [Color(uiColor: .secondarySystemGroupedBackground)], startPoint: .top, endPoint: .bottom))
             .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(burn ? Color.orange.opacity(0.30) : .clear, lineWidth: 1))
 
             VStack(spacing: 0) {
-                toolRow(AppLocalized("Skills in Session"), image: "puzzlepiece.extension", count: skillCount, action: onSkills)
+                toolRow(R20UIStrings.text("技能", "Skills"), image: "puzzlepiece.extension", count: skillCount, action: onSkills)
                 Divider()
-                toolRow(AppLocalized("MCPs in Session"), image: "wrench.and.screwdriver", count: mcpCount, action: onMCPs)
+                toolRow("MCP", image: "wrench.and.screwdriver", count: mcpCount, action: onMCPs)
                 Divider()
-                Toggle(isOn: Binding(get: { vm.r20MemoryPolicy.recallEnabled }, set: { enabled in
-                    guard vm.r20MemoryPolicy.r20CanChangePreference else { return }
-                    vm.setSessionMemoryEnabled(enabled)
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label(AppLocalized("Memory"), systemImage: "brain.head.profile")
-                        if let disclosure = policy.r20DisplayDisclosure {
-                            Text(disclosure).font(.footnote).foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    Button(action: onMemory) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(R20UIStrings.text("记忆", "Memory"), systemImage: "brain.head.profile")
+                            if let disclosure = policy.r20DisplayDisclosure {
+                                Text(disclosure).font(.footnote).foregroundColor(.secondary)
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 4)
+                    Toggle(AppLocalized("Memory"), isOn: Binding(
+                        get: { vm.r20MemoryPolicy.recallEnabled },
+                        set: { vm.setSessionMemoryEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .disabled(!vm.r20MemoryPolicy.r20CanChangePreference)
                 }
                 .frame(minHeight: 44)
-                .disabled(!policy.r20CanChangePreference)
             }
             .padding(.horizontal, 14).padding(.vertical, 4)
             .background(Color(uiColor: .secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16))
+            Text(R20UIStrings.text("只影响这个会话，之后可在“…”菜单更改。", "Only affects this chat. Change it later from the “…” menu."))
+                .font(.footnote).foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
         }
         .frame(maxWidth: 380)
     }
@@ -134,14 +166,14 @@ private struct R20BlankSessionCards: View {
             HStack(spacing: 8) {
                 Label(title, systemImage: CompatSymbol.resolve(image))
                 Spacer(minLength: 4)
-                Text(count.formatted()).foregroundColor(.secondary)
+                Text(R20UIStrings.text("\(count) 个开启", "\(count) enabled"))
+                    .font(.subheadline).foregroundColor(.secondary)
                 Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
             }
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(usesPrivateUI && !vm.r20AllowsEphemeralWorkspaceUI)
     }
 }
 

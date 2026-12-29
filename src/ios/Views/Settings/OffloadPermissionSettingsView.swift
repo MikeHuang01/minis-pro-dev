@@ -316,6 +316,7 @@ struct LinuxDeviceCapabilities: View {
     let refreshSupport: () -> Void
     @ObservedObject private var device = PermissionDeviceCapabilities.shared
     @AppStorage(DeviceRootExecution.enabledKey) private var runAsRoot: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ViewBuilder private func detailRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Divider()
@@ -326,65 +327,74 @@ struct LinuxDeviceCapabilities: View {
     }
 
     var body: some View {
-        detailRow { LabeledContent(AppLocalized("JIT support"), value: jitSupport) }
-        if device.isProbing && !device.isJailbroken {
-            detailRow {
-                HStack {
-                    Text(AppLocalized("Checking…")).foregroundColor(.secondary)
-                    Spacer()
-                    LinuxRowAccessory(symbol: "arrow.clockwise", busy: true)
-                }
-            }
-        }
-        if device.isJailbroken {
-            detailRow { LabeledContent(AppLocalized("System File Access"), value: fileAccessText) }
-            detailRow { LabeledContent(AppLocalized("Root Execution"), value: rootText) }
-            // [T-signing-entitlements] What the installer actually kept.
-            detailRow {
-                LabeledContent(AppLocalized("Signature Entitlements")) {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
-                        entitlementLine("platform-application", SigningEntitlements.platformApplication)
-                        entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
+        // [T-settings-order-bot] One self-sizing block. Rows that depend on
+        // the background probe (the checking row, the jailbreak-only rows and
+        // the root toggle) fade/resize with the same ease as the disclosure
+        // instead of popping in while the user is looking at the card.
+        VStack(alignment: .leading, spacing: 0) {
+            detailRow { LabeledContent(AppLocalized("JIT support"), value: jitSupport) }
+            if device.isProbing && !device.isJailbroken {
+                detailRow {
+                    HStack {
+                        Text(AppLocalized("Checking…")).foregroundColor(.secondary)
+                        Spacer()
+                        LinuxRowAccessory(symbol: "arrow.clockwise", busy: true)
                     }
                 }
             }
-            // [T-trollstore-root] Only offered once root was really observed.
-            if device.rootExecution == true {
+            if device.isJailbroken {
+                detailRow { LabeledContent(AppLocalized("System File Access"), value: fileAccessText) }
+                detailRow { LabeledContent(AppLocalized("Root Execution"), value: rootText) }
+                // [T-signing-entitlements] What the installer actually kept.
                 detailRow {
-                    Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
-                        .toggleStyle(.switch)
-                        .disabled(device.isProbing)
+                    LabeledContent(AppLocalized("Signature Entitlements")) {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
+                            entitlementLine("platform-application", SigningEntitlements.platformApplication)
+                            entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
+                        }
+                    }
                 }
-            }
-            Divider()
-            Button {
-                device.probe()
-                refreshSupport()
-            } label: {
-                HStack(spacing: 8) {
-                    Text(device.isProbing ? AppLocalized("Checking…") : AppLocalized("Probe Again"))
-                        .foregroundStyle(.tint)
-                    Spacer(minLength: 0)
-                    LinuxRowAccessory(symbol: "arrow.clockwise", busy: device.isProbing)
+                // [T-trollstore-root] Only offered once root was really observed.
+                if device.rootExecution == true {
+                    detailRow {
+                        Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
+                            .toggleStyle(.switch)
+                            .disabled(device.isProbing)
+                    }
                 }
-            }
-            .buttonStyle(LinuxActionStyle())
-            .disabled(device.isProbing)
-            detailRow {
-                // [T-sandbox-detect] Say why everything reads "Unavailable" when the
-                // install itself is still sandboxed.
-                if DeviceEnvironmentInfo.current.isSandboxed {
-                    Text(AppLocalized("These capabilities are detected, not granted here.")
-                        + "\n\n"
-                        + AppLocalized("This copy of Minis still runs inside the iOS app sandbox, because its signature carries no system entitlements. Install Minis-TrollStore.tipa with TrollStore (or sign the IPA with Minis-TrollStore.entitlements via ldid) to get system file access, a device shell and root."))
-                } else {
-                    Text(AppLocalized("These capabilities are detected, not granted here."))
+                Divider()
+                Button {
+                    device.probe()
+                    refreshSupport()
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(device.isProbing ? AppLocalized("Checking…") : AppLocalized("Probe Again"))
+                            .foregroundStyle(.tint)
+                        Spacer(minLength: 0)
+                        LinuxRowAccessory(symbol: "arrow.clockwise", busy: device.isProbing)
+                    }
                 }
+                .buttonStyle(LinuxActionStyle())
+                .disabled(device.isProbing)
+                detailRow {
+                    // [T-sandbox-detect] Say why everything reads "Unavailable" when the
+                    // install itself is still sandboxed.
+                    if DeviceEnvironmentInfo.current.isSandboxed {
+                        Text(AppLocalized("These capabilities are detected, not granted here.")
+                            + "\n\n"
+                            + AppLocalized("This copy of Minis still runs inside the iOS app sandbox, because its signature carries no system entitlements. Install Minis-TrollStore.tipa with TrollStore (or sign the IPA with Minis-TrollStore.entitlements via ldid) to get system file access, a device shell and root."))
+                    } else {
+                        Text(AppLocalized("These capabilities are detected, not granted here."))
+                    }
+                }
+                .font(.footnote)
+                .foregroundColor(.secondary)
             }
-            .font(.footnote)
-            .foregroundColor(.secondary)
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.isProbing)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.isJailbroken)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.rootExecution)
     }
 
     private func entitlementLine(_ name: String, _ present: Bool) -> some View {

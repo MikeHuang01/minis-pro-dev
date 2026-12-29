@@ -1488,6 +1488,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         memoryPreferenceRevision &+= 1
         sessionMemoryEnabled = enabled
         resetFrozenDynamicPrompt()
+        guard !r20WillUsePrivateStorage else { return }
         guard let sid = sessionId else { return }
         let previous = memorySaveTask
         memorySaveTask = Task {

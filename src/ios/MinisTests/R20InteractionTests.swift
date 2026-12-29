@@ -1,4 +1,5 @@
 import XCTest
+@testable import Minis
 
 // R20 S08 / S09 / U8 — real Foundation/XCTest checks on the shipping policy
 // types. Compile the production files directly; do not copy them into tests.

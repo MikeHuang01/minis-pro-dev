@@ -3,17 +3,23 @@ import Foundation
 // R20 VM bridge. Storage implementations and the visible controls remain
 // separate modules; both resolve through this one policy and domain handle.
 extension AIChatViewModel {
+    /// A private root exists durably but this freshly constructed VM has not
+    /// been given a lease. Never let its UUID fall through to ordinary storage.
+    var r20HasUnleasedPrivateRoot: Bool {
+        r20Domain == .persistent && R20PrivateRootLocator.hasRoot(id: sessionId)
+    }
+
     var r20SessionHandle: SessionHandle {
         // Private draft IDs are canonical UUIDs from their creation. Only the
         // ordinary in-memory draft uses the "draft:" namespace.
         let id: String
-        if r20Domain == .ephemeral {
+        if r20Domain == .ephemeral || r20HasUnleasedPrivateRoot {
             id = sessionId ?? r20BurnRecord?.rootID ?? r20DraftIdentity
         } else {
             id = sessionId ?? "draft:" + r20DraftIdentity
         }
         return SessionHandle(
-            domain: r20Domain,
+            domain: r20Domain == .persistent && r20HasUnleasedPrivateRoot ? .ephemeral : r20Domain,
             id: id,
             generation: SessionGenerationStore.shared.current(domain: r20Domain, id: id).generation
         )
@@ -23,6 +29,7 @@ extension AIChatViewModel {
 
     var r20IsPolicyLoaded: Bool {
         if r20Domain == .ephemeral { return r20EphemeralStore != nil && r20BurnRecord != nil }
+        if r20HasUnleasedPrivateRoot { return false }
         return memoryPreferenceReady
     }
 
@@ -34,7 +41,7 @@ extension AIChatViewModel {
             isHelper: isHelper,
             globalMemoryEnabled: (UserDefaults.standard.object(forKey: "memory.global.enabled") as? Bool) ?? true,
             rawSessionMemory: sessionMemoryEnabled,
-            isEphemeral: r20Domain == .ephemeral,
+            isEphemeral: r20WillUsePrivateStorage,
             isBurnEnabled: r20BurnEnabled,
             suppressMemoryForBurn: r20BurnRecord?.suppressMemory ?? BurnPreferences.load().suppressMemory,
             policyRevision: r20PolicyRevision
@@ -56,6 +63,7 @@ extension AIChatViewModel {
 
     var r20MemoryScopeForOverrides: String? {
         if isHelper { return helperConfig?.parentSessionId }
+        guard !r20WillUsePrivateStorage else { return nil }
         return sessionId
     }
 
@@ -89,14 +97,23 @@ extension AIChatViewModel {
     /// sessions only receive these tools when there is no possibility of a
     /// persistent memory write; shared-workspace backends fail closed.
     var r20AllowsPersistentMemoryEditingTools: Bool {
-        r20MemoryPolicy.allowsPersistentMemoryEditing && r20Domain == .persistent && !isHelper
+        r20MemoryPolicy.allowsPersistentMemoryEditing && !r20WillUsePrivateStorage && !isHelper
+    }
+
+    /// True from the moment a blank draft has Burn enabled, before its first
+    /// lease exists, and for every already-private session. Shared background
+    /// writers use this same predicate so no pre-send side effect can outlive
+    /// the private turn.
+    var r20WillUsePrivateStorage: Bool {
+        r20Domain == .ephemeral || r20HasUnleasedPrivateRoot
+            || (!isHelper && sessionId == nil && r20BurnEnabled)
     }
 
     /// Generic shell/file tools, shared browser and external services cannot
     /// yet be proven to stay inside a private root. Withhold them for now;
     /// ordinary sessions keep their full tools and memory_get remains the
     /// one explicitly policy-checked, bounded read for ephemeral recall.
-    var r20CanUseGenericTools: Bool { !r20SessionHandle.isEphemeral }
+    var r20CanUseGenericTools: Bool { !r20WillUsePrivateStorage }
 
     /// Check again immediately before every committed mutation. A captured
     /// handle is compared to the registry and to the VM binding, not inferred
@@ -106,7 +123,9 @@ extension AIChatViewModel {
         guard handle.domain == now.domain, handle.id == now.id,
               handle.generation == now.generation,
               SessionGenerationStore.shared.isCurrent(handle),
-              r20Domain == .persistent || r20EphemeralStore != nil,
+              (r20Domain == .ephemeral
+                ? (r20EphemeralStore != nil && r20LeasedEphemeralStore != nil)
+                : (r20Domain == .persistent && !now.isEphemeral && r20EphemeralStore == nil && r20LeasedEphemeralStore == nil)),
               !(r20BurnDeadline.map { Date() >= $0 } ?? false) else { return false }
         return true
     }

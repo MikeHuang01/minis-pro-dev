@@ -377,7 +377,7 @@ extension AIChatViewModel {
             // Whitelist only the tools with a real protected implementation.
             // Skills remain installed but no generic filesystem/network route
             // can borrow their scripts to escape an ephemeral workspace.
-            let allowed: Set<String> = includeMemoryTools ? ["memory_get", "todo_write", "user_ask"] : ["todo_write", "user_ask"]
+            let allowed: Set<String> = includeMemoryTools ? ["memory_get", "todo_write"] : ["todo_write"]
             return tools.filter { allowed.contains($0.name) }
         }
         return tools

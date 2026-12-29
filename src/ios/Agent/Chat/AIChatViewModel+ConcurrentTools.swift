@@ -231,7 +231,7 @@ extension AIChatViewModel {
                 snapshotEntry: nil, snapshotItem: nil, cancelled: true
             )
         }
-        if r20SessionHandle.isEphemeral && !["memory_get", "todo_write", "user_ask"].contains(tu.name) {
+        if r20SessionHandle.isEphemeral && !["memory_get", "todo_write"].contains(tu.name) {
             return ToolExecOutcome(
                 toolId: tu.id, toolName: tu.name,
                 resultPart: .toolResult(id: tu.id, name: tu.name,

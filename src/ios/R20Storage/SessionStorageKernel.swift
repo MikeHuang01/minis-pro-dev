@@ -221,6 +221,36 @@ enum R20StoragePaths {
     }
 }
 
+/// Read-only ownership probe used before any ordinary-store operation. A UUID
+/// that already owns a private root must never be treated as a new ordinary
+/// conversation just because the process lost its in-memory lease registry.
+/// This probe grants no access and performs no filesystem mutation.
+enum R20PrivateRootLocator {
+    static func hasRoot(id: String?, baseURL: URL = R20StoragePaths.defaultEphemeralBase(),
+                        fm: FileManager = .default) -> Bool {
+        guard let id, uuidOrNil(id) != nil else { return false }
+        let roots = baseURL.standardizedFileURL
+            .appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+        var names = [id]
+        if let uuid = UUID(uuidString: id) {
+            names.append(uuid.uuidString)
+            names.append(uuid.uuidString.lowercased())
+        }
+        for name in Set(names) {
+            let root = roots.appendingPathComponent(name, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: root.path, isDirectory: &isDirectory),
+               isDirectory.boolValue,
+               !R20StoragePaths.isSymbolicLink(root) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func uuidOrNil(_ raw: String) -> UUID? { UUID(uuidString: raw) }
+}
+
 /// iOS file protection / backup exclusion. The requirement is deliberately
 /// verified rather than set-and-forget. On the Windows/Linux harness these
 /// Darwin-only resource keys do not exist; the harness tests the file and SQLite

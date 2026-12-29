@@ -239,7 +239,7 @@ extension AIChatViewModel {
         r20BurnRecord = record
         r20BurnDurationSeconds = record.durationSeconds
         r20InvalidateFrozenPromptForPolicy()
-        if let expires = lease.expiresAt, now >= expires { _ = await r20BurnNow() }
+        if now >= lease.expiresAt { _ = await r20BurnNow() }
     }
 
     @MainActor
@@ -339,8 +339,7 @@ extension AIChatViewModel {
             self.r20BurnRecord?.state = .idle
             self.r20BurnRecord?.idleSince = now
             self.r20EphemeralRunGeneration = 0
-            let settled = self.r20BurnRecord
-            r20ScheduleBurnReminder(record: settled)
+            r20ScheduleBurnReminder(record: self.r20BurnRecord)
         } catch {
             await r20PurgeEphemeralIfNeeded()
         }

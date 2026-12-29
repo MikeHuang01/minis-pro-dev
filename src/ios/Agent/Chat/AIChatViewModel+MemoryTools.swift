@@ -245,6 +245,9 @@ extension AIChatViewModel {
     /// [R19.5] `async` because an existing daily log in the protected memory
     /// folder goes through the FileDeletionGuard confirmation first.
     func executeMemoryWrite(from json: String) async -> FileToolResult {
+        guard !r20WillUsePrivateStorage else {
+            return FileToolResult(output: "Error: long-term memory cannot be modified from a temporary conversation.", success: false)
+        }
         let policy = memoryPolicySnapshot
         guard policy.longTermWriteEnabled else {
             return FileToolResult(output: "Memory is disabled. Check Settings → Memory and this chat's /memory preference.", success: false)

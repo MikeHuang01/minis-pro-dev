@@ -343,6 +343,7 @@ extension AIChatViewModel {
     /// and so tests can compare a fresh build against a frozen one.
     func buildDynamicPrompt(memoryAccess: R20MemorySearch.Access? = nil, cacheTemporary: Bool = false) -> String {
         var parts: [String] = []
+        let privateRoute = r20WillUsePrivateStorage
 
         // Clock + device languages. Date only (see approximateTimeString): an
         // hour-grained stamp would invalidate the prefix on the hour.
@@ -363,12 +364,14 @@ extension AIChatViewModel {
         // both a fresh and a resumed session get the real available/unavailable
         // text without any warm-up trigger — capability discovery must not depend
         // on the user visiting RootFS Management.
-        parts.append(MinisDevEnvironmentInstaller.capabilitySnapshotForAgent().fragment)
+        if !privateRoute {
+            parts.append(MinisDevEnvironmentInstaller.capabilitySnapshotForAgent().fragment)
+        }
 
         // [T-sub-agents-v1] The roster the model chooses from, same gate as the
         // subagent_task bullet in the static half, and generated from the same
         // list the tool schema's enumValues use.
-        if !isHelper, Self.toolEnabled(.agents) {
+        if !privateRoute, !isHelper, Self.toolEnabled(.agents) {
             let roster = Self.subAgentRosterSection().trimmingCharacters(in: .whitespacesAndNewlines)
             if !roster.isEmpty { parts.append(roster) }
         }
@@ -377,15 +380,15 @@ extension AIChatViewModel {
         // MCP enablement — the user configured those for the conversation that
         // spawned it, and the child session has no overrides of its own.
         let configSessionId = helperConfig?.parentSessionId ?? sessionId
-        if let configSessionId, let skills = SkillStore.shared.skillPromptFragment(for: configSessionId) {
+        if !privateRoute, let configSessionId, let skills = SkillStore.shared.skillPromptFragment(for: configSessionId) {
             parts.append(skills)
         }
         // [T-project-rules] Project rules the user keeps in the workspace.
-        if let configSessionId, let rules = Self.projectRulesFragment(for: configSessionId) {
+        if !privateRoute, let configSessionId, let rules = Self.projectRulesFragment(for: configSessionId) {
             parts.append(rules)
         }
         // [T-mcp-integration-ios] Top-20 enabled MCP server metadata.
-        if let configSessionId, let mcp = MCPStore.shared.systemPromptSnippet(for: configSessionId) {
+        if !privateRoute, let configSessionId, let mcp = MCPStore.shared.systemPromptSnippet(for: configSessionId) {
             parts.append(mcp)
         }
 
@@ -409,10 +412,15 @@ extension AIChatViewModel {
             // write a memory and then answer from the stale copy it can see, or
             // conclude the write failed. Only emitted when memory is on — with it
             // off there are no excerpts to be stale.
-            parts.append("Memory freshness: the memory excerpts in this prompt are a snapshot taken when this conversation started. "
-                + "`memory_write` does not update them, and neither GLOBAL.md nor the daily logs are re-read mid-conversation. "
-                + "When you need the latest notes — including anything written since this session began — call `memory_get`, "
-                + "or read /var/minis/memory/ with file_read (GLOBAL.md, YYYY-MM-DD.md).")
+            if privateRoute {
+                parts.append("Memory freshness: the excerpts in this temporary prompt are a read-only snapshot allowed by the current privacy policy. "
+                    + "This conversation never writes long-term memory. Use `memory_get` if recall remains enabled and you need newer notes.")
+            } else {
+                parts.append("Memory freshness: the memory excerpts in this prompt are a snapshot taken when this conversation started. "
+                    + "`memory_write` does not update them, and neither GLOBAL.md nor the daily logs are re-read mid-conversation. "
+                    + "When you need the latest notes — including anything written since this session began — call `memory_get`, "
+                    + "or read /var/minis/memory/ with file_read (GLOBAL.md, YYYY-MM-DD.md).")
+            }
         }
 
         if policy.mode == .recallOnly {
@@ -453,6 +461,7 @@ extension AIChatViewModel {
     /// No session id yet (draft chat before promotion)? Then there is nothing to
     /// key on and no turn has been sent yet, so build fresh.
     var frozenDynamicPrompt: String {
+        guard !r20WillUsePrivateStorage else { return buildDynamicPrompt() }
         guard let key = systemPromptFreezeKey else { return buildDynamicPrompt() }
         if let cached = FrozenDynamicPromptStore.shared.value(for: key) { return cached }
         // [T-sysprompt-split] [T-memory-per-file-injection] Any cache miss here
@@ -486,7 +495,8 @@ extension AIChatViewModel {
         // Prompt composition stays on the VM actor; bounded file-search work
         // is performed by R20MemorySearch's utility lane. This path builds a
         // one-shot value and never inserts ephemeral plaintext into the store.
-        let value = stableSystemPrompt + "\n\n" + buildDynamicPrompt(memoryAccess: access, cacheTemporary: false)
+        let staticPrefix = r20WillUsePrivateStorage ? r20PrivateSystemPromptPrefix : stableSystemPrompt
+        let value = staticPrefix + "\n\n" + buildDynamicPrompt(memoryAccess: access, cacheTemporary: false)
         guard !Task.isCancelled, r20SessionHandle == handle, memoryPolicySnapshot == policy,
               r20PolicyRevision == revision, SessionGenerationStore.shared.isCurrent(handle) else {
             throw CancellationError()
@@ -513,13 +523,29 @@ extension AIChatViewModel {
     /// half is the frozen one, this string is identical for every round of the
     /// same conversation.
     var baseSystemPrompt: String {
-        stableSystemPrompt + "\n\n" + frozenDynamicPrompt
+        if r20WillUsePrivateStorage {
+            return r20PrivateSystemPromptPrefix + "\n\n" + buildDynamicPrompt()
+        }
+        return stableSystemPrompt + "\n\n" + frozenDynamicPrompt
     }
 
     /// [T-sysprompt-split + T-tool-loading-mode] The static half with
     /// this session's tool-loading mode applied.
     var stableSystemPrompt: String {
-        toolLoadingAdjustedPrompt(rawBaseSystemPrompt)
+        if r20WillUsePrivateStorage { return r20PrivateSystemPromptPrefix }
+        return toolLoadingAdjustedPrompt(rawBaseSystemPrompt)
+    }
+
+    /// A private request must not carry persistent identity, workspace rules,
+    /// skills, MCP metadata or tool claims for capabilities that were withheld.
+    /// This deliberately small prefix relies on the real registered schemas for
+    /// tool syntax; memory recall, when opted in, is appended by the dynamic half.
+    var r20PrivateSystemPromptPrefix: String {
+        """
+        You are Minis, a helpful AI assistant running privately on this device. This conversation is temporary and its stored content is deleted on expiry.
+        Answer the user directly from the conversation and your own knowledge. Only the tools actually registered in this request are available. Do not claim to run shell commands, read or write files, browse the web, delegate to other agents, create schedules, or save long-term memory. Never claim an action was completed unless a registered tool returned success.
+        If the user asks for a capability that is unavailable here, say so plainly and suggest what can be done in this temporary conversation. Do not invent tool names, file paths or hidden state.
+        """
     }
 
     /// [T-memory-toggle-gates-injection-and-tools-ios]

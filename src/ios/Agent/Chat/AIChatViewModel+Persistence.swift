@@ -400,6 +400,16 @@ extension AIChatViewModel {
         offloadScanCache.removeAll()
         sessionCompactionCount = 0
         guard let sessionId else { return }
+        if r20HasUnleasedPrivateRoot {
+            // A reopened private UUID is not a normal conversation. Ordinary
+            // reads could expose different rows and later writes could turn the
+            // private ID into an ordinary transcript. Stay closed until a
+            // proper lease-backed loader is installed.
+            r20ResetVolatilePresentation()
+            hasCompletedInitialLoad = true
+            r20PolicyNotice = AppLocalized("This private conversation is unavailable until its private storage is reopened. It was not loaded from ordinary storage.")
+            return
+        }
         let loadStart = CFAbsoluteTimeGetCurrent()
 
         let sinceAppear = (CFAbsoluteTimeGetCurrent() - Self.onAppearTimestamp) * 1000
@@ -3406,6 +3416,9 @@ extension AIChatViewModel {
     /// context-exhausted case (`ChatMessage(role: .assistant, content: "")` with
     /// `.error` set).
     func persistErrorInfo(_ error: String?) async {
+        // The ordinary carrier row belongs to the ordinary domain. Private
+        // errors stay on the VM and never create or update a shared transcript.
+        guard r20CanUseGenericTools else { return }
         // [T-error-persist-current-turn] GH#263. An error belongs to the turn
         // that failed. When this turn has no persisted assistant row yet (it
         // died before any output), the last persisted row is the PREVIOUS

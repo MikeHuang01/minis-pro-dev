@@ -279,6 +279,17 @@ extension AIChatViewModel {
         var promptMemoryKey = systemPromptFreezeKey
         var systemPromptStable = stableSystemPrompt
         var userSystemPrompt = baseSystemPrompt
+        if r20WillUsePrivateStorage {
+            // Private requests use a one-shot prompt built from the current
+            // policy. Never reuse a shared frozen prompt or send with an empty
+            // fallback when that protected build is unavailable.
+            do {
+                userSystemPrompt = try await loadBaseSystemPromptForRequest()
+            } catch {
+                r20PolicyNotice = AppLocalized("This temporary conversation could not prepare its private request. Nothing was sent.")
+                throw error
+            }
+        }
         // `var` for [T-ios-switch-model-next-request]: a mid-turn model switch
         // replaces it so the next request carries the new model's limits.
         var activeModel = ProviderConfigStore.shared.entry(for: entry.id)?.model ?? selectedModel
@@ -1997,7 +2008,7 @@ extension AIChatViewModel {
                     // indicator survives reload. Write UNCONDITIONALLY (incl. nil) so a
                     // successful (re)stream CLEARS a previously-persisted error rather
                     // than leaving the stale one in the DB (retry-then-succeed, edge #5).
-                    if msgIdx < messages.count {
+                    if msgIdx < messages.count, r20CanUseGenericTools {
                         await ChatStore.shared.updateMessageErrorInfo(messageId: persistedId, errorInfo: messages[msgIdx].error)
                     }
                 }

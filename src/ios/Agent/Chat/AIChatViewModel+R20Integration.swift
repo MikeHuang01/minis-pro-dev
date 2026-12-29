@@ -64,6 +64,7 @@ extension AIChatViewModel {
         if r20Domain == .ephemeral {
             return sessionId != nil && r20LeasedEphemeralStore != nil && r20CanCommit(r20SessionHandle)
         }
+        guard !r20HasUnleasedPrivateRoot else { return false }
         guard sessionId == nil else { return true }
         let sid = await ensureSessionReturningId()
         return !sid.isEmpty && r20Domain == .persistent

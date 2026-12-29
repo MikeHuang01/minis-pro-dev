@@ -1121,6 +1121,19 @@ extension AIChatViewModel {
     }
 
     func clearChat() {
+        if r20Domain == .ephemeral || r20HasUnleasedPrivateRoot {
+            guard r20Domain == .ephemeral else {
+                r20PolicyNotice = AppLocalized("This private conversation cannot be cleared until its private storage is reopened.")
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !(await self.r20BeginClearConversation()) {
+                    self.r20PolicyNotice = AppLocalized("Could not clear this private conversation. Its messages remain in private storage.")
+                }
+            }
+            return
+        }
         // R19.5 P2: invalidate any in-flight lazy model-history load and mark
         // the cleared session loaded with an empty history (next send is clean).
         resetLazyModelHistoryAfterClear()

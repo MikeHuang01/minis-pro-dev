@@ -498,10 +498,12 @@ fi
   cp src/ios/R20Core/SessionPrivacyContract.swift "$r20_display_tmp/"
   cp src/ios/R20Display/StreamingDisplayContract.swift src/ios/R20Display/R20SmoothTextDrip.swift \
      src/ios/R20Display/ToolPreviewFramePolicy.swift src/ios/R20Display/ScrollStabilityPolicy.swift "$r20_display_tmp/"
+  cp src/ios/Agent/Chat/StreamingDisplayPolicy.swift "$r20_display_tmp/"
   cp src/ios/MinisTests/Standalone/R20DisplayPolicyTests.swift "$r20_display_tmp/main.swift"
   if swiftc "$r20_display_tmp/SessionPrivacyContract.swift" "$r20_display_tmp/StreamingDisplayContract.swift" \
        "$r20_display_tmp/R20SmoothTextDrip.swift" "$r20_display_tmp/ToolPreviewFramePolicy.swift" \
-       "$r20_display_tmp/ScrollStabilityPolicy.swift" "$r20_display_tmp/main.swift" \
+       "$r20_display_tmp/ScrollStabilityPolicy.swift" "$r20_display_tmp/StreamingDisplayPolicy.swift" \
+       "$r20_display_tmp/main.swift" \
        -o "$r20_display_tmp/display-policy" && "$r20_display_tmp/display-policy"; then
     echo "PASS R20DisplayPolicyTests"
   else
@@ -554,6 +556,10 @@ fi
   fi
   rm -rf "$r20_wire_tmp"
   echo "::endgroup::"
+
+  # Python-based structural/state-table checks for the R20 system layer.
+  # This is not a Swift typecheck; the macOS XCTest lane covers native APIs.
+  run_cmd R20SystemContractTests python3 src/ios/MinisTests/R20SystemContractTests.py
 }
 
 {

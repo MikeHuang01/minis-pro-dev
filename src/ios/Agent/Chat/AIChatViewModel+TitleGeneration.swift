@@ -36,6 +36,7 @@ extension AIChatViewModel {
     /// Retries up to 3 times across agent loop iterations if the title is still missing.
     /// Skips if a generation request is already in-flight to avoid wasting tokens.
     func generateSessionTitleIfNeeded(toolEntries: [(name: String, args: [String: Any])] = []) {
+        guard r20CanUseGenericTools else { return }
         // [T-p1-delegate-task] A helper session keeps its "Agent · <title>"
         // name; an auto-generated title would also cost an extra model call.
         guard helperConfig == nil else { return }
@@ -54,6 +55,7 @@ extension AIChatViewModel {
         toolEntries: [(name: String, args: [String: Any])]
     ) async {
         guard self.sessionId == sessionId, helperConfig == nil,
+              self.r20CanUseGenericTools,
               titleGenAttempts < 3, !isTitleGenerating else { return }
 
         let completeTranscript = await completePersistedSearchMessages()

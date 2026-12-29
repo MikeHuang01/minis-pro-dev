@@ -56,7 +56,7 @@ extension AIChatViewModel {
 
         // [T-turn-checkpoints] Workspace files this turn changes are saved
         // under a new checkpoint, so /undo reverts exactly this turn.
-        if let sid = sessionId { TurnCheckpointStore.beginTurn(sessionId: sid) }
+        if let sid = sessionId, r20CanUseGenericTools { TurnCheckpointStore.beginTurn(sessionId: sid) }
 
         // [T-ios-photo-pick-placeholder] Drop any non-ready attachments (failed
         // photo loads, or a stray still-loading placeholder) so only fully-loaded
@@ -77,11 +77,19 @@ extension AIChatViewModel {
         // text inline at the same position; only the local storage differs.
         let text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
         let pendingAttachments = attachments
+        if r20HasUnleasedPrivateRoot {
+            r20PolicyNotice = AppLocalized("This private conversation is unavailable until its private storage is reopened. It was not sent to ordinary storage.")
+            return
+        }
         if !r20CanUseGenericTools {
             guard pendingAttachments.isEmpty else {
                 r20PolicyNotice = AppLocalized("Temporary chats do not accept attachments yet because their media cannot be isolated from shared files. Remove the attachment to continue.")
                 return
             }
+        }
+        if !r20CanUseGenericTools, !pastedTexts.isEmpty || text.contains("[Pasted#") {
+            r20PolicyNotice = AppLocalized("Pasted text is not available in temporary chats yet because it would be stored outside the private workspace. Remove the pasted block or turn off Burn After Reading.")
+            return
         }
         // Claim identity, not visible text: localization or editing the draft
         // cannot turn an ordinary message into an implicit re-ask.
@@ -130,7 +138,7 @@ extension AIChatViewModel {
         // itself (1h min interval + batch threshold) and the write layer is
         // consent-gated (VoiceCorrectionCollectionConsent, default OFF), so
         // without opt-in this is a cheap early return.
-        if !text.isEmpty {
+        if !text.isEmpty, r20CanUseGenericTools {
             Task.detached(priority: .background) {
                 await TypedVocabularyBuilder.shared.buildIfNeeded()
             }
@@ -160,6 +168,13 @@ extension AIChatViewModel {
             case .ok:
                 break
             case .needsCompact:
+                guard r20CanUseGenericTools else {
+                    // Compaction reads and writes shared rows/markers. Never
+                    // start it for a private draft; keep the user's input.
+                    r20AbortSendPreparation()
+                    r20PolicyNotice = AppLocalized("This temporary conversation needs compaction, which is not available yet. Start a new temporary chat for this request.")
+                    return
+                }
                 if sessionSource == "shortcut" || autoCompactEnabled {
                     // Shortcut sessions can't show UI prompts; auto-compact
                     // opt-in [T-chat-auto-compact-opt-in] rides the same

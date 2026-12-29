@@ -132,6 +132,10 @@ extension AIChatViewModel {
                        overrideText: String? = nil) {
         let usingComposer = overrideText == nil
         let text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard r20CanUseGenericTools else {
+            r20PolicyNotice = AppLocalized("Queued follow-up messages are not available in temporary chats yet. Send after the current turn finishes.")
+            return
+        }
         guard !text.isEmpty || !attachments.isEmpty, isProcessing else { return }
         if !silent {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()

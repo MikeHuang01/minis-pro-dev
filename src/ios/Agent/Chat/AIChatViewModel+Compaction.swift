@@ -12,7 +12,8 @@ extension AIChatViewModel {
     /// this. In particular: no timer, no background wake-up or automatic
     /// retries. Foreground work owns the queue, Stop, and all status rows.
     func scheduleIdleSummary() {
-        guard AutoCompactSetting.mode() == .seamless, idleSummaryTask == nil,
+        guard r20CanUseGenericTools,
+              AutoCompactSetting.mode() == .seamless, idleSummaryTask == nil,
               !isHelper, sessionSource != "shortcut", !turnWasStopped, !canResume,
               let sid = sessionId, let entry = resolveCurrentEntry(),
               let target = messages.last, target.role == .assistant, target.error == nil,
@@ -536,6 +537,11 @@ extension AIChatViewModel {
 
     /// Compact then send the pending message.
     func compactAndSend() {
+        guard r20CanUseGenericTools else {
+            r20PolicyNotice = AppLocalized("Automatic compaction is not available in temporary chats yet. Your message remains in the composer.")
+            cancelCompactBeforeSend()
+            return
+        }
         // R19.5 P2: target selection + compaction need the complete history;
         // defer the whole flow (including its queued bubble) until it is ready.
         if deferUntilModelHistoryReady({ [weak self] in self?.compactAndSend() }) { return }
@@ -1120,6 +1126,10 @@ extension AIChatViewModel {
     ///   handoff is needed.
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
                         allowDuringProcessing: Bool = false, idle: IdleSummaryPlan? = nil) async {
+        guard r20CanUseGenericTools else {
+            r20PolicyNotice = AppLocalized("Compaction is not available in temporary chats yet because summaries could outlive the private conversation.")
+            return
+        }
         if let idle {
             guard acceptsIdleSummary(idle) else { return }
         } else {

@@ -51,7 +51,7 @@ check("only a committed append is considered persisted in the owning domain",
       codePersist.contains("let appended: Bool")
       && codePersist.contains("appended = try await region.append(raw, for: r20ExpectedHandle, runGeneration: r20EphemeralRunGeneration)")
       && codePersist.contains("appended = await ChatStore.shared.appendMessage(raw)")
-      && codePersist.contains("if let region = r20Region {\n            guard r20CanCommit(r20ExpectedHandle), region.isRetiredForR20(r20ExpectedHandle) == false else { return nil }\n        }")
+      && codePersist.contains("if let region = r20Region {\n            guard r20CanCommit(r20ExpectedHandle), await region.isRetiredForR20(r20ExpectedHandle) == false else { return nil }\n        }")
       && codePersist.contains("guard appended else {")
       && persistRawBody.contains("guard expected == captured, r20CanCommit(captured),")
       && persistRawBody.contains("raw.sessionId == captured.id else { return false }")

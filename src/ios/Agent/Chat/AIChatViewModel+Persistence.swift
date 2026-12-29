@@ -3300,7 +3300,7 @@ extension AIChatViewModel {
             appended = await ChatStore.shared.appendMessage(raw)
         }
         if let region = r20Region {
-            guard r20CanCommit(r20ExpectedHandle), region.isRetiredForR20(r20ExpectedHandle) == false else { return nil }
+            guard r20CanCommit(r20ExpectedHandle), await region.isRetiredForR20(r20ExpectedHandle) == false else { return nil }
         }
         guard sessionId == sid, sessionGeneration == saveGeneration else { return nil }
         guard appended else {

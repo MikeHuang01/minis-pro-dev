@@ -3280,7 +3280,7 @@ extension AIChatViewModel {
         // navigates away. Never attach its result to another binding (A→B→A).
         guard raw.sessionId == sid else { return nil }
         let r20ExpectedHandle = r20SessionHandle
-        let r20Region: ChatStore?
+        let r20Region: R20EphemeralStore?
         if r20ExpectedHandle.domain == .persistent {
             r20Region = nil
         } else {

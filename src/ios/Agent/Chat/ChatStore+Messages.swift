@@ -300,7 +300,7 @@ extension ChatStore {
                 return .failed
             }
             do {
-                guard try Self.privateDeadline(db, sessionId: message.sessionId) > Date().timeIntervalSince1970 else {
+                guard try Self.privateDeadline(db, sessionId: filtered[0].sessionId) > Date().timeIntervalSince1970 else {
                     rollbackWriteTransaction()
                     return .failed
                 }

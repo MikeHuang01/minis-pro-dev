@@ -473,7 +473,7 @@ extension AIChatViewModel {
             FrozenDynamicPromptStore.shared.resetSession(sid)
         }
         let built = buildDynamicPrompt()
-        if !memoryPolicySnapshot.isEphemeral || cacheTemporary {
+        if !memoryPolicySnapshot.isEphemeral {
             FrozenDynamicPromptStore.shared.store(built, for: key)
         }
         AppLogger(category: "SysPrompt").info("[SysPrompt] froze dynamic half key=\(key.prefix(12)) chars=\(built.count)")

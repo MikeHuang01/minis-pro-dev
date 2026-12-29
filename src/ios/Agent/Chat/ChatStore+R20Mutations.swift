@@ -119,7 +119,7 @@ extension ChatStore {
                                 }
                             }
                             let cleanup = try R20SQLite.prepare(db, "INSERT OR IGNORE INTO r20_pending_file_cleanup (session_id, relative_path, is_directory, attempts, created_at) VALUES (?, ?, 0, 0, ?)", operation: "queue file cleanup")
-                            guard r20BindText(cleanup, 1, id) == SQLITE_OK, r20BindTextPreservingNUL(cleanup, 2, relative), sqlite3_bind_double(cleanup, 3, time) == SQLITE_OK else {
+                            guard r20BindText(cleanup, 1, id) == SQLITE_OK, r20BindTextPreservingNUL(cleanup, 2, relative) == SQLITE_OK, sqlite3_bind_double(cleanup, 3, time) == SQLITE_OK else {
                                 sqlite3_finalize(cleanup)
                                 throw R20StorageError.database("file cleanup bind")
                             }

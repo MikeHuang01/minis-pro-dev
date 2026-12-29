@@ -107,7 +107,7 @@ actor ChatStore {
     /// Ordinary stores keep the original Library/MinisChat location and IDs.
     private(set) var isEphemeralStore = false
     /// Fenced synchronously by R20EphemeralStore before SQLite is closed.
-    private(set) var closedForPrivateDomain = false
+    var closedForPrivateDomain = false
     /// Durable private-only deadline mirrored in r20_private_session (never
     /// created or consulted in ordinary databases).
     var privateDeadlineEpoch: Double?

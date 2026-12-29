@@ -867,7 +867,7 @@ final class BrowserTabPool: ObservableObject {
 
         func cancelAllWaiters() {
             while !waiters.isEmpty {
-                let waiter = waiters.removeFirst()
+                var waiter = waiters.removeFirst()
                 waiter.deadline.cancel()
                 waiter.cancelled = true
                 waiter.result.resume(returning: false)

@@ -183,7 +183,6 @@ extension AIChatViewModel {
                     pendingSendText = text
                     pendingSendAttachments = pendingAttachments
                     pendingSendIsFromComposer = usingComposer
-                    r20ResumeSnapshot = r20ResumeSnapshot
                     r20AbortSendPreparation()
                     if usingComposer { inputText = "" }
                     attachments = []
@@ -193,7 +192,6 @@ extension AIChatViewModel {
                 pendingSendText = text
                 pendingSendAttachments = pendingAttachments
                 pendingSendIsFromComposer = usingComposer
-                r20ResumeSnapshot = r20ResumeSnapshot
                 r20AbortSendPreparation()
                 if usingComposer { inputText = "" }
                 attachments = []

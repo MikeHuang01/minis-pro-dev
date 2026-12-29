@@ -98,10 +98,10 @@ struct VoicePressGesture: Equatable, Sendable {
         self.origin = origin
         maximumTravel = 0
         cancelReason = nil
-        guard fromButton else { return cancel(.wrongOwner) ?? contactID }
-        guard timestamp.isFinite else { return cancel(.outsideAtStart) ?? contactID }
-        guard VoicePressPolicy.hitOrigin(origin, policy: policy) else { return cancel(.outsideAtStart) ?? contactID }
-        guard isInsideHitTarget(location) else { return cancel(.leftTarget) ?? contactID }
+        guard fromButton else { _ = cancel(.wrongOwner); return nil }
+        guard timestamp.isFinite else { _ = cancel(.outsideAtStart); return nil }
+        guard VoicePressPolicy.hitOrigin(origin, policy: policy) else { _ = cancel(.outsideAtStart); return nil }
+        guard isInsideHitTarget(location) else { _ = cancel(.leftTarget); return nil }
         isPressing = true
         return contactID
     }

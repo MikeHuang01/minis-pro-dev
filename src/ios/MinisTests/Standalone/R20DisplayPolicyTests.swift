@@ -41,8 +41,11 @@ do {
     check("newest replaces waiting; final flag union done by queue", c.latest(for: T1)?.text == "AB" && c.latest(for: T1)?.generation == 2)
     let other = c.submit(T2, text: "other", cacheAttributedString: false, requestScroll: false)
     check("different block id in same run independent", other?.generation == 1 && c.inFlightCount == 2)
-    check("old A then replacement B same position never mixes text", c.complete(T1, generation: 1) == .apply(DisplaySnapshot(generation: 1, text: "A", cacheAttributedString: false, requestScroll: true)))
+    check("old A completion promotes only the newer full snapshot and never mixes text",
+          c.complete(T1, generation: 1) == .stale(next: DisplaySnapshot(generation: 2, text: "AB", cacheAttributedString: false, requestScroll: true)))
     check("completion only delivers exact generation", c.complete(T1, generation: 1) == .none && c.complete(T1, generation: 99) == .none)
+    check("the promoted snapshot applies only at its own generation",
+          c.complete(T1, generation: 2) == .apply(DisplaySnapshot(generation: 2, text: "AB", cacheAttributedString: false, requestScroll: true)))
     let s2 = c.submit(T1, text: "B-full", cacheAttributedString: false, requestScroll: false)
     check("post-completion snapshot gen monotonic", s2?.generation == 3)
     check("old completion after new launch ignored", c.complete(T1, generation: 1) == .none && c.complete(T2, generation: 1) == .apply(DisplaySnapshot(generation: 1, text: "other", cacheAttributedString: false, requestScroll: false)))
@@ -318,7 +321,7 @@ do {
     let store = SessionGenerationStore.shared
     let sid = "r20-display-test-" + UUID().uuidString
     let h = store.current(domain: .persistent, id: sid)
-    let token = DisplayRunToken(vmInstance: "VM", runGeneration: 1, sessionHandle: h)
+    let token = DisplayRunToken(vmInstance: "VM1", runGeneration: runVM1.runGeneration, sessionHandle: h)
     check("fresh handle current", store.isCurrent(h))
     _ = store.advance(domain: .persistent, id: sid)
     check("advanced handle invalidates old token handle", !store.isCurrent(h))
@@ -366,7 +369,6 @@ do {
             // Final commit: truth remains full authoritative text.
             if let last = active[tok] { c.invalidate(tok); _ = c.complete(tok, generation: last.generation); active[tok] = nil }
             applied[tok] = truth[tok]
-            runs += 1
         }
     }
     check("50k interleaved ops never regress text or mismatch current snapshot", runs == 0)

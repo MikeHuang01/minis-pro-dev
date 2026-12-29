@@ -177,7 +177,15 @@ actor R20EphemeralStore {
             }
             let lease = R20EphemeralLease(handle: writeHandle, rootURL: rootLease.rootURL, store: store, createdAt: time, expiresAt: deadline)
             guard closedRootIDs.isEmpty || !closedRootIDs.contains(id) else { throw R20StorageError.sessionClosed }
-            active[id] = ActiveRoot(lease: lease, record: alignedRecord, lifecycleGeneration: lifecycleGeneration, writeHandle: writeHandle)
+            var reopened = ActiveRoot(lease: lease, record: alignedRecord, lifecycleGeneration: lifecycleGeneration, writeHandle: writeHandle)
+            if alignedRecord.state == .running {
+                // The active map is process-local. Reopening an interrupted
+                // running root must seed the committed run epoch from the
+                // durable record so the recovery path can settle it exactly
+                // once; a fresh run still replaces it only via beginTurn.
+                reopened.committedRunGeneration = alignedRecord.runGeneration
+            }
+            active[id] = reopened
             return lease
         } catch {
             await store.closeDatabase()

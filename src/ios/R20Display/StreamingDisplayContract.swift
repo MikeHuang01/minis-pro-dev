@@ -159,6 +159,10 @@ struct TokenizedStreamingCoalescer {
     }
 
     private var states: [DisplayBlockToken: State] = [:]
+    /// Monotonic per-token floor survives invalidate/removeAll. Without it a
+    /// late completion for a discarded generation could match a recycled
+    /// block/run token after teardown restarted numbering at one.
+    private var generationFloor: [DisplayBlockToken: UInt64] = [:]
 
     var inFlightCount: Int {
         states.values.reduce(0) { $0 + ($1.inFlight == nil ? 0 : 1) }
@@ -183,9 +187,12 @@ struct TokenizedStreamingCoalescer {
     /// latest slot for this exact block/run token.
     mutating func submit(_ token: DisplayBlockToken, text: String,
                          cacheAttributedString: Bool, requestScroll: Bool) -> DisplaySnapshot? {
+        let isNewState = states[token] == nil
         var state = states[token] ?? State()
+        if isNewState { state.nextGeneration = generationFloor[token] ?? 0 }
         state.nextGeneration &+= 1
         if state.nextGeneration == 0 { state.nextGeneration = 1 }
+        generationFloor[token] = state.nextGeneration
         let snapshot = DisplaySnapshot(
             generation: state.nextGeneration,
             text: text,

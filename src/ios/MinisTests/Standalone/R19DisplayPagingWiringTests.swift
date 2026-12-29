@@ -53,7 +53,8 @@ check("the viewport anchor is preserved across a prepend",
       && scroll.contains("let anchor = self.viewportAnchor(scrollView: scrollView)")
       && scroll.contains("cv.layoutAttributesForItem(at:")
       && scroll.contains("let target = attributes.frame.minY - anchor.1")
-      && scroll.contains("scrollView.contentOffset.y = target"))
+      && scroll.contains("if target.isFinite, abs(target - scrollView.contentOffset.y) > 0.5 {")
+      && scroll.contains("scrollView.contentOffset.y = min(max(target, minOff), maxOff)"))
 check("a rendered row's cursor uses its persisted id and follows local/remote ownership",
       scroll.contains("vm.displayCursorForRenderedRow(\n                            sortOrder: firstSort, sourceMessageId: sourceMessageId")
       && vmDisplay.contains("func displayCursorForRenderedRow(sortOrder: Int, sourceMessageId: String?) async -> DisplayHistoryCursor?")

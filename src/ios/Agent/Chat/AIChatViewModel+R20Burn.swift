@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import UserNotifications
 
 // Burn is a domain transition on the VM, not a visual mask over a persistent
 // conversation. Once sent, a draft cannot change domain in place.
@@ -17,13 +18,13 @@ extension AIChatViewModel {
         r20BurnDurationSeconds = duration
         r20BurnDeadline = nil
         let nextRecord = BurnSessionRecord(
-            rootID: r20DraftIdentity, handle: r20SessionHandle, state: .draft,
+            rootID: r20DraftIdentity, handle: SessionHandle(domain: .ephemeral, id: r20DraftIdentity, generation: SessionGenerationStore.shared.current(domain: .ephemeral, id: r20DraftIdentity).generation), state: .draft,
             durationSeconds: duration, lastActivityAt: Date(), idleSince: nil, expiresAt: nil,
             reminderEnabled: defaults.remindDayBefore, suppressMemory: defaults.suppressMemory,
             rawMemoryPreference: sessionMemoryEnabled, policyRevision: r20PolicyRevision
         )
         r20BurnRecord = defaults.enabled ? nextRecord : nil
-        if previousEnabled != defaults.enabled { r20PolicyDidChange() }
+        if previousEnabled != defaults.enabled { r20InvalidateFrozenPromptForPolicy() }
     }
 
     /// A blank conversation can toggle modes before its first durable content.
@@ -45,7 +46,7 @@ extension AIChatViewModel {
     func r20SetBurnDuration(_ seconds: TimeInterval) -> Bool {
         guard let valid = BurnPreferences.validatedDuration(seconds) else { return false }
         if sessionId == nil {
-            guard !isProcessing, !isHelper, r20Domain == .persistent, messages.isEmpty else { return false }
+            guard !isProcessing, !isHelper, messages.isEmpty else { return false }
             r20BurnDurationSeconds = valid
             r20BurnRecord?.durationSeconds = valid
             r20BurnRecord?.rawMemoryPreference = sessionMemoryEnabled
@@ -53,26 +54,26 @@ extension AIChatViewModel {
         }
         guard r20Domain == .ephemeral, r20BurnEnabled, let record = r20BurnRecord,
               record.handle == r20SessionHandle, !isProcessing, !isHelper,
-              !record.isExpired(at: Date()) else { return false }
+              record.state == .idle, !record.isExpired(at: Date()) else { return false }
         var updated = record
         guard updated.changeDuration(seconds: valid, at: Date()), let deadline = updated.expiresAt else { return false }
         r20BurnDurationSeconds = valid
         r20BurnRecord = updated
         guard let service = r20EphemeralStore else { return false }
         let handle = updated.handle
-        // Persist and verify before publishing a new deadline. The service
-        // anchors idle duration changes at the original idleSince.
         r20BurnRecord = updated
         r20BurnDeadline = deadline
         Task { @MainActor [weak self] in
             do {
                 let stored = try await service.changeDuration(seconds: valid, for: handle)
                 guard let self, self.r20BurnRecord?.handle == handle,
-                      let authoritative = stored.expiresAt else { return }
+                      self.isProcessing == false, let authoritative = stored.expiresAt else { return }
                 self.r20BurnDeadline = authoritative
                 self.r20BurnRecord?.expiresAt = authoritative
+                self.r20BurnRecord?.state = .idle
+                self.r20BurnRecord?.idleSince = updated.idleSince
                 self.r20ScheduleBurnReminder(record: self.r20BurnRecord)
-                self.r20PolicyDidChange()
+                self.r20InvalidateFrozenPromptForPolicy()
             } catch {
                 guard let self, self.r20BurnRecord?.handle == handle else { return }
                 self.r20BurnRecord = record
@@ -96,7 +97,8 @@ extension AIChatViewModel {
         }
         if r20Domain == .persistent {
             if r20BurnEnabled {
-                guard sessionId == nil, messages.isEmpty, agentHistory.isEmpty,
+                guard r20DraftIdentity != "", sessionId == nil || sessionId == r20DraftIdentity,
+                      messages.isEmpty, agentHistory.isEmpty,
                       BurnPreferences.validatedDuration(r20BurnDurationSeconds) != nil else { return false }
             }
             return true
@@ -140,6 +142,7 @@ extension AIChatViewModel {
         }
         guard let previous = r20BurnRecord, var updated = Optional(previous) else { return false }
         updated.rawMemoryPreference = sessionMemoryEnabled
+        updated.handle = r20SessionHandle
         guard updated.acceptSend(at: Date()) else { return false }
         r20PendingSend = R20PendingSend(handle: updated.handle, previousRecord: previous,
                                         previousDeadline: r20BurnDeadline, originalRootID: updated.rootID,
@@ -161,15 +164,82 @@ extension AIChatViewModel {
     /// It rolls back the local running state, never removing a remote message.
     func r20AbortSendPreparation() {
         if let pending = r20PendingSend, r20BurnRecord?.handle == pending.handle {
+            let handle = pending.handle
+            let runGeneration = r20EphemeralRunGeneration
+            let service = r20EphemeralStore
             r20BurnRecord = pending.previousRecord
             r20BurnDeadline = pending.previousDeadline
             if pending.previousRecord == nil {
                 r20EphemeralStore = nil
                 r20LeasedEphemeralStore = nil
+                r20EphemeralRunGeneration = 0
+                r20BurnEnabled = false
+                r20Domain = .persistent
+                r20DraftIdentity = pending.originalRootID
+                if sessionId == handle.id { sessionId = nil }
+                // A root may already have been leased even though its first
+                // turn never committed. Fence it and let the service delete it
+                // through the normal journal; no ordinary database fallback.
+                if let service {
+                    Task { @MainActor in
+                        try? await service.requestDeletion(handle, reason: .deleted, at: Date())
+                    }
+                }
+            } else if let service, runGeneration > 0 {
+                // An existing private conversation that failed before its user
+                // row committed returns to idle without granting a fresh TTL
+                // beyond the service-authoritative deadline.
+                r20EphemeralRunGeneration = 0
+                Task { @MainActor [weak self] in
+                    do {
+                        let settled = try await service.settleTurn(for: handle, runGeneration: runGeneration, at: Date())
+                        guard let self, let deadline = settled.expiresAt,
+                              self.r20SessionHandle == handle else { return }
+                        self.r20BurnDeadline = deadline
+                        if self.r20BurnRecord?.handle == handle {
+                            self.r20BurnRecord?.expiresAt = deadline
+                            self.r20BurnRecord?.state = .idle
+                            self.r20BurnRecord?.idleSince = Date()
+                        }
+                    } catch {
+                        // Expiry or a failed authorization stays closed; the
+                        // deadline monitor will purge an unrecoverable root.
+                    }
+                }
             }
         }
         r20IsSending = false
         r20PendingSend = nil
+    }
+
+    /// Reloading/opening an ephemeral root that is already running after a
+    /// process restart never resumes an unknown external side effect. Its
+    /// last committed activity is the conservative idle anchor.
+    func r20RecoverEphemeralLease(_ lease: R20EphemeralLease, now: Date = Date()) async {
+        guard lease.handle.isEphemeral else { return }
+        r20DraftIdentity = lease.handle.id
+        r20LeasedEphemeralStore = lease.store
+        r20EphemeralStore = .shared
+        sessionId = lease.handle.id
+        r20Domain = .ephemeral
+        r20BurnEnabled = true
+        r20BurnDeadline = lease.expiresAt
+        let saved = BurnPreferences.load()
+        var record = r20BurnRecord ?? BurnSessionRecord(
+            rootID: lease.handle.id, handle: lease.handle, state: .draft,
+            durationSeconds: saved.lastDurationSeconds, lastActivityAt: now, idleSince: nil,
+            expiresAt: nil, reminderEnabled: saved.remindDayBefore,
+            suppressMemory: saved.suppressMemory, rawMemoryPreference: sessionMemoryEnabled,
+            policyRevision: r20PolicyRevision
+        )
+        record.handle = lease.handle
+        if record.state == .running || record.state == .draft {
+            record.recoverAfterRelaunch(at: now, observedClockWentBackward: false)
+        }
+        r20BurnRecord = record
+        r20BurnDurationSeconds = record.durationSeconds
+        r20InvalidateFrozenPromptForPolicy()
+        if let expires = lease.expiresAt, now >= expires { _ = await r20BurnNow() }
     }
 
     @MainActor
@@ -194,13 +264,15 @@ extension AIChatViewModel {
         memorySaveTask?.cancel()
         currentTask?.cancel()
         pendingR20ToolBatch = nil
+        r20PendingSend = nil
+        r20IsSending = false
         promptQueue.removeAll()
         messages.removeAll()
         agentHistory.removeAll()
         toolSnapshots.removeAll()
         r20LeasedEphemeralStore = nil
         r20EphemeralRunGeneration = 0
-        r20PolicyDidChange()
+        r20InvalidateFrozenPromptForPolicy()
         r20ScheduleBurnReminder(record: nil)
         do {
             _ = try await store.requestDeletion(handle, reason: .deleted)
@@ -213,8 +285,9 @@ extension AIChatViewModel {
             if self.sessionId == handle.id { self.sessionId = nil }
             self.r20ResetVolatilePresentation()
             r20DraftIdentity = UUID().uuidString.lowercased()
+            self.r20BurnEnabled = false
             _ = next
-            r20PolicyDidChange()
+            r20InvalidateFrozenPromptForPolicy()
             NotificationCenter.default.post(name: .r20EphemeralSessionDidPurge, object: handle.id)
             return true
         } catch {
@@ -260,11 +333,14 @@ extension AIChatViewModel {
         do {
             let settled = try await store.settleTurn(for: handle, runGeneration: r20EphemeralRunGeneration, at: now)
             guard self.r20SessionHandle == handle, let deadline = settled.expiresAt else { return }
+            guard self.r20BurnRecord?.handle == handle else { return }
             self.r20BurnDeadline = deadline
             self.r20BurnRecord?.expiresAt = deadline
             self.r20BurnRecord?.state = .idle
             self.r20BurnRecord?.idleSince = now
-            r20ScheduleBurnReminder(record: record)
+            self.r20EphemeralRunGeneration = 0
+            let settled = self.r20BurnRecord
+            r20ScheduleBurnReminder(record: settled)
         } catch {
             await r20PurgeEphemeralIfNeeded()
         }

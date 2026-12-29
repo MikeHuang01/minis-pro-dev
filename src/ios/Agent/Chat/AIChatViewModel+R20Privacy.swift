@@ -64,6 +64,10 @@ extension AIChatViewModel {
     func r20PolicyDidChange() {
         r20PolicyRevision &+= 1
         resetFrozenDynamicPrompt()
+        if isProcessing {
+            resetStreamingDisplayState(reason: "privacyPolicyChanged", sessionHandle: r20SessionHandle)
+            currentTask?.cancel()
+        }
         // Display cancellation does not cancel the authorized background job.
         r20RefreshPresentation()
     }
@@ -88,6 +92,12 @@ extension AIChatViewModel {
         r20MemoryPolicy.allowsPersistentMemoryEditing && r20Domain == .persistent && !isHelper
     }
 
+    /// Generic shell/file tools, shared browser and external services cannot
+    /// yet be proven to stay inside a private root. Withhold them for now;
+    /// ordinary sessions keep their full tools and memory_get remains the
+    /// one explicitly policy-checked, bounded read for ephemeral recall.
+    var r20CanUseGenericTools: Bool { !r20SessionHandle.isEphemeral }
+
     /// Check again immediately before every committed mutation. A captured
     /// handle is compared to the registry and to the VM binding, not inferred
     /// from whichever chat is currently visible.
@@ -99,6 +109,15 @@ extension AIChatViewModel {
               r20Domain == .persistent || r20EphemeralStore != nil,
               !(r20BurnDeadline.map { Date() >= $0 } ?? false) else { return false }
         return true
+    }
+
+    /// Policy invalidation for a previously frozen policy or user preference.
+    /// For an in-progress turn, keep the existing cancellable request route but
+    /// make the next attempt use fresh definitions and injections.
+    func r20InvalidateFrozenPromptForPolicy() {
+        r20PolicyRevision &+= 1
+        resetFrozenDynamicPrompt()
+        r20RefreshPresentation()
     }
 
     /// A real, already-leased store. There is deliberately no fallback to the

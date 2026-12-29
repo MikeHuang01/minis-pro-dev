@@ -77,6 +77,12 @@ extension AIChatViewModel {
         // text inline at the same position; only the local storage differs.
         let text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
         let pendingAttachments = attachments
+        if !r20CanUseGenericTools {
+            guard pendingAttachments.isEmpty else {
+                r20PolicyNotice = AppLocalized("Temporary chats do not accept attachments yet because their media cannot be isolated from shared files. Remove the attachment to continue.")
+                return
+            }
+        }
         // Claim identity, not visible text: localization or editing the draft
         // cannot turn an ordinary message into an implicit re-ask.
         let askRetryDraftOwner = usingComposer ? sessionId.flatMap { UserAskRetryStore.shared.draftToolUseId(inSession: $0) } : nil
@@ -90,6 +96,8 @@ extension AIChatViewModel {
             logger.warning("🔑DRAFT [vm=\(self.vmInstanceId)] send() GUARD FAILED — text.isEmpty=\(text.isEmpty) attachments.isEmpty=\(pendingAttachments.isEmpty) isProcessing=\(self.isProcessing)")
             return
         }
+        // A private turn acquires its isolated SQLite root before any write.
+        // Merely previewing the controls did not commit a domain.
         if isAskRetryDraft || askRetryDraftOwner != nil {
             guard reviewedAskRetryDraft, pendingAttachments.isEmpty, editingMessageIndex == nil else { return }
         }
@@ -136,9 +144,8 @@ extension AIChatViewModel {
             r20PolicyNotice = AppLocalized("This conversation cannot accept a new message. Check its expiry or finish the current operation first.")
             return
         }
-        if let pending = r20PendingSend {
-            r20PolicyDidChange()
-            _ = pending
+        if r20PendingSend != nil {
+            r20InvalidateFrozenPromptForPolicy()
         }
 
         // Check if context is near capacity
@@ -312,6 +319,20 @@ extension AIChatViewModel {
 
         currentTask = Task { [weak self] in
             guard let self else { return }
+            // Until the authorized user row is admitted at the marker below,
+            // every exit is an aborted preparation. Once admitted, a normal
+            // completion, Stop or terminal error settles the same durable run
+            // exactly once through the run generation it owns.
+            var r20CommittedEphemeralRun = false
+            defer {
+                if r20CommittedEphemeralRun {
+                    Task { @MainActor [weak self] in
+                        await self?.r20SettleEphemeralAfterTurn(at: Date())
+                    }
+                } else {
+                    self.r20AbortSendPreparation()
+                }
+            }
 
             // Lease the private domain or create the ordinary session before
             // persisting anything. Never fall back to the ordinary database.
@@ -319,10 +340,12 @@ extension AIChatViewModel {
             do {
                 if r20Opening {
                     if self.r20PendingSend?.handle.domain == .ephemeral || self.r20BurnEnabled {
-                        guard try await self.r20OpenPreparedSession() else {
-                            self.r20AbortSendPreparation()
-                            return
-                        }
+                        if self.r20IsSending {
+                            guard try await self.r20OpenPreparedSession() else {
+                                self.r20AbortSendPreparation()
+                                return
+                            }
+                        } else { return }
                     } else {
                         guard await self.r20EnsureOrdinarySession() else {
                             self.r20AbortSendPreparation()
@@ -344,7 +367,16 @@ extension AIChatViewModel {
             // Copy attachment files to session uploads dir and build metadata
             let fm = FileManager.default
             let sid = self.sessionId ?? "unknown"
-            let uploadsDir = Self.minisUploadsDir(for: sid)
+            let uploadsDir: URL
+            if self.r20Domain == .ephemeral, !pendingAttachments.isEmpty {
+                guard let mediaBase = await self.r20LeasedEphemeralStore?.minisBaseURL else {
+                    self.r20PolicyNotice = AppLocalized("The private attachment directory is unavailable.")
+                    return
+                }
+                uploadsDir = mediaBase.appendingPathComponent("uploads", isDirectory: true)
+            } else {
+                uploadsDir = Self.minisUploadsDir(for: sid)
+            }
             try? fm.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
 
             let isoFormatter = ISO8601DateFormatter()
@@ -578,6 +610,7 @@ extension AIChatViewModel {
             // normal partial-output stop, not a rollback of the send intent.
             self.r20ResumeSnapshot = nil
             self.r20FinishSendPreparation()
+            r20CommittedEphemeralRun = self.r20Domain == .ephemeral
 
             // Persist user message and write the DB id back into agentHistory so
             // compact can later resolve boundaries by id.

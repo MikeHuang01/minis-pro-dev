@@ -108,12 +108,19 @@ check("a stale deceleration callback cannot thaw a new drag",
       ordered(scroll, ["dragGeneration &+= 1", "func scrollViewDidEndDecelerating", "let generation = dragGeneration",
                        "self.dragGeneration == generation", "self.viewController?.collectionView === scrollView",
                        "!scrollView.isDragging, !scrollView.isDecelerating", "self.settleAfterInteraction(scrollView)"]))
-check("keep deferred Markdown fixes and normal invalidation; only force layout with parked heights",
-      ordered(settle, ["layout.deferSelfSizing = false", "consumeDeferredCorrectionIfNeeded()",
-                       "let needsHeightFlush = layout.deferredHeightCount > 0", "layout.applyDeferredHeights()",
-                       "layout.invalidateLayout()", "if needsHeightFlush { cv.layoutIfNeeded() }",
+check("capture the stable item before deferred Markdown fixes and only force layout with parked heights",
+      ordered(settle, ["layout.deferSelfSizing = false", "let needsHeightFlush = layout.deferredHeightCount > 0",
+                       "captureR20ViewportAnchor(in: cv)", "Self.forEachMarkdownTextView(in: cell) { $0.consumeDeferredCorrectionIfNeeded() }",
+                       "layout.applyDeferredHeights()", "layout.invalidateLayout()",
+                       "if needsHeightFlush { cv.layoutIfNeeded() }",
+                       "applyR20ViewportCorrection(anchor: r20CapturedAnchor, in: cv)",
                        "vm?.setStreamingUIUpdatesSuspended(false)", "self.dragGeneration == generation",
                        "self.flushPendingSnapshotIfNeeded("]))
+check("the post-settle correction is item-relative, bounded, and gated to user browsing or a held top jump",
+      settle.contains("if needsHeightFlush, scrollMode == .userBrowsing || streamingTopScroll.isHolding {")
+      && scroll.contains("let minOffset = -cv.adjustedContentInset.top")
+      && scroll.contains("ScrollViewportAnchorPolicy.shouldApply(correction, currentOffsetY: cv.contentOffset.y)")
+      && scroll.contains("cv.contentOffset.y = correction.targetOffsetY"))
 check("pending shrinks move with items, not positions",
       ordered(layout, ["func updateCacheForSnapshot", "let oldIndex = oldIndexByItem[item]",
                        "let h = deferredHeights[oldIndex]", "newDeferred[newIndex] = h", "deferredHeights = newDeferred"]))

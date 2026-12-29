@@ -115,7 +115,7 @@ final class R20ReadOnlyDatabase: @unchecked Sendable {
         if rc == SQLITE_ROW { return true }
         if rc == SQLITE_DONE { return false }
         if rc == SQLITE_INTERRUPT { throw R20StorageError.cancelled }
-        throw R20SQLite.error(db, "read step")
+        throw R20StorageError.database("read step")
     }
 
     fileprivate func release(_ stmt: OpaquePointer) { finish(stmt) }

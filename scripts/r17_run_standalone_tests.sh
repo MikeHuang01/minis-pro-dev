@@ -489,6 +489,73 @@ if [ -f src/ios/Agent/Chat/DisplayHistoryPolicy.swift ] && [ -f src/ios/MinisTes
   echo "::endgroup::"
 fi
 
+# R20 pure-policy suites. These compile the shipping Foundation-only files
+# directly. They exercise contracts and state transitions, not UIKit, SQLite
+# durability or device behavior; those remain XCTest/simulator/device work.
+{
+  echo "::group::R20DisplayPolicyTests"
+  r20_display_tmp="$(mktemp -d)"
+  cp src/ios/R20Core/SessionPrivacyContract.swift "$r20_display_tmp/"
+  cp src/ios/R20Display/StreamingDisplayContract.swift src/ios/R20Display/R20SmoothTextDrip.swift \
+     src/ios/R20Display/ToolPreviewFramePolicy.swift src/ios/R20Display/ScrollStabilityPolicy.swift "$r20_display_tmp/"
+  cp src/ios/MinisTests/Standalone/R20DisplayPolicyTests.swift "$r20_display_tmp/main.swift"
+  if swiftc "$r20_display_tmp/SessionPrivacyContract.swift" "$r20_display_tmp/StreamingDisplayContract.swift" \
+       "$r20_display_tmp/R20SmoothTextDrip.swift" "$r20_display_tmp/ToolPreviewFramePolicy.swift" \
+       "$r20_display_tmp/ScrollStabilityPolicy.swift" "$r20_display_tmp/main.swift" \
+       -o "$r20_display_tmp/display-policy" && "$r20_display_tmp/display-policy"; then
+    echo "PASS R20DisplayPolicyTests"
+  else
+    echo "::error::R20DisplayPolicyTests failed"
+    failed=1
+  fi
+  rm -rf "$r20_display_tmp"
+  echo "::endgroup::"
+
+  echo "::group::R20InteractionHarness"
+  r20_interaction_tmp="$(mktemp -d)"
+  cp src/ios/R20Core/SessionPrivacyContract.swift "$r20_interaction_tmp/"
+  cp src/ios/R20Interaction/BrowserLeasePolicy.swift src/ios/R20Interaction/BrowserPrivacyPolicy.swift \
+     src/ios/R20Interaction/VoiceInteractionPolicy.swift "$r20_interaction_tmp/"
+  cp src/ios/MinisTests/Standalone/R20InteractionHarness.swift "$r20_interaction_tmp/main.swift"
+  if swiftc "$r20_interaction_tmp/SessionPrivacyContract.swift" "$r20_interaction_tmp/BrowserLeasePolicy.swift" \
+       "$r20_interaction_tmp/BrowserPrivacyPolicy.swift" "$r20_interaction_tmp/VoiceInteractionPolicy.swift" \
+       "$r20_interaction_tmp/main.swift" -o "$r20_interaction_tmp/interaction" \
+       && "$r20_interaction_tmp/interaction"; then
+    echo "PASS R20InteractionHarness"
+  else
+    echo "::error::R20InteractionHarness failed"
+    failed=1
+  fi
+  rm -rf "$r20_interaction_tmp"
+  echo "::endgroup::"
+
+  echo "::group::R20ProtocolBudgetTests"
+  r20_budget_tmp="$(mktemp -d)"
+  if swiftc src/ios/R20Protocol/AttemptBudget.swift src/ios/R20Protocol/ToolWireIdentity.swift \
+       src/ios/MinisTests/Standalone/R20ProtocolBudgetTests.swift -o "$r20_budget_tmp/budget" \
+       && "$r20_budget_tmp/budget"; then
+    echo "PASS R20ProtocolBudgetTests"
+  else
+    echo "::error::R20ProtocolBudgetTests failed"
+    failed=1
+  fi
+  rm -rf "$r20_budget_tmp"
+  echo "::endgroup::"
+
+  echo "::group::R20ProtocolToolWireTests"
+  r20_wire_tmp="$(mktemp -d)"
+  if swiftc src/ios/R20Protocol/ToolWireIdentity.swift \
+       src/ios/MinisTests/Standalone/R20ProtocolToolWireTests.swift -o "$r20_wire_tmp/wire" \
+       && "$r20_wire_tmp/wire"; then
+    echo "PASS R20ProtocolToolWireTests"
+  else
+    echo "::error::R20ProtocolToolWireTests failed"
+    failed=1
+  fi
+  rm -rf "$r20_wire_tmp"
+  echo "::endgroup::"
+}
+
 {
   echo "Standalone gate aggregate result: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL)"
   echo "Timestamp (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"

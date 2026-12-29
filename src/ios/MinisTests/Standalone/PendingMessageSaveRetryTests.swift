@@ -30,11 +30,13 @@ func occurrences(_ needle: String, in text: String) -> Int {
 
 let vm = readIOS("Agent/Chat/AIChatViewModel.swift")
 let persistence = readIOS("Agent/Chat/AIChatViewModel+Persistence.swift")
+let privacy = readIOS("Agent/Chat/AIChatViewModel+R20Privacy.swift")
 let banners = readIOS("Views/Chat/AIChatView/AIChatView+Banners.swift")
 let catalog = readIOS("Localizable.xcstrings")
 let persistBody = section(persistence, from: "func persistAgentMessage(_ msg: AgentMessage, historyIndex: Int? = nil", to: "func retryPendingMessageSave() async {")
 let retryBody = code(section(persistence, from: "func retryPendingMessageSave() async {", to: "/// [T-error-persist-ios] Persist (or clear"))
 let codePersist = code(persistBody)
+let persistRawBody = code(section(privacy, from: "func r20PersistRaw(", to: "func r20EphemeralWriteStats("))
 check("late writes do not mutate a rebound session's retry queue or baseline",
       codePersist.contains("let saveGeneration = sessionGeneration")
       && codePersist.contains("guard raw.sessionId == sid else { return nil }")
@@ -45,9 +47,18 @@ check("pending failure stores the exact encoded row and its stable id",
       && vm.contains("let sessionGeneration: UInt64") && vm.contains("var isRetrying = false")
       && codePersist.contains("let failure = PendingMessageSaveFailure(sessionId: raw.sessionId, sessionGeneration: sessionGeneration, raw: raw, historyIndex: idx)")
       && codePersist.contains("pendingMessageSaveFailures.append(failure)"))
-check("only a committed append is considered persisted",
-      codePersist.contains("let appended = await ChatStore.shared.appendMessage(raw)")
-      && codePersist.contains("guard appended else {"))
+check("only a committed append is considered persisted in the owning domain",
+      codePersist.contains("let appended: Bool")
+      && codePersist.contains("appended = try await region.append(raw, for: r20ExpectedHandle, runGeneration: r20EphemeralRunGeneration)")
+      && codePersist.contains("appended = await ChatStore.shared.appendMessage(raw)")
+      && codePersist.contains("if let region = r20Region {\n            guard r20CanCommit(r20ExpectedHandle), region.isRetiredForR20(r20ExpectedHandle) == false else { return nil }\n        }")
+      && codePersist.contains("guard appended else {")
+      && persistRawBody.contains("guard expected == captured, r20CanCommit(captured),")
+      && persistRawBody.contains("raw.sessionId == captured.id else { return false }")
+      && persistRawBody.contains("return await ChatStore.shared.appendMessage(raw)")
+      && persistRawBody.contains("guard r20EphemeralRunGeneration > 0 else { return false }")
+      && persistRawBody.contains("return try await store.append(raw, for: captured, runGeneration: r20EphemeralRunGeneration, at: Date())")
+      && !persistRawBody.contains("ChatStore.shared.appendMessage(raw) }"))
 check("multiple failed rows are queued in order and same-id failures replace rather than duplicate",
       codePersist.contains("if let duplicate = pendingMessageSaveFailures.firstIndex(where: { $0.raw.id == raw.id }) {")
       && codePersist.contains("pendingMessageSaveFailures[duplicate] = failure")
@@ -56,7 +67,7 @@ check("multiple failed rows are queued in order and same-id failures replace rat
 check("retry iterates the current session's pending raw rows and never rebuilds or sends them",
       retryBody.contains("for pending in targets {")
       && retryBody.contains("pendingMessageSaveFailures.firstIndex(where: { $0.raw.id == pending.raw.id })")
-      && retryBody.contains("await ChatStore.shared.appendMessage(active.raw)")
+      && retryBody.contains("await r20PersistRaw(active.raw, expected: r20SessionHandle)")
       && !retryBody.contains("buildRawMessage")
       && !retryBody.contains("send(") && !retryBody.contains("sendMessage")
       && !retryBody.contains("URLSession") && !retryBody.contains("AIClient"))
@@ -64,7 +75,7 @@ check("a second tap cannot start a concurrent retry",
       retryBody.contains("!pendingMessageSaveFailures[current].isRetrying else { return }")
       && retryBody.contains("active.isRetrying = true")
       && retryBody.contains("!targets.isEmpty else { return }")
-      && occurrences("await ChatStore.shared.appendMessage(active.raw)", in: retryBody) == 1)
+      && occurrences("await r20PersistRaw(active.raw, expected: r20SessionHandle)", in: retryBody) == 1)
 check("retry rejects another session or a stale session generation",
       retryBody.contains("sessionId == targetSession, sessionGeneration == generation")
       && retryBody.contains("$0.sessionId == targetSession && $0.sessionGeneration == generation")

@@ -190,10 +190,18 @@ check("all real mutation paths explicitly invalidate the scan/size caches",
         && manager.contains("func reset(keepUserData: Bool = false) throws -> URL? {\n        lifecycleLock.lock(); defer { lifecycleLock.unlock() }\n        defer { MinisDevEnvironmentInstaller.invalidateAgentCapabilitySnapshot() }\n        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }")
         && manager.contains("func restoreUserData(from backupURL: URL) throws {\n        lifecycleLock.lock(); defer { lifecycleLock.unlock() }\n        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }")
         && view.contains("if forceRefresh { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }"))
-check("installIfNeeded invalidates only on the real install path, not the already-installed early return",
-      manager.contains("guard let zipURL = Bundle.main.url(forResource: \"alpine-rootfs\"")
-        && manager.contains("            )\n        }\n        defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }")
-        && manager.contains("guard !isInstalled else {\n            logger.info(\"[Rootfs] already installed"))
+let r20Install = between(manager, "func installIfNeeded() throws {", "/// Validate a staged or live RootFS")
+check("installIfNeeded validates the bundled archive, invalidates every post-bundle return through defer, and commits through the journaled R20 engine",
+      r20Install.contains("guard let zipURL = Bundle.main.url(forResource: \"alpine-rootfs\"")
+        && r20Install.contains("defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }")
+        && r20Install.contains("result = try rootInstallEngine.install(hooks: R20RootfsInstallHooks(")
+        && r20Install.contains("if case .alreadyInstalled = result {")
+        && r20Install.contains("if case .replacedPreservingOld(let oldURL) = result {")
+        && r20Install.contains("invalidateRootfsSizeCache()")
+        && r20Install.contains("MinisDevEnvironmentInstaller.recoverInterruptedOperations()")
+        && r20Install.range(of: "guard let zipURL")!.lowerBound < r20Install.range(of: "defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }")!.lowerBound
+        && r20Install.range(of: "defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }")!.lowerBound < r20Install.range(of: "result = try rootInstallEngine.install")!.lowerBound
+        && r20Install.range(of: "result = try rootInstallEngine.install")!.lowerBound < r20Install.range(of: "if case .alreadyInstalled = result {")!.lowerBound)
 
 // MARK: - 4. No full tree walk on a warm page entry; honest checking state
 

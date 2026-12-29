@@ -192,7 +192,7 @@ extension AIChatViewModel {
         let blockID = messages.indices.contains(msgIdx) && messages[msgIdx].id == messageID
             && messages[msgIdx].blocks.indices.contains(blockIdx) ? messages[msgIdx].blocks[blockIdx].id : nil
         func isLiveBlock() -> Bool {
-            guard let blockID, r20CanCommit(owner), messages.indices.contains(msgIdx),
+            guard let blockID, owner == r20SessionHandle, r20CanCommit(owner), messages.indices.contains(msgIdx),
                   messages[msgIdx].id == messageID, messages[msgIdx].blocks.indices.contains(blockIdx) else { return false }
             return messages[msgIdx].blocks[blockIdx].id == blockID
         }
@@ -220,6 +220,25 @@ extension AIChatViewModel {
         }()
         let perfStarted = PerfProbe.toolBefore(tool: tu.name, job: perfJobId)
         defer { PerfProbe.toolAfter(tool: tu.name, job: perfJobId, started: perfStarted) }
+        // Private mode only exposes tools whose storage can be proven confined
+        // to the leased root. This decision is made from the captured call,
+        // never from whichever chat becomes visible while a tool is queued.
+        if !r20CanCommit(call.batch.turn.handle) {
+            return ToolExecOutcome(
+                toolId: tu.id, toolName: tu.name,
+                resultPart: .toolResult(id: tu.id, name: tu.name,
+                                        content: "Error: this conversation is closed, expired or changed generation.", isError: true),
+                snapshotEntry: nil, snapshotItem: nil, cancelled: true
+            )
+        }
+        if r20SessionHandle.isEphemeral && !["memory_get", "todo_write", "user_ask"].contains(tu.name) {
+            return ToolExecOutcome(
+                toolId: tu.id, toolName: tu.name,
+                resultPart: .toolResult(id: tu.id, name: tu.name,
+                                        content: "Error: this tool is unavailable in temporary chats because it can access data outside the protected conversation.", isError: true),
+                snapshotEntry: nil, snapshotItem: nil, cancelled: false
+            )
+        }
         // [T-crash-breadcrumbs] Tool name only - never its arguments.
         let crumbTool = String(tu.name.prefix(40))
         CrashBreadcrumbs.record("tool.start", detail: crumbTool)
@@ -929,7 +948,7 @@ extension AIChatViewModel {
             toolOutput = browserResult.text
             toolSuccess = browserResult.success
             toolPageURL = browserResult.pageURL
-            if let b64 = browserResult.base64Image, let data = Data(base64Encoded: b64) {
+            if r20CanCommit(call.batch.turn.handle), r20CanUseGenericTools, let b64 = browserResult.base64Image, let data = Data(base64Encoded: b64) {
                 let inference = Self.browserUseInferenceImage(data)
                 toolImageData = inference.data
                 toolImageMimeType = inference.mimeType
@@ -942,7 +961,7 @@ extension AIChatViewModel {
                 }
             }
 
-            if let fetchData = browserResult.fetchedFileData,
+            if r20CanCommit(call.batch.turn.handle), r20CanUseGenericTools, let fetchData = browserResult.fetchedFileData,
                let fetchName = browserResult.fetchedFileName {
                 let sid = sessionId ?? "unknown"
                 let persistDir = Self.minisBrowserPersistentDir(for: sid)

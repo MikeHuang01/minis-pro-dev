@@ -12,38 +12,48 @@ extension AIChatViewModel {
         } else if let id, id.hasPrefix("__new__"), let uuid = UUID(uuidString: String(id.dropFirst(7))) {
             r20DraftIdentity = uuid.uuidString.lowercased()
         }
-        r20PolicyDidChange()
+        r20InvalidateFrozenPromptForPolicy()
     }
 
     /// Complete the one-shot send transition and lease the private root. This
     /// is called inside the already registered task, before any attachment or
     /// message bytes can be written. All errors retain the draft for retry.
     func r20OpenPreparedSession() async throws -> Bool {
-        guard r20IsSending || r20Domain == .ephemeral else { return false }
-        let handle = r20SessionHandle
-        guard handle.domain == .ephemeral, let service = r20EphemeralStore,
-              let record = r20BurnRecord, record.handle == handle else { return false }
+        guard r20IsSending, r20Domain == .ephemeral,
+              let service = r20EphemeralStore, var record = r20BurnRecord else { return false }
         let lease = try await service.ensureSession(requestedID: record.rootID,
                                                     durationSeconds: record.durationSeconds)
-        guard lease.handle.domain == .ephemeral, lease.handle.id == handle.id else { throw R20StorageError.generationStale }
-        let currentHandle = r20SessionHandle
-        guard lease.handle == currentHandle else { throw R20StorageError.generationStale }
-        let existing = try await lease.store.loadMessages(sessionId: record.rootID)
-        guard existing.isEmpty, agentHistory.isEmpty, messages.isEmpty else {
+        guard lease.handle.domain == .ephemeral, lease.handle.id == record.rootID,
+              SessionGenerationStore.shared.isCurrent(lease.handle) else { throw R20StorageError.generationStale }
+        if messages.isEmpty {
+            let existing = try await lease.store.loadMessages(sessionId: record.rootID)
+            guard existing.isEmpty, agentHistory.isEmpty else {
+                throw R20StorageError.database("private draft was already materialized")
+            }
+        } else if agentHistory.isEmpty {
             throw R20StorageError.database("private draft was already materialized")
         }
         r20LeasedEphemeralStore = lease.store
         r20DraftIdentity = record.rootID
-        if sessionId == nil { sessionId = record.rootID }
-        r20Domain = .ephemeral
+        record.handle = lease.handle
+        r20BurnRecord = record
+        // sessionId is deliberately not assigned until durable beginTurn
+        // succeeds, so an interrupted draft does not adopt an uncommitted row.
         r20BurnEnabled = true
         r20BurnDeadline = lease.expiresAt
-        r20IsSending = false
-        r20PendingSend = nil
-        let begun = try await service.beginTurn(for: currentHandle)
+        let begun = try await service.beginTurn(for: lease.handle)
+        guard SessionGenerationStore.shared.isCurrent(lease.handle),
+              r20BurnRecord?.handle == lease.handle else { throw R20StorageError.generationStale }
+        record.handle = lease.handle
+        record.state = .running
+        record.runID = String(begun.runGeneration)
+        record.lastActivityAt = begun.lastActivityAt ?? Date()
+        record.expiresAt = begun.expiresAt
+        r20BurnRecord = record
         r20EphemeralRunGeneration = begun.runGeneration
+        if sessionId == nil { sessionId = record.rootID }
         r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
-        r20PolicyDidChange()
+        r20InvalidateFrozenPromptForPolicy()
         return true
     }
 
@@ -88,7 +98,7 @@ extension AIChatViewModel {
         r20BurnEnabled = true
         r20BurnDurationSeconds = record.durationSeconds
         r20BurnDeadline = record.expiresAt
-        r20PolicyDidChange()
+        r20InvalidateFrozenPromptForPolicy()
     }
 
     /// Ordinary clear is one fenced operation. All callbacks are invalidated
@@ -121,7 +131,7 @@ extension AIChatViewModel {
                 }
                 guard committed, r20SessionHandle.id == handle.id, r20SessionHandle.domain == handle.domain else { return false }
                 r20ResetVolatilePresentation()
-                r20PolicyDidChange()
+                r20InvalidateFrozenPromptForPolicy()
                 return true
             } catch {
                 r20PolicyNotice = AppLocalized("Could not clear this conversation. No messages were removed.")
@@ -134,7 +144,7 @@ extension AIChatViewModel {
             return false
         }
         r20ResetVolatilePresentation()
-        r20PolicyDidChange()
+        r20InvalidateFrozenPromptForPolicy()
         return true
     }
 
@@ -170,7 +180,7 @@ extension AIChatViewModel {
         }
         r20ResetVolatilePresentation()
         MemoryInjectionPolicy.resetSessionOverrides(sessionId: id)
-        r20PolicyDidChange()
+        r20InvalidateFrozenPromptForPolicy()
         NotificationCenter.default.post(name: .r20SessionDidDelete, object: id)
         return true
     }

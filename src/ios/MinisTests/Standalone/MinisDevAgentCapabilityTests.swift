@@ -156,7 +156,7 @@ check("the fragment does not interpolate a resolved container path into the prom
 // half), not in a README or a helper nobody joins.
 check("buildDynamicPrompt() appends the capability fragment to its parts",
       systemPrompt.contains("parts.append(MinisDevEnvironmentInstaller.capabilitySnapshotForAgent().fragment)"))
-let buildDynamic = section(systemPrompt, from: "func buildDynamicPrompt() -> String {", to: "var systemPromptFreezeKey")
+let buildDynamic = section(systemPrompt, from: "func buildDynamicPrompt(memoryAccess: R20MemorySearch.Access? = nil, cacheTemporary: Bool = false) -> String {", to: "var systemPromptFreezeKey")
 check("the append sits INSIDE buildDynamicPrompt(), before the parts join",
       !buildDynamic.isEmpty
         && buildDynamic.contains("parts.append(MinisDevEnvironmentInstaller.capabilitySnapshotForAgent().fragment)")

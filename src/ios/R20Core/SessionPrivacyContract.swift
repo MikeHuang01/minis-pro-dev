@@ -282,6 +282,7 @@ struct BurnSessionRecord: Codable, Equatable, Sendable {
     var suppressMemory: Bool
     var rawMemoryPreference: Bool
     var policyRevision: UInt64
+    var runID: String? = nil
 
     var isExpired(at now: Date) -> Bool {
         state == .purged || state == .closing || expiresAt.map { now >= $0 } ?? false

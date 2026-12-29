@@ -47,6 +47,7 @@ extension AIChatViewModel {
         let memoryPolicy = memoryPolicySnapshot
         let includeMemoryTools = memoryPolicy.recallEnabled
         let includeMemoryWrite = memoryPolicy.longTermWriteEnabled
+        let includeGenericTools = r20CanUseGenericTools
         var tools: [AgentToolDefinition] = [
             AgentToolDefinition(
                 name: "shell_execute",
@@ -372,6 +373,13 @@ extension AIChatViewModel {
             }
         }
 
+        if !includeGenericTools && r20SessionHandle.isEphemeral {
+            // Whitelist only the tools with a real protected implementation.
+            // Skills remain installed but no generic filesystem/network route
+            // can borrow their scripts to escape an ephemeral workspace.
+            let allowed: Set<String> = includeMemoryTools ? ["memory_get", "todo_write", "user_ask"] : ["todo_write", "user_ask"]
+            return tools.filter { allowed.contains($0.name) }
+        }
         return tools
     }
 

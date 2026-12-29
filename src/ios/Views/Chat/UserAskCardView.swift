@@ -1703,6 +1703,7 @@ private struct UserAskInputSheet: View {
     private func enterVoice() {
         focused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        voiceVM.reset(clearTranscript: false)
         // [T-user-ask-dictation-below] Compact panel here (see body). The
         // expanded/compact choice is shared with the chat composer, so remember
         // it and put it back in leaveVoice().
@@ -1713,10 +1714,6 @@ private struct UserAskInputSheet: View {
         voiceActive = true
         // The user asked to dictate: start listening once the panel has
         // prepared its provider (its onAppear), via its own mic action.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            guard voiceActive, voiceVM.state == .waiting else { return }
-            voiceVM.handleMainButtonTap()
-        }
     }
 
     /// Back to typing. As in the composer the keyboard stays down; the
@@ -1724,7 +1721,7 @@ private struct UserAskInputSheet: View {
     /// stops it right away for the paths that close the sheet.
     private func leaveVoice() {
         guard voiceActive else { return }
-        voiceVM.stopListening()
+        voiceVM.reset(clearTranscript: false)
         voiceActive = false
         if let saved = savedVoiceExpanded {
             VoiceModePreference.shared.expanded = saved

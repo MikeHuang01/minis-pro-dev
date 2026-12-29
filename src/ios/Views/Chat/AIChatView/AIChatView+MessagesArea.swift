@@ -111,12 +111,20 @@ extension AIChatView {
             // window before its messages load. Returning users with any
             // prior chat skip the tip even on a fresh draft (so it's a
             // genuine first-launch hint).
-            if vm.sessionId == nil
-                && vm.messages.isEmpty
-                && !vm.isLoadingSession
-                && (totalSessionCount ?? Int.max) == 0 {
-                EmptyChatDirectoryTimeline(onBrowse: { showFileBrowser = true })
-                    .padding(.horizontal, 24)
+            if r20ShowsBlankCards && !isChatSearchActive && !vm.showSlashMenu && !vm.showMentionMenu {
+                ViewThatFits(in: .vertical) {
+                    VStack(spacing: 12) {
+                        r20BlankCards
+                        if !r20UsesPrivateUI && !inputFocused && (totalSessionCount ?? Int.max) == 0 {
+                            EmptyChatDirectoryTimeline(onBrowse: { showFileBrowser = true })
+                                .padding(.horizontal, 24)
+                        }
+                    }
+                    r20BlankCards
+                    ScrollView { r20BlankCards.padding(.vertical, 8).frame(maxWidth: .infinity) }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, inputBarHeight)
             }
         }
         .overlay(Group {

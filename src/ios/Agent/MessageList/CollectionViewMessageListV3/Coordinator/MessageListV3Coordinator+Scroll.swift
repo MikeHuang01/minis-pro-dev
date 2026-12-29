@@ -89,6 +89,7 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         func scrollToLastItem(animated: Bool = false) {
+            guard !streamingTopScroll.isHolding else { return }
             guard let cv = viewController?.collectionView else { return }
             let section = cv.numberOfSections - 1
             guard section >= 0 else { return }
@@ -492,6 +493,7 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         func scrollToBottomNow(animated: Bool = false) {
+            guard !streamingTopScroll.isHolding else { return }
             guard let cv = viewController?.collectionView else { return }
             absorbPendingComposerShrink(caller: "scrollToBottom")
             // Sub-viewport overflow path: re-evaluate compensation, then pin.

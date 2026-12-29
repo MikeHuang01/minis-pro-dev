@@ -494,7 +494,10 @@ struct InlineVoiceInputView: View {
                 editFocused = false
                 Self.releaseKeyboardResponder(reason: "panel-disappear")
             }
-            viewModel.stopListening()
+            // Leaving the panel abandons a pending send and invalidates every
+            // late ASR result. Plain stopListening alone leaves the send gate
+            // active and lets old transcription fill the next composer.
+            viewModel.reset(clearTranscript: false)
         }
         // [T-voice-panel-gap-after-edit] SINGLE authoritative teardown for the
         // transcript editor's keyboard.

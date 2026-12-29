@@ -1,0 +1,290 @@
+import Foundation
+import UIKit
+
+// Burn is a domain transition on the VM, not a visual mask over a persistent
+// conversation. Once sent, a draft cannot change domain in place.
+extension AIChatViewModel {
+    var r20AllowsEphemeralWorkspaceUI: Bool { false }
+
+    /// Read-only preview for the empty card. Applying it repeatedly never
+    /// changes a loaded chat, resets a deadline or writes the raw memory bit.
+    func r20ApplyBurnDraftDefaults(_ defaults: BurnDefaults) {
+        guard sessionId == nil, !isProcessing, !isHelper, r20Domain == .persistent,
+              messages.isEmpty, r20EphemeralStore == nil else { return }
+        guard let duration = BurnPreferences.validatedDuration(defaults.durationSeconds) else { return }
+        let previousEnabled = r20BurnEnabled
+        r20BurnEnabled = defaults.enabled
+        r20BurnDurationSeconds = duration
+        r20BurnDeadline = nil
+        let nextRecord = BurnSessionRecord(
+            rootID: r20DraftIdentity, handle: r20SessionHandle, state: .draft,
+            durationSeconds: duration, lastActivityAt: Date(), idleSince: nil, expiresAt: nil,
+            reminderEnabled: defaults.remindDayBefore, suppressMemory: defaults.suppressMemory,
+            rawMemoryPreference: sessionMemoryEnabled, policyRevision: r20PolicyRevision
+        )
+        r20BurnRecord = defaults.enabled ? nextRecord : nil
+        if previousEnabled != defaults.enabled { r20PolicyDidChange() }
+    }
+
+    /// A blank conversation can toggle modes before its first durable content.
+    /// A sent conversation can only start a new empty draft of the requested
+    /// mode; its original records stay in their original domain.
+    @discardableResult
+    func r20SetBurnEnabled(_ enabled: Bool) -> Bool {
+        guard sessionId == nil, !isProcessing, !isHelper, r20Domain == .persistent,
+              messages.isEmpty, r20EphemeralStore == nil else { return false }
+        let preferences = BurnPreferences.load()
+        r20ApplyBurnDraftDefaults(BurnDefaults(
+            durationSeconds: preferences.lastDurationSeconds, enabled: enabled,
+            remindDayBefore: preferences.remindDayBefore, suppressMemory: preferences.suppressMemory
+        ))
+        return r20BurnEnabled == enabled
+    }
+
+    @discardableResult
+    func r20SetBurnDuration(_ seconds: TimeInterval) -> Bool {
+        guard let valid = BurnPreferences.validatedDuration(seconds) else { return false }
+        if sessionId == nil {
+            guard !isProcessing, !isHelper, r20Domain == .persistent, messages.isEmpty else { return false }
+            r20BurnDurationSeconds = valid
+            r20BurnRecord?.durationSeconds = valid
+            r20BurnRecord?.rawMemoryPreference = sessionMemoryEnabled
+            return true
+        }
+        guard r20Domain == .ephemeral, r20BurnEnabled, let record = r20BurnRecord,
+              record.handle == r20SessionHandle, !isProcessing, !isHelper,
+              !record.isExpired(at: Date()) else { return false }
+        var updated = record
+        guard updated.changeDuration(seconds: valid, at: Date()), let deadline = updated.expiresAt else { return false }
+        r20BurnDurationSeconds = valid
+        r20BurnRecord = updated
+        guard let service = r20EphemeralStore else { return false }
+        let handle = updated.handle
+        // Persist and verify before publishing a new deadline. The service
+        // anchors idle duration changes at the original idleSince.
+        r20BurnRecord = updated
+        r20BurnDeadline = deadline
+        Task { @MainActor [weak self] in
+            do {
+                let stored = try await service.changeDuration(seconds: valid, for: handle)
+                guard let self, self.r20BurnRecord?.handle == handle,
+                      let authoritative = stored.expiresAt else { return }
+                self.r20BurnDeadline = authoritative
+                self.r20BurnRecord?.expiresAt = authoritative
+                self.r20ScheduleBurnReminder(record: self.r20BurnRecord)
+                self.r20PolicyDidChange()
+            } catch {
+                guard let self, self.r20BurnRecord?.handle == handle else { return }
+                self.r20BurnRecord = record
+                self.r20BurnDeadline = record.expiresAt
+                self.r20PolicyNotice = AppLocalized("Could not save the new duration. The previous duration is still in effect.")
+                if case R20StorageError.expired = error { await self.r20PurgeEphemeralIfNeeded() }
+            }
+        }
+        return true
+    }
+
+    /// This is a pure, repeatable preflight at the SEND boundary. It cannot
+    /// mutate state: the UI uses it to protect a rejected draft. The actual
+    /// one-shot lease is opened inside the registered send task.
+    func r20PrepareForSend() -> Bool {
+        guard remoteDeviceId == nil, !isHelper, !isProcessing, pendingR20ToolBatch == nil,
+              !r20IsSending, r20PendingSend == nil else { return false }
+        if let deadline = r20BurnDeadline, Date() >= deadline {
+            r20PolicyNotice = AppLocalized("This conversation has expired and cannot be sent again.")
+            return false
+        }
+        if r20Domain == .persistent {
+            if r20BurnEnabled {
+                guard sessionId == nil, messages.isEmpty, agentHistory.isEmpty,
+                      BurnPreferences.validatedDuration(r20BurnDurationSeconds) != nil else { return false }
+            }
+            return true
+        }
+        guard let record = r20BurnRecord, r20EphemeralStore != nil,
+              record.handle == r20SessionHandle, !record.isExpired(at: Date()),
+              record.state == .draft || record.state == .idle else { return false }
+        return true
+    }
+
+    /// Atomically reserve the single transition after input validation. Lease
+    /// creation is performed by r20OpenPreparedSession inside the new task;
+    /// if it fails, r20AbortSendPreparation restores the draft and deadline.
+    func r20ReservePreparedSend() -> Bool {
+        guard r20PrepareForSend() else { return false }
+        if r20Domain == .persistent {
+            if r20BurnEnabled {
+                let draftID = r20DraftIdentity
+                let handle = SessionHandle(domain: .ephemeral, id: draftID,
+                                           generation: SessionGenerationStore.shared.current(domain: .ephemeral, id: draftID).generation)
+                let preferences = BurnPreferences.load()
+                var record = BurnSessionRecord(
+                    rootID: draftID, handle: handle, state: .draft, durationSeconds: r20BurnDurationSeconds,
+                    lastActivityAt: Date(), idleSince: nil, expiresAt: nil,
+                    reminderEnabled: preferences.remindDayBefore, suppressMemory: preferences.suppressMemory,
+                    rawMemoryPreference: sessionMemoryEnabled, policyRevision: r20PolicyRevision
+                )
+                guard record.acceptSend(at: Date()), let deadline = record.expiresAt else { return false }
+                r20PendingSend = R20PendingSend(
+                    handle: handle, previousRecord: nil, previousDeadline: nil,
+                    originalRootID: draftID, enteredAt: record.lastActivityAt
+                )
+                r20BurnRecord = record
+                r20BurnDeadline = deadline
+                r20EphemeralStore = .shared
+                r20IsSending = true
+                r20LeasedEphemeralStore = nil
+                r20Domain = .ephemeral
+            } else { r20IsSending = true }
+            return true
+        }
+        guard let previous = r20BurnRecord, var updated = Optional(previous) else { return false }
+        updated.rawMemoryPreference = sessionMemoryEnabled
+        guard updated.acceptSend(at: Date()) else { return false }
+        r20PendingSend = R20PendingSend(handle: updated.handle, previousRecord: previous,
+                                        previousDeadline: r20BurnDeadline, originalRootID: updated.rootID,
+                                        enteredAt: updated.lastActivityAt)
+        r20BurnRecord = updated
+        r20BurnDeadline = updated.expiresAt
+        r20IsSending = true
+        return true
+    }
+
+    /// Idempotent success acknowledgement after the registered task has
+    /// accepted the turn. Pending rollback information is cleared only here.
+    func r20FinishSendPreparation() {
+        r20IsSending = false
+        r20PendingSend = nil
+    }
+
+    /// Called on cancellation or a failure before the first user turn commits.
+    /// It rolls back the local running state, never removing a remote message.
+    func r20AbortSendPreparation() {
+        if let pending = r20PendingSend, r20BurnRecord?.handle == pending.handle {
+            r20BurnRecord = pending.previousRecord
+            r20BurnDeadline = pending.previousDeadline
+            if pending.previousRecord == nil {
+                r20EphemeralStore = nil
+                r20LeasedEphemeralStore = nil
+            }
+        }
+        r20IsSending = false
+        r20PendingSend = nil
+    }
+
+    @MainActor
+    private func r20PurgeEphemeralIfNeeded() async {
+        _ = await r20BurnNow()
+    }
+
+    /// Revoke access and all writers first, then close SQLite and reclaim only
+    /// the validated ephemeral root. A failed removal stays fenced and pending.
+    @discardableResult
+    func r20BurnNow() async -> Bool {
+        guard r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
+        let handle = r20SessionHandle
+        guard handle.isEphemeral else { return false }
+        if r20BurnRecord?.handle == handle { r20BurnRecord?.state = .closing }
+        r20BurnDeadline = nil
+        r20PolicyNotice = AppLocalized("This conversation is being deleted from this device.")
+        let next = SessionGenerationStore.shared.advance(domain: .ephemeral, id: handle.id)
+        resetStreamingDisplayState(reason: "burn", sessionHandle: handle)
+        idleSummaryTask?.cancel()
+        compactTask?.cancel()
+        memorySaveTask?.cancel()
+        currentTask?.cancel()
+        pendingR20ToolBatch = nil
+        promptQueue.removeAll()
+        messages.removeAll()
+        agentHistory.removeAll()
+        toolSnapshots.removeAll()
+        r20LeasedEphemeralStore = nil
+        r20EphemeralRunGeneration = 0
+        r20PolicyDidChange()
+        r20ScheduleBurnReminder(record: nil)
+        do {
+            _ = try await store.requestDeletion(handle, reason: .deleted)
+            guard self.sessionId == handle.id || self.sessionId == nil else { return false }
+            r20BurnEnabled = false
+            r20BurnRecord = nil
+            r20BurnDeadline = nil
+            r20EphemeralStore = nil
+            r20Domain = .persistent
+            if self.sessionId == handle.id { self.sessionId = nil }
+            self.r20ResetVolatilePresentation()
+            r20DraftIdentity = UUID().uuidString.lowercased()
+            _ = next
+            r20PolicyDidChange()
+            NotificationCenter.default.post(name: .r20EphemeralSessionDidPurge, object: handle.id)
+            return true
+        } catch {
+            r20PolicyNotice = AppLocalized("Could not delete all local files yet. Access stays closed and cleanup will retry.")
+            return false
+        }
+    }
+
+    /// One absolute local notification for the nearest private deadline. Never
+    /// uses the notification as a deletion executor and never writes a title,
+    /// model name or message body into its content.
+    func r20ScheduleBurnReminder(record: BurnSessionRecord?) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [r20BurnNotificationIdentifier])
+        guard let record, record.reminderEnabled, let expires = record.expiresAt,
+              let fire = BurnDeadlinePolicy.reminderDate(expiresAt: expires, now: Date()) else { return }
+        let seconds = fire.timeIntervalSinceNow
+        guard seconds > 1 else { return }
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
+            guard allowed else { return }
+            Task { @MainActor in
+                guard self?.r20BurnDeadline == expires else { return }
+                let content = UNMutableNotificationContent()
+                content.title = AppLocalized("A private conversation is about to expire")
+                content.body = AppLocalized("Open Minis to review it before it is deleted from this device.")
+                content.userInfo = ["r20ExpiresAt": expires.timeIntervalSince1970]
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, seconds), repeats: false)
+                center.add(UNNotificationRequest(identifier: self?.r20BurnNotificationIdentifier ?? "r20.burn.deadline",
+                                                content: content, trigger: trigger))
+            }
+        }
+    }
+
+    private var r20BurnNotificationIdentifier: String { "r20.burn.deadline" }
+
+    /// Update only the lifecycle-owned expiry for a running session. Reading,
+    /// typing, scrolling and model progress never call this method.
+    func r20SettleEphemeralAfterTurn(at now: Date = Date()) async {
+        guard r20Domain == .ephemeral, let record = r20BurnRecord,
+              record.handle == r20SessionHandle, r20EphemeralRunGeneration > 0,
+              let store = r20EphemeralStore else { return }
+        let handle = record.handle
+        do {
+            let settled = try await store.settleTurn(for: handle, runGeneration: r20EphemeralRunGeneration, at: now)
+            guard self.r20SessionHandle == handle, let deadline = settled.expiresAt else { return }
+            self.r20BurnDeadline = deadline
+            self.r20BurnRecord?.expiresAt = deadline
+            self.r20BurnRecord?.state = .idle
+            self.r20BurnRecord?.idleSince = now
+            r20ScheduleBurnReminder(record: record)
+        } catch {
+            await r20PurgeEphemeralIfNeeded()
+        }
+    }
+}
+
+extension Notification.Name {
+    static let r20EphemeralSessionDidPurge = Notification.Name("com.openminis.r20.ephemeralPurged")
+}
+
+struct R20PendingSend: Equatable, Sendable {
+    let handle: SessionHandle
+    let previousRecord: BurnSessionRecord?
+    let previousDeadline: Date?
+    let originalRootID: String
+    let enteredAt: Date
+}
+
+struct R20ResumeSnapshot: Equatable, Sendable {
+    let handle: SessionHandle
+    let record: BurnSessionRecord?
+    let deadline: Date?
+}

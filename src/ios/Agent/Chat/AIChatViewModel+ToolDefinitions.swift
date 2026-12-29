@@ -44,7 +44,9 @@ extension AIChatViewModel {
         // them. The system prompt also switches to a "memory disabled"
         // wording (see baseSystemPrompt below) so the model can correctly
         // tell the user to re-enable memory via /memory or Settings.
-        let includeMemoryTools = memoryEnabled
+        let memoryPolicy = memoryPolicySnapshot
+        let includeMemoryTools = memoryPolicy.recallEnabled
+        let includeMemoryWrite = memoryPolicy.longTermWriteEnabled
         var tools: [AgentToolDefinition] = [
             AgentToolDefinition(
                 name: "shell_execute",
@@ -160,6 +162,7 @@ extension AIChatViewModel {
         }
 
         if includeMemoryTools {
+            if includeMemoryWrite {
             tools.append(AgentToolDefinition(
                 name: "memory_write",
                 description: "Write a memory entry to today's daily log (YYYY-MM-DD.md). Memories persist across all sessions. Each entry is prepended with a timestamp. Save: user preferences, recurring patterns, key facts, project conventions, reusable knowledge. Avoid saving passwords, API keys, tokens, or secrets unless the user explicitly confirms after being warned. Keep entries concise and general-purpose. GLOBAL.md is read-only (user-maintained via Settings).",
@@ -170,9 +173,12 @@ extension AIChatViewModel {
                 required: ["tool_title", "content"],
                 propertyOrdering: ["tool_title", "content"]
             ))
+            }
             tools.append(AgentToolDefinition(
                 name: "memory_get",
-                description: "Retrieve memories from persistent storage. Supports keyword-based fuzzy search across memory files. Returns matching lines with surrounding context. Use this to recall previous knowledge, user preferences, or past notes.",
+                description: memoryPolicy.isEphemeral
+                    ? "Read existing, explicitly authorized memories only. This temporary session cannot save them; do not expose sensitive details unless relevant."
+                    : "Retrieve memories from persistent storage using keyword search. Returns bounded matching context.",
                 parameters: [
                     "tool_title": AgentToolParam(type: .string, description: "A concise 5-10 word summary of what this tool call does, shown to the user (e.g. 'Recall user preferences', 'Search past notes'). Use the same language as the user."),
                     "scope": AgentToolParam(type: .string, description: "Memory scope to search: 'daily' for daily logs only, 'all' for daily logs + GLOBAL.md.", enumValues: ["daily", "all"]),

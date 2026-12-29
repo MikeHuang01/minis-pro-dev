@@ -7,8 +7,11 @@ import Foundation
 /// IDs containing `|` (e.g. `call_xxx|fc_yyy`).  Replace any disallowed
 /// character with `-`.
 func sanitizeToolId(_ id: String) -> String {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
-    return String(id.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character("-") })
+    let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    return String(id.unicodeScalars.map { scalar in
+        let character = Character(String(scalar))
+        return allowed.contains(character) ? character : Character("-")
+    })
 }
 
 // MARK: - Canonical Tool Definitions

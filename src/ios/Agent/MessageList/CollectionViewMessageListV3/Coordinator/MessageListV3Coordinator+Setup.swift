@@ -134,7 +134,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 // Use time-based deadline only — fire-count was too fragile on iPad
                 // where width changes (sidebar) and async image loads produce many
                 // contentSize KVO fires before the layout truly stabilizes.
-                if self.clampAfterSessionLoad {
+                if self.clampAfterSessionLoad, !self.streamingTopScroll.isHolding {
                     let maxOff = max(0, newH - cv.bounds.height + cv.adjustedContentInset.bottom)
                     if maxOff > 0 { cv.contentOffset.y = maxOff }
                     if Date() >= self.clampDeadline {
@@ -144,7 +144,7 @@ extension CollectionViewMessageListV3.Coordinator {
                     return
                 }
 
-                if delta > 0 && self.scrollMode == .autoScrolling {
+                if delta > 0 && self.scrollMode == .autoScrolling && !self.streamingTopScroll.isHolding {
                     // [T-send-composer-shrink-absorb] Rows appended right after
                     // a send go into the space the composer is giving up.
                     self.absorbPendingComposerShrink(caller: "contentSizeKVO")

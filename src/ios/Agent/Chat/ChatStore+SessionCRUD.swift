@@ -19,59 +19,26 @@ private let memDiagLogger = AppLogger(category: "MemDiag")
 extension ChatStore {
     // MARK: - Session CRUD
 
+    /// Compatibility wrapper for older callers. New persistence paths should
+    /// use `createSessionChecked` so a failed write never produces a bindable
+    /// draft id. nil means the transaction did not commit; no row or memory
+    /// state was changed in that case.
     @discardableResult
     func createSession(modelId: String, title: String? = nil, source: String? = nil,
                        parentSessionId: String? = nil, parentToolUseId: String? = nil,
                        memoryEnabled: Bool = true) -> ChatSession {
-        // FULL: adds a row to the set.
-        invalidateSessionListCache()
-        let now = Date()
-        var session = ChatSession(
-            id: UUID().uuidString,
-            title: title,
-            category: nil,
-            modelId: modelId,
-            createdAt: now,
-            updatedAt: now,
-            source: source
-        )
-        session.parentSessionId = parentSessionId
-        session.parentToolUseId = parentToolUseId
-
-        // Persist the draft preference, never the effective device-wide gate.
-
-        let sql = "INSERT INTO sessions (id, title, model_id, created_at, updated_at, source, memory_enabled, parent_session_id, parent_tool_use_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (session.id as NSString).utf8String, -1, nil)
-            bindOptionalText(stmt, index: 2, value: session.title)
-            sqlite3_bind_text(stmt, 3, (session.modelId as NSString).utf8String, -1, nil)
-            sqlite3_bind_double(stmt, 4, now.timeIntervalSince1970)
-            sqlite3_bind_double(stmt, 5, now.timeIntervalSince1970)
-            bindOptionalText(stmt, index: 6, value: source)
-            sqlite3_bind_int(stmt, 7, memoryEnabled ? 1 : 0)
-            bindOptionalText(stmt, index: 8, value: parentSessionId)
-            bindOptionalText(stmt, index: 9, value: parentToolUseId)
-            let rc = sqlite3_step(stmt)
-            memDiagLogger.info("[MemDiag] createSession INSERT step rc=\(rc) (101=DONE) sid=\(session.id.prefix(8))")
-        } else {
-            memDiagLogger.error("[MemDiag] createSession prepare FAILED sid=\(session.id.prefix(8))")
+        do {
+            return try createSessionChecked(modelId: modelId, title: title, source: source,
+                                            parentSessionId: parentSessionId, parentToolUseId: parentToolUseId,
+                                            memoryEnabled: memoryEnabled)
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+            memDiagLogger.error("[MemDiag] createSession FAILED: \(error.localizedDescription)")
+            // Legacy callers have a non-optional return value. The value is
+            // deliberately not inserted, and the typed API above is the path
+            // for callers that must distinguish failure from a real session.
+            return ChatSession(id: "r20-uncommitted-\(UUID().uuidString)", title: nil, category: nil, modelId: modelId, createdAt: Date(), updatedAt: Date(), source: source)
         }
-        sqlite3_finalize(stmt)
-
-        // Deliberately NOT marking the Session dirty here. A freshly-created
-        // session has no messages yet — it's a placeholder the user may never
-        // actually use. Syncing it to iCloud would leak ghost "New Chat /
-        // No messages yet" rows to every signed-in device, visible forever
-        // since we don't auto-delete empty sessions.
-        //
-        // iCloud upload is instead triggered by:
-        //   - appendMessages() — marks Session dirty when the first message lands
-        //   - updateSessionTitle() / toggleSessionPin() — explicit user intent
-        //   - deleteSession() — tombstone upload
-        // This way, only sessions with actual content or explicit user intent
-        // propagate across devices.
-        return session
     }
 
     // MARK: - part_flags (message preview bitmask)

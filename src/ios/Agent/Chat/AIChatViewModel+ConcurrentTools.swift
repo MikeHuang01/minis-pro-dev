@@ -183,9 +183,19 @@ extension AIChatViewModel {
         msgIdx: Int,
         tools: [AgentToolDefinition],
         searchEntryId: String?,
-        batchBudget: BatchImageBudget
+        batchBudget: BatchImageBudget,
+        call: CallKey,
+        messageID: UUID
     ) async -> ToolExecOutcome {
         let blockIdx = tu.blockIdx
+        let owner = call.batch.turn.handle
+        let blockID = messages.indices.contains(msgIdx) && messages[msgIdx].id == messageID
+            && messages[msgIdx].blocks.indices.contains(blockIdx) ? messages[msgIdx].blocks[blockIdx].id : nil
+        func isLiveBlock() -> Bool {
+            guard let blockID, r20CanCommit(owner), messages.indices.contains(msgIdx),
+                  messages[msgIdx].id == messageID, messages[msgIdx].blocks.indices.contains(blockIdx) else { return false }
+            return messages[msgIdx].blocks[blockIdx].id == blockID
+        }
 
         // [T-perf-cpu-probe] Every tool call in the app funnels through this
         // function, so one pair of samples here covers them all — no per-tool
@@ -218,9 +228,9 @@ extension AIChatViewModel {
         // Graceful cancel pre-check: any task that begins after the user
         // tapped Stop short-circuits with a synthetic cancellation result
         // so history stays paired.
-        if Task.isCancelled || self.userDidCancel {
+        if Task.isCancelled || self.userDidCancel || !isLiveBlock() {
             let cancelContent = "<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
                 messages[msgIdx].blocks[blockIdx].content = cancelContent
             }
@@ -546,7 +556,7 @@ extension AIChatViewModel {
         }()
 
         do {
-        if Task.isCancelled || self.userDidCancel { throw CancellationError() }
+        if Task.isCancelled || self.userDidCancel || !isLiveBlock() { throw CancellationError() }
         switch tu.name {
         case "web_search":
             guard AgentToolSwitch.webSearch.isEnabled else {
@@ -563,7 +573,11 @@ extension AIChatViewModel {
             }
 
         case "shell_execute":
-            let (command, timeout, delay) = parseToolInput(from: argsJson)
+            // Validate the original typed values, not a JSON re-encoding that
+            // could turn NaN/Infinity into a missing argument/default.
+            let timing = try R20ShellTiming(arguments: toolArgs, defaultTimeout: defaultCommandTimeout)
+            let command = toolArgs["command"] as? String ?? ""
+            let timeout = timing.timeout
 
             if command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // [T-r18-c1-log-privacy] No raw args/tool arguments in the
@@ -592,44 +606,17 @@ extension AIChatViewModel {
             ctLogger.info("[Permissions] shell_execute allowed \(AppLogger.commandSummary(command)) callId=\(tu.id.prefix(12))")
 
             // Delay execution.
-            if delay > 0 {
+            if timing.delayNanoseconds > 0 {
                 toolDelayWaitCount += 1
                 defer { toolDelayWaitCount -= 1 }
-                // [T-delay-stop-latency] The stop button during the countdown
-                // sets `commandCancelledByUser` (stopCurrentCommand guards on
-                // `toolDelayWaitActive`), but the old loop only re-checked that
-                // flag once per whole second and then slept a FULL second — a
-                // tap landing just after a check waited up to ~1s before the
-                // next check, which read as "stop does nothing" during the
-                // delay phase (the user report). Poll on a short tick instead so
-                // both the button flag AND Task cancellation are honored within
-                // ~100ms, while the visible countdown still refreshes once per
-                // whole second.
-                let totalSeconds = Int(delay)
-                let tickNanos: UInt64 = 100_000_000 // 100ms
-                let ticksPerSecond = 10
-                var lastShownRemaining = -1
-                for tick in 0..<(totalSeconds * ticksPerSecond) {
-                    if commandCancelledByUser || Task.isCancelled {
-                        throw CancellationError()
-                    }
-                    let remaining = totalSeconds - (tick / ticksPerSecond)
-                    if remaining != lastShownRemaining,
-                       msgIdx < self.messages.count, blockIdx < self.messages[msgIdx].blocks.count {
-                        lastShownRemaining = remaining
-                        let mm = remaining / 60
-                        let ss = remaining % 60
-                        let countdown = mm > 0 ? String(format: "%d:%02d", mm, ss) : "\(ss)s"
-                        self.messages[msgIdx].blocks[blockIdx].content = "⏳ Waiting \(countdown) before executing..."
-                        self.scrollToBottomSignal.send()
-                    }
-                    try await Task.sleep(nanoseconds: tickNanos)
+                guard !commandCancelledByUser, isLiveBlock() else { throw CancellationError() }
+                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                    let seconds = Double(timing.delayNanoseconds) / 1_000_000_000
+                    messages[msgIdx].blocks[blockIdx].content = "⏳ Waiting \(seconds)s before executing..."
+                    scrollToBottomSignal.send()
                 }
-                // Final cancellation check after the last tick so a tap in the
-                // final 100ms window still aborts before we launch the process.
-                if commandCancelledByUser || Task.isCancelled {
-                    throw CancellationError()
-                }
+                try await R20ToolDelayRegistry.shared.wait(owner: ObjectIdentifier(self), nanoseconds: timing.delayNanoseconds)
+                guard !commandCancelledByUser, isLiveBlock() else { throw CancellationError() }
             }
 
             // [T-shell-progress] Live progress state + 2 s heartbeat.
@@ -648,6 +635,7 @@ extension AIChatViewModel {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled, let self else { return }
+                    guard isLiveBlock() else { return }
                     guard msgIdx < self.messages.count,
                           blockIdx < self.messages[msgIdx].blocks.count,
                           var p = self.messages[msgIdx].blocks[blockIdx].progress else { return }
@@ -699,8 +687,7 @@ extension AIChatViewModel {
                     lineBuffer.removeAll()
                     lastFlush = Date()
                     Task { @MainActor in
-                        guard msgIdx < self.messages.count,
-                              blockIdx < self.messages[msgIdx].blocks.count else { return }
+                        guard isLiveBlock() else { return }
                         let current = self.messages[msgIdx].blocks[blockIdx].content
                         var newContent: String
                         if current.hasSuffix("Executing...") {
@@ -725,7 +712,7 @@ extension AIChatViewModel {
                 // bloat the file with a large heredoc.
                 #if DEBUG
                 CrashReporter.writeToolBreadcrumb(
-                    "[ToolExec] STARTING shell_execute id=\(tu.id.prefix(20)) sid=\(sessionId?.prefix(8) ?? "nil") timeout=\(timeout)s command=\"\(command.prefix(500))\""
+                    "[ToolExec] STARTING shell_execute id=\(tu.id.prefix(20)) timeout=\(timeout)s commandBytes=\(command.utf8.count)"
                 )
                 #endif
                 // R18.1 E4: tag this tool call's shell execution with its
@@ -757,8 +744,7 @@ extension AIChatViewModel {
                     // ISHShellExecutor; hop to the main actor for the write.
                     guard let self else { return }
                     Task { @MainActor in
-                        guard msgIdx < self.messages.count,
-                              blockIdx < self.messages[msgIdx].blocks.count,
+                        guard isLiveBlock(),
                               var p = self.messages[msgIdx].blocks[blockIdx].progress else { return }
                         ToolProgressParser.apply(partial, to: &p)
                         p.elapsed = Date().timeIntervalSince(progressStart)
@@ -784,7 +770,7 @@ extension AIChatViewModel {
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 let existingContent = messages[msgIdx].blocks[blockIdx].content
                 let hasStreamedContent = !existingContent.isEmpty
-                    && !existingContent.hasSuffix("Executing...")
+                    && !existingContent.hasSuffix("Executing...") && !existingContent.hasPrefix("⏳ Waiting ")
                 if !hasStreamedContent {
                     let (cleaned, capturedURLs) = MinisURLMarker.extract(from: result.output)
                     for raw in capturedURLs {
@@ -1173,6 +1159,10 @@ extension AIChatViewModel {
             }
 
         case "memory_write":
+            guard memoryPolicySnapshot.longTermWriteEnabled else {
+                toolOutput = "Error: Writing long-term memory is disabled in this conversation."
+                break
+            }
             let memResult = await executeMemoryWrite(from: argsJson)
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].content = memResult.output
@@ -1200,7 +1190,15 @@ extension AIChatViewModel {
             toolSuccess = plan.isValid
 
         case "memory_get":
-            let memResult = executeMemoryGet(from: argsJson)
+            let policy = memoryPolicySnapshot
+            guard policy.recallEnabled else {
+                toolOutput = "Error: Memory recall is disabled in this conversation."
+                break
+            }
+            let memResult = await executeMemoryGet(from: argsJson)
+            guard memoryPolicySnapshot == policy, r20SessionHandle == call.batch.turn.handle else {
+                throw CancellationError()
+            }
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].content = memResult.output
             }
@@ -1374,12 +1372,14 @@ extension AIChatViewModel {
                 snapshot = ToolSnapshot(type: .text, text: toolOutput, mediaRef: nil, duration: toolDuration)
             }
         case "file_write", "file_edit":
-            if let path = toolArgs["path"] as? String,
-               let hostURL = await resolvePathForDirectRead(path),
-               let fileContent = try? String(contentsOf: hostURL, encoding: .utf8) {
-                let lines = fileContent.components(separatedBy: "\n")
-                let preview = lines.prefix(200).joined(separator: "\n")
-                snapshot = ToolSnapshot(type: .text, text: preview, mediaRef: nil, duration: toolDuration)
+            if toolSuccess, let path = toolArgs["path"] as? String,
+               let hostURL = await resolveToolWritePath(path).url,
+               let preview = try? await FileToolIO.run("Preview file", exclusive: true, url: hostURL, { cancellation in
+                    guard !FileToolIO.isCloudBacked(hostURL) else { throw CocoaError(.fileReadUnknown) }
+                    return try R20FilePreview.read(hostURL, cancelled: { cancellation.isCancelled })
+               }) {
+                let text = preview.text + (preview.truncated ? "\n… [file preview truncated]" : "")
+                snapshot = ToolSnapshot(type: .text, text: text, mediaRef: nil, duration: toolDuration)
             } else {
                 snapshot = ToolSnapshot(type: .text, text: toolOutput, mediaRef: nil, duration: toolDuration)
             }
@@ -1393,7 +1393,7 @@ extension AIChatViewModel {
         )
 
         // Update tool block status and store execution duration.
-        if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+        if isLiveBlock() {
             let blk = messages[msgIdx].blocks[blockIdx]
             blk.toolDuration = toolDuration
             if cancelledHere {
@@ -1410,7 +1410,7 @@ extension AIChatViewModel {
             } else {
                 blk.toolStatus = toolSuccess
                     ? .success
-                    : .failed(message: toolOutput.components(separatedBy: "\n").first ?? "Failed")
+                    : .failed(message: R20FilePreview.firstLine(toolOutput))
             }
             // [T-p2-agent-in-toolbar] A delegate_task that returned
             // `status: running` (background mode) is NOT finished from the
@@ -1463,8 +1463,8 @@ extension AIChatViewModel {
                 + "anywhere new. To see more, call file_read on that same path again with the "
                 + "`offset` from the `next_offset=` value in the header above."
             ctLogger.info("♻️[OffloadReadback] file_read id:\(tu.id.prefix(8)) returned offload-store content — truncated WITHOUT writing a second copy")
-        } else if toolOutput.count > maxToolResultLength {
-            let offloadResult = offloadToolOutput(toolOutput, toolName: tu.name, toolId: tu.id)
+        } else if toolOutput.count > maxToolResultLength,
+                  let offloadResult = await offloadToolOutput(toolOutput, call: call, messageID: messageID) {
             let offloadMinisURL = linuxPathToMinisURL(offloadResult.linuxPath)
             let truncatedBody: String
             if tu.name == "shell_execute" || tu.name == "browser_use" {
@@ -1480,6 +1480,8 @@ extension AIChatViewModel {
                 + (offloadMinisURL.map { "\nminis_url: \($0)" } ?? "")
                 + "\nUse file_read tool to read the complete output."
         } else {
+            // Disk failure is not a reference. Keep the actual output rather
+            // than publishing an unreadable artifact or an incomplete JSON body.
             finalOutput = toolOutput
         }
 
@@ -1548,9 +1550,7 @@ extension AIChatViewModel {
         )
 
         #if DEBUG
-        let head = String(finalOutput.prefix(200))
-        let tail = finalOutput.count > 400 ? "...\(String(finalOutput.suffix(200)))" : ""
-        ctLogger.debug("🔧 Tool result [\(tu.name)] id:\(tu.id.prefix(8)) success:\(toolSuccess) len:\(finalOutput.count) head=\"\(head)\" \(tail)")
+        ctLogger.debug("Tool result [\(tu.name)] success:\(toolSuccess) bytes:\(finalOutput.utf8.count)")
         #endif
 
         return ToolExecOutcome(
@@ -1750,8 +1750,8 @@ enum LongToolMode: String, CaseIterable {
     }
 
     static var threshold: Double {
-        let v = UserDefaults.standard.double(forKey: thresholdKey)
-        return v > 0 ? v : defaultThreshold
+        (try? ValidatedToolTiming.timeoutSeconds(from: UserDefaults.standard.object(forKey: thresholdKey),
+                                                 default: defaultThreshold)) ?? 0
     }
 
     /// nil when this call should simply be awaited.
@@ -1765,23 +1765,30 @@ enum LongToolMode: String, CaseIterable {
     }
 
     static func backgroundThreshold(for toolName: String) -> Double? {
-        guard current == .background, toolName == "shell_execute" else { return nil }
+        guard current == .background, toolName == "shell_execute", threshold > 0 else { return nil }
         return threshold
     }
 
     /// The task's value if it finishes within `seconds`, else nil. The task
     /// itself keeps running either way.
     static func race<T>(_ task: Task<T, Never>, seconds: Double) async -> T? {
+        guard let nanos = try? ValidatedToolTiming.timeoutNanoseconds(from: seconds) else { return await task.value }
         let gate = RaceGate()
-        return await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
-            Task {
-                let value = await task.value
-                if gate.claim() { cont.resume(returning: value) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
+                let timer = Task {
+                    do { try await Task.sleep(nanoseconds: nanos) }
+                    catch { return }
+                    if gate.claim() { cont.resume(returning: nil) }
+                }
+                Task {
+                    let value = await task.value
+                    timer.cancel()
+                    if gate.claim() { cont.resume(returning: value) }
+                }
             }
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                if gate.claim() { cont.resume(returning: nil) }
-            }
+        } onCancel: {
+            task.cancel()
         }
     }
 }
@@ -1818,6 +1825,7 @@ extension AIChatViewModel {
 
     func moveToolToBackground(_ task: Task<ToolExecOutcome, Never>,
                               tu: StreamResult.ToolEntry,
+                              call: CallKey,
                               afterSeconds: Double) -> ToolExecOutcome {
         let taskId = "bg-" + String(tu.id.suffix(8))
         let startedAt = Date().addingTimeInterval(-afterSeconds)
@@ -1836,7 +1844,7 @@ extension AIChatViewModel {
         Task { @MainActor [weak self] in
             let outcome = await task.value
             BackgroundToolRegistry.remove(tu.id)
-            guard let self else { return }
+            guard let self, self.r20CanCommit(call.batch.turn.handle) else { return }
             var body = ""
             var failed = false
             if case .toolResult(_, _, let content, let isError, _, _, _, _, _) = outcome.resultPart {

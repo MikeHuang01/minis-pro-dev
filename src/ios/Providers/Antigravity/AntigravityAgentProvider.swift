@@ -132,17 +132,19 @@ final class AntigravityAgentProvider: AgentProvider {
             }
         }
 
-        let requiresSig = model.id.lowercased().contains("gemini-3")
+        let requiresSig = model.id.lowercased().contains("gemini-3") || model.id.lowercased().contains("claude")
         var unsignedToolCallIds: Set<String> = []
         if requiresSig {
             for msg in messages {
+                var idsInMessage: [String] = []
+                var anyUnsigned = false
                 for part in msg.parts {
                     if case .toolUse(let id, _, _, _) = part {
-                        if toolCallMetadataMap[id]?.thoughtSignature == nil {
-                            unsignedToolCallIds.insert(id)
-                        }
+                        idsInMessage.append(id)
+                        if toolCallMetadataMap[id]?.thoughtSignature == nil { anyUnsigned = true }
                     }
                 }
+                if anyUnsigned { unsignedToolCallIds.formUnion(idsInMessage) }
             }
             if !unsignedToolCallIds.isEmpty {
                 logger.info("[AntigravityAgent] Converting \(unsignedToolCallIds.count) unsigned tool call(s) to text")
@@ -171,7 +173,7 @@ final class AntigravityAgentProvider: AgentProvider {
                         )
                         // Claude models require an `id` field on functionCall parts.
                         if isClaude, var fc = fcPart["functionCall"] as? [String: Any] {
-                            fc["id"] = "\(name)-\(id)"
+                            fc["id"] = ToolWireIdentity.sanitize("\(name)-\(id)")
                             fcPart["functionCall"] = fc
                         }
                         parts.append(fcPart)
@@ -191,7 +193,7 @@ final class AntigravityAgentProvider: AgentProvider {
                         )
                         // Claude models require an `id` field on functionResponse parts.
                         if isClaude, var fr = frPart["functionResponse"] as? [String: Any] {
-                            fr["id"] = "\(resolvedName)-\(id)"
+                            fr["id"] = ToolWireIdentity.sanitize("\(resolvedName)-\(id)")
                             frPart["functionResponse"] = fr
                         }
                         parts.append(frPart)

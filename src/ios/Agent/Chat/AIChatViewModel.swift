@@ -1444,15 +1444,40 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var memoryPreferenceOwner: String?
     var memoryPreferenceRevision: UInt = 0
     var memorySaveTask: Task<Void, Never>?
+    // R20: ephemeral state is an overlay on this VM. The raw memory choice
+    // above is still the only writable per-session memory preference.
+    @Published var r20Domain: SessionDomain = .persistent
+    var r20DraftIdentity: String = UUID().uuidString.lowercased()
+    var r20EphemeralStore: R20EphemeralStore?
+    var r20LeasedEphemeralStore: ChatStore?
+    @Published var r20BurnEnabled = false
+    @Published var r20BurnDurationSeconds: TimeInterval = BurnPreferences.defaultDurationSeconds
+    @Published var r20BurnDeadline: Date?
+    @Published var r20PolicyRevision: UInt64 = 0
+    @Published var r20PolicyNotice: String?
+    var r20BurnRecord: BurnSessionRecord?
+    var r20IsSending = false
+    var r20PendingSend: R20PendingSend?
+    var r20ResumeSnapshot: R20ResumeSnapshot?
+    var r20EphemeralRunGeneration: UInt64 = 0
+    var pendingR20ToolBatch: R20PendingToolBatch?
+    var isRetryingR20ToolBatchSave = false
     private let fallbackMemoryDraftID = UUID().uuidString
     var draftMemoryScope: String { "draft:" + (draftId.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackMemoryDraftID) }
     var memoryScopeID: String { helperConfig?.parentSessionId ?? sessionId ?? draftMemoryScope }
     var memoryPreferenceReady: Bool { sessionId == memoryPreferenceOwner }
     var memoryEnabled: Bool {
-        get { !isHelper && memoryPreferenceReady && MemoryAccessPolicy.isEnabled(sessionEnabled: sessionMemoryEnabled) }
+        get { memoryPolicySnapshot.recallEnabled }
         set {
+            // The UI toggle is an intent, not an override of the device gate,
+            // burn suppression or expiry. Only the raw preference changes.
+            guard memoryPreferenceReady, !isHelper,
+                  r20MemoryPolicy.mode != .disabled(.burnSuppression),
+                  r20MemoryPolicy.mode != .disabled(.expired) else { return }
+            let changed = sessionMemoryEnabled != newValue
             memoryPreferenceOwner = sessionId
             sessionMemoryEnabled = newValue
+            if changed { r20PolicyDidChange() }
         }
     }
     var sessionSoulEnabled: Bool {

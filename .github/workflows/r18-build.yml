@@ -61,7 +61,7 @@ jobs:
       - name: Assemble pinned AOJIT input for helper self-tests
         run: cat ci-inputs/aojit-images.zip.part-* > ci-inputs/aojit-images.zip
 
-      - name: Run R16/R17/R18 standalone regression gate
+      - name: Run standalone and R20 regression gate
         run: |
           set -o pipefail
           bash scripts/r17_run_standalone_tests.sh
@@ -104,8 +104,8 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 29;' src/ios/Minis.xcodeproj/project.pbxproj
-          grep -q 'MARKETING_VERSION = 1.10.6;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 30;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'MARKETING_VERSION = 1.10.7;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes
@@ -547,11 +547,11 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.10.6 --expected-build 29 --expected-min-ios 16.0 \
+            --expected-version 1.10.7 --expected-build 30 --expected-min-ios 16.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
           {
-            echo '### Minis Pro R19.8 1.10.6 (29) candidate'
+            echo '### Minis Pro R20 1.10.7 (30) candidate'
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -566,7 +566,7 @@ jobs:
       - name: Upload audited TIPA alone for mobile download
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-1.10.6-29-${{ github.run_id }}-mobile
+          name: MinisPro-1.10.7-30-${{ github.run_id }}-mobile
           path: out/${{ inputs.app_name }}-TrollStore.tipa
           compression-level: 0
           if-no-files-found: error
@@ -599,7 +599,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.10.6', 'build': '29', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.10.7', 'build': '30', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),

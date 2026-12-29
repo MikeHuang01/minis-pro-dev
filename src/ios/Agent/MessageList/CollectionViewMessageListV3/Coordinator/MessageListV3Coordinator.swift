@@ -90,6 +90,13 @@ extension CollectionViewMessageListV3 {
         /// directly mutate contentOffset during this window — UIKit animation interpolation
         /// can produce a corrupted final offset. Instead, defer via scheduleCoalescedScroll().
         var isAnimatingScrollToBottom = false
+        /// R20 U6: status-bar scroll-to-top hold and its follow/pagination epoch.
+        var streamingTopScroll = StreamingTopScrollCoordinator()
+        /// One logical viewport correction owner when pagination and height
+        /// commits overlap. Stale async restores are rejected by its epoch.
+        var scrollCorrectionGate = ScrollViewportAnchorPolicy.OwnershipGate()
+        /// Incremented on VM rebind/teardown to reject queued layout work.
+        var layoutWorkGeneration: UInt64 = 0
 
         // === O(1) Lookup Indices ===
         var messageIndex: [UUID: Int] = [:]

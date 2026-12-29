@@ -78,6 +78,7 @@ extension AIChatView {
             iCloudSyncEnabled: iCloudSyncEnabled,
             memoryEnabled: vm.memoryEnabled,
             speakEnabled: cached.vm.speakEnabled,
+            burnEnabled: vm.r20BurnEnabled,
             showEnhancedCacheToggle: cached.vm.showEnhancedCacheToggle,
             enhancedCacheEnabled: cached.vm.enhancedCacheEnabled,
             showFastModeToggle: activeModelSupportsFastMode,

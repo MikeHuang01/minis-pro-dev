@@ -20,7 +20,7 @@ extension AIChatViewModel {
     func executeCommand(_ command: String, timeout: TimeInterval? = nil,
                         lineCallback: @escaping (String) -> Void,
                         partialCallback: @escaping (String) -> Void = { _ in }) async throws -> CommandResult {
-        let effectiveTimeout = timeout ?? defaultCommandTimeout
+        let effectiveTimeout = try ValidatedToolTiming.timeoutSeconds(from: timeout, default: defaultCommandTimeout)
         // R19 E3: one `.terminal` lease (quota 1) covers the real shell work:
         // iSH execution, the on-demand bash installer, device/builtin shells
         // and the hybrid device probe. Permission decisions and tool delay
@@ -37,7 +37,7 @@ extension AIChatViewModel {
                                                    lineCallback: @escaping (String) -> Void,
                                                    partialCallback: @escaping (String) -> Void) async throws -> CommandResult {
         let effectiveTimeout = timeout
-        logger.info("Executing command via coordinator (timeout: \(Int(effectiveTimeout))s): \(command)")
+        logger.info("Executing command via coordinator (timeout: \(effectiveTimeout)s, bytes: \(command.utf8.count))")
 
         // [FEAT-minis-fileguard] Device / built-in shell routes do not go
         // through iSH's fakefs, so the kernel hook (the real enforcement) never
@@ -137,7 +137,7 @@ extension AIChatViewModel {
                 )
             }
             if DeviceEnvironmentInfo.shared.supportsDeviceShell {
-                logger.info("Executing command via DEVICE shell (posix_spawn, timeout: \(Int(effectiveTimeout))s): \(command)")
+                logger.info("Executing command via DEVICE shell (posix_spawn, timeout: \(effectiveTimeout)s, bytes: \(command.utf8.count))")
                 return await runDeviceCommand(command, timeout: effectiveTimeout,
                                               lineCallback: lineCallback, partialCallback: partialCallback)
             }

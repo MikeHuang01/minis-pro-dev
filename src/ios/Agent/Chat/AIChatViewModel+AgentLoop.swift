@@ -24,6 +24,27 @@ import os.log
 
 private let logger = AppLogger(category: "AIChatVM")
 
+struct R20PendingToolBatch {
+    let plan: R20ToolBatchPlan
+    let assistant: RawMessage
+    let results: RawMessage
+    let askIDs: [String]
+    let messageID: UUID
+    let historyAssistant: AgentMessage
+    let historyResults: AgentMessage
+}
+
+private enum R20ToolBatchFailure: LocalizedError {
+    case rejected, unsaved
+
+    var errorDescription: String? {
+        switch self {
+        case .rejected: return AppLocalized("The tool batch was invalid and was not started.")
+        case .unsaved: return AppLocalized("Tool results were not saved. Some actions may already have run. Do not repeat them without checking.")
+        }
+    }
+}
+
 extension AIChatViewModel {
     // MARK: - Agent Loop
 
@@ -88,6 +109,7 @@ extension AIChatViewModel {
     }
 
     func runAgentLoop(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil) async throws {
+        guard pendingR20ToolBatch == nil else { throw R20ToolBatchFailure.unsaved }
         do {
             try await runAgentLoopCore(resumingAt: existingMsgIdx, committedBlocks: committedBlocks)
             // [T-workspace-hooks] turn_end: after a completed turn, without
@@ -120,6 +142,7 @@ extension AIChatViewModel {
         // by attempt. A "round" = one runAgentLoop invocation, which is
         // triggered by a new user message send or a retry.
         let _diagRound = Self.bumpDiagRound()
+        let toolRunID = UUID().uuidString
         AppLogger(category: "RoundMarker").warning("══════════════ ROUND BEGIN \(_diagRound) ══════════════ vm=\(self.vmInstanceId) session=\(self.sessionId ?? "nil") history=\(self.agentHistory.count) resuming=\(existingMsgIdx != nil)")
         defer { AppLogger(category: "RoundMarker").warning("══════════════ ROUND END \(_diagRound) ════════════════ vm=\(self.vmInstanceId) session=\(self.sessionId ?? "nil") history=\(self.agentHistory.count) estimated ~\(self.estimateContextTokens()) tokens") }
         logger.info("🔄SESSION [vm=\(self.vmInstanceId)] runAgentLoop START session=\(self.sessionId ?? "nil") history=\(self.agentHistory.count) resuming=\(existingMsgIdx != nil)")
@@ -1823,7 +1846,7 @@ extension AIChatViewModel {
             assistantMessage.reasoningContent = streamResult.reasoningContent
             assistantMessage.reasoningEcho = streamResult.reasoningEcho
             let assistantAgentIdx = agentHistory.count
-            agentHistory.append(assistantMessage)
+            if toolEntries.isEmpty { agentHistory.append(assistantMessage) }
 
             // Snapshot state for cache keep-alive warmup requests.
             // Phase B: must use effectiveAgentHistory so the keep-alive prefix matches
@@ -2124,8 +2147,16 @@ extension AIChatViewModel {
             // [T-user-ask-observe] With the model that wrote it, like the final
             // reply row: a tool-call row used to get model_id NULL, so per-model
             // counts of tool use (user_ask included) were impossible.
+            let owner = r20SessionHandle
+            guard sessionId == owner.id, r20CanCommit(owner),
+                  let batchPlan = R20ToolBatchPlan(
+                    key: BatchKey(turn: TurnKey(handle: owner, runID: toolRunID), step: turnCount),
+                    toolIDs: toolEntries.map(\.id)
+                  ) else { throw R20ToolBatchFailure.rejected }
+            let ownerMessageID = messages[msgIdx].id
             var deferredAssistantRaw = await buildRawMessage(assistantMessage, thoughtSignatures: sigMap,
-                                                             modelEntryId: activeEntryId)
+                                                             modelEntryId: activeEntryId,
+                                                             expectedSession: owner, reservedID: batchPlan.assistantID)
             // [T-usage-per-request] This tool-call iteration consumed tokens on
             // ITS OWN model request. Persist that request's usage on this row so
             // the rows together carry the full turn's per-model token split.
@@ -2144,11 +2175,9 @@ extension AIChatViewModel {
             // that served this iteration (buildRawMessage was given
             // `activeEntryId`), so the ledger buckets it to the true model.
             Self.applyRequestUsage(streamResult.turnUsage, to: &deferredAssistantRaw)
-            // Phase B: write the DB id back into agentHistory immediately — even though
-            // we defer the actual appendMessages to batch with the tool results below,
-            // the id is deterministic and compact lookups rely on it.
-            if let raw = deferredAssistantRaw, assistantAgentIdx < agentHistory.count {
-                agentHistory[assistantAgentIdx].dbMessageId = raw.id
+            guard let assistantRaw = deferredAssistantRaw, r20SessionHandle == owner,
+                  messages.indices.contains(msgIdx), messages[msgIdx].id == ownerMessageID else {
+                throw R20ToolBatchFailure.rejected
             }
             // Flush any remaining unspoken text (streaming TTS already spoke most sentences)
             do {
@@ -2225,6 +2254,12 @@ extension AIChatViewModel {
             // [T-user-ask] Recovery snapshot for a user_ask in this batch.
             currentBatchAssistantRaw = deferredAssistantRaw
             currentBatchToolUseIds = toolEntries.map(\.id)
+            defer {
+                if currentBatchAssistantRaw?.id == batchPlan.assistantID {
+                    currentBatchAssistantRaw = nil
+                    currentBatchToolUseIds = []
+                }
+            }
             var outcomesByIndex: [Int: ToolExecOutcome] = [:]
             await withTaskGroup(of: (Int, ToolExecOutcome).self) { group in
                 var added = 0
@@ -2262,6 +2297,7 @@ extension AIChatViewModel {
                     }
                     logger.info("[ToolLifecycle] DISPATCHED toolId=\(tu.id.prefix(20)) tool=\(tu.name) sid=\(self.sessionId?.prefix(8) ?? "nil") appState=\(UIApplication.shared.applicationState == .active ? "fg" : "bg") suspended=\(self.streamingUIUpdatesSuspended) isProcessing=\(self.isProcessing)")
                     group.addTask { [weak self] in
+                        let call = CallKey(batch: batchPlan.key, slot: idx)
                         guard let self else {
                             // Self torn down mid-batch: synthesize a cancelled outcome
                             let cancelMsg = "<system-reminder>The session was torn down before this tool could execute.</system-reminder>"
@@ -2277,17 +2313,21 @@ extension AIChatViewModel {
                         // [T-explicit-background-shell] The model asked for a
                         // background task (run_in_background): same path, a
                         // 2-second grace so a quick command still answers inline.
-                        if let threshold = LongToolMode.explicitBackgroundThreshold(for: tu)
+                        if !owner.isEphemeral, let threshold = LongToolMode.explicitBackgroundThreshold(for: tu)
                             ?? LongToolMode.backgroundThreshold(for: tu.name) {
                             let toolTask = Task { @MainActor in
                                 await self.executeSingleToolUse(
-                                    tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor
+                                     tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor, call: call, messageID: ownerMessageID
                                 )
                             }
                             if let finished = await LongToolMode.race(toolTask, seconds: threshold) {
                                 return (idx, finished)
                             }
-                            return (idx, await self.moveToolToBackground(toolTask, tu: tu, afterSeconds: threshold))
+                            if Task.isCancelled {
+                                toolTask.cancel()
+                                return (idx, await toolTask.value)
+                            }
+                            return (idx, await self.moveToolToBackground(toolTask, tu: tu, call: call, afterSeconds: threshold))
                         }
                         // [T-stop-single-tool] A shell command runs in its own
                         // task so the running-tasks sheet can stop just this
@@ -2295,7 +2335,7 @@ extension AIChatViewModel {
                         if tu.name == "shell_execute" {
                             let toolTask = Task { @MainActor in
                                 await self.executeSingleToolUse(
-                                    tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor
+                                     tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor, call: call, messageID: ownerMessageID
                                 )
                             }
                             let toolSid = await self.sessionId
@@ -2318,7 +2358,7 @@ extension AIChatViewModel {
                             return (idx, outcome)
                         }
                         let outcome = await self.executeSingleToolUse(
-                            tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor
+                             tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor, call: call, messageID: ownerMessageID
                         )
                         return (idx, outcome)
                     }
@@ -2334,14 +2374,16 @@ extension AIChatViewModel {
             // Stitch outcomes back in original tool_use order so the
             // tool_result blocks pair correctly with the assistant
             // message's tool_use blocks for the next API call.
-            for idx in 0..<toolEntries.count {
-                guard let outcome = outcomesByIndex[idx] else { continue }
+            guard let orderedOutcomes = batchPlan.ordered(outcomesByIndex, id: { $0.toolId }) else {
+                throw R20ToolBatchFailure.unsaved
+            }
+            guard r20SessionHandle == owner, messages.indices.contains(msgIdx), messages[msgIdx].id == ownerMessageID else {
+                throw CancellationError()
+            }
+            for outcome in orderedOutcomes {
                 toolResultParts.append(outcome.resultPart)
                 if let se = outcome.snapshotEntry {
                     pendingSnapshots[outcome.toolId] = se
-                }
-                if let si = outcome.snapshotItem {
-                    toolSnapshots.append(si)
                 }
                 // [T-stop-single-tool] One command stopped from the sheet is
                 // just a cancelled result; the turn carries on.
@@ -2361,38 +2403,11 @@ extension AIChatViewModel {
                 ))
             }
 
-            // [T-background-task-callback] Background tasks that finished while
-            // this batch ran ride along with its results, so the model knows
-            // right away instead of after its turn ends.
-            //
-            // [T-background-fold-readable] Fold in a READABLE summary, not the
-            // raw `<agent_callback …>` envelope.
-            //
-            // The envelope is written for the standalone-callback path, where
-            // it arrives as its own user message and `ChatMessage.agentCallback`
-            // recognises it (prefix test) and draws a callback card. Folded into
-            // a tool result it is just a `.text` part of a user message that
-            // begins with ordinary tool output, so:
-            //   * the prefix test fails, no card is drawn, and
-            //   * nothing anywhere stripped the XML back out,
-            // which is why users saw literal `…</output></agent_callback>` text
-            // in the transcript after a turn was stopped and resumed (the
-            // background task finished during that window and got folded in).
-            // The model does not need the envelope: what it acts on is the tool
-            // output, which the summary below already carries in full.
-            let finishedBackground = await MainActor.run { self.takeQueuedBackgroundResults() }
-            if !finishedBackground.isEmpty {
-                logger.info("[BackgroundTool] folded \(finishedBackground.count) finished background task(s) into the tool result")
-                for text in finishedBackground {
-                    toolResultParts.append(.text(Self.readableBackgroundResult(from: text)))
-                }
-            }
+            // Leave background completions in their own queue. Removing them
+            // before commit would lose them if the primary batch could not save.
 
-            // Add tool results as a user message
+            // The two messages enter outbound history together, only after commit.
             let toolResultMessage = AgentMessage(role: .user, parts: toolResultParts)
-            logger.info("Appending tool result message with \(toolResultParts.count) part(s) to agentHistory (now \(self.agentHistory.count + 1) messages)")
-            let toolResultAgentIdx = agentHistory.count
-            agentHistory.append(toolResultMessage)
 
             // Collect terminal tool statuses from the assistant blocks so persistence can
             // distinguish failed vs cancelled (both have success == false).
@@ -2412,31 +2427,23 @@ extension AIChatViewModel {
             // Batch-persist the deferred assistant message + tool results in one transaction
             let uiBlockCountMid = await MainActor.run { msgIdx < messages.count ? messages[msgIdx].blocks.count : -1 }
             logger.info("[BlocksLost] PERSIST mid-loop (tool) sid=\(sessionId?.prefix(8) ?? "nil") agentParts=\(assistantMessage.parts.count) uiBlocks=\(uiBlockCountMid)")
-            if let toolResultRaw = await buildRawMessage(toolResultMessage, snapshots: pendingSnapshots, toolStatuses: toolStatusStrings) {
-                var batch: [RawMessage] = []
-                if let assistantRaw = deferredAssistantRaw { batch.append(assistantRaw) }
-                batch.append(toolResultRaw)
-                let batchAppended = await ChatStore.shared.appendMessages(batch)
-                if batchAppended {
-                    // [T-user-ask] The answers are in the transcript now: drop the
-                    // recovery records (delivery is exactly-once per toolCallId).
-                    let askIds = toolEntries.filter { $0.name == UserAskTool.name }.map(\.id)
-                    if !askIds.isEmpty { UserAskCenter.shared.markDelivered(toolUseIds: askIds) }
-                    // Phase B: write the DB id back into agentHistory entries so compact
-                    // can resolve boundaries by id.
-                    if toolResultAgentIdx < agentHistory.count {
-                        agentHistory[toolResultAgentIdx].dbMessageId = toolResultRaw.id
-                    }
-                } else {
-                    logger.error("[BlocksLost] PERSIST mid-loop (tool) appendMessages FAILED count=\(batch.count) sid=\(toolResultRaw.sessionId.prefix(8)) — rows rolled back, dbMessageId not assigned")
-                }
-            } else if let assistantRaw = deferredAssistantRaw {
-                let appended = await ChatStore.shared.appendMessage(assistantRaw)
-                if !appended {
-                    logger.error("[BlocksLost] PERSIST mid-loop assistant appendMessage FAILED mid=\(assistantRaw.id.prefix(8)) sid=\(assistantRaw.sessionId.prefix(8))")
-                }
-                // (assistantAgentIdx was already populated above via deferredAssistantRaw path)
+            guard let toolResultRaw = await buildRawMessage(toolResultMessage, snapshots: pendingSnapshots,
+                                                             toolStatuses: toolStatusStrings, expectedSession: owner,
+                                                             reservedID: batchPlan.resultID) else {
+                if r20SessionHandle != owner { throw CancellationError() }
+                throw R20ToolBatchFailure.unsaved
             }
+            guard r20SessionHandle == owner else { throw CancellationError() }
+            pendingR20ToolBatch = R20PendingToolBatch(
+                plan: batchPlan, assistant: assistantRaw, results: toolResultRaw,
+                askIDs: toolEntries.filter { $0.name == UserAskTool.name }.map(\.id),
+                messageID: ownerMessageID, historyAssistant: assistantMessage, historyResults: toolResultMessage
+            )
+            guard await retryPendingR20ToolBatchSave() else {
+                if r20SessionHandle != owner { throw CancellationError() }
+                throw R20ToolBatchFailure.unsaved
+            }
+            toolSnapshots.append(contentsOf: orderedOutcomes.compactMap(\.snapshotItem))
 
             // Signal that tools are done and we're waiting for the model's next response.
             guard msgIdx < messages.count else { break }
@@ -2634,6 +2641,25 @@ extension AIChatViewModel {
             }
         }
 
+    }
+
+    /// Save-only recovery; never starts a model request or replays the tools.
+    func retryPendingR20ToolBatchSave() async -> Bool {
+        guard !isRetryingR20ToolBatchSave, let pending = pendingR20ToolBatch,
+              r20CanCommit(pending.plan.key.turn.handle) else { return false }
+        isRetryingR20ToolBatchSave = true
+        defer { isRetryingR20ToolBatchSave = false }
+        guard await commitR20ToolBatch(pending.plan, assistant: pending.assistant, results: pending.results),
+              r20SessionHandle == pending.plan.key.turn.handle,
+              pendingR20ToolBatch?.plan == pending.plan else { return false }
+        var assistant = pending.historyAssistant
+        var results = pending.historyResults
+        assistant.dbMessageId = pending.assistant.id
+        results.dbMessageId = pending.results.id
+        agentHistory.append(contentsOf: [assistant, results])
+        pendingR20ToolBatch = nil
+        if !pending.askIDs.isEmpty { UserAskCenter.shared.markDelivered(toolUseIds: pending.askIDs) }
+        return true
     }
 
     /// [T-usage-per-request] Stamp ONE model request's usage onto the assistant

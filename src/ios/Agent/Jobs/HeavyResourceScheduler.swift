@@ -435,12 +435,20 @@ final class TerminalOutputStagingBuffer {
     private let sliceBytes: Int
     private let diskLimit: Int
     private let readAheadLimit: Int
+    /// R20 S03: fallback/pending memory is a hard cap, not an unbounded
+    /// substitute for a failed spool file. The oldest fallback bytes are
+    /// dropped and counted, and a gap marker is emitted before newer output.
+    private let fallbackLimit: Int
     private let condition = NSCondition()
     private let ioQueue = DispatchQueue(label: "com.openminis.terminal-output-staging.io", qos: .utility)
     private var memory = Data()
     private var readAhead = Data()
     private var pendingWrites = Data()
     private var fallbackMemory = Data()
+    /// Short gap markers generated when fallback bytes were dropped. They are
+    /// counted against the same fallback budget and drained before fallback.
+    private var gapNotices = Data()
+    private var gapNoticesScheduled = 0
     private var spillURL: URL?
     private var spillHandle: FileHandle?
     private var spoolStarted = false
@@ -452,10 +460,18 @@ final class TerminalOutputStagingBuffer {
     private var droppedBytes = 0
     private var ioQueueScheduled = false
     private var notifyScheduled = false
+    /// R20 S03: disk failure must not turn notifyReady→scheduleDrain→nextSlice
+    /// into an immediate hot retry loop. Consecutive I/O failures enter a
+    /// breaker; one delayed retry (100/500/2000 ms) is armed at a time.
+    private var ioFailureStreak = 0
+    private var breakerUntil: Date?
+    private var retryScheduled = false
+    private var fallbackGapPending = false
+    private var fallbackDroppedBytes = 0
     private var onReady: (() -> Void)?
 
     init(memoryLimit: Int = 256 * 1024, sliceBytes: Int = 16 * 1024,
-         diskLimit: Int = 64 * 1024 * 1024) {
+         diskLimit: Int = 64 * 1024 * 1024, fallbackLimit: Int = 512 * 1024) {
         let memory = max(1, memoryLimit)
         let slice = max(1, sliceBytes)
         let cap = max(slice, diskLimit)
@@ -463,6 +479,7 @@ final class TerminalOutputStagingBuffer {
         self.sliceBytes = slice
         self.diskLimit = cap
         self.readAheadLimit = max(slice, min(slice * 4, cap / 2))
+        self.fallbackLimit = max(slice, fallbackLimit)
     }
 
     deinit { closeAndRemoveSpillLocked() }
@@ -471,14 +488,14 @@ final class TerminalOutputStagingBuffer {
 
     var bufferedByteCount: Int {
         condition.lock(); defer { condition.unlock() }
-        return memory.count + fallbackMemory.count + spilledByteCountLocked()
+        return memory.count + fallbackMemory.count + gapNotices.count + spilledByteCountLocked()
     }
 
     /// Front memory + exceptional fallback only; read-ahead is bounded by
     /// `readAheadLimit` and is accounted as staged output, not resident cap.
     var residentByteCount: Int {
         condition.lock(); defer { condition.unlock() }
-        return memory.count + fallbackMemory.count
+        return memory.count + fallbackMemory.count + gapNotices.count
     }
 
     var spilledByteCount: Int {
@@ -503,7 +520,21 @@ final class TerminalOutputStagingBuffer {
 
     var droppedByteCount: Int {
         condition.lock(); defer { condition.unlock() }
-        return droppedBytes
+        return droppedBytes + fallbackDroppedBytes
+    }
+
+    /// Bytes discarded specifically because the bounded fallback window was
+    /// full after a spool write failure.
+    var fallbackDroppedByteCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return fallbackDroppedBytes
+    }
+
+    /// True while the single delayed retry is waiting for its backoff.
+    var isIOBreakerOpen: Bool {
+        condition.lock(); defer { condition.unlock() }
+        if let until = breakerUntil { return until.timeIntervalSinceNow > 0 }
+        return ioFailureStreak > 0
     }
 
     /// Invoked on the main queue when read-ahead bytes become ready or a
@@ -523,7 +554,7 @@ final class TerminalOutputStagingBuffer {
         guard !data.isEmpty else { return false }
         condition.lock(); defer { condition.unlock() }
         if writeFailed || !fallbackMemory.isEmpty {
-            fallbackMemory.append(data)
+            appendFallbackLocked(data)
             return true
         }
         var offset = 0
@@ -554,7 +585,7 @@ final class TerminalOutputStagingBuffer {
             if !condition.wait(until: deadline) { condition.unlock(); return false }
         }
         if writeFailed || !fallbackMemory.isEmpty {
-            fallbackMemory.append(data)
+            appendFallbackLocked(data)
             condition.broadcast()
             condition.unlock()
             return true
@@ -582,6 +613,46 @@ final class TerminalOutputStagingBuffer {
         pendingWrites.append(tail)
         spoolStarted = true
         scheduleIOLocked()
+    }
+
+    /// Must be called with `condition` held. Keeps pending+fallback memory
+    /// bounded; the front memory window is never dropped. A marker is emitted
+    /// once when the window first loses bytes so the consumer can display a
+    /// gap instead of silently stitching unrelated output together.
+    private func appendFallbackLocked(_ data: Data) {
+        var tail = data
+        let room = fallbackLimit
+        if tail.count > room {
+            let drop = tail.count - room
+            fallbackDroppedBytes += drop
+            droppedBytes += drop
+            tail = Data(tail.suffix(room))
+        }
+        if fallbackMemory.count + tail.count > room {
+            let overflow = fallbackMemory.count + tail.count - room
+            fallbackMemory.removeFirst(min(overflow, fallbackMemory.count))
+            fallbackDroppedBytes += overflow
+            droppedBytes += overflow
+            fallbackGapPending = true
+            if !fallbackMemory.isEmpty, overflow > 0 {
+                let marker = Data("[output gap: terminal spool unavailable, older bytes omitted]\n".utf8)
+                if gapNotices.count + marker.count <= room {
+                    gapNotices.append(marker)
+                    gapNoticesScheduled += 1
+                } else {
+                    fallbackMemory.removeFirst(min(marker.count, fallbackMemory.count))
+                }
+            }
+        }
+        fallbackMemory.append(tail)
+    }
+
+    private func retryDelay(seconds: Int) -> TimeInterval {
+        switch ioFailureStreak {
+        case 1: return 0.1
+        case 2: return 0.5
+        default: return 2.0
+        }
     }
 
     /// Drop the oldest spooled bytes: read-ahead first (already removed from
@@ -617,30 +688,36 @@ final class TerminalOutputStagingBuffer {
         condition.lock(); defer { condition.unlock() }
         let slice = popReadyLocked()
         if !slice.isEmpty {
-            readFailed = false
             condition.broadcast()
             return slice
         }
-        if hasSpoolWorkLocked() { scheduleIOLocked() }
+        if hasSpoolWorkLocked() && !writeFailed && !readFailed { scheduleIOLocked() }
         return Data()
     }
 
     /// Blocking compatibility read (tests / non-main callers). Waits for the
     /// background I/O queue; never use from the main-thread terminal drain.
     func nextSlice() -> Data {
-        let deadline = Date().addingTimeInterval(5)
         condition.lock(); defer { condition.unlock() }
         while true {
             let slice = popReadyLocked()
             if !slice.isEmpty {
-                readFailed = false
                 condition.broadcast()
                 return slice
             }
-            if readFailed { return Data() }
-            if !hasSpoolWorkLocked() && fallbackMemory.isEmpty { return Data() }
-            if hasSpoolWorkLocked() { scheduleIOLocked() }
-            if !condition.wait(until: deadline) { return Data() }
+            if !hasSpoolWorkLocked() && fallbackMemory.isEmpty && gapNotices.isEmpty { return Data() }
+            if hasSpoolWorkLocked() && !writeFailed && !readFailed { scheduleIOLocked() }
+            // I/O breaker is armed with a single delayed retry. Wait on the
+            // condition so normal callers drain fallback bytes without
+            // immediately re-entering scheduleIOLocked on every iteration.
+            let waitUntil = Date().addingTimeInterval(0.5)
+            if !condition.wait(until: waitUntil) {
+                if !hasSpoolWorkLocked() && fallbackMemory.isEmpty && gapNotices.isEmpty { return Data() }
+                // Retry is owned by the delayed I/O queue; return any ready
+                // fallback output so callers can make progress.
+                let next = popReadyLocked()
+                if !next.isEmpty { return next }
+            }
         }
     }
 
@@ -667,12 +744,27 @@ final class TerminalOutputStagingBuffer {
             return Data()
         }
         if !fallbackMemory.isEmpty {
+            if !gapNotices.isEmpty {
+                let count = min(sliceBytes, gapNotices.count)
+                let slice = Data(gapNotices.prefix(count))
+                gapNotices.removeFirst(count)
+                return slice
+            }
             let count = min(sliceBytes, fallbackMemory.count)
             let slice = Data(fallbackMemory.prefix(count))
             fallbackMemory.removeFirst(count)
-            if fallbackMemory.isEmpty && memory.isEmpty {
-                closeAndRemoveSpillLocked()
-                writeFailed = false
+            if fallbackGapPending {
+                fallbackGapPending = false
+                // When the gap was appended to gapNotices, serve the slice as
+                // usual; only a gap caused by an oversized single append has
+                // no separate marker yet.
+                if gapNoticesScheduled > 0 {
+                    gapNoticesScheduled -= 1
+                } else {
+                    var gap = Data("[output gap: terminal spool unavailable, older bytes omitted]\n".utf8)
+                    gap = Data(gap.prefix(min(max(count, sliceBytes), gap.count)))
+                    return gap + slice
+                }
             }
             return slice
         }
@@ -692,6 +784,31 @@ final class TerminalOutputStagingBuffer {
 
     private func scheduleIOLocked() {
         guard !ioQueueScheduled else { return }
+        if let until = breakerUntil, until.timeIntervalSinceNow > 0 {
+            if !retryScheduled {
+                retryScheduled = true
+                let delay = until.timeIntervalSinceNow
+                ioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self else { return }
+                    self.condition.lock()
+                    self.retryScheduled = false
+                    self.breakerUntil = nil
+                    if self.ioQueueScheduled {
+                        self.condition.unlock()
+                        return
+                    }
+                    self.ioQueueScheduled = true
+                    // Clear failure flags only for the delayed retry, never
+                    // from the consumer path. Keep a read-only failure's
+                    // fallback intact until the retry actually succeeds.
+                    self.writeFailed = false
+                    self.readFailed = false
+                    self.condition.unlock()
+                    self.drainIO()
+                }
+            }
+            return
+        }
         ioQueueScheduled = true
         ioQueue.async { [weak self] in self?.drainIO() }
     }
@@ -704,6 +821,12 @@ final class TerminalOutputStagingBuffer {
         var readyToNotify = false
         while true {
             condition.lock()
+            if let until = breakerUntil, until.timeIntervalSinceNow > 0 {
+                ioQueueScheduled = false
+                condition.unlock()
+                scheduleRetryOnIOQueue()
+                return
+            }
             if !writeFailed, !pendingWrites.isEmpty {
                 // Bound each lock hold to one small write (default 16 KiB) so
                 // main-thread memory copies never wait on a large disk chunk.
@@ -715,10 +838,15 @@ final class TerminalOutputStagingBuffer {
                     try writeRingLocked(chunk, at: writtenAbs)
                     pendingWrites.removeFirst(n)
                     writtenAbs += UInt64(n)
+                    ioFailureStreak = 0
+                    breakerUntil = nil
                 } catch {
                     writeFailed = true
+                    ioFailureStreak += 1
+                    breakerUntil = Date().addingTimeInterval(retryDelay(seconds: ioFailureStreak))
+                    readFailed = false
                     if !pendingWrites.isEmpty {
-                        fallbackMemory.append(pendingWrites)
+                        appendFallbackLocked(pendingWrites)
                         pendingWrites.removeAll(keepingCapacity: false)
                     }
                     readyToNotify = true
@@ -733,24 +861,62 @@ final class TerminalOutputStagingBuffer {
                     readAhead.append(data)
                     readAbs += UInt64(n)
                     readFailed = false
+                    ioFailureStreak = 0
+                    breakerUntil = nil
                     readyToNotify = true
                 } catch {
                     readFailed = true
+                    ioFailureStreak += 1
+                    breakerUntil = Date().addingTimeInterval(retryDelay(seconds: ioFailureStreak))
                     readyToNotify = true
                 }
             }
             let moreWrites = !writeFailed && !pendingWrites.isEmpty
             let moreReads = Int(writtenAbs - readAbs) > 0 && readAhead.count < readAheadLimit && !readFailed
-            if !moreWrites && !moreReads { ioQueueScheduled = false }
+            if !moreWrites && !moreReads {
+                ioQueueScheduled = false
+            }
             if pendingWrites.isEmpty && writtenAbs == readAbs && readAhead.isEmpty {
                 closeAndRemoveSpillLocked()
             }
             condition.broadcast()
             condition.unlock()
             if !moreWrites && !moreReads {
+                if writeFailed || readFailed {
+                    scheduleRetryOnIOQueue()
+                }
                 if readyToNotify { notifyReady() }
                 return
             }
+        }
+    }
+
+    /// Must be called without `condition` held. Arms at most one delayed retry
+    /// on the serial I/O queue; the consumer can drain ready fallback bytes
+    /// meanwhile, and calling nextReadySlice cannot create another attempt.
+    private func scheduleRetryOnIOQueue() {
+        condition.lock()
+        if retryScheduled {
+            condition.unlock()
+            return
+        }
+        retryScheduled = true
+        let delay = max(0.02, breakerUntil?.timeIntervalSinceNow ?? 0.1)
+        condition.unlock()
+        ioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.condition.lock()
+            self.retryScheduled = false
+            if self.ioQueueScheduled {
+                self.condition.unlock()
+                return
+            }
+            self.breakerUntil = nil
+            self.ioQueueScheduled = true
+            self.writeFailed = false
+            self.readFailed = false
+            self.condition.unlock()
+            self.drainIO()
         }
     }
 

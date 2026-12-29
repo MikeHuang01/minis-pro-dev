@@ -18,6 +18,85 @@
 #include "ish/fs/devices.h"
 #include "ish/fs/real.h"
 
+#pragma mark - R20 Bounded Output Ring (S03)
+
+@interface ISHOutputRing : NSObject
+- (instancetype)initWithHeadBytes:(NSUInteger)headBytes tailBytes:(NSUInteger)tailBytes;
+- (void)appendBytes:(const void *)bytes length:(NSUInteger)length;
+@property (nonatomic, readonly) uint64_t bytesTotal;
+@property (nonatomic, readonly) uint64_t bytesOmitted;
+- (NSString *)outputText;
+@end
+
+@implementation ISHOutputRing {
+    NSLock *_lock;
+    NSMutableData *_head;
+    NSMutableData *_tail;
+    NSUInteger _headLimit;
+    NSUInteger _tailLimit;
+    uint64_t _total;
+    uint64_t _dropped;
+}
+
+- (instancetype)initWithHeadBytes:(NSUInteger)headBytes tailBytes:(NSUInteger)tailBytes {
+    if ((self = [super init])) {
+        _lock = [[NSLock alloc] init];
+        _headLimit = headBytes;
+        _tailLimit = tailBytes;
+        _head = [NSMutableData dataWithCapacity:MIN(headBytes, (NSUInteger)(64 * 1024))];
+        _tail = [NSMutableData dataWithCapacity:MIN(tailBytes, (NSUInteger)(192 * 1024))];
+    }
+    return self;
+}
+
+- (void)appendBytes:(const void *)bytes length:(NSUInteger)length {
+    if (bytes == NULL || length == 0) return;
+    NSData *chunk = [NSData dataWithBytes:bytes length:length];
+    [_lock lock];
+    _total += (uint64_t)length;
+    NSUInteger offset = 0;
+    if (_head.length < _headLimit) {
+        NSUInteger take = MIN(length, _headLimit - _head.length);
+        [_head appendBytes:chunk.bytes length:take];
+        offset = take;
+    }
+    if (offset < length) {
+        NSData *remaining = offset == 0 ? chunk : [chunk subdataWithRange:NSMakeRange(offset, length - offset)];
+        if (_tailLimit == 0) {
+            _dropped += remaining.length;
+        } else {
+            [_tail appendData:remaining];
+            if (_tail.length > _tailLimit) {
+                NSUInteger overflow = _tail.length - _tailLimit;
+                [_tail replaceBytesInRange:NSMakeRange(0, overflow) withBytes:NULL length:0];
+                _dropped += (uint64_t)overflow;
+            }
+        }
+    }
+    [_lock unlock];
+}
+
+- (uint64_t)bytesTotal { [_lock lock]; uint64_t v = _total; [_lock unlock]; return v; }
+- (uint64_t)bytesOmitted { [_lock lock]; uint64_t v = _dropped; [_lock unlock]; return v; }
+
+- (NSString *)outputText {
+    [_lock lock];
+    NSData *headCopy = [_head copy];
+    NSData *tailCopy = [_tail copy];
+    uint64_t omitted = _dropped;
+    uint64_t total = _total;
+    [_lock unlock];
+    NSString *head = [[NSString alloc] initWithData:headCopy encoding:NSUTF8StringEncoding];
+    NSString *tail = [[NSString alloc] initWithData:tailCopy encoding:NSUTF8StringEncoding];
+    if (head == nil) head = [[NSString alloc] initWithData:headCopy encoding:NSISOLatin1StringEncoding] ?: @"";
+    if (tail == nil) tail = [[NSString alloc] initWithData:tailCopy encoding:NSISOLatin1StringEncoding] ?: @"";
+    if (omitted == 0) return [head stringByAppendingString:tail];
+    NSString *marker = [NSString stringWithFormat:@"\n…[output truncated: %llu bytes omitted; total %llu bytes]…\n",
+                        omitted, total];
+    return [NSString stringWithFormat:@"%@%@%@", head, marker, tail];
+}
+@end
+
 #pragma mark - Leak Guard Tunables
 
 /// Hard cap on how long a single reader thread may live.
@@ -77,8 +156,15 @@ static const NSTimeInterval ISHShellExecutorStaleContextAge = 7200.0; // 2h
 @property (nonatomic) BOOL pendingPartialIsStdErr;
 @property (nonatomic) BOOL partialScheduled;
 @property (nonatomic, copy) ISHShellCompletionCallback completion;
-@property (nonatomic) NSMutableString *stdoutBuffer;
-@property (nonatomic) NSMutableString *stderrBuffer;
+/// R20 S03: both readers share one hard-bounded job output sink. The old
+/// NSMutableStrings were unbounded and grew for every line/CR fragment.
+@property (nonatomic, strong) ISHOutputRing *outputRing;
+/// EOF bookkeeping for S04: exit is recorded by the kernel notification, but
+/// finalization waits for BOTH pipe readers to reach EOF (or the bounded
+/// post-exit drain deadline), never an unconditional 200 ms timer.
+@property (atomic) BOOL stdoutEOF;
+@property (atomic) BOOL stderrEOF;
+@property (atomic) BOOL didSchedulePostExitDrain;
 @property (nonatomic) dispatch_semaphore_t waitSemaphore;
 @property (nonatomic) ISHShellExecutionResult *result;
 @property (atomic) BOOL isCompleted;
@@ -111,8 +197,8 @@ static const NSTimeInterval ISHShellExecutorStaleContextAge = 7200.0; // 2h
 
 - (instancetype)init {
     if (self = [super init]) {
-        _stdoutBuffer = [NSMutableString string];
-        _stderrBuffer = [NSMutableString string];
+        _outputRing = [[ISHOutputRing alloc] initWithHeadBytes:64 * 1024
+                                                     tailBytes:192 * 1024];
         _stdoutPipe[0] = -1;
         _stdoutPipe[1] = -1;
         _stderrPipe[0] = -1;
@@ -901,9 +987,36 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
         ctx.didFinalize = YES;
     }
 
+    // R20 S04: normal exit finalizes only after both readers observed EOF or
+    // the post-exit drain deadline expired. Force-stopping readers here would
+    // truncate inherited-pipe tail output; timeout finalization still does so.
+    BOOL bothEOF = ctx.stdoutEOF && ctx.stderrEOF;
+    BOOL timedOut = (error == ISHShellExecutorErrorTimeout);
+    if (!bothEOF && !timedOut) {
+        // The bounded post-exit drain backstop may have fired. Capture what
+        // the readers have already drained without racing them.
+        ctx.result.exitCode = exitCode;
+        ctx.result.error = error;
+        if (ctx.result.duration == 0) {
+            ctx.result.duration = -[ctx.startTime timeIntervalSinceNow];
+        }
+        ctx.result.output = [NSString stringWithFormat:@"%@%@",
+            [ctx.outputRing outputText] ?: @"",
+            @"\n…[post-exit drain deadline reached; inherited pipe may still be open]…"];
+        ctx.result.errorOutput = @"";
+        ctx.isCompleted = YES;
+        [self unregisterContextForPid:ctx.guestPid];
+        [ctx closePipesIfNoReaders];
+        if (ctx.completion) ctx.completion(ctx.result);
+        if (ctx.waitSemaphore) dispatch_semaphore_signal(ctx.waitSemaphore);
+        return;
+    }
+
     // Tell readers to stop. Any that are mid-poll return within 500ms (the
     // poll timeout) and the last one out closes the pipes.
     ctx.isCompleted = YES;
+    NSString *drainNotice = bothEOF ? @"" :
+        @"\n…[post-exit drain deadline reached; inherited pipe may still be open]…";
 
     ctx.result.exitCode = exitCode;
     ctx.result.error = error;
@@ -911,15 +1024,11 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
         ctx.result.duration = -[ctx.startTime timeIntervalSinceNow];
     }
 
-    // Same lock the readers append under — see the heap-corruption note in
-    // processDidExit. Taking it here keeps -copy from tearing NSMutableString's
-    // storage against a concurrent appendString.
-    NSString *outCopy;
-    NSString *errCopy;
-    @synchronized(ctx.stdoutBuffer) { outCopy = [ctx.stdoutBuffer copy]; }
-    @synchronized(ctx.stderrBuffer) { errCopy = [ctx.stderrBuffer copy]; }
-    ctx.result.output = outCopy ?: @"";
-    ctx.result.errorOutput = errCopy ?: @"";
+    // R20 S03: snapshot only the bounded head+tail. The ring already includes
+    // real-byte totals and an explicit omission marker; truncation is never
+    // presented as a complete result.
+    ctx.result.output = [NSString stringWithFormat:@"%@%@", [ctx.outputRing outputText] ?: @"", drainNotice];
+    ctx.result.errorOutput = @"";
 
     [self unregisterContextForPid:ctx.guestPid];
 
@@ -995,25 +1104,35 @@ static int ISHDecodeWaitStatus(int status) {
 
     if (ctx.didFinalize) return;
 
-    // Record duration immediately — the drain delay below must not be counted
-    // as part of the command's runtime.
+    // Record duration immediately — the post-exit drain below must not be
+    // counted as part of the command's runtime.
     ctx.result.duration = -[ctx.startTime timeIntervalSinceNow];
-    NSUInteger outLen, errLen;
-    @synchronized(ctx.stdoutBuffer) { outLen = ctx.stdoutBuffer.length; }
-    @synchronized(ctx.stderrBuffer) { errLen = ctx.stderrBuffer.length; }
-    NSLog(@"ISHShellExecutor[exit]: pid=%d exitCode=%d (raw status=%d) duration=%.2fs stdout=%lu stderr=%lu chars",
+    NSLog(@"ISHShellExecutor[exit]: pid=%d exitCode=%d (raw status=%d) duration=%.2fs total=%llu omitted=%llu bytes",
           pid, exitCode, rawStatus, ctx.result.duration,
-          (unsigned long)outLen,
-          (unsigned long)errLen);
+          ctx.outputRing.bytesTotal, ctx.outputRing.bytesOmitted);
 
-    // DO NOT set isCompleted yet — let reader threads drain remaining pipe data.
-    // Give readers 200ms to flush, then finalize.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-        [self finalizeContext:ctx
-                     exitCode:exitCode
-                        error:ISHShellExecutorErrorNone];
-    });
+    // R20 S04: exit is not EOF. If both readers already drained, finalize
+    // immediately (no fixed 200 ms main-queue delay). Otherwise let them drain
+    // inherited descriptors until both EOF, with one bounded backstop only.
+    if (ctx.stdoutEOF && ctx.stderrEOF) {
+        [self finalizeContext:ctx exitCode:exitCode error:ISHShellExecutorErrorNone];
+        return;
+    }
+    BOOL firstSchedule = NO;
+    @synchronized(ctx) {
+        if (!ctx.didSchedulePostExitDrain) {
+            ctx.didSchedulePostExitDrain = YES;
+            firstSchedule = YES;
+        }
+    }
+    if (firstSchedule) {
+        // Readers poll at 500 ms; allow a small grace for the last poll/read
+        // to observe EOF, then finalize from the global queue (not main).
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [self finalizeContext:ctx exitCode:exitCode error:ISHShellExecutorErrorNone];
+        });
+    }
 }
 
 #pragma mark - Pipe Reading
@@ -1207,11 +1326,131 @@ static NSString *ISHDecodeUTF8Chunk(const uint8_t *b, NSUInteger len) {
 
 + (void)readPipe:(int)fd context:(ISHShellExecutionContext *)ctx isStdErr:(BOOL)isStdErr {
     char buffer[4096];
-    NSMutableString *lineBuffer = [NSMutableString string];
-    NSMutableString *outputBuffer = isStdErr ? ctx.stderrBuffer : ctx.stdoutBuffer;
-    NSMutableData *pendingBytes = [NSMutableData data];
     const char *streamName = isStdErr ? "stderr" : "stdout";
     int idlePollCount = 0; // consecutive poll timeouts with no data
+    // R20 S03: incremental UTF-8/CRLF state is fixed-size and owned by this
+    // reader. Output bytes enter the shared hard-bounded ring immediately;
+    // nothing here accumulates an unbounded line or schedules per-line main
+    // queue blocks. The final completion publishes one bounded snapshot.
+    NSMutableData *lineBuffer = [NSMutableData data];
+    NSMutableData *pendingBytes = [NSMutableData data];
+    __block uint8_t utf8Carry[4];
+    __block NSUInteger utf8CarryLen = 0;
+    __block BOOL pendingCR = NO;
+    void (^flushLine)(void) = ^{
+        if (lineBuffer.length > 0) {
+            [ctx.outputRing appendBytes:lineBuffer.bytes length:lineBuffer.length];
+            [lineBuffer setLength:0];
+        }
+    };
+    void (^consumeScalar)(uint32_t scalar) = ^(uint32_t scalar) {
+        if (scalar == '\r') {
+            if (pendingCR) flushLine();
+            pendingCR = YES;
+            flushLine();
+        } else if (scalar == '\n') {
+            if (pendingCR) { pendingCR = NO; }
+            else flushLine();
+        } else {
+            pendingCR = NO;
+            uint8_t bytes[4];
+            NSUInteger n = 0;
+            if (scalar < 0x80) { bytes[n++] = (uint8_t)scalar; }
+            else if (scalar < 0x800) {
+                bytes[n++] = (uint8_t)(0xC0 | (scalar >> 6));
+                bytes[n++] = (uint8_t)(0x80 | (scalar & 0x3F));
+            } else if (scalar < 0x10000) {
+                bytes[n++] = (uint8_t)(0xE0 | (scalar >> 12));
+                bytes[n++] = (uint8_t)(0x80 | ((scalar >> 6) & 0x3F));
+                bytes[n++] = (uint8_t)(0x80 | (scalar & 0x3F));
+            } else {
+                bytes[n++] = (uint8_t)(0xF0 | (scalar >> 18));
+                bytes[n++] = (uint8_t)(0x80 | ((scalar >> 12) & 0x3F));
+                bytes[n++] = (uint8_t)(0x80 | ((scalar >> 6) & 0x3F));
+                bytes[n++] = (uint8_t)(0x80 | (scalar & 0x3F));
+            }
+            [lineBuffer appendBytes:bytes length:n];
+            if (lineBuffer.length >= 16 * 1024) flushLine();
+        }
+    };
+    void (^consumeUTF8)(const uint8_t *, NSUInteger, BOOL) = ^(const uint8_t *bytes, NSUInteger len, BOOL final) {
+        uint8_t combined[8];
+        NSUInteger combinedLen = 0;
+        if (utf8CarryLen > 0) {
+            memcpy(combined, utf8Carry, utf8CarryLen);
+            combinedLen = utf8CarryLen;
+            utf8CarryLen = 0;
+        }
+        NSUInteger index = 0;
+        while (index < len) {
+            uint8_t lead = bytes[index];
+            NSUInteger need = 0;
+            if (lead < 0x80) need = 1;
+            else if (lead >= 0xC2 && lead <= 0xDF) need = 2;
+            else if (lead >= 0xE0 && lead <= 0xEF) need = 3;
+            else if (lead >= 0xF0 && lead <= 0xF4) need = 4;
+            if (need == 0) {
+                if (combinedLen > 0) { consumeScalar(0xFFFD); combinedLen = 0; }
+                consumeScalar(0xFFFD);
+                index++;
+                continue;
+            }
+            if (combinedLen > 0) {
+                // Previous chunk ended inside a scalar. Append up to need.
+                while (combinedLen < need && index < len) combined[combinedLen++] = bytes[index++];
+                if (combinedLen < need) {
+                    if (!final) memcpy(utf8Carry, combined, combinedLen), utf8CarryLen = combinedLen;
+                    else consumeScalar(0xFFFD);
+                    break;
+                }
+                uint32_t cp = 0;
+                BOOL valid = (combined[0] < 0x80 && need == 1)
+                    || (need == 2 && combined[1] >= 0x80 && combined[1] <= 0xBF)
+                    || (need == 3 && combined[1] >= (combined[0] == 0xE0 ? 0xA0 : 0x80) && combined[1] <= (combined[0] == 0xED ? 0x9F : 0xBF)
+                        && combined[2] >= 0x80 && combined[2] <= 0xBF)
+                    || (need == 4 && combined[1] >= (combined[0] == 0xF0 ? 0x90 : 0x80) && combined[1] <= (combined[0] == 0xF4 ? 0x8F : 0xBF)
+                        && combined[2] >= 0x80 && combined[2] <= 0xBF && combined[3] >= 0x80 && combined[3] <= 0xBF);
+                if (valid) {
+                    if (need == 1) cp = combined[0];
+                    else if (need == 2) cp = ((uint32_t)(combined[0] & 0x1F) << 6) | (combined[1] & 0x3F);
+                    else if (need == 3) cp = ((uint32_t)(combined[0] & 0x0F) << 12) | ((uint32_t)(combined[1] & 0x3F) << 6) | (combined[2] & 0x3F);
+                    else cp = ((uint32_t)(combined[0] & 0x07) << 18) | ((uint32_t)(combined[1] & 0x3F) << 12) | ((uint32_t)(combined[2] & 0x3F) << 6) | (combined[3] & 0x3F);
+                    consumeScalar(cp);
+                } else {
+                    consumeScalar(0xFFFD);
+                }
+                combinedLen = 0;
+                continue;
+            }
+            if (index + need > len) {
+                if (!final) {
+                    memcpy(utf8Carry, bytes + index, len - index);
+                    utf8CarryLen = len - index;
+                    break;
+                }
+                // EOF with a truncated lead/sequence: one replacement.
+                consumeScalar(0xFFFD);
+                break;
+            }
+            uint32_t cp = 0;
+            BOOL valid = (need == 1)
+                || (need == 2 && bytes[index + 1] >= 0x80 && bytes[index + 1] <= 0xBF)
+                || (need == 3 && bytes[index + 1] >= (lead == 0xE0 ? 0xA0 : 0x80) && bytes[index + 1] <= (lead == 0xED ? 0x9F : 0xBF)
+                    && bytes[index + 2] >= 0x80 && bytes[index + 2] <= 0xBF)
+                || (need == 4 && bytes[index + 1] >= (lead == 0xF0 ? 0x90 : 0x80) && bytes[index + 1] <= (lead == 0xF4 ? 0x8F : 0xBF)
+                    && bytes[index + 2] >= 0x80 && bytes[index + 2] <= 0xBF && bytes[index + 3] >= 0x80 && bytes[index + 3] <= 0xBF);
+            if (valid) {
+                if (need == 1) cp = lead;
+                else if (need == 2) cp = ((uint32_t)(lead & 0x1F) << 6) | (bytes[index + 1] & 0x3F);
+                else if (need == 3) cp = ((uint32_t)(lead & 0x0F) << 12) | ((uint32_t)(bytes[index + 1] & 0x3F) << 6) | (bytes[index + 2] & 0x3F);
+                else cp = ((uint32_t)(lead & 0x07) << 18) | ((uint32_t)(bytes[index + 1] & 0x3F) << 12) | ((uint32_t)(bytes[index + 2] & 0x3F) << 6) | (bytes[index + 3] & 0x3F);
+                consumeScalar(cp);
+            } else {
+                consumeScalar(0xFFFD);
+            }
+            index += need;
+        }
+    };
 
     // Use poll() instead of non-blocking read + usleep for reliable EOF detection
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -1274,16 +1513,8 @@ static NSString *ISHDecodeUTF8Chunk(const uint8_t *b, NSUInteger len) {
 
         if (bytesRead > 0) {
             [pendingBytes appendBytes:buffer length:bytesRead];
-
-            // [T-shell-utf8-partial-lead] Decode what is complete; an
-            // incomplete trailing sequence stays in pendingBytes.
-            [lineBuffer appendString:[self decodeShellOutputFromPending:pendingBytes isFinal:NO]];
-
-            // Process complete lines
-            [self processLines:lineBuffer
-                       context:ctx
-                  outputBuffer:outputBuffer
-                      isStdErr:isStdErr];
+            consumeUTF8((const uint8_t *)pendingBytes.bytes, pendingBytes.length, NO);
+            [pendingBytes setLength:0];
 
         } else if (bytesRead == 0) {
             // EOF - pipe closed
@@ -1298,23 +1529,21 @@ static NSString *ISHDecodeUTF8Chunk(const uint8_t *b, NSUInteger len) {
         }
     }
 
-    // Flush any remaining pending bytes (incomplete UTF-8 at EOF)
+    // Flush any remaining pending bytes (incomplete UTF-8 at EOF), including
+    // a split scalar, then emit the final bounded line into the shared ring.
     if (pendingBytes.length > 0) {
-        [lineBuffer appendString:[self decodeShellOutputFromPending:pendingBytes isFinal:YES]];
+        consumeUTF8((const uint8_t *)pendingBytes.bytes, pendingBytes.length, YES);
+        [pendingBytes setLength:0];
+    } else if (utf8CarryLen > 0) {
+        consumeUTF8((const uint8_t *)"", 0, YES);
     }
-
-    // Process any remaining partial line
-    if (lineBuffer.length > 0) {
-        @synchronized(outputBuffer) {
-            [outputBuffer appendString:lineBuffer];
-        }
-
-        if (ctx.lineCallback) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                ctx.lineCallback([lineBuffer copy], isStdErr);
-            });
-        }
-    }
+    pendingCR = NO;
+    flushLine();
+    if (isStdErr) ctx.stderrEOF = YES; else ctx.stdoutEOF = YES;
+    // Normal exit is finalized only by processDidExit (when EOF is already
+    // observed) or by its single bounded post-exit backstop. Timeout/abandon
+    // calls finalizeTimedOutPid directly. Do not call finalizeContext from a
+    // reader, which could race the kernel's exitCode/status assignment.
 }
 
 /// Coalesced delivery of a `\r` progress segment.

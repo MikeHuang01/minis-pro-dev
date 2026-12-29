@@ -1,0 +1,181 @@
+import Foundation
+import UIKit
+
+// R20 integration for real send/load/clear paths. These helpers are on the
+// MainActor, but all durable checks occur again inside the selected store.
+extension AIChatViewModel {
+    /// The draft ID must be a UUID so the very same private root can be opened
+    /// by R20EphemeralStore without persisting an ordinary placeholder row.
+    func r20ResetDraftIdentityFromDraftID(_ id: String?) {
+        if let id, let uuid = UUID(uuidString: id), id.lowercased() == uuid.uuidString.lowercased() {
+            r20DraftIdentity = uuid.uuidString.lowercased()
+        } else if let id, id.hasPrefix("__new__"), let uuid = UUID(uuidString: String(id.dropFirst(7))) {
+            r20DraftIdentity = uuid.uuidString.lowercased()
+        }
+        r20PolicyDidChange()
+    }
+
+    /// Complete the one-shot send transition and lease the private root. This
+    /// is called inside the already registered task, before any attachment or
+    /// message bytes can be written. All errors retain the draft for retry.
+    func r20OpenPreparedSession() async throws -> Bool {
+        guard r20IsSending || r20Domain == .ephemeral else { return false }
+        let handle = r20SessionHandle
+        guard handle.domain == .ephemeral, let service = r20EphemeralStore,
+              let record = r20BurnRecord, record.handle == handle else { return false }
+        let lease = try await service.ensureSession(requestedID: record.rootID,
+                                                    durationSeconds: record.durationSeconds)
+        guard lease.handle.domain == .ephemeral, lease.handle.id == handle.id else { throw R20StorageError.generationStale }
+        let currentHandle = r20SessionHandle
+        guard lease.handle == currentHandle else { throw R20StorageError.generationStale }
+        let existing = try await lease.store.loadMessages(sessionId: record.rootID)
+        guard existing.isEmpty, agentHistory.isEmpty, messages.isEmpty else {
+            throw R20StorageError.database("private draft was already materialized")
+        }
+        r20LeasedEphemeralStore = lease.store
+        r20DraftIdentity = record.rootID
+        if sessionId == nil { sessionId = record.rootID }
+        r20Domain = .ephemeral
+        r20BurnEnabled = true
+        r20BurnDeadline = lease.expiresAt
+        r20IsSending = false
+        r20PendingSend = nil
+        let begun = try await service.beginTurn(for: currentHandle)
+        r20EphemeralRunGeneration = begun.runGeneration
+        r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
+        r20PolicyDidChange()
+        return true
+    }
+
+    /// Ordinary persistent creation is used for normal conversations only.
+    /// Ephemeral sessions already exist before their first message and cannot
+    /// accidentally create an ordinary row with the same UUID.
+    func r20EnsureOrdinarySession() async -> Bool {
+        if r20Domain == .ephemeral {
+            return sessionId != nil && r20LeasedEphemeralStore != nil && r20CanCommit(r20SessionHandle)
+        }
+        guard sessionId == nil else { return true }
+        let sid = await ensureSessionReturningId()
+        return !sid.isEmpty && r20Domain == .persistent
+    }
+
+    func r20ResetVolatilePresentation() {
+        resetStreamingDisplayState(reason: "sessionLifecycle", sessionHandle: r20SessionHandle)
+        pendingMessageSaveFailures.removeAll()
+        pendingMessagePartsUpdates.removeAll()
+        pendingR20ToolBatch = nil
+        promptQueue.removeAll()
+        messages.removeAll()
+        agentHistory.removeAll()
+        toolSnapshots.removeAll()
+        cachedLatestMarker = nil
+        sessionCompactionCount = 0
+        errorMessage = nil
+        toolLoopDetector.reset()
+        toolPreviewVisibility.reset()
+    }
+
+    /// Install a freshly validated private lease in a VM opened by ID. No
+    /// ordinary row is read or created as fallback. The store is the actor
+    /// lease whose files were protected before the first SQLite statement.
+    func r20AdoptEphemeralLease(_ lease: R20EphemeralLease, record: BurnSessionRecord) {
+        guard lease.handle.domain == .ephemeral, lease.handle.id == sessionId,
+              lease.handle.generation == SessionGenerationStore.shared.current(domain: .ephemeral, id: lease.handle.id).generation else { return }
+        r20EphemeralStore = .shared
+        r20LeasedEphemeralStore = lease.store
+        r20BurnRecord = record
+        r20Domain = .ephemeral
+        r20BurnEnabled = true
+        r20BurnDurationSeconds = record.durationSeconds
+        r20BurnDeadline = record.expiresAt
+        r20PolicyDidChange()
+    }
+
+    /// Ordinary clear is one fenced operation. All callbacks are invalidated
+    /// before cancellation; the SQLite intent is committed before UI publishes
+    /// an empty transcript. Preferences (memory/model/burn) remain untouched.
+    func r20BeginClearConversation() async -> Bool {
+        guard !isProcessing, !isCompacting, pendingR20ToolBatch == nil else {
+            r20PolicyNotice = AppLocalized("Wait for the current operation to finish before clearing.")
+            return false
+        }
+        let handle = r20SessionHandle
+        guard r20CanCommit(handle) else { return false }
+        let next = SessionGenerationStore.shared.advance(domain: handle.domain, id: handle.id)
+        let fenced = SessionHandle(domain: handle.domain, id: handle.id, generation: next.generation)
+        resetStreamingDisplayState(reason: "clear", sessionHandle: handle)
+        idleSummaryTask?.cancel()
+        compactTask?.cancel()
+        memorySaveTask?.cancel()
+        currentTask?.cancel()
+        promptQueue.removeAll()
+        pendingMessageSaveFailures.removeAll()
+        pendingMessagePartsUpdates.removeAll()
+        pendingR20ToolBatch = nil
+        r20PendingSend = nil
+        if handle.domain == .ephemeral {
+            guard let service = r20EphemeralStore else { return false }
+            do {
+                let committed = try await service.withStore(for: fenced) { store, _ in
+                    await store.r20ClearMessagesChecked(sessionId: handle.id, handle: fenced)
+                }
+                guard committed, r20SessionHandle.id == handle.id, r20SessionHandle.domain == handle.domain else { return false }
+                r20ResetVolatilePresentation()
+                r20PolicyDidChange()
+                return true
+            } catch {
+                r20PolicyNotice = AppLocalized("Could not clear this conversation. No messages were removed.")
+                return false
+            }
+        }
+        let committed = await ChatStore.shared.r20ClearMessagesChecked(sessionId: handle.id, handle: fenced)
+        guard committed, r20SessionHandle.id == handle.id, r20SessionHandle.domain == handle.domain else {
+            r20PolicyNotice = AppLocalized("Could not clear this conversation. No messages were removed.")
+            return false
+        }
+        r20ResetVolatilePresentation()
+        r20PolicyDidChange()
+        return true
+    }
+
+    /// Delete is not stop: all callers, scheduled descendants and the write
+    /// generation are invalidated before the root leaves the visible world.
+    func r20DeleteSessionNow() async -> Bool {
+        guard !isHelper, !isProcessing, !isCompacting, pendingR20ToolBatch == nil else {
+            r20PolicyNotice = AppLocalized("Wait for the current operation to finish before deleting.")
+            return false
+        }
+        if r20Domain == .ephemeral { return await r20BurnNow() }
+        guard let id = sessionId else { return false }
+        let handle = r20SessionHandle
+        guard handle.domain == .persistent, r20CanCommit(handle) else { return false }
+        let next = SessionGenerationStore.shared.advance(domain: .persistent, id: id)
+        let fenced = SessionHandle(domain: .persistent, id: id, generation: next.generation)
+        resetStreamingDisplayState(reason: "delete", sessionHandle: handle)
+        idleSummaryTask?.cancel()
+        compactTask?.cancel()
+        memorySaveTask?.cancel()
+        currentTask?.cancel()
+        AgentJobRegistry.shared.cancelAll(parent: id, reason: "sessionDeleted")
+        AgentJobRegistry.shared.cancelAll(session: id, reason: "sessionDeleted")
+        AgentJobRegistry.shared.cancelScheduled(createdBy: id, reason: "sessionDeleted", silent: true)
+        if let sid = fsSessionId ?? sessionId {
+            _ = ISHExecutionCoordinator.stopAllNonisolated(sessionId: sid, ownerId: sessionId)
+        }
+        BrowserUseOffloadBridge.releasePool(forSession: id)
+        let deleted = await ChatStore.shared.r20DeleteSessionChecked(id, handle: fenced)
+        guard deleted else {
+            r20PolicyNotice = AppLocalized("Could not delete this conversation. Its messages were not removed.")
+            return false
+        }
+        r20ResetVolatilePresentation()
+        MemoryInjectionPolicy.resetSessionOverrides(sessionId: id)
+        r20PolicyDidChange()
+        NotificationCenter.default.post(name: .r20SessionDidDelete, object: id)
+        return true
+    }
+}
+
+extension Notification.Name {
+    static let r20SessionDidDelete = Notification.Name("com.openminis.r20.sessionDeleted")
+}

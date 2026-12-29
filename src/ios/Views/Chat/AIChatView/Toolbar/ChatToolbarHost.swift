@@ -133,6 +133,7 @@ struct ChatToolbarKey: Equatable {
     let iCloudSyncEnabled: Bool
     let memoryEnabled: Bool
     let speakEnabled: Bool
+    let burnEnabled: Bool
     let showEnhancedCacheToggle: Bool
     let enhancedCacheEnabled: Bool
     /// [T-codex-fast-mode] Menu row shown only for Codex OAuth models.
@@ -257,7 +258,8 @@ struct ChatToolbarHost<Title: View, Trailing: View>: View, Equatable {
 /// the native Menu — and its native appearance — should be stable. Item set
 /// mirrors the UIKit buildMenu exactly (incl. Compact Messages + the divider
 /// between Clear Chat and the iCloud actions from T-chat-menu-compact-entry).
-private struct ChatTrailingMenu: View, Equatable {
+struct ChatTrailingMenu: View, Equatable {
+    let burnEnabled: Bool
     let messagesEmpty: Bool
     let hasSession: Bool
     let isForcePulling: Bool
@@ -290,6 +292,7 @@ private struct ChatTrailingMenu: View, Equatable {
     let onMCPs: () -> Void
     let onMemories: () -> Void
     let setSpeakEnabled: (Bool) -> Void
+    let onBurn: () -> Void
     let setEnhancedCache: (Bool) -> Void
     let setSpeedTier: (SpeedTier) -> Void
     let setKeepAwake: (Bool) -> Void
@@ -297,6 +300,10 @@ private struct ChatTrailingMenu: View, Equatable {
     let onTokenUsage: () -> Void
     let onCopyRequests: () -> Void
     let onCopySessionData: () -> Void
+    let onShare: () -> Void
+    let onExportJSON: () -> Void
+    let onExportText: () -> Void
+    let onSearchInChat: () -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.messagesEmpty == rhs.messagesEmpty
@@ -305,6 +312,7 @@ private struct ChatTrailingMenu: View, Equatable {
             && lhs.iCloudSyncEnabled == rhs.iCloudSyncEnabled
             && lhs.memoryEnabled == rhs.memoryEnabled
             && lhs.speakEnabled == rhs.speakEnabled
+            && lhs.burnEnabled == rhs.burnEnabled
             && lhs.showEnhancedCacheToggle == rhs.showEnhancedCacheToggle
             && lhs.enhancedCacheEnabled == rhs.enhancedCacheEnabled
             && lhs.showFastModeToggle == rhs.showFastModeToggle
@@ -325,6 +333,18 @@ private struct ChatTrailingMenu: View, Equatable {
             Button { onNewChat() } label: {
                 Label(LKey("New Chat"), systemImage: CompatSymbol.resolve("square.and.pencil"))
             }
+            Button(action: onShare) {
+                Label(LKey("Share Chat…"), systemImage: CompatSymbol.resolve("square.and.arrow.up"))
+            }.disabled(messagesEmpty || burnEnabled)
+            Menu {
+                Button(action: onExportJSON) { Label("JSON", systemImage: "curlybraces") }
+                Button(action: onExportText) { Label(LKey("Plain text"), systemImage: "doc.plaintext") }
+            } label: {
+                Label(LKey("Export"), systemImage: "square.and.arrow.down")
+            }.disabled(messagesEmpty || burnEnabled)
+            Button(action: onSearchInChat) {
+                Label(LKey("Search in Chat"), systemImage: "magnifyingglass")
+            }.disabled(messagesEmpty)
 
             Divider()
 
@@ -390,6 +410,10 @@ private struct ChatTrailingMenu: View, Equatable {
                 Label(LKey("Speak Responses"), systemImage: CompatSymbol.resolve("speaker.wave.2"))
             }
 
+            Button(action: onBurn) {
+                Label(R20UIStrings.burnTitle, systemImage: burnEnabled ? "flame.fill" : "flame")
+            }.accessibilityValue(Text(burnEnabled ? AppLocalized("On") : AppLocalized("Off")))
+
             // [T-keepawake-submenu] One "Keep Screen On" row opening a submenu
             // with both switches (was two top-level rows). Filled icon while
             // either is on. Not on a Mac: no auto-lock, no OLED to protect.
@@ -410,6 +434,7 @@ private struct ChatTrailingMenu: View, Equatable {
                 } label: {
                     Label(LKey("Keep Screen On"),
                           systemImage: CompatSymbol.resolve(keepAwakeEnabled || screenSaverNowEnabled ? "sun.max.fill" : "sun.max"))
+                        .accessibilityValue(Text(keepAwakeEnabled || screenSaverNowEnabled ? AppLocalized("On") : AppLocalized("Off")))
                 }
             }
 
@@ -450,14 +475,8 @@ private struct ChatTrailingMenu: View, Equatable {
                             }
                         } label: { EmptyView() }
                     } label: {
-                        Label {
-                            // [T-fast-mode-menu-name] Named after the feature
-                            // users know ("Fast Mode"), not "Speed".
-                            Text(AppLocalized("Fast Mode"))
-                            Text(verbatim: speedTier.title)
-                        } icon: {
-                            Image(systemName: CompatSymbol.resolve(SpeedTier.entrySymbol))
-                        }
+                         Label(LKey("Fast Mode"), systemImage: CompatSymbol.resolve(SpeedTier.entrySymbol))
+                             .accessibilityValue(Text(speedTier.title))
                     }
                 }
             }
@@ -505,6 +524,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     let iCloudSyncEnabled: Bool
     let memoryEnabled: Bool
     let speakEnabled: Bool
+    let burnEnabled: Bool
     let showEnhancedCacheToggle: Bool
     let enhancedCacheEnabled: Bool
     /// [T-codex-fast-mode] Shown only when the active model's provider is a
@@ -532,6 +552,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     let onMCPs: () -> Void
     let onMemories: () -> Void
     let setSpeakEnabled: (Bool) -> Void
+    let onBurn: () -> Void
     let setEnhancedCache: (Bool) -> Void
     let setSpeedTier: (SpeedTier) -> Void
     let setKeepAwake: (Bool) -> Void
@@ -547,6 +568,23 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     /// - the menu holds no search state, so it never needs rebuilding for it.
     let onSearchInChat: () -> Void
 
+    var swiftUIMenu: ChatTrailingMenu {
+        ChatTrailingMenu(burnEnabled: burnEnabled, messagesEmpty: messagesEmpty, hasSession: hasSession,
+                         isForcePulling: isForcePulling, iCloudSyncEnabled: iCloudSyncEnabled,
+                         memoryEnabled: memoryEnabled, speakEnabled: speakEnabled,
+                         showEnhancedCacheToggle: showEnhancedCacheToggle, enhancedCacheEnabled: enhancedCacheEnabled,
+                         showFastModeToggle: showFastModeToggle, speedTier: speedTier, showUltrafast: showUltrafast,
+                         keepAwakeEnabled: keepAwakeEnabled, screenSaverNowEnabled: screenSaverNowEnabled,
+                         onNewChat: onNewChat, onCompact: onCompact, onClearChat: onClearChat,
+                         onForceSync: onForceSync, onForcePull: onForcePull, onOpenTerminal: onOpenTerminal,
+                         onOpenBrowser: onOpenBrowser, onBrowseFiles: onBrowseFiles, onSkills: onSkills,
+                         onMCPs: onMCPs, onMemories: onMemories, setSpeakEnabled: setSpeakEnabled, onBurn: onBurn,
+                         setEnhancedCache: setEnhancedCache, setSpeedTier: setSpeedTier, setKeepAwake: setKeepAwake,
+                         setScreenSaverNow: setScreenSaverNow, onTokenUsage: onTokenUsage, onCopyRequests: onCopyRequests,
+                         onCopySessionData: onCopySessionData, onShare: onShare, onExportJSON: onExportJSON,
+                         onExportText: onExportText, onSearchInChat: onSearchInChat)
+    }
+
     /// The displayed-state snapshot — the ONLY trigger for a menu rebuild.
     struct Key: Equatable {
         let messagesEmpty: Bool
@@ -555,6 +593,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
         let iCloudSyncEnabled: Bool
         let memoryEnabled: Bool
         let speakEnabled: Bool
+        let burnEnabled: Bool
         let showEnhancedCacheToggle: Bool
         let enhancedCacheEnabled: Bool
         let showFastModeToggle: Bool
@@ -568,6 +607,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
         Key(messagesEmpty: messagesEmpty, hasSession: hasSession,
             isForcePulling: isForcePulling, iCloudSyncEnabled: iCloudSyncEnabled,
             memoryEnabled: memoryEnabled, speakEnabled: speakEnabled,
+            burnEnabled: burnEnabled,
             showEnhancedCacheToggle: showEnhancedCacheToggle,
             enhancedCacheEnabled: enhancedCacheEnabled,
             showFastModeToggle: showFastModeToggle,
@@ -652,10 +692,10 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                      image: UIImage(systemName: CompatSymbol.resolve("square.and.pencil"))) { _ in coordinator.parent.onNewChat() },
             UIAction(title: AppLocalized("Share Chat…"),
                      image: UIImage(systemName: CompatSymbol.resolve("square.and.arrow.up")),
-                      attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onShare() },
+                       attributes: key.messagesEmpty || key.burnEnabled ? [.disabled] : []) { _ in coordinator.parent.onShare() },
             UIMenu(title: AppLocalized("Export"), image: UIImage(systemName: "square.and.arrow.down"), children: [
-                UIAction(title: "JSON", image: UIImage(systemName: "curlybraces"), attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onExportJSON() },
-                UIAction(title: AppLocalized("Plain text"), image: UIImage(systemName: "doc.plaintext"), attributes: key.messagesEmpty ? [.disabled] : []) { _ in coordinator.parent.onExportText() }
+                 UIAction(title: "JSON", image: UIImage(systemName: "curlybraces"), attributes: key.messagesEmpty || key.burnEnabled ? [.disabled] : []) { _ in coordinator.parent.onExportJSON() },
+                 UIAction(title: AppLocalized("Plain text"), image: UIImage(systemName: "doc.plaintext"), attributes: key.messagesEmpty || key.burnEnabled ? [.disabled] : []) { _ in coordinator.parent.onExportText() }
             ]),
             UIAction(title: AppLocalized("Search in Chat"),
                      image: UIImage(systemName: CompatSymbol.resolve("magnifyingglass")),
@@ -711,6 +751,9 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                                      state: key.speakEnabled ? .on : .off) { _ in
             coordinator.parent.setSpeakEnabled(!key.speakEnabled)
         })
+        sessionGroup.append(UIAction(title: R20UIStrings.burnTitle,
+                                     image: UIImage(systemName: key.burnEnabled ? "flame.fill" : "flame"),
+                                     state: key.burnEnabled ? .on : .off) { _ in coordinator.parent.onBurn() })
         // [T-keepawake-submenu] One "Keep Screen On" row opening a submenu with
         // both switches for this chat (was two top-level rows):
         //   - Keep Screen On  [T-always-on]: the per-chat override (checked = on)
@@ -736,7 +779,6 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                         coordinator.parent.setScreenSaverNow(!key.screenSaverNowEnabled)
                     },
                 ])
-            if keepAwakeOn { keepAwakeMenu.subtitle = AppLocalized("On") }
             sessionGroup.append(keepAwakeMenu)
         }
         groups.append(UIMenu(options: .displayInline, children: sessionGroup))
@@ -780,7 +822,6 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                                    image: UIImage(systemName: CompatSymbol.resolve(SpeedTier.entrySymbol)),
                                    options: .singleSelection,
                                    children: tiers)
-            speedMenu.subtitle = key.speedTier.title
             modelControlGroup.append(speedMenu)
         }
         if !modelControlGroup.isEmpty {
@@ -822,6 +863,7 @@ enum ChatNavMenuBarItem {
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: "chat.navMenu.barItem") as? Bool ?? true
     }
+    static var usesNativeSwiftUIFallback: Bool { UserDefaults.standard.bool(forKey: "chat.navMenu.nativeSwiftUI") }
 }
 
 /// [T-ios-navbar-menu-baritem] Puts the chat page's "..." on the hosting

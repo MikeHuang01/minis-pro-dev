@@ -49,9 +49,10 @@ extension AIChatView {
             messagesEmpty: vm.messages.isEmpty,
             hasSession: vm.sessionId != nil,
             isForcePulling: isForcePulling,
-            iCloudSyncEnabled: iCloudSyncEnabled,
-            memoryEnabled: vm.memoryEnabled,
-            speakEnabled: cached.vm.speakEnabled,
+            iCloudSyncEnabled: iCloudSyncEnabled && !r20UsesPrivateUI,
+             memoryEnabled: vm.memoryEnabled,
+             speakEnabled: cached.vm.speakEnabled,
+            burnEnabled: r20UsesPrivateUI,
             showEnhancedCacheToggle: cached.vm.showEnhancedCacheToggle,
             enhancedCacheEnabled: cached.vm.enhancedCacheEnabled,
             showFastModeToggle: activeModelSupportsFastMode,
@@ -66,12 +67,13 @@ extension AIChatView {
             onClearChat: { showClearChatConfirm = true },
             onForceSync: { runForceSync() },
             onForcePull: { showForcePullConfirm = true },
-            onOpenTerminal: { showTerminal = true },
-            onOpenBrowser: { showBrowserSheet = true },
-            onBrowseFiles: { showFileBrowser = true },
-            onSkills: { showSessionSkills = true },
-            onMCPs: { showSessionMCPs = true },
-            onMemories: { showSessionMemory = true },
+            onOpenTerminal: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showTerminal = true } },
+            onOpenBrowser: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showBrowserSheet = true } },
+            onBrowseFiles: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showFileBrowser = true } },
+            onSkills: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showSessionSkills = true } },
+            onMCPs: { if !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI { showSessionMCPs = true } },
+             onMemories: { showSessionMemory = true },
+             onBurn: { showR20BurnOptions = true },
             setSpeakEnabled: { enabled in
                 cached.vm.speakEnabled = enabled
                 // Keep the persisted "Read replies" preference in lockstep.
@@ -132,10 +134,10 @@ extension AIChatView {
                 #endif
             },
              onShare: { openSharePicker(selecting: nil) },
-             onExportJSON: { if let sid = vm.sessionId { NotificationCenter.default.post(name: .chatExportRequested, object: nil, userInfo: ["sessionId": sid, "format": "json"]) } },
-             onExportText: { if let sid = vm.sessionId { NotificationCenter.default.post(name: .chatExportRequested, object: nil, userInfo: ["sessionId": sid, "format": "text"]) } },
+             onExportJSON: { if !r20UsesPrivateUI, let sid = vm.sessionId { NotificationCenter.default.post(name: .chatExportRequested, object: nil, userInfo: ["sessionId": sid, "format": "json"]) } },
+             onExportText: { if !r20UsesPrivateUI, let sid = vm.sessionId { NotificationCenter.default.post(name: .chatExportRequested, object: nil, userInfo: ["sessionId": sid, "format": "text"]) } },
             // [T-in-chat-search]
-            onSearchInChat: { vm.chatSearch.activate(prefill: nil) }
+             onSearchInChat: { vm.chatSearch.activate(prefill: nil) }
         )
     }
 
@@ -154,6 +156,7 @@ extension AIChatView {
     /// are now, with the question or reply containing `messageId` selected (its text,
     /// not its tool calls or thinking; nil: nothing selected).
     func openSharePicker(selecting messageId: UUID?) {
+        guard !r20UsesPrivateUI else { return }
         let messages = vm.messages
         let cells = ChatExportContent.cells(for: messages)
         guard !cells.isEmpty else { return }
@@ -192,7 +195,7 @@ extension AIChatView {
     // MARK: - Force Sync / Pull
 
     private func runForceSync() {
-        guard let sid = vm.sessionId, !isForcePulling else { return }
+        guard !r20UsesPrivateUI, let sid = vm.sessionId, !isForcePulling else { return }
         isForcePulling = true
         forcePullToast = AppLocalized("Marking for upload…")
         Task {
@@ -211,7 +214,7 @@ extension AIChatView {
     }
 
     func runForcePull() {
-        guard let sid = vm.sessionId, !isForcePulling else { return }
+        guard !r20UsesPrivateUI, let sid = vm.sessionId, !isForcePulling else { return }
         isForcePulling = true
         forcePullToast = AppLocalized("Pulling from iCloud…")
         Task {

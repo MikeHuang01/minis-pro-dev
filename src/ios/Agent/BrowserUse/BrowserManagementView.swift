@@ -33,6 +33,7 @@ struct BrowserManagementView: View {
         List {
             userAgentSection
             viewportSection
+            idleTimeoutSection
             cookiesSection
             domainListSection
         }
@@ -376,6 +377,25 @@ struct BrowserManagementView: View {
     }
 
     // MARK: - Cookies Section
+
+    private var idleTimeoutSection: some View {
+        Section {
+            Stepper(value: Binding(
+                get: { Int(pool.currentIdleTimeout / 60) },
+                set: { pool.setIdleTimeout(minutes: $0) }
+            ), in: 5...1440, step: 5) {
+                let minutes = Int(pool.currentIdleTimeout / 60)
+                Text(minutes < 60
+                     ? AppLocalized("\(minutes) minutes")
+                     : AppLocalized("\(minutes / 60) h \(minutes % 60) min"))
+            }
+            .accessibilityValue(Text(AppLocalized("\(Int(pool.currentIdleTimeout)) seconds")))
+        } header: {
+            Text(AppLocalized("Close idle tabs after"))
+        } footer: {
+            Text(AppLocalized("Active and visible tabs stay open. Regular sessions can restore their page; private tabs have no saved address."))
+        }
+    }
 
     private var cookiesSection: some View {
         Section {

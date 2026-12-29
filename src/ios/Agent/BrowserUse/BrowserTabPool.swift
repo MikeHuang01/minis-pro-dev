@@ -19,173 +19,101 @@ private let registryLogger = AppLogger(category: "BrowserTabPoolRegistry")
 @MainActor
 final class BrowserTabPoolRegistry {
     static let shared = BrowserTabPoolRegistry()
-
-    /// Hard cap on live tabs across the whole process. Roughly 3 concurrent
-    /// sessions × ~2-3 active tabs each. Tunable here if profiling says
-    /// otherwise.
     static let globalTabCap = 8
-
-    private struct WeakPool {
-        weak var pool: BrowserTabPool?
-    }
+    private struct WeakPool { weak var pool: BrowserTabPool? }
     private var pools: [ObjectIdentifier: WeakPool] = [:]
-    private var memoryWarningObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
+    private var wakeTask: Task<Void, Never>?
 
     private init() {
-        memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                BrowserTabPoolRegistry.shared.handleMemoryWarning()
-            }
-        }
-        installLivenessProbe()
-    }
-
-    func register(_ pool: BrowserTabPool) {
-        pools[ObjectIdentifier(pool)] = WeakPool(pool: pool)
-    }
-
-    func unregister(_ pool: BrowserTabPool) {
-        pools.removeValue(forKey: ObjectIdentifier(pool))
-    }
-
-    /// Total live tabs across all registered pools (drops stale weak refs).
-    func totalLiveTabs() -> Int {
-        compactPools()
-        return pools.values.reduce(0) { $0 + ($1.pool?.tabs.count ?? 0) }
-    }
-
-    /// Try to make room for one more tab in `requester`. Prefers an idle
-    /// (non-`inUse`) sibling tab; if none exist, preempts the oldest
-    /// `inUse` sibling tab — the agent driving that tab will see a single
-    /// "tab was reclaimed, please retry" error on its next action and the
-    /// tab's URL is saved for restoration. The caller itself is excluded
-    /// from eviction. Returns false only when there are zero candidate
-    /// tabs in OTHER pools (e.g. only one pool exists and it's at cap).
-    @discardableResult
-    func requestSlot(for requester: BrowserTabPool) -> Bool {
-        compactPools()
-        if totalLiveTabs() < Self.globalTabCap { return true }
-
-        let requesterId = ObjectIdentifier(requester)
-
-        // Pass 1: prefer the oldest non-inUse tab in any sibling pool.
-        var idleVictim: (pool: BrowserTabPool, tabId: Int, idle: TimeInterval)? = nil
-        // Pass 2 (fallback): oldest inUse tab in any sibling pool. Tracked
-        // in the same loop so we don't re-scan.
-        var busyVictim: (pool: BrowserTabPool, tabId: Int, idle: TimeInterval)? = nil
-        let now = Date()
-        for (id, weak) in pools where id != requesterId {
-            guard let pool = weak.pool else { continue }
-            for tab in pool.tabs {
-                let idle = now.timeIntervalSince(tab.lastActivityDate)
-                if !tab.inUse {
-                    if idleVictim == nil || idle > idleVictim!.idle {
-                        idleVictim = (pool, tab.id, idle)
-                    }
-                } else {
-                    if busyVictim == nil || idle > busyVictim!.idle {
-                        busyVictim = (pool, tab.id, idle)
-                    }
-                }
-            }
-        }
-        if let v = idleVictim {
-            registryLogger.info("Global cap (\(Self.globalTabCap)) reached — evicting idle tab \(v.tabId) from sibling pool (idle \(String(format: "%.0f", v.idle))s) for requester")
-            v.pool.evictTabForRegistry(id: v.tabId)
-            return true
-        }
-        if let v = busyVictim {
-            registryLogger.info("Global cap (\(Self.globalTabCap)) reached and no idle siblings — preempting in-use tab \(v.tabId) (idle \(String(format: "%.0f", v.idle))s) for requester")
-            v.pool.preemptTabForRegistry(id: v.tabId)
-            return true
-        }
-        registryLogger.info("Global cap (\(Self.globalTabCap)) reached and no sibling tabs to evict — denying slot")
-        return false
-    }
-
-    /// On memory warning, evict every non-inUse tab across all pools. Tabs
-    /// the agent is actively driving stay alive so in-flight actions don't
-    /// fail mid-step.
-    private func handleMemoryWarning() {
-        compactPools()
-        var evicted = 0
-        for weak in pools.values {
-            guard let pool = weak.pool else { continue }
-            evicted += pool.evictAllIdleForMemoryWarning()
-        }
-        if evicted > 0 {
-            registryLogger.info("Memory warning — evicted \(evicted) idle tab(s) across \(self.pools.count) pool(s)")
-        }
-    }
-
-    struct TabSnapshot {
-        let sessionId: String
-        let tabId: Int
-        let url: String
-        let title: String
-        let isLoading: Bool
-        let inUse: Bool
-        let lastActivityAgo: TimeInterval
-    }
-
-    func allTabSnapshots() -> [TabSnapshot] {
-        compactPools()
-        let now = Date()
-        var result: [TabSnapshot] = []
-        for weak in pools.values {
-            guard let pool = weak.pool else { continue }
-            let sid = String((pool.sessionId ?? "unknown").prefix(8))
-            for tab in pool.tabs {
-                result.append(TabSnapshot(
-                    sessionId: sid,
-                    tabId: tab.id,
-                    url: String(tab.manager.currentURL.prefix(100)),
-                    title: String(tab.manager.pageTitle.prefix(100)),
-                    isLoading: tab.manager.isLoading,
-                    inUse: tab.inUse,
-                    lastActivityAgo: now.timeIntervalSince(tab.lastActivityDate)
-                ))
-            }
-        }
-        return result
-    }
-
-    private func compactPools() {
-        pools = pools.filter { $0.value.pool != nil }
-    }
-
-    /// [BrowserToolDiag] Teach BrowserResourceMonitor how to tell whether a tab's
-    /// WebContent process is still alive, without it having to reach into the
-    /// browser layer. Installed on the registry (a single instance spanning every
-    /// pool) rather than per-pool, since a per-pool closure would just overwrite
-    /// its predecessor on the shared monitor.
-    ///
-    /// A killed WebContent leaves its WKWebView blank — url nil, title empty — so
-    /// a blank view under a still-pending action is our only in-app evidence that
-    /// the process died silently (its termination callback is documented as
-    /// unreliable when it dies mid-render). We read the live WKWebView, not the
-    /// manager's cached `currentURL`, because that cache keeps the last known
-    /// value and would mask the very blanking we're testing for.
-    private func installLivenessProbe() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in BrowserTabPoolRegistry.shared.handleMemoryWarning() }
+        })
+        observers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in BrowserTabPoolRegistry.shared.pauseMaintenance() }
+        })
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in BrowserTabPoolRegistry.shared.resumeMaintenance() }
+        })
         BrowserResourceMonitor.shared.livenessProbe = { [weak self] tabId in
             guard let self else { return nil }
-            self.compactPools()
-            for weak in self.pools.values {
-                guard let pool = weak.pool,
-                      let tab = pool.tabs.first(where: { $0.id == tabId }) else { continue }
-                let webView = tab.manager.webView
-                return BrowserResourceMonitor.WebContentLiveness(
-                    hasURL: webView.url != nil,
-                    hasTitle: !(webView.title ?? "").isEmpty
-                )
+            for pool in self.allPools {
+                guard let tab = pool.tabs.first(where: { $0.id == tabId }) else { continue }
+                guard pool.allowsDiagnostics(.diagnostics) else { return nil }
+                return .init(hasURL: tab.manager.webView.url != nil, hasTitle: !(tab.manager.webView.title ?? "").isEmpty)
             }
             return nil
         }
     }
+    private var policy: BrowserLeasePolicy { BrowserLeasePolicy.shared }
+    private var allPools: [BrowserTabPool] { compactPools(); return pools.values.compactMap(\.pool) }
+    func register(_ pool: BrowserTabPool) { pools[ObjectIdentifier(pool)] = WeakPool(pool: pool); rescheduleMaintenance() }
+    func unregister(_ pool: BrowserTabPool) { pools.removeValue(forKey: ObjectIdentifier(pool)); rescheduleMaintenance() }
+    func totalLiveTabs() -> Int { allPools.reduce(0) { $0 + $1.tabs.count } }
+    private func compactPools() { pools = pools.filter { $0.value.pool != nil } }
+
+    func rescheduleMaintenance() {
+        wakeTask?.cancel(); wakeTask = nil
+        guard let due = policy.nextMaintenanceDeadline(at: Date()) else { return }
+        let ns = UInt64(min(max(0, due.timeIntervalSinceNow), 24 * 3600) * 1_000_000_000)
+        wakeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: ns) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.wakeTask = nil
+            let now = Date()
+            for item in self?.policy.idleCandidates(at: now) ?? [] {
+                self?.allPools.first(where: { $0.poolID == item.tab.poolID })?.expireIdleTab(item, at: now)
+            }
+            self?.rescheduleMaintenance()
+        }
+    }
+    private func pauseMaintenance() { wakeTask?.cancel(); wakeTask = nil; policy.pauseMaintenance() }
+    private func resumeMaintenance() {
+        let now = Date()
+        for item in policy.resumeMaintenance(at: now) {
+            allPools.first(where: { $0.poolID == item.tab.poolID })?.expireIdleTab(item, at: now)
+        }
+        rescheduleMaintenance()
+    }
+    func refreshIdleTimeout() { rescheduleMaintenance() }
+
+    @discardableResult
+    func requestSlot(for requester: BrowserTabPool) -> Bool {
+        let now = Date()
+        if policy.totalTabs < Self.globalTabCap { return true }
+        guard let victim = policy.evictionVictim(for: requester.poolID, at: now),
+              let owner = allPools.first(where: { $0.poolID == victim.tab.poolID }),
+              owner.evictIdleForCapacity(victim, at: now) else { return false }
+        return true
+    }
+    private func handleMemoryWarning() {
+        let now = Date(); var count = 0
+        for item in policy.memoryPressureCandidates(at: now) {
+            guard let pool = allPools.first(where: { $0.poolID == item.tab.poolID }) else { continue }
+            if pool.expireIdleTab(item, at: now, reason: .memoryPressure) { count += 1 }
+        }
+        if count > 0 { registryLogger.info("Memory warning — evicted \(count) idle tab(s)") }
+        rescheduleMaintenance()
+    }
+    struct TabSnapshot { let sessionId: String; let tabId: Int; let url: String; let title: String; let isLoading: Bool; let inUse: Bool; let lastActivityAgo: TimeInterval }
+    func allTabSnapshots() -> [TabSnapshot] {
+        let now = Date()
+        return allPools.flatMap { pool in
+            pool.tabs.map { tab in
+                // Crash diagnostics contain only opaque identities/counts, never
+                // URLs, titles, query strings or page content, even for ordinary.
+                return TabSnapshot(sessionId: pool.diagnosticsSessionLabel, tabId: tab.id,
+                    url: "", title: "",
+                    isLoading: tab.manager.isLoading, inUse: pool.isTabInUse(tab, at: now),
+                    lastActivityAgo: now.timeIntervalSince(pool.lastActivity(for: tab)))
+            }
+        }
+    }
+}
+
+private extension BrowserLeasePolicy {
+    static let shared = BrowserLeasePolicy(capacity: BrowserTabPoolRegistry.globalTabCap)
 }
 
 @MainActor
@@ -197,45 +125,63 @@ final class BrowserTabPool: ObservableObject {
     static weak var debugInstance: BrowserTabPool?
     #endif
 
-    /// How long an idle tab survives before its WKWebView is destroyed (seconds).
-    static let idleTimeout: TimeInterval = 15 * 60  // 15 minutes
+    /// Default is 15 minutes; the Settings key below applies to all idle tabs.
+    static let idleTimeout: TimeInterval = BrowserLeasePolicy.defaultIdleTimeout
+    static let idleTimeoutKey = "BrowserIdleTabTimeoutSeconds"
+    static let idleTimeoutPresets: [TimeInterval] = [5 * 60, 15 * 60, 30 * 60, 60 * 60]
+    var currentIdleTimeout: TimeInterval { policy.idleTimeout }
 
-    /// How often to check for idle tabs (seconds).
-    private static let idleCheckInterval: TimeInterval = 60
+    func setIdleTimeout(seconds: TimeInterval) {
+        guard let valid = BrowserLeasePolicy.validTimeout(seconds), policy.setIdleTimeout(valid) else { return }
+        UserDefaults.standard.set(valid, forKey: Self.idleTimeoutKey)
+        BrowserTabPoolRegistry.shared.refreshIdleTimeout()
+    }
+
+    /// Settings is a single shared value. The next maintenance decision is
+    /// derived again from each tab's real idle start, not from the edit time.
+    func setIdleTimeout(minutes: Int) {
+        setIdleTimeout(seconds: TimeInterval(minutes * 60))
+    }
+
+    private static func storedIdleTimeout() -> TimeInterval {
+        let raw = UserDefaults.standard.double(forKey: idleTimeoutKey)
+        let validated = BrowserLeasePolicy.validTimeout(raw) ?? Self.idleTimeout
+        return validated
+    }
+    let poolID = UUID().uuidString
+    let browserPrivacyMode: BrowserPrivacyMode
+    private let privacyIsValid: () -> Bool
+    private var nextTabGeneration: UInt64 = 0
+    private var tabGenerations: [Int: UInt64] = [:]
+    private var transferTokens: [ObjectIdentifier: BrowserLeaseToken] = [:]
+    private var policy: BrowserLeasePolicy { BrowserLeasePolicy.shared }
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var lifecycleObservation: AnyCancellable?
+    private var isVisible: Bool = false
+    private var sheetPresentationDepth = 0
+    private let ephemeralWebsiteDataStore: WKWebsiteDataStore?
 
     struct Tab: Identifiable {
         let id: Int
         let manager: BrowserUseManager
-        /// True while a browser action is executing on this tab AND through a
-        /// 15-second grace window after it completes. Implicit-tab requests
-        /// (input.tabId == nil) skip a tab that's `inUse` — fanning out to a
-        /// fresh tab when capacity allows — so back-to-back navigates can't
-        /// land on tab 0 mid-load and stomp each other. The grace is re-armed
-        /// by every subsequent action against this same tab (typically via
-        /// explicit tab_id), so the agent's own follow-up reads/scrolls stay
-        /// on its tab while another agent's fresh `navigate` fans out.
-        /// [T-browser-implicit-tab-inuse-until-load-ios]
+        /// Legacy stored values are ignored; a live lease or its post-action
+        /// grace is the only authority for this read-only compatibility view.
         var inUse: Bool = false
-        /// Outstanding Task that will flip `inUse` back to false at the end of
-        /// the current grace window. Each new completion cancels the previous
-        /// task and arms a fresh 15-second timer.
-        var graceExpiryTask: Task<Void, Never>? = nil
-        /// When this tab was last actively used (action executed or released).
         var lastActivityDate: Date = Date()
+        var generation: UInt64
+        init(id: Int, manager: BrowserUseManager, inUse: Bool = false, generation: UInt64 = 1) {
+            self.id = id
+            self.manager = manager
+            self.generation = generation
+        }
     }
 
     /// Grace window kept after each action completes — see `Tab.inUse`.
     /// Matches the user's spec for #594 ("15s grace, re-armed on every action").
     static let postActionGraceSeconds: TimeInterval = 15
 
-    /// URLs saved from evicted tabs, keyed by tab ID, for restoration on next use.
+    /// Normal sessions only. Private tabs never read/write this map.
     private var savedURLs: [Int: String] = [:]
-
-    /// Tab IDs that the registry preempted while still inUse. Each entry
-    /// fires one "tab was reclaimed, please retry" error on the next
-    /// `execute(action:)` for that tab and is then cleared. The agent's
-    /// retry will go through `acquireTab` again, restoring the URL.
-    private var preemptedTabIds: Set<Int> = []
 
     // MARK: - Per-tab serialization (T-browser-use-per-tab-serial-ios)
 
@@ -266,18 +212,9 @@ final class BrowserTabPool: ObservableObject {
     /// be ahead in a tab's queue is the same caller's previous action.
     private static let serialWaitTimeout: TimeInterval = 20
 
-    @Published var tabs: [Tab] = [] {
-        didSet {
-            // Every cached conversation has a pool, even if it has never
-            // browsed. No tabs means nothing to reclaim and no timer needed.
-            if tabs.isEmpty {
-                idleTimer?.invalidate()
-                idleTimer = nil
-            } else if idleTimer == nil {
-                startIdleTimer()
-            }
-        }
-    }
+    /// Observation only. All timers are derived by the registry's single
+    /// lease registry; removing a tab tears down its native manager first.
+    @Published var tabs: [Tab] = []
     // [T-p2-shared-workspace] One pool can now serve a parent agent and its
     // helpers. Each agent (`owner` = its session id) keeps its own default
     // tab, so an implicit-tab action from one agent never lands on the tab
@@ -353,7 +290,10 @@ final class BrowserTabPool: ObservableObject {
     }
 
     @Published var selectedTabId: Int = 0 {
-        didSet { rebindLoadingObservation() }
+        didSet {
+            rebindLoadingObservation()
+            if oldValue != selectedTabId, isVisible { refreshSelectedTabVisibility() }
+        }
     }
     /// The GLOBAL default profile (Browser Settings / minis-config), as this
     /// pool last read it from UserDefaults. It decides what a tab is CREATED
@@ -385,17 +325,14 @@ final class BrowserTabPool: ObservableObject {
     private static let viewportWidthKey = "BrowserCustomViewportWidth"
     private static let viewportHeightKey = "BrowserCustomViewportHeight"
 
-    /// Session ID for disk persistence. Set by AIChatViewModel.
+    /// Ordinary session id for its existing recovery file. A private pool only
+    /// retains the captured identity; it never uses it as a persistence key.
     var sessionId: String? {
         didSet {
-            if let sessionId, sessionId != oldValue {
-                loadPersistedURLs()
-            }
+            guard browserPrivacyMode.isOrdinary, privacyIsValid(), let sessionId, sessionId != oldValue else { return }
+            loadPersistedURLs()
         }
     }
-
-    /// Timer that periodically evicts idle tabs.
-    private var idleTimer: Timer?
     private var loadingObservation: AnyCancellable?
 
     /// Whether the active tab's webview is currently loading a page.
@@ -403,7 +340,8 @@ final class BrowserTabPool: ObservableObject {
 
     /// Whether the agent is actively executing a browser action on any tab.
     var isAgentBrowsing: Bool {
-        tabs.contains { $0.inUse }
+        let now = Date()
+        return tabs.contains { isTabInUse($0, at: now) }
     }
 
     /// The manager for the currently selected UI tab.
@@ -435,26 +373,236 @@ final class BrowserTabPool: ObservableObject {
         return stopped
     }
 
-    init() {
-        // Restore the persisted UA preference and global custom viewport
-        // (0 = not set → fall back to UA).
+    /// Fail closed for an unknown/expired/advanced handle. Ordinary callers
+    /// keep the default persistent handle; runtime creates private pools only
+    /// with the frozen session handle and its validity closure.
+    init(privacy: BrowserPrivacyMode = .ordinary(SessionHandle(id: "legacy-browser")),
+         validatePrivacy: @escaping () -> Bool = { true }) {
+        self.browserPrivacyMode = privacy
+        self.privacyIsValid = validatePrivacy
+        self.ephemeralWebsiteDataStore = privacy.isEphemeral ? .nonPersistent() : nil
+        _ = policy.setIdleTimeout(Self.storedIdleTimeout())
         syncGlobalDefaultsFromStore()
         BrowserTabPoolRegistry.shared.register(self)
+        let nc = NotificationCenter.default
+        notificationObservers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.setBrowserVisible(false) }
+        })
+        notificationObservers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.setBrowserVisible(false) }
+        })
+        notificationObservers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refreshVisibilityFromLifecycle() }
+        })
         #if DEBUG
         Self.debugInstance = self
         #endif
     }
 
     deinit {
-        idleTimer?.invalidate()
-        // Registry holds a weak ref and lazily compacts stale entries on
-        // every operation, so we don't need to unregister explicitly here
-        // (deinit is nonisolated; hopping to MainActor isn't safe).
+        notificationObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    // MARK: - R20 lease/domain boundary
+
+    /// Safe metadata for diagnostics, without a URL, title, or real id.
+    func allowsDiagnostics(_ action: BrowserPrivacyAction) -> Bool {
+        BrowserPrivacyPolicy.allows(action, mode: browserPrivacyMode) && privacyIsValid()
+    }
+
+    func allowsBrowserAction(_ action: BrowserPrivacyAction) -> Bool {
+        privacyIsValid() && BrowserPrivacyPolicy.allows(browserPrivacyMode, revoked: false, expired: false,
+            generationCurrent: privacyIsValid(), nativeIsolation: browserPrivacyMode.isEphemeral ? .ephemeralNonPersistent : .ordinaryDefault)
+            && BrowserPrivacyPolicy.allows(action, mode: browserPrivacyMode)
+    }
+
+    var diagnosticsSessionLabel: String {
+        guard browserPrivacyMode.isOrdinary else { return "private" }
+        return String((sessionId ?? "unknown").prefix(8))
+    }
+
+    var hasActiveBrowserView: Bool { isVisible }
+
+    func setBrowserVisible(_ visible: Bool) {
+        guard privacyIsValid() else {
+            isVisible = false
+            if !tabs.isEmpty { teardownAllTabs() }
+            return
+        }
+        guard visible != isVisible else { return }
+        isVisible = visible
+        if visible {
+            refreshSelectedTabVisibility()
+        } else {
+            let now = Date()
+            for tab in tabs {
+                for role in [BrowserLeaseRole.visible, .userTakeover] where policy.hasRole(role, poolID: poolID, tabID: tab.id, generation: tab.generation, at: now) {
+                    if case .granted(let token) = policy.acquire(poolID: poolID, tabID: tab.id, generation: tab.generation, role: role, at: now) {
+                        _ = policy.release(token, at: now)
+                    }
+                }
+            }
+        }
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+    }
+
+    private func releaseVisibleRoles(except tabId: Int?, at now: Date) {
+        for tab in tabs where tab.id != tabId && policy.hasRole(.visible, poolID: poolID, tabID: tab.id, generation: tab.generation, at: now) {
+            if case .granted(let token) = policy.acquire(poolID: poolID, tabID: tab.id, generation: tab.generation, role: .visible, at: now) {
+                _ = policy.release(token, at: now)
+            }
+        }
+    }
+
+    private func refreshVisibilityFromLifecycle() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        refreshSelectedTabVisibility()
+    }
+
+    private func refreshSelectedTabVisibility() {
+        guard isVisible else { return }
+        let now = Date()
+        for tab in tabs where policy.hasRole(.visible, poolID: poolID, tabID: tab.id, generation: tab.generation, at: now) {
+            if case .granted(let token) = policy.acquire(poolID: poolID, tabID: tab.id, generation: tab.generation, role: .visible, at: now) {
+                _ = policy.release(token, at: now)
+            }
+        }
+        if let id = tabs.first(where: { $0.id == selectedTabId })?.id ?? tabs.first?.id {
+            releaseVisibleRoles(except: id, at: now)
+            _ = acquireRole(.visible, forTab: id, at: now)
+        }
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+    }
+
+    /// The owning sheet calls this onAppear and onDisappear. It is separate
+    /// from the UI's local `tookOver` flag: the lifecycle registry owns the
+    /// durable protection until the sheet really leaves or the tab changes.
+    func noteBrowserSheetPresented(_ presented: Bool) {
+        guard privacyIsValid() else { isVisible = false; if !tabs.isEmpty { teardownAllTabs() }; return }
+        if presented {
+            sheetPresentationDepth += 1
+            if !isVisible { setBrowserVisible(true) }
+        } else {
+            sheetPresentationDepth = max(0, sheetPresentationDepth - 1)
+            if sheetPresentationDepth == 0 { setBrowserVisible(false) }
+        }
+    }
+
+    /// User takeover is a protective role, not a single boolean that can be
+    /// accidentally cleared by the agent's completion callback. Keep the
+    /// token id in the policy so repeated notifications are idempotent.
+    func beginUserTakeover(tabId: Int? = nil) -> BrowserLeaseToken? {
+        let id = tabId ?? selectedTabId
+        if case .granted(let token) = acquireRole(.userTakeover, forTab: id) { return token }
+        return nil
+    }
+
+    func endUserTakeover(tabId: Int? = nil) {
+        let id = tabId ?? selectedTabId
+        guard let tab = tabs.first(where: { $0.id == id }),
+              case .granted(let token) = policy.acquire(poolID: poolID, tabID: id, generation: tab.generation, role: .userTakeover, at: Date()) else { return }
+        _ = policy.release(token, at: Date())
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+    }
+
+    private func acquireRole(_ role: BrowserLeaseRole, forTab id: Int, at now: Date = Date()) -> BrowserLeaseGrant {
+        guard privacyIsValid(), let tab = tabs.first(where: { $0.id == id }) else { return .unavailable }
+        let grant = policy.acquire(poolID: poolID, tabID: id, generation: tab.generation, role: role, at: now)
+        if case .granted = grant { BrowserTabPoolRegistry.shared.rescheduleMaintenance() }
+        return grant
+    }
+
+    func isTabInUse(_ tab: Tab, at now: Date = Date()) -> Bool {
+        policy.isAgentInUse(poolID: poolID, tabID: tab.id, generation: tab.generation, at: now)
+    }
+
+    func lastActivity(for tab: Tab) -> Date {
+        let idle = policy.idleDeadline(poolID: poolID, tabID: tab.id, generation: tab.generation) ?? tab.lastActivityDate
+        return idle.addingTimeInterval(-policy.idleTimeout)
+    }
+
+    private func attachTab(manager: BrowserUseManager, id: Int) -> Tab {
+        nextTabGeneration &+= 1
+        if nextTabGeneration == 0 { nextTabGeneration = 1 }
+        let generation = nextTabGeneration
+        manager.onRuntimeRevoked = { [weak self] in self?.teardownAllTabs() }
+        manager.configureRuntimeGate { [weak self, weak manager] in
+            guard let self, let manager else { return false }
+            return self.privacyIsValid() && self.tabs.contains { $0.manager === manager && $0.id == id }
+        }
+        guard policy.registerTab(poolID: poolID, tabID: id, generation: generation, at: Date()) != nil else {
+            manager.tearDownBrowserResources()
+            return Tab(id: id, manager: manager, generation: 0)
+        }
+        tabGenerations[id] = generation
+        manager.onDownloadTransferChange = { [weak self, weak manager] active, downloadID in
+            guard let self, let manager, let tab = self.tabs.first(where: { $0.manager === manager }) else { return }
+            _ = self.updateTransfer(for: tab.id, downloadID: downloadID, active: active)
+        }
+        manager.onWebViewReplaced = { [weak self] in
+            guard let self else { return }
+            if let viewKey = self.policy.rotateView(poolID: self.poolID, tabID: id, at: Date()),
+               let index = self.tabs.firstIndex(where: { $0.id == id }) {
+                self.tabs[index].generation = viewKey.generation
+                let refreshed = self.tabs[index]
+                self.tabs[index] = refreshed
+                if self.isVisible { self.refreshSelectedTabVisibility() }
+            }
+            BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        }
+        return Tab(id: id, manager: manager, generation: generation)
+    }
+
+    /// Necessary file transfers keep the tab alive across action completion.
+    /// Wired from the manager's download delegate lifecycle.
+    @discardableResult
+    func updateTransfer(for tabId: Int, downloadID: ObjectIdentifier, active: Bool) -> BrowserLeaseToken? {
+        guard let tab = tabs.first(where: { $0.id == tabId }) else { return nil }
+        if active {
+            guard transferTokens[downloadID] == nil,
+                  case .granted(let token) = policy.acquire(poolID: poolID, tabID: tabId, generation: tab.generation, role: .transfer, at: Date()) else { return nil }
+            transferTokens[downloadID] = token
+            BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+            return token
+        }
+        guard let token = transferTokens.removeValue(forKey: downloadID) else { return nil }
+        _ = policy.release(token, at: Date())
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        return token
+    }
+
+    /// Stop all new work and revoke a destroyed/expired session. This is called
+    /// by the owner when its SessionHandle is no longer valid; it never calls
+    /// deletePersistedData or clears ordinary cookies.
+    func teardownAllTabs() {
+        for tab in tabs {
+            let id = tab.id
+            let gen = tab.generation
+            if let abort = inFlightAborts[id] { abort.abort() }
+            policy.removeTab(poolID: poolID, tabID: id, generation: gen)
+            transferTokens = transferTokens.filter { $0.value.tab.poolID != poolID || $0.value.tab.tabID != id }
+            tab.manager.tearDownBrowserResources(erasePrivateStore: false)
+            tabGenerations.removeValue(forKey: id)
+        }
+        tabs.removeAll()
+        savedURLs.removeAll()
+        tabOwner.removeAll()
+        lastTabByOwner.removeAll()
+        loadingObservation?.cancel()
+        loadingObservation = nil
+        isBrowserLoading = false
+        tabSlots.removeAll()
+        transferTokens.removeAll()
+        if let store = ephemeralWebsiteDataStore {
+            store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+        }
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
     }
 
     /// Re-subscribe to the active manager's `isLoading` so `isBrowserLoading` stays in sync.
     private func rebindLoadingObservation() {
         loadingObservation?.cancel()
+        refreshSelectedTabVisibility()
         guard let mgr = activeManager else {
             isBrowserLoading = false
             return
@@ -469,46 +617,47 @@ final class BrowserTabPool: ObservableObject {
 
     // MARK: - Tab Lifecycle
 
-    /// Acquire or create a tab for agent use. Returns the tab ID and marks it inUse.
+    /// Compatibility entry point. It no longer creates a tab while ignoring a
+    /// full registry; the tool path uses `execute`'s busy result instead.
     func acquireTab() -> Int {
-        // If tab 0 exists and is available, use it
-        if let idx = tabs.firstIndex(where: { $0.id == 0 }) {
-            tabs[idx].inUse = true
-            tabs[idx].lastActivityDate = Date()
-            return 0
-        }
-        // Otherwise create tab 0, restoring saved URL if available.
-        // Ask the registry for a global slot — may evict an idle tab in
-        // another session's pool. If denied (everyone is busy), we still
-        // create the tab: the agent needs *some* surface to act on, and
-        // failing here would surface as an unrecoverable tool error.
-        BrowserTabPoolRegistry.shared.requestSlot(for: self)
-        let manager = makeManager()
-        let tab = Tab(id: 0, manager: manager, inUse: true)
-        tabs.append(tab)
-        selectedTabId = 0
-        restoreSavedURL(for: 0, manager: manager)
-        logger.info("Created tab 0")
-        return 0
+        if let tab = tabs.first(where: { $0.id == 0 }), !isTabInUse(tab) { return 0 }
+        if tabs.contains(where: { $0.id == 0 }) { return 0 }
+        return createTabWithCapacity(url: nil, owner: nil, select: true)?.tabId ?? 0
     }
 
-    /// Ensure tab 0 exists for UI display without marking it as agent-busy.
-    func ensureTabForUI() {
-        if !tabs.contains(where: { $0.id == 0 }) {
-            // Pure UI prefetch — if we're at the global cap and can't evict
-            // anyone, skip the prefetch. The user can still tap to create
-            // it via acquireTab/newTab, which prioritise creation.
-            guard BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
-                logger.info("Skipping UI prefetch tab — global cap reached and no idle siblings to evict")
-                return
-            }
-            let manager = makeManager()
-            let tab = Tab(id: 0, manager: manager, inUse: false)
-            tabs.append(tab)
-            selectedTabId = 0
-            restoreSavedURL(for: 0, manager: manager)
-            logger.info("Created tab 0 for UI")
+    private func createTabWithCapacity(url: String?, owner: String?, select: Bool) -> BrowserActionResult? {
+        guard privacyIsValid(), tabs.count < effectiveMaxTabs(requestingOwner: owner) else {
+            return .error("Browser is busy: its tab capacity is full or this session is no longer available. Retry after a tab closes.")
         }
+        guard BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
+            return .error("Browser is busy: the shared tab capacity is full with active or visible tabs. Retry shortly without closing another session's work.")
+        }
+        let nextId = (tabs.map(\.id).max() ?? -1) + 1
+        let manager = makeManager()
+        let tab = attachTab(manager: manager, id: nextId)
+        guard tab.generation > 0 else {
+            return .error("Browser is busy: no lease slot is available. Retry shortly.")
+        }
+        tabs.append(tab)
+        if select { selectedTabId = nextId }
+        if let owner { tabOwner[nextId] = owner; lastTabByOwner[owner] = nextId }
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            guard allowsBrowserAction(.navigate) else { return .error("This browser session cannot navigate.") }
+            manager.loadURL(trimmed)
+        } else if browserPrivacyMode.isOrdinary {
+            restoreSavedURL(for: nextId, manager: manager)
+        }
+        // Do not put URLs or titles in persistent logs, including ordinary mode.
+        logger.info("Created browser tab id=\(nextId) total=\(self.tabs.count)")
+        let suffix = trimmed?.isEmpty == false ? " at \(trimmed!)" : ""
+        return BrowserActionResult(text: "Opened new tab \(nextId)\(suffix). You now have \(tabs.count) tab(s). Use tab_id: \(nextId) to target this tab.", tabId: nextId)
+    }
+
+    /// Ensure tab 0 exists for user-facing display without marking it as busy.
+    func ensureTabForUI() {
+        guard privacyIsValid(), !tabs.contains(where: { $0.id == 0 }) else { return }
+        _ = createTabWithCapacity(url: nil, owner: nil, select: true)
     }
 
     /// Create a new tab (up to maxTabs). Returns a result with the new tab ID or an error.
@@ -522,37 +671,13 @@ final class BrowserTabPool: ObservableObject {
         let ceiling = effectiveMaxTabs(requestingOwner: owner)
         guard tabs.count < ceiling else {
             return isPrivileged(owner)
-                ? .error("Maximum of \(ceiling) tabs reached. Close a tab first with close_tab.")
-                : .error("The browser is at its tab limit right now (\(ceiling)). Reuse one of your own tabs, or close_tab one of yours and retry.")
+                ? .error("Browser is busy: maximum of \(ceiling) tabs reached. Close a tab or retry shortly.")
+                : .error("Browser is busy: your tab limit is \(ceiling). Reuse your own tab or retry after a tab closes.")
         }
-        // Try to make room globally. Unlike acquireTab, newTab is an
-        // explicit "open another" — falling back to "load in current tab"
-        // would be more confusing than a clear error, so refuse on denial.
-        guard BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
-            return .error("Browser memory cap reached across all sessions (\(BrowserTabPoolRegistry.globalTabCap) tabs). Close a tab here or in another session first.")
+        guard let created = createTabWithCapacity(url: url, owner: owner, select: true) else {
+            return .error("Browser is busy: no tab can be created right now. Retry shortly.")
         }
-        let nextId = (tabs.map(\.id).max() ?? -1) + 1
-        let manager = makeManager()
-        let tab = Tab(id: nextId, manager: manager, inUse: true)
-        tabs.append(tab)
-        selectedTabId = nextId
-        if let owner { tabOwner[nextId] = owner; lastTabByOwner[owner] = nextId }
-        // If the agent supplied a URL with new_tab, load it. Previously the
-        // url was silently dropped (the tool said "Opened new tab 0" but the
-        // tab was blank) — restoreSavedURL only fires for tabs that had a
-        // persisted URL, which a brand-new tab never has.
-        // [T-ios-new-tab-url-dropped]
-        let trimmedUrl = url?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let loadUrl = trimmedUrl, !loadUrl.isEmpty {
-            manager.loadURL(loadUrl)
-        } else {
-            restoreSavedURL(for: nextId, manager: manager)
-        }
-        logger.info("Created new tab \(nextId), total: \(self.tabs.count)")
-        let urlSuffix = (trimmedUrl?.isEmpty == false) ? " at \(trimmedUrl!)" : ""
-        return BrowserActionResult(
-            text: "Opened new tab \(nextId)\(urlSuffix). You now have \(tabs.count) tab(s). Use tab_id: \(nextId) to target this tab.",
-            tabId: nextId)
+        return created
     }
 
     /// Open a URL in a new tab, or in the current tab if at max capacity.
@@ -572,37 +697,29 @@ final class BrowserTabPool: ObservableObject {
     /// WebKit will automatically load the navigation into the returned WKWebView.
     @discardableResult
     func openWithConfiguration(_ configuration: WKWebViewConfiguration, url: URL?) -> WKWebView? {
-        guard tabs.count < Self.maxTabs else {
-            // At capacity — load in current tab instead
-            if let url {
-                activeManager?.loadURL(url.absoluteString)
-            }
-            return nil
-        }
-        // Apply the same global gate as newTab. window.open opened by JS
-        // is rare enough that returning nil (= cancel the popup) is the
-        // least-bad outcome when memory is tight.
-        guard BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
-            logger.info("Suppressing window.open popup — global tab cap reached")
-            if let url {
-                activeManager?.loadURL(url.absoluteString)
-            }
+        // Never transplant an opener's cookies/configuration into another
+        // domain. Reject a cross-domain popup and never silently navigate the
+        // opener's current tab as a substitute.
+        guard privacyIsValid(), allowsBrowserAction(.windowOpen), tabs.count < Self.maxTabs,
+              url.map({ browserPrivacyMode.isOrdinary || BrowserPrivacyPolicy.isWebScheme($0.absoluteString) }) ?? true,
+              BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
+            logger.info("Suppressing window.open: domain boundary or tab capacity")
             return nil
         }
         let nextId = (tabs.map(\.id).max() ?? -1) + 1
-        // A popup is a new tab like any other: it starts from the global
-        // default as it stands now, not from what this pool read at init.
         syncGlobalDefaultsFromStore()
         let ua = resolvedUserAgentString()
         let vp = resolvedViewportSize()
         let manager = BrowserUseManager(profile: userAgentProfile, customString: ua,
                                         configuration: configuration,
-                                        viewportWidth: vp.width, viewportHeight: vp.height)
-        wireManager(manager)
-        let tab = Tab(id: nextId, manager: manager, inUse: false)
+                                        viewportWidth: vp.width, viewportHeight: vp.height,
+                                        browserPrivacy: browserPrivacyMode,
+                                        ephemeralStore: ephemeralWebsiteDataStore)
+        let tab = attachTab(manager: manager, id: nextId)
+        guard tab.generation > 0 else { return nil }
         tabs.append(tab)
         selectedTabId = nextId
-        logger.info("Created popup tab \(nextId) via window.open, total: \(self.tabs.count)")
+        logger.info("Created popup tab id=\(nextId) total=\(self.tabs.count)")
         return manager.webView
     }
 
@@ -613,24 +730,33 @@ final class BrowserTabPool: ObservableObject {
         }
     }
 
-    /// Close a specific tab and remove its WKWebView.
+    /// Close a specific tab and release its manager, delegates, observer and
+    /// exact-generation leases. A normal session can still restore a URL; a
+    /// private session never writes/removes a normal recovery file here.
     func closeTab(id: Int) -> BrowserActionResult {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else {
             return .error("No tab with id \(id)")
         }
-        // Don't save URL on explicit close — user intentionally closed it
+        let tab = tabs[idx]
         savedURLs.removeValue(forKey: id)
+        policy.removeTab(poolID: poolID, tabID: id, generation: tab.generation)
+        transferTokens = transferTokens.filter { $0.value.tab.poolID != poolID || $0.value.tab.tabID != id }
+        tabGenerations.removeValue(forKey: id)
+        if browserPrivacyMode.isOrdinary, privacyIsValid(), !tab.manager.currentURL.isEmpty {
+            savedURLs[id] = tab.manager.currentURL
+        }
+        tabSlots[id]?.cancelAllWaiters()
+        tabSlots.removeValue(forKey: id)
+        inFlightAborts.removeValue(forKey: id)
+        tab.manager.tearDownBrowserResources(erasePrivateStore: false)
         tabs.remove(at: idx)
         tabOwner.removeValue(forKey: id)
         for (o, t) in lastTabByOwner where t == id { lastTabByOwner.removeValue(forKey: o) }
-        logger.info("Closed tab \(id), remaining: \(self.tabs.count)")
-
-        // If the closed tab was selected, switch to another
-        if selectedTabId == id {
-            selectedTabId = tabs.first?.id ?? 0
-        }
-
+        if selectedTabId == id { selectedTabId = tabs.first?.id ?? 0 }
+        if isVisible { refreshSelectedTabVisibility() }
         persistURLs()
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        logger.info("Closed browser tab id=\(id) remaining=\(self.tabs.count)")
         return BrowserActionResult(text: "Closed tab \(id). \(tabs.count) tab(s) remaining.")
     }
 
@@ -672,6 +798,10 @@ final class BrowserTabPool: ObservableObject {
         if let current = tabSlots[tabId] {
             slot = current
             guard await slot.wait(nanoseconds: UInt64(Self.serialWaitTimeout * 1_000_000_000)) else { return nil }
+            if Task.isCancelled {
+                _ = slot.handoff()
+                return nil
+            }
         } else {
             slot = TabSlot()
             tabSlots[tabId] = slot
@@ -691,6 +821,7 @@ final class BrowserTabPool: ObservableObject {
             let id: UUID
             let result: CheckedContinuation<Bool, Never>
             let deadline: Task<Void, Never>
+            var cancelled = false
         }
         private var waiters: [Waiter] = []
         var waitingCount: Int { waiters.count }
@@ -714,17 +845,33 @@ final class BrowserTabPool: ObservableObject {
 
         private func remove(_ id: UUID) {
             guard let i = waiters.firstIndex(where: { $0.id == id }) else { return }
-            let waiter = waiters.remove(at: i)
+            var waiter = waiters.remove(at: i)
+            waiter.cancelled = true
             waiter.deadline.cancel()
             waiter.result.resume(returning: false)
         }
 
         func handoff() -> Bool {
-            guard !waiters.isEmpty else { return false }
-            let waiter = waiters.removeFirst()
-            waiter.deadline.cancel()
-            waiter.result.resume(returning: true)
-            return true
+            // Skip already-cancelled waiters: cancellation hops to MainActor, and
+            // the slot can release before that hop runs. Never hand a slot to a
+            // cancelled caller merely because its tombstone is still queued.
+            while !waiters.isEmpty {
+                let waiter = waiters.removeFirst()
+                waiter.deadline.cancel()
+                guard !waiter.cancelled else { continue }
+                waiter.result.resume(returning: true)
+                return true
+            }
+            return false
+        }
+
+        func cancelAllWaiters() {
+            while !waiters.isEmpty {
+                let waiter = waiters.removeFirst()
+                waiter.deadline.cancel()
+                waiter.cancelled = true
+                waiter.result.resume(returning: false)
+            }
         }
     }
 
@@ -758,27 +905,15 @@ final class BrowserTabPool: ObservableObject {
         owner: String? = nil
     ) async throws -> BrowserActionResult {
         let diagId = BrowserResourceMonitor.shared.actionWillStart(
-            action: input.action.rawValue,
-            url: input.url,
-            tabId: input.tabId
+            action: input.action.rawValue, url: nil, tabId: input.tabId
         )
+        // Action status is an enum/boolean only, never raw page errors or URLs.
         do {
             let result = try await executeInner(action: input, singleTab: singleTab, owner: owner)
-            BrowserResourceMonitor.shared.actionDidFinish(
-                diagId,
-                success: result.success,
-                // A failed action carries its reason in `text` — worth keeping,
-                // since a background-suspension failure will read differently
-                // from an ordinary page error.
-                error: result.success ? nil : result.text
-            )
+            BrowserResourceMonitor.shared.actionDidFinish(diagId, success: result.success, error: nil)
             return result
         } catch {
-            BrowserResourceMonitor.shared.actionDidFinish(
-                diagId,
-                success: false,
-                error: "throw: \(error.localizedDescription)"
-            )
+            BrowserResourceMonitor.shared.actionDidFinish(diagId, success: false, error: "cancelled-or-threw")
             throw error
         }
     }
@@ -793,6 +928,9 @@ final class BrowserTabPool: ObservableObject {
         let implicitDefault = preferredTab(for: owner) ?? selectedTabId
         logger.info("[PoolTiming] enter action=\(input.action.rawValue) tab_id=\(input.tabId.map(String.init) ?? "nil") singleTab=\(singleTab)")
 
+        guard privacyIsValid() else {
+            return .error("This browser session is no longer available. No page or file was changed.")
+        }
         // Handle tab management actions
         switch input.action {
         case .newTab:
@@ -857,7 +995,7 @@ final class BrowserTabPool: ObservableObject {
             // selected tab or another agent's.
             if let own = preferredTab(for: owner), mayUse(tabId: own, owner: owner) {
                 targetId = own
-            } else if let free = tabs.first(where: { !$0.inUse && tabOwner[$0.id] == owner }) {
+            } else if let free = tabs.first(where: { !isTabInUse($0) && tabOwner[$0.id] == owner }) {
                 targetId = free.id
             } else {
                 let created = newTab(url: nil, owner: owner)
@@ -871,9 +1009,6 @@ final class BrowserTabPool: ObservableObject {
             // never block on a serial slot to acquire one — just target the
             // tab the agent is already looking at.
             let probe = input.tabId ?? implicitDefault
-            if preemptedTabIds.remove(probe) != nil {
-                return .error("Browser tab \(probe) was reclaimed under memory pressure (another session needed the slot). Please retry — the page URL has been saved and will be restored.")
-            }
             targetId = tabs.contains(where: { $0.id == implicitDefault })
                 ? implicitDefault
                 : ensureDefaultTab()
@@ -882,9 +1017,6 @@ final class BrowserTabPool: ObservableObject {
             // notice if the requested-or-default id was just reclaimed.
             // The agent's retry of this same action will sail through.
             let probe = input.tabId ?? 0
-            if preemptedTabIds.remove(probe) != nil {
-                return .error("Browser tab \(probe) was reclaimed under memory pressure (another session needed the slot). Please retry — the page URL has been saved and will be restored.")
-            }
             // Implicit-tab content action: per spec [T-browser-implicit-tab-inuse-until-load-ios]
             // NEVER dispatch onto a tab that's still inUse (action in flight OR
             // within the 15s post-action grace). Otherwise back-to-back
@@ -909,7 +1041,7 @@ final class BrowserTabPool: ObservableObject {
                 // must not be navigated away by a helper's implicit open
                 // (device run 20:57 clobbered example.com with wikipedia).
                 if let freeTab = tabs.first(where: { t in
-                    !t.inUse && (owner == nil || tabOwner[t.id] == nil || tabOwner[t.id] == owner)
+                    !isTabInUse(t) && (owner == nil || tabOwner[t.id] == nil || tabOwner[t.id] == owner)
                 }) {
                     targetId = freeTab.id
                     // [T-browser-tab-reuse-silent-switch] We're about to REUSE an
@@ -924,49 +1056,43 @@ final class BrowserTabPool: ObservableObject {
                         reusedTabSwitch = (tabId: freeTab.id, oldURL: oldURL)
                     }
                 } else if tabs.count < effectiveMaxTabs(requestingOwner: owner),
-                          BrowserTabPoolRegistry.shared.requestSlot(for: self) {
-                    let nextId = (tabs.map(\.id).max() ?? -1) + 1
-                    let manager = makeManager()
-                    tabs.append(Tab(id: nextId, manager: manager, inUse: true))
-                    restoreSavedURL(for: nextId, manager: manager)
-                    logger.info("[SerialDiag] implicit-tab action — all existing tabs inUse (action/grace), fanned out to fresh tab \(nextId)")
+                          let created = createTabWithCapacity(url: nil, owner: nil, select: false),
+                          let nextId = created.tabId {
                     targetId = nextId
+                } else if tabs.isEmpty {
+                    return .error("Browser is busy: no tab can be opened right now. Retry shortly.")
                 } else {
-                    targetId = ensureDefaultTab()
+                    targetId = tabs.first(where: { $0.id == implicitDefault })?.id ?? tabs[0].id
                 }
             } else {
                 targetId = ensureDefaultTab()
             }
         }
-        if preemptedTabIds.remove(targetId) != nil {
-            return .error("Browser tab \(targetId) was reclaimed under memory pressure (another session needed the slot). Please retry — the page URL has been saved and will be restored.")
-        }
-        guard let idx = tabs.firstIndex(where: { $0.id == targetId }) else {
-            return .error("No tab with id \(targetId). Use list_tabs to see open tabs.")
-        }
-
         let tabResolvedMs = Int((CFAbsoluteTimeGetCurrent() - poolStart) * 1000)
         logger.info("[PoolTiming] tab_resolved elapsed=\(tabResolvedMs)ms targetId=\(targetId) action=\(input.action.rawValue)")
+        guard let initialTab = tabs.first(where: { $0.id == targetId }) else {
+            return .error("No tab with id \(targetId). Use list_tabs to see open tabs.")
+        }
+        let actionGeneration = initialTab.generation
 
-        // Mark in use, touch activity, and select for UI. inUse stays true
-        // through the post-action grace window — `armPostActionGrace` cancels
-        // any previous timer for this tab and arms a fresh 15s one. That
-        // window is what blocks back-to-back implicit-tab navigates from
-        // stomping each other on tab 0 (T-browser-implicit-tab-inuse-until-load-ios).
-        tabs[idx].inUse = true
-        tabs[idx].graceExpiryTask?.cancel()
-        tabs[idx].graceExpiryTask = nil
-        tabs[idx].lastActivityDate = Date()
+        // The action first waits as `.waiting`, then promotes the SAME logical
+        // lease only after it owns the serial slot. It never writes inUse early,
+        // and no grace runs while a second action is queued or executing.
+        guard case .granted(let waitingLease) = acquireRole(.waiting, forTab: targetId) else {
+            return .error("Browser is busy: tab \(targetId) has too many pending actions or is being operated by the user. Retry shortly.")
+        }
+        var executionLease: BrowserLeaseToken? = nil
+        defer {
+            if let executionLease { _ = policy.release(executionLease, at: Date()) }
+            else if case .released(let grace) = policy.release(waitingLease, at: Date()), grace != nil {
+                BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+            }
+            BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        }
         if isPrivileged(owner) { selectedTabId = targetId }
         if let owner {
             lastTabByOwner[owner] = targetId
             if tabOwner[targetId] == nil { tabOwner[targetId] = owner }
-        }
-        defer {
-            if let i = tabs.firstIndex(where: { $0.id == targetId }) {
-                tabs[i].lastActivityDate = Date()
-                armPostActionGrace(tabId: targetId)
-            }
         }
 
         // Session-scoped viewport override. --reset clears, otherwise set.
@@ -995,29 +1121,36 @@ final class BrowserTabPool: ObservableObject {
         // per-action browser timeout below (manager.execute), which is unchanged.
         let serialWaitStart = CFAbsoluteTimeGetCurrent()
         guard let releaseSerialSlot = await acquireSerialSlot(tabId: targetId) else {
-            try Task.checkCancellation()
             let serialWaitMs = Int((CFAbsoluteTimeGetCurrent() - serialWaitStart) * 1000)
             logger.info("[PoolTiming] serial_slot_timeout elapsed=\(serialWaitMs)ms tab=\(targetId) action=\(input.action.rawValue)")
-            return .error(AppLocalized("Multiple actions are operating on browser tab \(targetId) at the same time and it could not be acquired in time. Open a new tab (action: new_tab, or pass a different tab_id) and retry this action there so it can run in parallel."))
+            if Task.isCancelled { throw CancellationError() }
+            return .error("Browser is busy: tab \(targetId) is still in use. Retry shortly, or use a different tab.")
         }
         let serialAcquiredMs = Int((CFAbsoluteTimeGetCurrent() - serialWaitStart) * 1000)
         if serialAcquiredMs > 100 {
             logger.info("[PoolTiming] serial_slot_waited elapsed=\(serialAcquiredMs)ms tab=\(targetId)")
         }
         defer { releaseSerialSlot() }
-        try Task.checkCancellation()
-
-        // Re-resolve the tab by id — `idx` was computed before the serial-slot
-        // await, during which the tabs array may have changed (idle reclaim,
-        // close, registry preempt). Indexing the stale `idx` could trap.
         guard let liveIdx = tabs.firstIndex(where: { $0.id == targetId }) else {
             return .error("No tab with id \(targetId). Use list_tabs to see open tabs.")
         }
-
-        // Delegate to the tab's BrowserUseManager.
-        // Capture the manager reference before await — the tabs array may mutate
-        // (e.g. closeTab / idle reclaim / registry preempt) while we're suspended.
+        guard tabs[liveIdx].generation == actionGeneration else {
+            return .error("Browser tab \(targetId) was replaced or closed while waiting. Retry on the current tab.")
+        }
+        guard let executing = policy.promoteToExecuting(waitingLease, at: Date()) else {
+            return .error("Browser tab \(targetId) was replaced or closed while waiting. Retry on the current tab.")
+        }
+        executionLease = executing
+        if policy.hasRole(.executing, poolID: poolID, tabID: targetId, generation: tabs[liveIdx].generation, at: Date()) {
+            return .error("Browser is busy: the user has taken over tab \(targetId). Retry after they finish.")
+        }
         let manager = tabs[liveIdx].manager
+        guard manager.browserCanRun else {
+            return .error("This browser session is no longer available. No page or file was changed.")
+        }
+        if input.action == .getCookies, let error = privacyDeniedForExecution(.getCookies, manager: manager) { return error }
+        if input.action == .fetch, let error = privacyDeniedForExecution(.fetch, manager: manager) { return error }
+        if input.action == .screenshot, let error = privacyDeniedForExecution(.screenshot, manager: manager) { return error }
 
         // set_user_agent switches THIS tab and nothing else. Done here, inside
         // the tab's serial slot, so the WebView is not swapped under another
@@ -1040,22 +1173,14 @@ final class BrowserTabPool: ObservableObject {
             // tab id plus the reason, letting it decide whether to retry there.
             var r = try await withDeadOnTimeout(
                 targetId: targetId,
-                action: input.action.rawValue,
-                url: input.url ?? manager.currentURL
+                action: input.action.rawValue
             ) {
                 try await manager.execute(action: input)
             }
             let managerMs = Int((CFAbsoluteTimeGetCurrent() - managerStart) * 1000)
             logger.info("[PoolTiming] manager_execute_done elapsed=\(managerMs)ms tab=\(targetId) action=\(input.action.rawValue)")
-            // If the registry preempted this tab while we were awaiting,
-            // surface the friendly retry hint instead of whatever WebKit
-            // produced as the final state. Consume the flag so the agent's
-            // retry sails through.
-            if preemptedTabIds.remove(targetId) != nil {
-                return .error("Browser tab \(targetId) was reclaimed under memory pressure (another session needed the slot). Please retry — the page URL has been saved and will be restored.")
-            }
             let pageURL = manager.webView.url?.absoluteString ?? manager.currentURL
-            if !pageURL.isEmpty {
+            if BrowserPrivacyPolicy.canReturnURLToCaller(browserPrivacyMode), !pageURL.isEmpty {
                 r.pageURL = pageURL
             }
             // Stamp the verified targetId — NOT selectedTabId or anything else
@@ -1069,7 +1194,11 @@ final class BrowserTabPool: ObservableObject {
             // the model updates its mental model (tab N is now this URL, no longer
             // the old one) rather than operating on stale assumptions.
             if let sw = reusedTabSwitch, sw.tabId == targetId, r.success {
-                r.text = "[Note] Reused existing tab \(targetId): it previously showed \(sw.oldURL) and has now been navigated to the new URL. Any earlier content on tab \(targetId) is gone; use tab_id \(targetId) to operate on THIS page.\n" + r.text
+                if browserPrivacyMode.isOrdinary {
+                    r.text = "[Note] Reused existing tab \(targetId): it previously showed \(sw.oldURL) and has now been navigated to the new URL. Any earlier content on tab \(targetId) is gone; use tab_id \(targetId) to operate on THIS page.\n" + r.text
+                } else {
+                    r.text = "[Note] Reused existing tab \(targetId) for a different page; earlier content is gone.\n" + r.text
+                }
             }
             // [T-ios-js-dialogs-256] If this tab's page tried to open an
             // alert/confirm/prompt, the agent browser answered it with a
@@ -1100,21 +1229,16 @@ final class BrowserTabPool: ObservableObject {
             let deadTabDialogReport = manager.drainInterceptedDialogReport()
             let (newId, deadURL) = rebuildDeadTab(oldId: targetId)
             logger.warning("[PoolTiming] action_DEAD elapsed=\(elapsed)s tab=\(targetId) action=\(input.action.rawValue) abortedByCaller=\(dead.abortedByCaller) → rebuilt as tab \(newId)")
-            let urlPart = deadURL.isEmpty ? "" : " while on \(deadURL)"
+            let urlPart = deadURL.isEmpty || browserPrivacyMode.isEphemeral ? "" : " while on \(deadURL)"
             let ranFor = dead.abortedByCaller ? elapsed : Int(Self.actionDeadTimeout)
             var msg = "Browser tab \(targetId) became unresponsive: the '\(input.action.rawValue)' action ran for over \(ranFor)s without completing\(urlPart) — its web page most likely wedged (an infinite script, a never-completing navigation, or a background-suspended renderer). The tab could not be recovered and was closed. A fresh tab (id \(newId)) has been opened for you. To continue, retry on tab_id \(newId)"
-            if !deadURL.isEmpty { msg += " (e.g. navigate it to \(deadURL) again, or take a different approach if that page keeps hanging)" }
+            if !deadURL.isEmpty, browserPrivacyMode.isOrdinary { msg += " (e.g. navigate it to \(deadURL) again, or take a different approach if that page keeps hanging)" }
             msg += "."
             var r = BrowserActionResult(text: deadTabDialogReport.map { $0 + msg } ?? msg,
                                         success: false, tabId: newId)
-            r.pageURL = deadURL.isEmpty ? nil : deadURL
+            r.pageURL = BrowserPrivacyPolicy.canReturnURLToCaller(browserPrivacyMode) && !deadURL.isEmpty ? deadURL : nil
             return r
         } catch {
-            // Same check on the error path — preempt may have torn the
-            // WebView out from under the action.
-            if preemptedTabIds.remove(targetId) != nil {
-                return .error("Browser tab \(targetId) was reclaimed under memory pressure (another session needed the slot). Please retry — the page URL has been saved and will be restored.")
-            }
             throw error
         }
         persistURLs()
@@ -1192,7 +1316,6 @@ final class BrowserTabPool: ObservableObject {
     private func withDeadOnTimeout(
         targetId: Int,
         action: String,
-        url: String,
         _ operation: @escaping () async throws -> BrowserActionResult
     ) async throws -> BrowserActionResult {
         let start = CFAbsoluteTimeGetCurrent()
@@ -1287,28 +1410,35 @@ final class BrowserTabPool: ObservableObject {
         // slot in the registry, which counts live tabs directly (no separate
         // release call). Stash the last-known URL for the model.
         let deadURL = tabs.first(where: { $0.id == oldId })?.manager.currentURL ?? ""
+        if let old = tabs.first(where: { $0.id == oldId }) {
+            policy.removeTab(poolID: poolID, tabID: old.id, generation: old.generation)
+            transferTokens = transferTokens.filter { $0.value.tab.poolID != poolID || $0.value.tab.tabID != oldId }
+            tabGenerations.removeValue(forKey: oldId)
+            old.manager.tearDownBrowserResources(erasePrivateStore: false)
+        }
         tabs.removeAll { $0.id == oldId }
         if selectedTabId == oldId { selectedTabId = tabs.first?.id ?? 0 }
+        if isVisible { refreshSelectedTabVisibility() }
 
         // Open a fresh tab (its own WebContent process). newTab selects it.
         let r = newTab(url: nil)
         let newId = r.tabId ?? selectedTabId
-        logger.warning("[PoolTiming] tab_rebuilt oldTab=\(oldId) newTab=\(newId) deadURL=\(deadURL.prefix(60)) — dead tab dropped, fresh WebContent opened")
+        logger.warning("[PoolTiming] tab_rebuilt oldTab=\(oldId) newTab=\(newId) url_bytes=\(BrowserLogSanitizer.urlBytes(deadURL)) — dead tab dropped, fresh WebContent opened")
         return (newId, deadURL)
     }
 
     /// Release all tabs (called when isProcessing → false). Keeps WKWebViews alive
     /// but stamps lastActivityDate so the idle timer can reclaim them later.
     func releaseAllTabs() {
-        let now = Date()
-        for i in tabs.indices {
-            tabs[i].graceExpiryTask?.cancel()
-            tabs[i].graceExpiryTask = nil
-            tabs[i].inUse = false
-            tabs[i].lastActivityDate = now
+        // End of a turn must not strip another queued action's lease or a
+        // visible/takeover tab. Executing actions release on their own defer.
+        if browserPrivacyMode.isEphemeral, !privacyIsValid() {
+            teardownAllTabs()
+            return
         }
         persistURLs()
-        logger.info("Released all tabs (\(self.tabs.count) total)")
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        logger.info("Turn settled; leases remain authoritative total=\(self.tabs.count)")
     }
 
     /// Stamp `targetId` onto a tab-contextual result so the Agent can see
@@ -1331,142 +1461,81 @@ final class BrowserTabPool: ObservableObject {
         return r
     }
 
-    /// Arm a 15-second grace window during which `inUse` stays true for `tabId`.
-    /// Re-arming cancels any earlier in-flight grace task for the same tab, so
-    /// a back-to-back action against this tab simply pushes the release
-    /// further out — the agent's follow-up reads/scrolls keep the tab to
-    /// themselves while another agent's parallel implicit-tab `navigate` will
-    /// see `inUse=true` and fan out to a fresh tab.
-    /// [T-browser-implicit-tab-inuse-until-load-ios]
-    private func armPostActionGrace(tabId: Int) {
-        guard let idx = tabs.firstIndex(where: { $0.id == tabId }) else { return }
-        tabs[idx].graceExpiryTask?.cancel()
-        let graceNs = UInt64(Self.postActionGraceSeconds * 1_000_000_000)
-        tabs[idx].graceExpiryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: graceNs)
-            guard !Task.isCancelled, let self else { return }
-            if let i = self.tabs.firstIndex(where: { $0.id == tabId }) {
-                self.tabs[i].inUse = false
-                self.tabs[i].graceExpiryTask = nil
-            }
-        }
-    }
-
-    /// Touch the activity timestamp for the selected tab (called by UI interactions).
+    /// Real user input in the sheet (address submission, back/forward/reload)
+    /// advances only the idle clock of the selected tab. No content is logged.
     func touchActivity() {
-        if let idx = tabs.firstIndex(where: { $0.id == selectedTabId }) {
-            tabs[idx].lastActivityDate = Date()
-        }
+        guard privacyIsValid(), let tab = tabs.first(where: { $0.id == selectedTabId }) else { return }
+        _ = policy.noteUserActivity(poolID: poolID, tabID: tab.id, generation: tab.generation, at: Date())
+        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
     }
 
-    // MARK: - Idle Eviction
+    // MARK: - Idle Eviction (single registry timer)
 
-    private func startIdleTimer() {
-        idleTimer = Timer.scheduledTimer(withTimeInterval: Self.idleCheckInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.evictIdleTabs()
-            }
+    /// Called only from the registry's derived nearest-deadline wakeup. Recheck
+    /// the full identity and every live role in the policy before removing.
+    @discardableResult
+    func expireIdleTab(_ item: BrowserIdleExpiry, at now: Date, reason: BrowserExpiryReason = .idleTTL) -> Bool {
+        guard privacyIsValid(), item.tab.poolID == poolID, reason == .idleTTL || reason == .memoryPressure,
+              let idx = tabs.firstIndex(where: { $0.id == item.tab.tabID && $0.generation == item.tab.generation }) else { return false }
+        guard case .expired = policy.expireIfDue(poolID: poolID, tabID: item.tab.tabID,
+                                                 generation: item.tab.generation, at: now, reason: reason) else { return false }
+        transferTokens = transferTokens.filter { $0.value.tab.poolID != poolID || $0.value.tab.tabID != item.tab.tabID }
+        let tab = tabs[idx]
+        savedURLs.removeValue(forKey: item.tab.tabID)
+        tabGenerations.removeValue(forKey: item.tab.tabID)
+        tab.manager.tearDownBrowserResources(erasePrivateStore: false)
+        tabs.remove(at: idx)
+        tabOwner.removeValue(forKey: item.tab.tabID)
+        for (o, t) in lastTabByOwner where t == item.tab.tabID { lastTabByOwner.removeValue(forKey: o) }
+        if selectedTabId == item.tab.tabID { selectedTabId = tabs.first?.id ?? 0 }
+        if isVisible, let next = tabs.first(where: { $0.id == selectedTabId }) {
+            _ = acquireRole(.visible, forTab: next.id)
         }
-        idleTimer?.tolerance = 3
-    }
-
-    /// Remove tabs that have been idle (not in use) for longer than `idleTimeout`.
-    /// Saves their URLs so they can be restored on next use.
-    private func evictIdleTabs() {
-        let now = Date()
-        // Calling removeAll on @Published publishes even on a no-op.
-        guard tabs.contains(where: { !$0.inUse && now.timeIntervalSince($0.lastActivityDate) >= Self.idleTimeout }) else { return }
-        var evicted = 0
-        tabs.removeAll { tab in
-            guard !tab.inUse else { return false }
-            let idle = now.timeIntervalSince(tab.lastActivityDate)
-            if idle >= Self.idleTimeout {
-                // Save URL for restoration
-                let url = tab.manager.currentURL
-                if !url.isEmpty {
-                    savedURLs[tab.id] = url
-                }
-                logger.info("Evicting idle tab \(tab.id) (idle \(String(format: "%.0f", idle))s, url=\(url.prefix(60)))")
-                evicted += 1
-                return true
-            }
-            return false
-        }
-        if evicted > 0 {
-            // Fix selected tab if it was evicted
-            if !tabs.contains(where: { $0.id == selectedTabId }) {
-                selectedTabId = tabs.first?.id ?? 0
-            }
-            persistURLs()
-            logger.info("Evicted \(evicted) idle tab(s), \(self.tabs.count) remaining")
-        }
+        persistURLs()
+        logger.info("Reclaimed idle browser tab id=\(item.tab.tabID) reason=\(reason.rawValue)")
+        return true
     }
 
     // MARK: - Registry-driven Eviction
 
-    /// Evict a specific tab on behalf of the registry (cross-pool reclaim).
-    /// Saves the URL like the idle timer does so it restores on next use.
-    /// Caller has already confirmed the tab is non-inUse.
+    /// Only a genuinely idle tab (no active role, takeover, visibility, or
+    /// grace) is eligible. Recheck the exact generation instead of trusting a
+    /// tab number. Busy tabs are never preempted.
+    @discardableResult
+    func evictIdleForCapacity(_ item: BrowserIdleExpiry, at now: Date) -> Bool {
+        guard privacyIsValid(), item.tab.poolID == poolID,
+              let idx = tabs.firstIndex(where: { $0.id == item.tab.tabID && $0.generation == item.tab.generation }) else { return false }
+        guard case .expired = policy.expireIfDue(poolID: poolID, tabID: item.tab.tabID,
+                                                 generation: item.tab.generation, at: now, reason: .memoryPressure) else { return false }
+        transferTokens = transferTokens.filter { $0.value.tab.poolID != poolID || $0.value.tab.tabID != item.tab.tabID }
+        let tab = tabs[idx]
+        if browserPrivacyMode.isOrdinary, !tab.manager.currentURL.isEmpty { savedURLs[tab.id] = tab.manager.currentURL }
+        tab.manager.tearDownBrowserResources(erasePrivateStore: false)
+        tabs.remove(at: idx)
+        tabOwner.removeValue(forKey: tab.id)
+        for (o, t) in lastTabByOwner where t == tab.id { lastTabByOwner.removeValue(forKey: o) }
+        tabGenerations.removeValue(forKey: tab.id)
+        if selectedTabId == tab.id { selectedTabId = tabs.first?.id ?? 0 }
+        persistURLs()
+        logger.info("Reclaimed idle browser tab id=\(tab.id) for shared capacity")
+        return true
+    }
+
     func evictTabForRegistry(id: Int) {
-        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        let tab = tabs[idx]
-        guard !tab.inUse else { return } // safety net
-        let url = tab.manager.currentURL
-        if !url.isEmpty {
-            savedURLs[id] = url
-        }
-        tabs.remove(at: idx)
-        if selectedTabId == id {
-            selectedTabId = tabs.first?.id ?? 0
-        }
-        persistURLs()
-        logger.info("Evicted tab \(id) at registry request (url=\(url.prefix(60)))")
+        guard let tab = tabs.first(where: { $0.id == id }) else { return }
+        _ = evictIdleForCapacity(BrowserIdleExpiry(tab: .init(poolID: poolID, tabID: id, generation: tab.generation),
+                                                    dueAt: Date(), reason: .memoryPressure), at: Date())
     }
 
-    /// Preempt an in-use tab on behalf of the registry. Saves the URL,
-    /// stops any ongoing load, and tears the WKWebView down. The agent
-    /// driving this tab is currently `await`ing inside execute() — it
-    /// will throw or return whatever WebKit produces when its webView is
-    /// dropped. The tab id is added to `preemptedTabIds` so the agent's
-    /// next call into `execute(action:)` returns a friendly retry hint
-    /// instead of silently re-creating the tab.
-    func preemptTabForRegistry(id: Int) {
-        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        let tab = tabs[idx]
-        let url = tab.manager.currentURL
-        if !url.isEmpty {
-            savedURLs[id] = url
-        }
-        tab.manager.stopLoading()
-        tabs.remove(at: idx)
-        preemptedTabIds.insert(id)
-        if selectedTabId == id {
-            selectedTabId = tabs.first?.id ?? 0
-        }
-        persistURLs()
-        logger.info("Preempted in-use tab \(id) at registry request (url=\(url.prefix(60)))")
-    }
-
-    /// Evict all non-inUse tabs in response to a memory warning. Returns
-    /// the number evicted so the registry can log a single summary line.
     func evictAllIdleForMemoryWarning() -> Int {
-        var evicted = 0
-        tabs.removeAll { tab in
-            guard !tab.inUse else { return false }
-            let url = tab.manager.currentURL
-            if !url.isEmpty {
-                savedURLs[tab.id] = url
-            }
-            evicted += 1
-            return true
-        }
-        if evicted > 0 {
-            if !tabs.contains(where: { $0.id == selectedTabId }) {
-                selectedTabId = tabs.first?.id ?? 0
-            }
-            persistURLs()
-        }
-        return evicted
+        let now = Date()
+        return policy.memoryPressureCandidates(at: now).filter {
+            $0.tab.poolID == poolID && expireIdleTab($0, at: now, reason: .memoryPressure)
+        }.count
+    }
+
+    private func privacyDeniedForExecution(_ action: BrowserPrivacyAction, manager: BrowserUseManager) -> BrowserActionResult? {
+        manager.allowsBrowserAction(action) ? nil : .error("Private browser: \(action.rawValue) is disabled because it writes outside the private browser data store. No file or login data was changed.")
     }
 
     // MARK: - Private
@@ -1477,7 +1546,9 @@ final class BrowserTabPool: ObservableObject {
         let ua = resolvedUserAgentString()
         let vp = resolvedViewportSize()
         let manager = BrowserUseManager(profile: userAgentProfile, customString: ua,
-                                        viewportWidth: vp.width, viewportHeight: vp.height)
+                                        viewportWidth: vp.width, viewportHeight: vp.height,
+                                        browserPrivacy: browserPrivacyMode,
+                                        ephemeralStore: ephemeralWebsiteDataStore)
         wireManager(manager)
         return manager
     }
@@ -1655,11 +1726,11 @@ final class BrowserTabPool: ObservableObject {
 
     /// Restore a previously saved URL into a newly created tab.
     private func restoreSavedURL(for tabId: Int, manager: BrowserUseManager) {
-        if let url = savedURLs.removeValue(forKey: tabId) {
-            logger.info("Restoring saved URL for tab \(tabId): \(url.prefix(60))")
-            manager.loadURL(url)
-            persistURLs()
-        }
+        guard browserPrivacyMode.isOrdinary, privacyIsValid(),
+              let url = savedURLs.removeValue(forKey: tabId) else { return }
+        logger.info("Restoring saved URL for tab id=\(tabId) url_bytes=\(BrowserLogSanitizer.urlBytes(url))")
+        manager.loadURL(url)
+        persistURLs()
     }
 
     /// Ensure tab 0 exists and return its ID.
@@ -1690,7 +1761,7 @@ final class BrowserTabPool: ObservableObject {
 
     /// Collect all known URLs (live tabs + savedURLs) and write to disk.
     private func persistURLs() {
-        guard let sessionId else { return }
+        guard browserPrivacyMode.isOrdinary, privacyIsValid(), let sessionId, !sessionId.isEmpty else { return }
         var allURLs = savedURLs
         for tab in tabs {
             let url = tab.manager.currentURL
@@ -1716,15 +1787,15 @@ final class BrowserTabPool: ObservableObject {
         do {
             let encoded = try JSONEncoder().encode(data)
             try encoded.write(to: Self.storeURL(for: sessionId), options: .atomic)
-            logger.info("Persisted \(allURLs.count) tab URL(s) for session \(sessionId.prefix(8))")
+            logger.info("Persisted \(allURLs.count) ordinary tab URL(s) sid=\(sessionId.prefix(8))")
         } catch {
-            logger.error("Failed to persist tab URLs: \(error.localizedDescription)")
+            logger.error("Failed to persist ordinary tab URLs: \(BrowserLogSanitizer.error(error))")
         }
     }
 
     /// Load persisted tab URLs into savedURLs for lazy restoration.
     private func loadPersistedURLs() {
-        guard let sessionId else { return }
+        guard browserPrivacyMode.isOrdinary, privacyIsValid(), let sessionId, !sessionId.isEmpty else { return }
         let url = Self.storeURL(for: sessionId)
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
@@ -1750,7 +1821,7 @@ final class BrowserTabPool: ObservableObject {
             }
             logger.info("Loaded \(persisted.tabURLs.count) persisted tab URL(s) for session \(sessionId.prefix(8))")
         } catch {
-            logger.error("Failed to load persisted tab URLs: \(error.localizedDescription)")
+            logger.error("Failed to load ordinary tab URLs: \(BrowserLogSanitizer.error(error))")
         }
     }
 

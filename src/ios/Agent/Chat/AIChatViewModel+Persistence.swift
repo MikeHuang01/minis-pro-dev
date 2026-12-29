@@ -2309,13 +2309,26 @@ extension AIChatViewModel {
     /// through by the three user-message persist sites. Persistence cannot
     /// re-derive this itself: by the time we get here the literal is gone from
     /// the text and the buffer entry is consumed.
-    func buildRawMessage(_ msg: AgentMessage, tokenUsage: TokenUsage? = nil, snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:], thoughtSignatures: [String: String] = [:], reasoningContent: String? = nil, streamInterruptCount: Int = 0, toolStatuses: [String: String] = [:], modelEntryId: String? = nil, pastedParts: [String: [ContentPart]] = [:]) async -> RawMessage? {
-        await ensureSession()
+    func buildRawMessage(_ msg: AgentMessage, tokenUsage: TokenUsage? = nil, snapshots: [String: (toolName: String, snapshot: ToolSnapshot)] = [:], thoughtSignatures: [String: String] = [:], reasoningContent: String? = nil, streamInterruptCount: Int = 0, toolStatuses: [String: String] = [:], modelEntryId: String? = nil, pastedParts: [String: [ContentPart]] = [:], expectedSession: SessionHandle? = nil, reservedID: String? = nil) async -> RawMessage? {
+        if let expectedSession {
+            guard r20CanCommit(expectedSession) else { return nil }
+        } else {
+            await ensureSession()
+        }
         guard let sessionId else { return nil }
+        let handle = r20SessionHandle
+        if let expectedSession, handle.domain != expectedSession.domain || handle.id != expectedSession.id { return nil }
+        let r20Store = r20StoreForCurrentDomain()
+        let targetSession = sessionId
+        let r20Lease = r20SessionHandle
+        guard r20Store != nil,
+              r20Lease.domain == .persistent || r20CanCommit(r20Lease),
+              r20Lease.domain == .persistent || r20LeasedEphemeralStore === r20Store else { return nil }
 
-        let parts = await Self.storedParts(for: msg, sessionId: sessionId, snapshots: snapshots,
+        let parts = await Self.storedParts(for: msg, sessionId: targetSession, snapshots: snapshots,
                                            thoughtSignatures: thoughtSignatures, toolStatuses: toolStatuses,
-                                           pastedParts: pastedParts)
+                                           pastedParts: pastedParts,
+                                           store: r20Store ?? ChatStore.shared)
 
         let storedUsage: StoredTokenUsage? = tokenUsage.map {
             StoredTokenUsage(
@@ -2329,8 +2342,9 @@ extension AIChatViewModel {
             )
         }
 
+        if let expectedSession, !r20CanCommit(expectedSession) { return nil }
         var raw = RawMessage(
-            id: UUID().uuidString, sessionId: sessionId,
+            id: reservedID ?? UUID().uuidString, sessionId: targetSession,
             role: msg.role == .user ? .user : .assistant,
             parts: parts, createdAt: Date(), tokenUsage: storedUsage,
             reasoningContent: reasoningContent ?? msg.reasoningContent,
@@ -3245,7 +3259,29 @@ extension AIChatViewModel {
         // Finish a valid write to the original session, even when the user
         // navigates away. Never attach its result to another binding (A→B→A).
         guard raw.sessionId == sid else { return nil }
-        let appended = await ChatStore.shared.appendMessage(raw)
+        let r20ExpectedHandle = r20SessionHandle
+        let r20Region: ChatStore?
+        if r20ExpectedHandle.domain == .persistent {
+            r20Region = nil
+        } else {
+            guard r20CanCommit(r20ExpectedHandle), let leased = r20EphemeralStore,
+                  let store = r20StoreForCurrentDomain(), store === r20LeasedEphemeralStore,
+                  raw.sessionId == r20ExpectedHandle.id else { return nil }
+            r20Region = leased
+        }
+        let appended: Bool
+        if let region = r20Region {
+            do {
+                appended = try await region.append(raw, for: r20ExpectedHandle, runGeneration: r20EphemeralRunGeneration)
+            } catch {
+                appended = false
+            }
+        } else {
+            appended = await ChatStore.shared.appendMessage(raw)
+        }
+        if let region = r20Region {
+            guard r20CanCommit(r20ExpectedHandle), region.isRetiredForR20(r20ExpectedHandle) == false else { return nil }
+        }
         guard sessionId == sid, sessionGeneration == saveGeneration else { return nil }
         guard appended else {
             logger.error("[Persist] appendMessage FAILED sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue) — row rolled back; caller keeps message without dbMessageId")
@@ -3266,7 +3302,12 @@ extension AIChatViewModel {
             return nil
         }
         // Post-write DB sanity check: query count + max(sort_order) for this session
-        let stats = await ChatStore.shared.sessionWriteStats(sessionId: raw.sessionId)
+        let stats: (count: Int, maxSortOrder: Int)
+        if let region = r20Region {
+            stats = await r20EphemeralWriteStats(region, handle: r20ExpectedHandle)
+        } else {
+            stats = await ChatStore.shared.sessionWriteStats(sessionId: raw.sessionId)
+        }
         guard sessionId == sid, sessionGeneration == saveGeneration else { return nil }
         logger.info("[Persist] post-write sid=\(raw.sessionId.prefix(8)) dbCount=\(stats.count) dbMaxSortOrder=\(stats.maxSortOrder)")
         // Bump baseline so iCloud sync doesn't mistake our own persisted messages for remote ones.
@@ -3301,7 +3342,7 @@ extension AIChatViewModel {
             active.isRetrying = true
             pendingMessageSaveFailures[current] = active
             let identity = active.raw.id
-            let ok = await ChatStore.shared.appendMessage(active.raw)
+            let ok = await r20PersistRaw(active.raw, expected: r20SessionHandle)
             guard sessionId == targetSession, sessionGeneration == generation,
                   let settled = pendingMessageSaveFailures.firstIndex(where: { $0.raw.id == identity }) else { return }
             guard ok else {
@@ -3312,7 +3353,13 @@ extension AIChatViewModel {
                 pendingMessageSaveFailures[settled] = failed
                 continue
             }
-            let stats = await ChatStore.shared.sessionWriteStats(sessionId: active.sessionId)
+            let stats: (count: Int, maxSortOrder: Int)
+            if r20Domain == .ephemeral {
+                guard let region = r20EphemeralStore else { return }
+                stats = await r20EphemeralWriteStats(region, handle: r20SessionHandle)
+            } else {
+                stats = await ChatStore.shared.sessionWriteStats(sessionId: active.sessionId)
+            }
             guard sessionId == targetSession, sessionGeneration == generation,
                   pendingMessageSaveFailures.contains(where: { $0.raw.id == identity }) else { return }
             lastKnownDbSortOrder += 1

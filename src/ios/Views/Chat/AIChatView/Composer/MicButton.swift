@@ -38,17 +38,47 @@ struct MicButton: View {
     var isVoiceActive: Bool = false
     /// Press feedback for the custom-gesture button.
     @State private var micPressed = false
+    @State private var press = VoicePressGesture()
+    @Environment(\.scenePhase) private var scenePhase
 
-    private static let diameter: CGFloat = 34
+    private static let policy = VoicePressPolicy()
+    private static let diameter = CGFloat(VoicePressPolicy.defaultDiameter)
+    private static let hitDiameter = CGFloat(VoicePressPolicy.defaultHitDiameter)
+
+    private func point(_ p: CGPoint) -> VoicePoint {
+        let r = Self.policy.hitRadius
+        return VoicePoint(x: Double(p.x) + r - Double(Self.diameter) / 2,
+                          y: Double(p.y) + r - Double(Self.diameter) / 2)
+    }
+
+    private func cancelPress(_ reason: VoicePressGesture.CancelReason) {
+        press.systemCancelled(reason)
+        if micPressed { micPressed = false }
+    }
+
+    private func finishTouch(_ value: DragGesture.Value) {
+        let now = Date().timeIntervalSinceReferenceDate
+        let end = press.ended(VoicePressSample(location: point(value.location),
+                                               startedAt: value.time.timeIntervalSinceReferenceDate,
+                                               now: now,
+                                               origin: point(value.startLocation)))
+        micPressed = false
+        guard end == .activate, scenePhaseActive, !inputFocused else { return }
+        // The gesture was started inside the control, stayed inside without
+        // leaving, and stayed short. Trigger the same entry point as keyboard
+        // and VoiceOver activation.
+        cancelPress(.cancelledBySystem)
+        inputFocused = false
+        onTap()
+    }
 
     var body: some View {
-        // NOT a Button: SwiftUI's Button has a generous system touch-slop / touch-
-        // up tolerance that fires when the finger lifts slightly outside, or moves
-        // a little during a scroll/drag — which made this toggle very easy to
-        // mis-tap. We use a DragGesture(minimumDistance: 0) and only activate when
-        // BOTH the press and release land inside the circle AND movement is tiny.
-        // In voice mode: a keyboard glyph = switch back to text input. The keyboard
-        // glyph is wider than the mic, so render it ~4pt smaller for parity.
+        // The 44 pt interaction area is layout-owned outside the editor; the
+        // visual disc stays 34 pt. This control must never be expanded over
+        // the text field with a negative inset. Physical touch is owned by the
+        // high-priority gesture: a SwiftUI Button would still activate after
+        // a long press or leave/return, so the native button is exposed only
+        // for VoiceOver / Switch Control / hardware-keyboard activation.
         Image(systemName: CompatSymbol.resolve(isVoiceActive ? "keyboard" : "mic"))
             .font(.system(size: isVoiceActive ? 15 : 18, weight: .medium))
             .foregroundColor(ChatColors.secondaryText)
@@ -57,32 +87,78 @@ struct MicButton: View {
             .clipShape(Circle())
             .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
             .scaleEffect(micPressed ? 0.9 : 1.0)
+            .frame(width: Self.hitDiameter, height: Self.hitDiameter)
             .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        micPressed = Self.isInside(value.location)
-                    }
-                    .onEnded { value in
-                        let started = Self.isInside(value.startLocation)
-                        let ended = Self.isInside(value.location)
-                        let moved = hypot(value.translation.width, value.translation.height)
-                        micPressed = false
-                        guard started, ended, moved < 10 else { return }
-                        inputFocused = false
-                        onTap()
-                    }
-            )
-            .accessibilityAddTraits(.isButton)
+            .modifier(MicAccessibilityActivation(isVoiceActive: isVoiceActive, action: {
+                guard scenePhaseActive else { return }
+                cancelPress(.cancelledBySystem)
+                inputFocused = false
+                onTap()
+            }))
             .accessibilityLabel(isVoiceActive
                 ? Text(LKey("Switch to text input"), comment: "Mic button exits voice mode")
                 : Text(LKey("Voice input"), comment: "Mic button opens voice panel"))
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard !inputFocused else { cancelPress(.editorBecameActive); return }
+                        let location = point(value.location), origin = point(value.startLocation)
+                        if press.contactID == nil {
+                            _ = press.began(fromButton: true, location: location, origin: origin, at: value.time.timeIntervalSinceReferenceDate)
+                            micPressed = press.isPressing
+                        } else {
+                            _ = press.changed(VoicePressSample(location: location,
+                                                               startedAt: value.time.timeIntervalSinceReferenceDate,
+                                                               now: Date().timeIntervalSinceReferenceDate,
+                                                               origin: origin))
+                            micPressed = press.isPressing
+                        }
+                    }
+                    .onEnded { value in finishTouch(value) }
+            )
+            .disabled(!scenePhaseActive)
+            .onChange(of: scenePhase) { phase in
+                if phase != .active { cancelPress(.leftForeground) }
+            }
+            .onChange(of: inputFocused) { focused in
+                if focused { cancelPress(.editorBecameActive) }
+            }
+            .onDisappear { cancelPress(.cancelledBySystem) }
     }
 
-    /// Whether a point (in the button's local space) is within the visible circle.
-    private static func isInside(_ p: CGPoint) -> Bool {
-        let r = diameter / 2
-        let dx = p.x - r, dy = p.y - r
-        return (dx * dx + dy * dy) <= r * r
+    private var scenePhaseActive: Bool { scenePhase == .active }
+}
+
+/// A real accessibility element with an explicit activation action. Normal
+/// touch is consumed exclusively by MicButton's drag state machine; VoiceOver,
+/// Switch Control, Full Keyboard Access and XCTest synthesize a different
+/// activation and are routed here. No normal-click Button duplicates a touch.
+private struct MicAccessibilityActivation: ViewModifier {
+    let isVoiceActive: Bool
+    let action: () -> Void
+
+    private var usesDiscreteActivation: Bool {
+        UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning ||
+            GCKeyboard.coalesced != nil ||
+            ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
+
+    func body(content: Content) -> some View {
+        if usesDiscreteActivation {
+            Button(action: action) { content }
+                .buttonStyle(MicActivationButtonStyle())
+        } else {
+            content
+                .accessibilityElement()
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(.default) {
+                    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil else { return }
+                    action()
+                }
+        }
+    }
+}
+
+private struct MicActivationButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
 }

@@ -35,6 +35,7 @@
 //
 
 import Foundation
+import CryptoKit
 
 private let log = AppLogger(category: "KernelBoot")
 
@@ -57,6 +58,11 @@ enum KernelBootThread {
     private static var workInFlight = false
     /// Callers waiting for the boot that is in flight.
     private static var waiters: [(KernelBootOutcome) -> Void] = []
+    /// A completed non-destructive boot is reusable while the same on-disk
+    /// rootfs identity stays in place. Resets/replacements change that identity;
+    /// the old attempt's late completion is then settled as retryable instead
+    /// of poisoning the next request with a result for the wrong tree.
+    private static var successfulRootIdentity: String?
     /// Held so the Thread object outlives its `main` body.
     private static var thread: Thread?
 
@@ -85,6 +91,17 @@ enum KernelBootThread {
     static func perform(work: @escaping () -> KernelBootOutcome,
                         completion: @escaping @MainActor (KernelBootOutcome) -> Void) {
         lock.lock()
+        let rootIdentity = RootfsManager.shared.currentRootIdentity()
+        if let outcome, outcome.isReusableBoot, successfulRootIdentity != rootIdentity {
+            // The rootfs changed while the parked host thread still belongs
+            // to the old tree. Never treat it as booted for the new rootfs.
+            self.outcome = nil
+            successfulRootIdentity = nil
+            log.warning("[KernelBootThread] rootfs identity changed; refusing stale boot outcome")
+            lock.unlock()
+            Task { @MainActor in completion(.failed(AppLocalized("Quit and reopen Minis so the Linux Shell can start on the updated RootFS."))) }
+            return
+        }
         if let outcome {
             lock.unlock()
             let settled = outcome
@@ -119,7 +136,8 @@ enum KernelBootThread {
                     KernelBootThread.lock.unlock()
                     guard let next else { continue }
                     let result = next()
-                    KernelBootThread.settle(result)
+                    let identity = RootfsManager.shared.currentRootIdentity()
+                    KernelBootThread.settle(result, rootIdentity: identity)
                     if case .retryable = result { continue }
                     // 成功或真正的失败终结一次性启动；该宿主线程仍留给 iSH init。
                     DispatchSemaphore(value: 0).wait()
@@ -139,11 +157,25 @@ enum KernelBootThread {
     }
 
     /// Record the attempt and answer its waiters; transient gates can be retried.
-    private static func settle(_ result: KernelBootOutcome) {
+    private static func settle(_ initialResult: KernelBootOutcome, rootIdentity: String) {
+        var result = initialResult
         lock.lock()
         guard outcome == nil, workInFlight else { lock.unlock(); return }
         if case .retryable = result {
             outcome = nil
+        } else if case .booted = result {
+            // Bind successful boot to the rootfs identity observed after the
+            // work returned. A reset that raced with the boot must not make a
+            // stale mounted host thread reusable.
+            if rootIdentity == RootfsManager.shared.currentRootIdentity(),
+               !RootfsManager.shared.didResetWhileBooted {
+                outcome = result
+                successfulRootIdentity = rootIdentity
+            } else {
+                outcome = nil
+                successfulRootIdentity = nil
+                result = .failed(AppLocalized("The RootFS changed while the Shell was starting. Quit and reopen Minis, then try again."))
+            }
         } else {
             outcome = result
         }
@@ -153,5 +185,12 @@ enum KernelBootThread {
         lock.unlock()
         log.info("[KernelBootThread] settled with \(pending.count) waiter(s)")
         for deliver in pending { deliver(result) }
+    }
+}
+
+private extension KernelBootOutcome {
+    var isReusableBoot: Bool {
+        if case .booted = self { return true }
+        return false
     }
 }

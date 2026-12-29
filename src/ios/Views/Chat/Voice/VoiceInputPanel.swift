@@ -280,6 +280,8 @@ final class VoiceInputViewModel: ObservableObject {
     private var idleTimer: Timer?
     private var backgroundTimer: Timer?
     private var didObserveLifecycle = false
+    private var startIntent = VoiceStartIntent()
+    private var transcriptionLedger = VoiceTranscriptionLedger()
 
     /// Inline mode: append each VAD segment to the running transcript instead of
     /// replacing, and notify the host so the input box can mirror the text.
@@ -334,14 +336,21 @@ final class VoiceInputViewModel: ObservableObject {
     }
 
     @objc private func appDidEnterBackground() {
-        guard vad.isRunning else { return }
-        backgroundTimer?.invalidate()
-        backgroundTimer = Timer.scheduledTimer(withTimeInterval: Self.backgroundTimeout, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.vad.isRunning else { return }
-                VoiceLog.log("backgrounded \(Int(Self.backgroundTimeout))s — auto-stopping mic")
-                self.stopListening()
-            }
+        switch VoiceBackgroundPolicy.action(hasPendingStart: startIntent.activeRequest != nil,
+                                            isRecording: vad.isRunning) {
+        case .cancelPendingStart:
+            // Permission/system authorization may resume after suspension. Never
+            // start a fresh recording from that stale continuation.
+            startIntent.cancel()
+            cancelIdleTimer()
+            backgroundTimer?.invalidate(); backgroundTimer = nil
+            state = .waiting
+        case .stopCapture:
+            // Flush captured speech for recognition then release the recorder.
+            pauseCapture()
+            backgroundTimer?.invalidate(); backgroundTimer = nil
+        case .none:
+            return
         }
     }
 
@@ -444,6 +453,10 @@ final class VoiceInputViewModel: ObservableObject {
     }
 
     func stopListening() {
+        startIntent.cancel()
+        transcriptionLedger.invalidate()
+        pendingTranscriptions = 0
+        speechAwaitingSegment = false
         vad.stop()
         state = .waiting
         listeningLabelToken &+= 1
@@ -480,15 +493,19 @@ final class VoiceInputViewModel: ObservableObject {
         VoiceLog.log("mic permission: \(mic), speech permission: \(SystemVoiceProvider.speechAuthStatus)")
         switch mic {
         case .granted:
-            // System (offline) ASR also needs Speech permission — request it
-            // (no-op once granted) before starting capture.
-            Task {
+            guard let intent = startIntent.begin() else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.startIntent.isCurrent(intent) else { return }
                 await self.ensureSpeechAuthReportingDenial()
+                // Revalidate after every suspension point: closing the panel,
+                // backgrounding, tapping again or entering editor cancels intent.
+                guard self.startIntent.consume(intent), self.startAllowedNow else { return }
                 self.prewarmIfSystem()
                 self.startVAD()
             }
         case .undetermined:
-            Task { await requestPermissionAndStart() }
+            guard let intent = startIntent.begin() else { return }
+            Task { @MainActor [weak self] in await self?.requestPermissionAndStart(intent) }
         case .denied:
             permissionDenied = true
             report(.micPermissionDenied)
@@ -666,6 +683,10 @@ final class VoiceInputViewModel: ObservableObject {
         // recognition: the text now belongs to the keyboard composer and the
         // user sends it from there.
         abandonFinishForSend(.voiceDismissed)
+        startIntent.cancel()
+        transcriptionLedger.invalidate()
+        pendingTranscriptions = 0
+        speechAwaitingSegment = false
         vad.stop()
         if clearTranscript { transcript = "" }
         // [T-voice-panel-gap-after-edit] Leaving voice mode (mic/"T" toggle) while
@@ -689,7 +710,18 @@ final class VoiceInputViewModel: ObservableObject {
 
     // MARK: - Private
 
+    /// Permission callbacks are not a user action on a newly-visible page.
+    /// Only continue if this VM is still awaiting this exact launch and is not
+    /// editing, recording, or already transcribing.
+    private var startAllowedNow: Bool {
+        !isEditingTranscript && !vad.isCapturing && !vad.isRunning
+    }
+
     private func startVAD() {
+        guard startAllowedNow else {
+            VoiceModePreference.shared.isCapturing = false
+            return
+        }
         // Mutually exclusive with TTS playback: stop any reply being read aloud so
         // it doesn't echo into the mic / fight the audio session, and mark capture
         // active so further reply TTS is suppressed until we stop.
@@ -720,8 +752,13 @@ final class VoiceInputViewModel: ObservableObject {
             startTotalRecordingTimer()
             VoiceLog.log("[VoiceInputDebug] startVAD OK — state=.recording")
         } catch {
+            vad.stop()
+            startIntent.cancel()
+            cancelIdleTimer()
+            cancelTotalRecordingTimer()
+            backgroundTimer?.invalidate(); backgroundTimer = nil
             VoiceModePreference.shared.isCapturing = false
-            logger.error("Failed to start VAD: \(error.localizedDescription)")
+            logger.error("Failed to start VAD")
             // [VoiceInputDebug] This is the branch that produced the reported
             // "first tap only stopped the speech" symptom: TTS was stopped above,
             // then vad.start() threw, so no recording began and the panel fell
@@ -732,19 +769,21 @@ final class VoiceInputViewModel: ObservableObject {
             // [T-voice-input-failure-feedback] (#144) `startError` only renders
             // in expandedBody; in compact mode this failed start looked exactly
             // like a dead mic button. Toast so it is visible either way.
-            report(.startFailed(error.localizedDescription))
+            report(.startFailed(AppLocalized("Could not start recording. Tap the microphone to try again.")))
         }
     }
 
-    private func requestPermissionAndStart() async {
+    private func requestPermissionAndStart(_ intent: UInt64) async {
         let granted = await VoiceActivityDetector.requestMicrophonePermission()
-        VoiceLog.log("mic permission request result: granted=\(granted)")
+        guard startIntent.isCurrent(intent) else { return }
         guard granted else {
+            _ = startIntent.consume(intent)
             permissionDenied = true
             report(.micPermissionDenied)
             return
         }
         await ensureSpeechAuthReportingDenial()
+        guard startIntent.consume(intent), startAllowedNow else { return }
         prewarmIfSystem()
         startVAD()
     }
@@ -1049,7 +1088,7 @@ final class VoiceInputViewModel: ObservableObject {
         let feedTs = ProcessInfo.processInfo.systemUptime
         let feedDur = VoiceInputViewModel.wavDurationSeconds(audioData)
         VoiceLog.log(String(format: "feed inference | ts=%.3f dur=%.3fs bytes=%d", feedTs, feedDur, audioData.count))
-        pendingTranscriptions += 1
+        pendingTranscriptions = transcriptionLedger.inFlight.count
         // Pass the resolved entry's model id EXPLICITLY: without it the
         // multipart body fell back to defaultVoiceInputModel() ("whisper-1"),
         // so the model the user picked never reached the request — an
@@ -1083,12 +1122,18 @@ final class VoiceInputViewModel: ObservableObject {
         #endif
 
         let generation = transcriptGeneration
+        let identity = transcriptionLedger.register()
+        pendingTranscriptions = transcriptionLedger.inFlight.count
         // [T-voice-asr-stall-skip] Empty = the System engine (see transcribeWithFailover).
         let candidates = systemASRPinned ? [] : orderedInputCandidates()
         let requestLanguage = language
-        let task = Task { [weak self] in
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
             var text = ""
+            defer {
+                _ = self.transcriptionLedger.finish(identity)
+                self.pendingTranscriptions = self.transcriptionLedger.inFlight.count
+            }
             // Scoped to THIS attempt on purpose. `self.transcribeError` is only
             // cleared on success, so a failure from an earlier utterance is
             // still set here — testing it instead would suppress the
@@ -1124,7 +1169,7 @@ final class VoiceInputViewModel: ObservableObject {
                 // DROPPED the audio for everything else. The prompt explains
                 // the failure itself, so no toast — only the log record.
                 self.report(failure, silent: true)
-                if generation == self.transcriptGeneration {
+                if generation == self.transcriptGeneration, self.transcriptionLedger.acceptsResult(identity) {
                     self.failedUtterances.append(FailedUtterance(
                         audio: audioData,
                         seconds: VoiceInputViewModel.wavDurationSeconds(audioData),
@@ -1133,7 +1178,7 @@ final class VoiceInputViewModel: ObservableObject {
                     VoiceLog.log("[voice-failure] failure after the composition was sent/cleared — not prompting")
                 }
             }
-            if generation == self.transcriptGeneration,
+            if generation == self.transcriptGeneration, self.transcriptionLedger.acceptsResult(identity),
                !text.isEmpty, !self.isEditingTranscript {
                 self.transcript = self.transcript.isEmpty ? text : self.transcript + " " + text
                 VoiceLog.log("UI update: text=\"\(self.transcript)\"")
@@ -1153,9 +1198,6 @@ final class VoiceInputViewModel: ObservableObject {
                 // "output an empty string", and SystemVoiceProvider's 8s
                 // watchdog salvaging an empty result all land here.
                 self.report(.noSpeechRecognized)
-            }
-            if self.pendingTranscriptions > 0 {
-                self.pendingTranscriptions -= 1
             }
         }
         pendingTranscriptionTasks.removeAll { $0.isCancelled }
@@ -1306,8 +1348,13 @@ final class VoiceInputViewModel: ObservableObject {
         // for cancels that send too. Before, the wait saw "nothing in flight"
         // and sent whatever text was already there.
         abandonFinishForSend(.cancelled)
+        // Every task shares this VM, so a user cancel can cancel all current
+        // work. Identity invalidation makes stale completions harmless even
+        // if an ASR provider ignores cooperative cancellation.
+        startIntent.cancel()
         for task in pendingTranscriptionTasks { task.cancel() }
         pendingTranscriptionTasks.removeAll()
+        transcriptionLedger.invalidate()
         transcriptGeneration &+= 1
         pendingTranscriptions = 0
         VoiceLog.log("transcription cancelled by user tap")
@@ -1321,6 +1368,11 @@ final class VoiceInputViewModel: ObservableObject {
         // the send). If something clears the panel while one is pending, the
         // send it was waiting to make no longer has its text.
         abandonFinishForSend(.cancelled)
+        startIntent.cancel()
+        transcriptionLedger.invalidate()
+        pendingTranscriptions = 0
+        for task in pendingTranscriptionTasks { task.cancel() }
+        pendingTranscriptionTasks.removeAll()
         // Invalidate any in-flight transcription so a late result can't refill the
         // field after the send (residual-text bug).
         transcriptGeneration &+= 1
@@ -1354,6 +1406,9 @@ final class VoiceInputViewModel: ObservableObject {
         // [T-voice-send-lock] Editing takes a pending send back: the text is
         // about to change under it.
         abandonFinishForSend(.textEdited)
+        startIntent.cancel()
+        transcriptionLedger.invalidate()
+        pendingTranscriptions = 0
         VoiceLog.log("[voice-edit-site] beginEditing(double-tap) false→true state=\(state)")
         isEditingTranscript = true
         // [voice-correction §5] Snapshot the pre-edit text. Whatever the user changes from
@@ -1374,8 +1429,11 @@ final class VoiceInputViewModel: ObservableObject {
         editSnapshot = ""
 
         if resume {
+            guard let intent = startIntent.begin() else { return }
+            guard startAllowedNow else { _ = startIntent.consume(intent); return }
             state = .waiting
             startVAD()   // the user's "resume recording" must happen NOW…
+            _ = startIntent.consume(intent)
         }
 
         // …and the learning happens entirely off this call stack (design §12.2). Diff,

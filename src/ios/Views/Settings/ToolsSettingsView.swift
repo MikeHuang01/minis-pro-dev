@@ -343,15 +343,11 @@ struct ContextManagementView: View {
                 }
             } else {
                 Picker(AppLocalized("Compaction Trigger"), selection: Binding(
-                    get: { (20...85).contains(percent) || percent == 90 ? percent : 0 },
-                    set: { percent = $0 })) {
+                     get: { AutoCompactOffer.wait.normalized(percent) },
+                     set: { percent = AutoCompactOffer.wait.normalized($0) })) {
                     Text(AppLocalized("Automatic (85%)")).tag(0)
-                    ForEach([30, 40, 50, 60, 65, 70, 75, 80, 85], id: \.self) { p in
-                        Text(verbatim: "\(p)%").tag(p)
-                    }
-                    if ((20...85).contains(percent) || percent == 90),
-                       ![30, 40, 50, 60, 65, 70, 75, 80, 85].contains(percent) {
-                        Text(verbatim: "\(percent)%").tag(percent)
+                    ForEach(AutoCompactOffer.wait.choices(current: percent), id: \.self) { p in
+                        Text(verbatim: percentLabel(p, lane: .foreground)).tag(p)
                     }
                 }.pickerStyle(.menu)
             }
@@ -365,7 +361,7 @@ struct ContextManagementView: View {
     }
 
     private var waitLine: Int {
-        model?.threshold(fixed ? .tokens(fixedTokens) : .percent(percent)) ?? 0
+        model?.threshold(fixed ? .tokens(fixedTokens) : .percent(AutoCompactOffer.wait.normalized(percent))) ?? 0
     }
 
     private var idleCount: Int {
@@ -374,7 +370,7 @@ struct ContextManagementView: View {
     }
 
     private var idleStart: Int? {
-        model?.idleSummaryThreshold(idleFixed ? .tokens(idleCount) : .percent(idlePercent), waitLine: waitLine)
+        model?.idleSummaryThreshold(idleFixed ? .tokens(idleCount) : .percent(AutoCompactOffer.idle.normalized(idlePercent)), waitLine: waitLine)
     }
 
     @ViewBuilder private var idleSummary: some View {
@@ -397,11 +393,11 @@ struct ContextManagementView: View {
                 }.disabled(!resolved)
             } else {
                 Picker(AppLocalized("Background Start Point"), selection: Binding(
-                    get: { (20...80).contains(idlePercent) ? idlePercent : 0 },
-                    set: { idlePercent = $0 })) {
+                     get: { AutoCompactOffer.idle.normalized(idlePercent) },
+                     set: { idlePercent = AutoCompactOffer.idle.normalized($0) })) {
                     Text(idleAutomaticLabel).tag(0)
-                    ForEach([20, 30, 40, 50, 60, 70, 80], id: \.self) { p in
-                        Text(verbatim: "\(p)%").tag(p)
+                    ForEach(AutoCompactOffer.idle.choices(current: idlePercent), id: \.self) { p in
+                        Text(verbatim: percentLabel(p, lane: .background)).tag(p)
                     }
                 }.pickerStyle(.menu).disabled(!resolved)
             }
@@ -428,10 +424,17 @@ struct ContextManagementView: View {
             LabeledContent(AppLocalized("Model"), value: model?.name ?? "—")
             LabeledContent(AppLocalized("Context Window"), value: AutoCompactSetting.tokenLabel(window))
                 .accessibilityValue(Text(verbatim: window > 0 ? window.formatted() : "—"))
-            LabeledContent(AppLocalized("Compaction Trigger"), value: triggerDescription(threshold, window))
+            LabeledContent(AppLocalized("Compaction Trigger"), value: requestAndEffective(
+                fixed ? AutoCompactSetting.tokenLabel(fixedTokens) : requestPercent(AutoCompactOffer.wait.normalized(percent), automatic: 85),
+                effective: triggerDescription(threshold, window)))
             if selected == .seamless {
                 LabeledContent(AppLocalized("Background Start Point"),
-                               value: idleStart.map { triggerDescription($0, window) } ?? "—")
+                                value: requestAndEffective(
+                                    idleFixed ? AutoCompactSetting.tokenLabel(idleCount) : requestPercent(
+                                        AutoCompactOffer.idle.normalized(idlePercent),
+                                        automatic: AutoCompactSetting.IdleSummaryTrigger.automaticPercent(window: window)),
+                                    effective: idleStart.map { triggerDescription($0, window) }
+                                        ?? (window > 0 ? AppLocalized("Automatic background summaries are unavailable for this context window or wait line.") : "—")))
             }
         } header: { Text(AppLocalized("Default Model")) } footer: {
             if resolved && model == nil {
@@ -448,6 +451,19 @@ struct ContextManagementView: View {
         guard threshold > 0 else { return AppLocalized("Automatic compaction unavailable for this window") }
         let share = (Double(threshold) / Double(window)).formatted(.percent.precision(.fractionLength(0)))
         return "\(AutoCompactSetting.tokenLabel(threshold)) · \(share)"
+    }
+
+    private func percentLabel(_ value: Int, lane: AutoCompactOffer.Lane) -> String {
+        let percent = "\(value)%"
+        return lane.isLegacy(value) ? "\(percent) · \(R20UIStrings.text("旧值", "Previous setting"))" : percent
+    }
+
+    private func requestPercent(_ value: Int, automatic: Int) -> String {
+        value == 0 ? String(format: AppLocalized("Automatic (%lld%%)"), Int64(automatic)) : "\(value)%"
+    }
+
+    private func requestAndEffective(_ request: String, effective: String) -> String {
+        R20UIStrings.text("请求 \(request) → 生效 \(effective)", "Requested \(request) → Effective \(effective)")
     }
 }
 
@@ -718,6 +734,14 @@ struct ToolsSettingsView: View {
                 }
             } footer: {
                 Text(AppLocalized("Lets the assistant schedule prompts to run later or on a schedule (minis-scheduled). When off, the assistant is not told about it, existing tasks pause (they are kept), and the Scheduled Tasks button on the chat list is hidden."))
+            }
+
+            Section {
+                NavigationLink {
+                    BurnSettingsView()
+                } label: {
+                    Label(R20UIStrings.burnTitle, systemImage: "flame.fill")
+                }
             }
 
             // [T-model-optimization-per-model] Per-model entry point. The

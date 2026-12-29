@@ -15,6 +15,7 @@ struct BrowserSheetView: View {
     /// never turned false on its own: the overlay stayed, the address bar,
     /// keyboard button and toolbar stayed disabled, and Takeover looked dead.
     @State private var tookOver = false
+    @State private var visibleTabId: Int? = nil
 
     /// The agent is driving the browser and the user has not taken over.
     private var agentHoldsBrowser: Bool { isAgentBusy && !tookOver }
@@ -68,7 +69,7 @@ struct BrowserSheetView: View {
                     if let manager {
                         BrowserWebView(manager: manager)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .id(pool.selectedTabId)
+                            .id("\(manager.effectiveUserAgent ?? "")|\(pool.selectedTabId)")
                         // [T-ios-webview-error-ui] Safari-style error overlay for
                         // agent/manual navigation failures (blank page otherwise).
                         BrowserLoadErrorOverlay(manager: manager)
@@ -81,6 +82,7 @@ struct BrowserSheetView: View {
                         AgentBrowsingOverlay(onTakeover: onTakeover.map { takeover in
                             {
                                 tookOver = true
+                                _ = pool.beginUserTakeover(tabId: pool.selectedTabId)
                                 takeover()
                             }
                         })
@@ -228,8 +230,15 @@ struct BrowserSheetView: View {
                     pool.ensureTabForUI()
                 }
                 addressText = manager?.currentURL ?? ""
+                pool.noteBrowserSheetPresented(true)
+                if let tab = pool.tabs.first(where: { $0.id == pool.selectedTabId }) {
+                    visibleTabId = tab.id
+                    _ = pool.beginUserTakeover(tabId: tab.id)
+                }
             }
             .onDisappear {
+                if let id = visibleTabId { pool.endUserTakeover(tabId: id) }
+                pool.noteBrowserSheetPresented(false)
                 // The sheet stretched each tab's offscreen WKWebView to the
                 // sheet width (~620pt), reflowing the page's CSS viewport away
                 // from the configured size. Restore every tab's frame + force
@@ -248,6 +257,11 @@ struct BrowserSheetView: View {
             }
             .onChange(of: pool.selectedTabId) { _ in
                 addressText = manager?.currentURL ?? ""
+                if tookOver {
+                    if let previous = visibleTabId, previous != pool.selectedTabId { pool.endUserTakeover(tabId: previous) }
+                    visibleTabId = pool.selectedTabId
+                    _ = pool.beginUserTakeover(tabId: pool.selectedTabId)
+                }
             }
         }
     }

@@ -22,6 +22,37 @@ extension ChatStore {
     // MARK: - Database Setup
 
     func openDatabase() {
+        if isEphemeralStore {
+            // sqlite3_open_v2 returns a usable handle only when it succeeds.
+            // The private root already exists; never create a fallback location.
+            guard db == nil else { return }
+            let rc = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+            if rc != SQLITE_OK {
+                logger.error("Failed to open private database rc=\(rc)")
+                if let db { sqlite3_close(db) }
+                db = nil
+                return
+            }
+            do {
+                try openDatabaseChecked()
+                let parent = dbURL.deletingLastPathComponent()
+                let temporary = parent.appendingPathComponent("tmp", isDirectory: true)
+                try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+                // Stay in WAL/FULL with per-handle private temp storage. The
+                // process-wide sqlite3_temp_directory is deliberately untouched:
+                // changing it here would redirect ordinary databases and shared
+                // in-process helpers to a private location.
+                sqlite3_file_control(db, "main", SQLITE_FCNTL_TEMPFILENAME, nil)
+                sqlite3_exec(db, "PRAGMA temp_store=FILE", nil, nil, nil)
+            } catch {
+                logger.error("Private database hardening failed: \(error.localizedDescription)")
+                if let db { sqlite3_close(db) }
+                db = nil
+                closedForPrivateDomain = true
+                return
+            }
+            return
+        }
         let result = sqlite3_open(dbURL.path, &db)
         if result != SQLITE_OK {
             logger.error("Failed to open database at \(self.dbURL.path): \(result)")
@@ -438,6 +469,37 @@ extension ChatStore {
         """)
         exec("CREATE INDEX IF NOT EXISTS idx_webapp_shortcuts_created ON webapp_shortcuts(created_at DESC)")
 
+        if isEphemeralStore {
+            exec("""
+                CREATE TABLE IF NOT EXISTS r20_private_session (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                    expires_at REAL NOT NULL
+                )
+            """)
+        } else {
+            // Content-free retry journal for post-COMMIT file removal. Only
+            // ordinary stores receive this table. Private roots are removed in
+            // full by EphemeralSessionAuthority, never via ordinary cleanup.
+            exec("""
+                CREATE TABLE IF NOT EXISTS r20_pending_file_cleanup (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    is_directory INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    UNIQUE(session_id, relative_path)
+                )
+            """)
+        }
+        // Both domains fence writes by generation. Private roots use this in
+        // their own file only; ordinary stores have it in their own file.
+        exec("""
+            CREATE TABLE IF NOT EXISTS r20_session_fences (
+                session_id TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL DEFAULT 1
+            )
+        """)
         purgeUnusableSessionRows()
     }
 

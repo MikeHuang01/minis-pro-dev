@@ -25,7 +25,7 @@ import Foundation
 
 enum AOJITShellStats {
     private static let logger = AppLogger(category: "AOJIT")
-    /// Only the start of the command goes into the log ("…" marks a cut).
+    /// Legacy compatibility constant. No command text is written to logs.
     static let maxCommandChars = 100
 
     /// Parsed global counters of the runtime's report.
@@ -50,17 +50,24 @@ enum AOJITShellStats {
         }
     }
 
-    /// Taken before the command starts.
+    /// Taken before the command starts. R20 S07/S09: `command` is deliberately
+    /// NOT retained here; only its byte length is recorded, never its prefix.
+    /// Full runtime reports are diagnostics, off by default on the hot path.
     struct Token {
         let before: Snapshot
         let start: Date
         let othersAtStart: Int
         let startsAtStart: Int
+        let commandByteLength: Int
+        let diagnosticSampled: Bool
     }
 
     private static let lock = NSLock()
     private static var inFlight = 0
     private static var starts = 0
+    /// Full jit_describe snapshots are opt-in diagnostics. Default execution
+    /// records only O(1) counters (no command text, no per-module sorting).
+    private static let diagnosticsDefaultsKey = "r20.aojit.detailedDiagnostics"
 
     /// The report, read off the main thread: jit_describe briefly takes the
     /// same locks the JIT takes while compiling.
@@ -68,9 +75,11 @@ enum AOJITShellStats {
         await Task.detached(priority: .utility) { ISHKernel.aojitStatusReport() }.value
     }
 
-    /// nil when this build has no JIT runtime (empty report): nothing to log.
-    /// Logged with AOJIT off too (`aot=off`): the baseline to compare with.
+    /// Default path: never touches jit_describe, never logs. Returns a token
+    /// only for opt-in diagnostics; otherwise nil. Keep AOJITShellStats.end's
+    /// old signature below for existing callers/source compatibility.
     static func begin() async -> Token? {
+        guard diagnosticsEnabled() else { return nil }
         let text = await report()
         guard text.contains("images:") else { return nil }
         let (others, startsNow) = lock.withLock { () -> (Int, Int) in
@@ -79,25 +88,69 @@ enum AOJITShellStats {
             starts += 1
             return (others, starts)
         }
-        return Token(before: Snapshot(report: text), start: Date(), othersAtStart: others, startsAtStart: startsNow)
+        return Token(before: Snapshot(report: text), start: Date(), othersAtStart: others,
+                     startsAtStart: startsNow, commandByteLength: 0, diagnosticSampled: true)
     }
 
-    static func end(_ token: Token?, command: String, exitCode: Int) async {
-        guard let token else { return }
-        let text = await report()
+    /// R20 entry: counts only bytes/length and exit code. No command string is
+    /// accepted or stored. Detailed runtime report is produced only when the
+    /// diagnostics preference is explicitly enabled (or sampled).
+    static func beginLightweight() -> Token {
+        let sampled = diagnosticsEnabled()
+        let (others, startsNow) = lock.withLock { () -> (Int, Int) in
+            let others = inFlight
+            inFlight += 1
+            starts += 1
+            return (others, starts)
+        }
+        return Token(before: Snapshot(), start: Date(), othersAtStart: others,
+                     startsAtStart: startsNow, commandByteLength: 0, diagnosticSampled: sampled)
+    }
+
+    static func endLightweight(_ token: Token, commandByteLength: Int, exitCode: Int) async {
         let overlap = lock.withLock { () -> Int in
-            inFlight -= 1
+            inFlight = max(0, inFlight - 1)
             return token.othersAtStart + (starts - token.startsAtStart)
         }
-        let line = format(before: token.before, after: Snapshot(report: text),
-                          seconds: Date().timeIntervalSince(token.start), exitCode: exitCode,
-                          overlap: overlap, command: command)
+        guard token.diagnosticSampled else { return }
+        // Opt-in diagnostic path: detailed counters are built in a detached
+        // task, never on the caller's hot path.
+        let start = token.start
+        let before = token.before
+        let line = await Task.detached(priority: .utility) { () -> String in
+            let after = Snapshot(report: ISHKernel.aojitStatusReport())
+            return format(before: before, after: after,
+                          seconds: Date().timeIntervalSince(start), exitCode: exitCode,
+                          overlap: overlap, commandByteLength: max(0, commandByteLength))
+        }.value
         logger.info(line)
     }
 
-    /// The log line. Pure, so the format is tested directly.
+    /// Compatibility overload for old callers: drops the command text and
+    /// records only its UTF-8 length. Never logs a command prefix.
+    static func end(_ token: Token?, command: String, exitCode: Int) async {
+        guard let token else { return }
+        await endLightweight(token, commandByteLength: command.utf8.count, exitCode: exitCode)
+    }
+
+    private static func diagnosticsEnabled() -> Bool {
+        // Explicit opt-in only. Also allow a bounded diagnostic sample when
+        // the user turned on AOJIT diagnostics; default false = zero reports.
+        if UserDefaults.standard.bool(forKey: diagnosticsDefaultsKey) { return true }
+        return false
+    }
+
+    static func formatLightweight(duration: Double, exitCode: Int, overlap: Int,
+                                  commandByteLength: Int) -> String {
+        "exec mode=lightweight dur=\(String(format: "%.2f", duration))s exit=\(exitCode) "
+            + "overlap=\(overlap) cmdBytes=\(max(0, commandByteLength))"
+    }
+
+    /// The detailed diagnostic line. Pure, so the format is tested directly.
+    /// Never contains command text; only its byte length. Per-module rows are
+    /// built only by explicit diagnostics.
     static func format(before: Snapshot, after: Snapshot, seconds: Double, exitCode: Int,
-                       overlap: Int, command: String) -> String {
+                       overlap: Int, commandByteLength: Int) -> String {
         let blocks = max(0, after.blocks - before.blocks)
         let installs = max(0, after.installs - before.installs)
         let moved = max(0, after.moved - before.moved)
@@ -112,13 +165,19 @@ enum AOJITShellStats {
         let inModules = perModule.reduce(0) { $0 + $1.blocks }
         let modules = perModule.map { "\($0.name) \($0.hits)/\($0.blocks) (\(percent($0.hits, of: $0.blocks)))" }
             .joined(separator: " ")
-        let cmd = command.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
-        let shortCmd = cmd.count > Self.maxCommandChars ? String(cmd.prefix(Self.maxCommandChars)) + "…" : cmd
         // The logger's category already prefixes "[AOJIT]".
         return "exec aot=\(after.aotOn ? "on" : "off") dur=\(String(format: "%.2f", seconds))s exit=\(exitCode) "
             + "overlap=\(overlap) blocks=+\(blocks) aot=+\(installs) (\(percent(installs, of: blocks))) moved=+\(moved)"
             + " | \(modules.isEmpty ? "-" : modules) other=+\(max(0, blocks - inModules))"
-            + " | cmd=\"\(shortCmd)\""
+            + " | cmdBytes=\(max(0, commandByteLength))"
+    }
+
+    /// Legacy pure formatting entry retained for old source callers. It never
+    /// includes the command text, only its UTF-8 byte length.
+    static func format(before: Snapshot, after: Snapshot, seconds: Double, exitCode: Int,
+                       overlap: Int, command: String) -> String {
+        format(before: before, after: after, seconds: seconds, exitCode: exitCode,
+               overlap: overlap, commandByteLength: command.utf8.count)
     }
 
     /// Same rounding as the AOJIT screen: never a false 100% or 0%.

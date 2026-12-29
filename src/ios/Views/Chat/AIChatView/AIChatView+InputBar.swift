@@ -177,6 +177,14 @@ extension AIChatView {
             .compatOverlay {
                 ComposerContextGlow(tier: vm.contextUsage?.tier ?? .normal)
             }
+            .compatOverlay {
+                if vm.r20BurnEnabled {
+                    RoundedRectangle(cornerRadius: 20)
+                        .strokeBorder(LinearGradient(colors: [.orange, .red], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .frame(maxWidth: maxContentWidth)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

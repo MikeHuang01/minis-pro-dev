@@ -144,6 +144,7 @@ extension AIChatViewModel {
         logger.info("[SuspendState] \(suspended ? "SUSPEND" : "RESUME") sid=\(sessionId?.prefix(8).description ?? "nil") caller=\(caller)")
         if suspended {
             streamingUIUpdatesSuspended = true
+            streamingDisplayCoordinator.pauseForSuspension()
         } else {
             // [T-ios-ui-blocks-lost-suspend-resume] Flush VM-side deferred text
             // FIRST so `messages` holds the freshest content, then clear the
@@ -179,6 +180,7 @@ extension AIChatViewModel {
         // since the most common case during a transition is no scroll).
         if suspended {
             streamingUIUpdatesSuspended = true
+            streamingDisplayCoordinator.pauseForSuspension()
         } else {
             flushDeferredStreamingTextUpdateIfNeeded()
             // [T-ios-ui-blocks-lost-suspend-resume] Clear via the chokepoint so
@@ -203,13 +205,18 @@ extension AIChatViewModel {
         cacheAttributedString shouldCacheAttributedString: Bool,
         requestScroll: Bool
     ) {
+        // Compatibility for pre-R20 callers that still pass indices. R20 token
+        // callers use the explicit overload in StreamingDisplayViewModel.swift;
+        // this path resolves by immutable IDs and is admitted only for the
+        // current run's legacy nil-session identity.
         guard msgIdx >= 0, msgIdx < messages.count,
               blockIdx >= 0, blockIdx < messages[msgIdx].blocks.count else { return }
         let message = messages[msgIdx]
         let block = message.blocks[blockIdx]
-        // Direct writes (final flush, stop, tool boundary) are authoritative:
-        // drop any older scheduled snapshot/parse so it cannot overwrite them.
-        streamingDisplayCoordinator.invalidate(blockId: block.id)
+        guard case .text = block.kind else { return }
+        guard let run = legacyDisplayRunTokenIfAdmitted() else { return }
+        let token = DisplayBlockToken(run: run, messageId: message.id, blockId: block.id)
+        streamingDisplayCoordinator.invalidate(token: token)
 
         if streamingUIUpdatesSuspended {
             // [DIAG-SUSPEND] UI updates are suspended (e.g. tool detail sheet is presented).
@@ -219,25 +226,24 @@ extension AIChatViewModel {
             // Ordered-key queue: O(1) replace by (messageId, blockId), order
             // preserved, final-cache flags OR-merged.
             streamingDisplayCoordinator.enqueueDeferred(
-                messageId: message.id,
-                blockId: block.id,
+                token: token,
                 text: text,
                 parsedMarkdown: parsedMarkdown,
-                cacheAttributedString: shouldCacheAttributedString
+                cacheAttributedString: shouldCacheAttributedString,
+                requestScroll: requestScroll
             )
             return
         }
 
-        applyStreamingTextBlockContent(
-            block,
+        applyStreamingTextBlockContentForR20(
+            runToken: run,
             messageId: message.id,
+            blockId: block.id,
             text: text,
             parsedMarkdown: parsedMarkdown,
-            cacheAttributedString: shouldCacheAttributedString
+            cacheAttributedString: shouldCacheAttributedString,
+            requestScroll: requestScroll
         )
-        if StreamingScrollPolicy.shouldFollow(requestScroll: requestScroll, isNearBottom: isNearBottom) {
-            scrollToBottomSignal.send()
-        }
     }
 
     @MainActor
@@ -248,36 +254,31 @@ extension AIChatViewModel {
         parsedMarkdown: MarkdownContent?,
         cacheAttributedString shouldCacheAttributedString: Bool
     ) {
-        // Count applied UI updates, not deferred or superseded network deltas.
+        // Compatibility entry point: still requires the current run and an
+        // exact ID match, so callers cannot bypass U1 by using this overload.
+        guard let run = legacyDisplayRunTokenIfAdmitted() else { return }
+        let token = DisplayBlockToken(run: run, messageId: messageId, blockId: block.id)
+        guard displayTextBlock(for: token) === block else { return }
+        _ = applyStreamingTextBlockContentForR20(
+            runToken: run, messageId: messageId, blockId: block.id,
+            text: text, parsedMarkdown: parsedMarkdown,
+            cacheAttributedString: shouldCacheAttributedString, requestScroll: false
+        )
+    }
+
+    /// Shared R20 display-hotpath marks. Kept in this original file so the
+    /// streaming diagnostics contract remains visible to source-pinning tests.
+    @MainActor
+    func recordR20StreamingApply(finalFlush: Bool) {
         HangDetector.mark("stream apply")
-        StreamingHangLogger.shared.recordStreamingFlush(finalFlush: shouldCacheAttributedString)
-        let wasEmpty = block.content.isEmpty
-        block.content = text
-        if let parsedMarkdown {
-            block.cachedMarkdown = parsedMarkdown
-        } else {
-            // No parse was supplied (e.g. flushed after a paused stream): the
-            // cached AST may be from an older, shorter snapshot, so rebuild it
-            // from the complete current text. Never render a stale prefix.
-            block.cachedMarkdown = MarkdownContent(prepareMarkdownForRender(text))
-        }
-        if shouldCacheAttributedString {
-            cacheAttributedString(for: block)
-        }
-        // When content transitions from empty to non-empty, signal the collection
-        // view to reconfigure the cell. UIHostingConfiguration doesn't always
-        // trigger preferredLayoutAttributesFitting when the SwiftUI body changes
-        // from emitting nothing (EmptyView) to emitting content — the cell can
-        // stay at ~0 height indefinitely without this explicit nudge.
-        if wasEmpty && !text.isEmpty {
-            blockContentFilledSignal.send((messageId: messageId, blockId: block.id))
-        }
+        StreamingHangLogger.shared.recordStreamingFlush(finalFlush: finalFlush)
     }
 
     @MainActor
     func flushDeferredStreamingTextUpdateIfNeeded() {
-        // Ordered keys drained in first-insertion order; message/block lookup
-        // uses one ID index built per flush instead of a linear scan each time.
+        // R20: only the coordinator's token-aware queue is authoritative.
+        // Legacy deferredStreamingTextUpdates (array indices) is intentionally
+        // not drained: it cannot prove which run/message/block produced it.
         streamingDisplayCoordinator.flushDeferred(on: self)
     }
 }

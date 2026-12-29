@@ -96,7 +96,7 @@ final class AnthropicAgentProvider: AgentProvider {
         #if DEBUG
         AgentRequestTrace.shared.step("anthropic.convertMessages", detail: "input messages=\(messages.count)")
         #endif
-        let anthropicMessages = convertMessages(messages)
+        let anthropicMessages = try convertMessages(messages)
         let anthropicTools = convertTools(tools)
         // [T-cache-breakpoint-budget] Breakpoints are spent in messageParameter,
         // where the resolved system prompt says how many slots the head needs.
@@ -174,15 +174,12 @@ final class AnthropicAgentProvider: AgentProvider {
         if echoReasoning,
            !provider.isOfficialAnthropicEndpoint,
            messages.contains(where: { $0.role == .assistant }) {
-            // Walk messages preserving role-run boundaries so the produced
-            // history array aligns with `mergeConsecutiveSameRole` further
-            // downstream — reasoning from N adjacent assistant messages is
-            // merged into the single on-wire assistant turn they collapse
-            // into. Without this, the wire-side patcher's assistantIdx would
-            // walk past entries that no longer exist post-merge.
+            // Use the same normalized turn boundaries as convertMessages so
+            // removing orphan-only user messages cannot shift patcher indexes.
             var history: [String?] = []
             var lastRole: AgentMessage.Role?
-            for msg in messages {
+            let reasoningMessages = (try? Self.normalizeToolResultTurns(messages)) ?? messages
+            for msg in reasoningMessages {
                 if msg.role == .assistant {
                     if lastRole == .assistant {
                         let prev = history.last ?? nil
@@ -230,6 +227,9 @@ final class AnthropicAgentProvider: AgentProvider {
         // through to mapError() → group fallback, unchanged. [diag-0800 Q2 / -1005]
         let stream: AsyncThrowingStream<MessageStreamResponse, Error>
         var establishAttempt = 0
+        let inheritedBudget = LogicalRequestBudgetContext.current
+        let budget = inheritedBudget ?? AttemptBudget.begin(maxAttempts: Self.maxStreamConnectRetries + 1)
+        if inheritedBudget == nil, budget.reserve(.direct) != .send { throw CancellationError() }
         while true {
             do {
                 // R19 E3: each establishment attempt (including the transient
@@ -247,11 +247,11 @@ final class AnthropicAgentProvider: AgentProvider {
                 // Transparent retry only for transient network drops, capped.
                 if Self.isTransientNetworkError(error), establishAttempt < Self.maxStreamConnectRetries {
                     try Task.checkCancellation()
+                    guard budget.reserve(.retry) == .send else { throw error }
                     establishAttempt += 1
-                    // 1s, 2s backoff (attempt 1 → 1s, attempt 2 → 2s).
-                    let backoffNs = UInt64(establishAttempt) * 1_000_000_000
+                    let backoffNs = UInt64(RetryDelayPolicy.delay(attempt: establishAttempt, retryAfter: nil) * 1_000_000_000)
                     logger.warning("streamMessage transient network error (\((error as NSError).code)) — retry \(establishAttempt)/\(Self.maxStreamConnectRetries) after \(establishAttempt)s")
-                    try? await Task.sleep(nanoseconds: backoffNs)
+                    try await Task.sleep(nanoseconds: backoffNs)
                     continue
                 }
                 // Capture failed request for debug server / Copy Requests
@@ -520,30 +520,37 @@ final class AnthropicAgentProvider: AgentProvider {
 
     // MARK: - Message Conversion
 
-    private func convertMessages(_ messages: [AgentMessage]) -> [MessageParameter.Message] {
+    private func convertMessages(_ messages: [AgentMessage]) throws -> [MessageParameter.Message] {
         // Two complementary self-healing passes, both on a value-typed copy so
         // the caller's stored history is untouched:
-        //   1. injectMissingToolResults — every tool_use must be followed by a
-        //      tool_result (Anthropic 400 "tool_use ids were found without
-        //      tool_result blocks immediately after"). A tool_use whose result
-        //      never arrived (stream interrupted mid-tool, VM/session torn down,
-        //      fallback re-send of a half-finished turn) gets a synthetic error
-        //      tool_result spliced in right after its assistant message.
-        //   2. stripOrphanToolResults — the inverse: drop tool_results with no
-        //      matching tool_use.
-        // (1) runs first so any result it injects is then validated by (2).
-        let healed = Self.injectMissingToolResults(messages)
-        let cleaned = Self.stripOrphanToolResults(healed)
+        // Result blocks are normalized across one assistant turn and its
+        // immediately contiguous user segment before provider serialization.
+        let cleaned = try Self.normalizeToolResultTurns(messages)
+        var wireIds: [String: String] = [:]
+        var wireIdGeneration = 0
+        for message in cleaned {
+            if message.role == .assistant { wireIdGeneration += 1 }
+            let ids = message.parts.compactMap { part -> String? in
+                switch part {
+                case .toolUse(let id, _, _, _), .toolResult(let id, _, _, _, _, _, _, _, _):
+                    return "\(wireIdGeneration):\(id)"
+                default: return nil
+                }
+            }
+            for (original, safe) in ToolWireIdentity.map(ids) { wireIds[original] = safe }
+        }
+        var assistantOrdinal = 0
         let mapped: [MessageParameter.Message] = cleaned.map { msg in
+            if msg.role == .assistant { assistantOrdinal += 1 }
             let role: MessageParameter.Message.Role = msg.role == .user ? .user : .assistant
             let objects: [MessageParameter.Message.Content.ContentObject] = msg.parts.compactMap { part in
                 switch part {
                 case .text(let text):
                     return .text(text)
                 case .toolUse(let id, let name, let input, _):
-                    return .toolUse(sanitizeToolId(id), name, convertToInput(input))
+                    return .toolUse(wireIds["\(assistantOrdinal):\(id)"] ?? ToolWireIdentity.sanitize(id), name, convertToInput(input))
                 case .toolResult(let id, _, let content, let isError, let imageData, let imageMimeType, _, _, _):
-                    let safeId = sanitizeToolId(id)
+                    let safeId = wireIds["\(max(assistantOrdinal - (msg.role == .user ? 0 : 1), 0)):\(id)"] ?? ToolWireIdentity.sanitize(id)
                     if let data = imageData {
                         // Downscale to Anthropic's recommended 1568px to avoid
                         // "many-image" dimension errors in long conversations.
@@ -598,110 +605,74 @@ final class AnthropicAgentProvider: AgentProvider {
     /// tool_result in the immediately-following user message gets a synthetic
     /// error tool_result spliced into a user message right after the assistant
     /// turn. Operates on a value-typed copy; stored history is untouched.
-    private static func injectMissingToolResults(_ messages: [AgentMessage]) -> [AgentMessage] {
+    private static func normalizeToolResultTurns(_ messages: [AgentMessage]) throws -> [AgentMessage] {
+        enum NormalizationError: Error { case conflictingResult(id: String) }
         var result: [AgentMessage] = []
-        result.reserveCapacity(messages.count + 2)
+        result.reserveCapacity(messages.count)
         var i = 0
         while i < messages.count {
             let msg = messages[i]
-            result.append(msg)
-            guard msg.role == .assistant else { i += 1; continue }
-
-            let toolUses = msg.parts.compactMap { part -> (id: String, name: String)? in
-                if case .toolUse(let id, let name, _, _) = part { return (id, name) }
-                return nil
-            }
-            guard !toolUses.isEmpty else { i += 1; continue }
-
-            // Collect tool_result ids from the immediately-following user
-            // message (if any). Anthropic only accepts the result in the very
-            // next message, so we look exactly one ahead.
-            var satisfied: Set<String> = []
-            if i + 1 < messages.count, messages[i + 1].role == .user {
-                for part in messages[i + 1].parts {
-                    if case .toolResult(let id, _, _, _, _, _, _, _, _) = part {
-                        satisfied.insert(id)
-                    }
-                }
-            }
-
-            let missing = toolUses.filter { !satisfied.contains($0.id) }
-            guard !missing.isEmpty else { i += 1; continue }
-
-            let placeholders = missing.map { tu in
-                AgentContentPart.toolResult(
-                    id: tu.id, name: tu.name,
-                    content: "Tool execution was interrupted before a result was returned (the session or stream ended mid-tool). Treat this tool call as unfinished and retry or proceed without its result.",
-                    isError: true
-                )
-            }
-            if i + 1 < messages.count, messages[i + 1].role == .user {
-                // Prepend synthetic results to the existing next user message so
-                // the matched-tool_result-first ordering still holds after merge.
-                var next = messages[i + 1]
-                next.parts = placeholders + next.parts
-                result.append(next)
-                logger.warning("Injected \(placeholders.count) synthetic tool_result(s) into existing user message for unanswered tool_use(s) at idx=\(i)")
-                i += 2
-            } else {
-                // No following user message — insert a fresh one.
-                result.append(AgentMessage(role: .user, parts: placeholders))
-                logger.warning("Inserted user message with \(placeholders.count) synthetic tool_result(s) for unanswered tool_use(s) at idx=\(i)")
-                i += 1
-            }
-        }
-        return result
-    }
-
-    /// Drop `tool_result` parts whose `tool_use_id` does not match a `tool_use`
-    /// in the most recent assistant message. Anthropic rejects orphan
-    /// tool_results with 400 (`unexpected tool_use_id ... no corresponding
-    /// tool_use block`). Operates on a value-typed copy so the caller's stored
-    /// history is untouched — only the outbound payload is sanitized.
-    private static func stripOrphanToolResults(_ messages: [AgentMessage]) -> [AgentMessage] {
-        var result = messages
-        var liveToolUseIds: Set<String> = []
-        for i in 0..<result.count {
-            switch result[i].role {
-            case .assistant:
-                liveToolUseIds = Set(result[i].parts.compactMap { part -> String? in
-                    if case .toolUse(let id, _, _, _) = part { return id }
-                    return nil
-                })
-            case .user:
-                let original = result[i].parts
-                let kept = original.filter { part in
-                    if case .toolResult(let id, _, _, _, _, _, _, _, _) = part {
-                        return liveToolUseIds.contains(id)
-                    }
+            guard msg.role == .assistant else {
+                let kept = msg.parts.filter { part in
+                    if case .toolResult = part { return false }
                     return true
                 }
-                if kept.count != original.count {
-                    let dropped = original.count - kept.count
-                    logger.info("Stripped \(dropped) orphan tool_result block(s) from outbound payload (idx=\(i))")
-                    result[i].parts = kept
-                }
-                // Consume the matched tool_use ids so a later duplicate
-                // tool_result for the same id is treated as an orphan. Do NOT
-                // clear the entire set — a single assistant turn's tool_uses
-                // can have their tool_results delivered across multiple
-                // consecutive user messages (e.g. the user types a text
-                // message while a tool is still executing, then the tool's
-                // cancel/error tool_result arrives in a separate user turn).
-                // Clearing wholesale here would drop those late-arriving
-                // tool_results, producing exactly the 400 we are guarding
-                // against. The set is naturally reset on the next assistant
-                // turn (top of this loop).
-                for part in kept {
-                    if case .toolResult(let id, _, _, _, _, _, _, _, _) = part {
-                        liveToolUseIds.remove(id)
-                    }
+                if !kept.isEmpty { result.append(AgentMessage(role: .user, parts: kept)) }
+                i += 1
+                continue
+            }
+            var end = i + 1
+            while end < messages.count && messages[end].role == .user { end += 1 }
+            let uses = msg.parts.compactMap { part -> (id: String, name: String, input: [String: Any])? in
+                if case .toolUse(let id, let name, let input, _) = part { return (id, name, input) }
+                return nil
+            }
+            guard !uses.isEmpty else { result.append(msg); i += 1; continue }
+            guard Set(uses.map { $0.id }).count == uses.count else {
+                throw NormalizationError.conflictingResult(id: uses.first?.id ?? "")
+            }
+            var resultByID: [String: (part: AgentContentPart, committed: Bool)] = [:]
+            var normal: [AgentContentPart] = []
+            for userIndex in (i + 1)..<end {
+                for part in messages[userIndex].parts {
+                    if case .toolResult(let id, let name, let content, let isError, let image, let mime, let pageURL, let linuxPath, let readback) = part {
+                        let committed = messages[userIndex].dbMessageId != nil
+                        if let old = resultByID[id] {
+                            guard case .toolResult(_, let oldName, let oldContent, let oldError, let oldImage, let oldMime, let oldPageURL, let oldLinuxPath, let oldReadback) = old.part,
+                                  oldName == name, oldContent == content, oldError == isError,
+                                  oldImage == image, oldMime == mime, oldPageURL == pageURL,
+                                  oldLinuxPath == linuxPath, oldReadback == readback else {
+                                if committed && !old.committed {
+                                    resultByID[id] = (part, true)
+                                } else if old.committed && !committed {
+                                    continue
+                                } else {
+                                    throw NormalizationError.conflictingResult(id: id)
+                                }
+                            } else if committed && !old.committed {
+                                resultByID[id] = (part, true)
+                            }
+                        } else { resultByID[id] = (part, committed) }
+                    } else { normal.append(part) }
                 }
             }
+            var ordered: [AgentContentPart] = []
+            for (id, name, input) in uses.map({ ($0.id, $0.name, $0.input) }) {
+                if let found = resultByID[id] { ordered.append(found.part) }
+                else {
+                    guard msg.isInterrupted, !input.isEmpty else {
+                        throw NormalizationError.conflictingResult(id: id)
+                    }
+                    ordered.append(.toolResult(id: id, name: name,
+                        content: "Tool execution was interrupted before a result was returned. Verify the operation state before retrying.", isError: true))
+                }
+            }
+            ordered += normal
+            result.append(msg)
+            if !ordered.isEmpty { result.append(AgentMessage(role: .user, parts: ordered)) }
+            i = end
         }
-        // Drop user messages that became empty (only had orphan tool_results).
-        // Sending an empty content array is itself a 400.
-        return result.filter { !$0.parts.isEmpty }
+        return result
     }
 
     /// Merge adjacent messages that share the same role into a single message
@@ -1111,7 +1082,7 @@ final class AnthropicAgentProvider: AgentProvider {
         realMaxTokens: Int = 0
     ) async throws -> LLMUsage {
         pendingToolResultImages.removeAll()
-        let anthropicMessages = convertMessages(messages)
+        let anthropicMessages = try convertMessages(messages)
         let anthropicTools = convertTools(tools)
 
         // [T-anthropic-toolimages-cross-request] Same per-request addressing as
@@ -1445,7 +1416,7 @@ extension AnthropicAgentProvider {
     func requestBody(messages: [AgentMessage], systemPrompt: String?, tools: [AgentToolDefinition],
                      maxTokens: Int, route: AnthropicBodyRoute) throws -> Data? {
         pendingToolResultImages.removeAll()
-        let anthropicMessages = convertMessages(messages)
+        let anthropicMessages = try convertMessages(messages)
         let anthropicTools = convertTools(tools)
         _ = stageToolResultImages()
         var parameter = messageParameter(messages: anthropicMessages, tools: anthropicTools,

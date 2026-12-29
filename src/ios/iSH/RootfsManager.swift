@@ -234,6 +234,16 @@ class RootfsManager {
     private let rootfsSizeCacheTTL: TimeInterval = 300
     private let rootfsSizeCacheQueue = DispatchQueue(label: "com.openminis.rootfs-size-cache",
                                                      qos: .utility)
+    /// Root replacement is an on-disk transaction separate from MinisDev's
+    /// sub-environment journal. A read-only or unrecognized existing tree is
+    /// never implicitly deleted or overwritten.
+    private lazy var rootInstallEngine: R20RootfsInstallEngine = {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return R20RootfsInstallEngine(rootURL: rootfsPath,
+                                      journalURL: support.appendingPathComponent("RootfsInstallTransaction.json"),
+                                      expectedArch: currentArch,
+                                      minimumFreeBytes: 16 * 1024 * 1024)
+    }()
     private static let rootfsSizeCacheBytesKey = "rootfs.sizeCache.v1.bytes"
     private static let rootfsSizeCacheAtKey = "rootfs.sizeCache.v1.at"
     private static let rootfsSizeCachePathKey = "rootfs.sizeCache.v1.path"
@@ -335,11 +345,43 @@ class RootfsManager {
         return rootfsPath.appendingPathComponent(".arch")
     }
 
-    var isInstalled: Bool {
-        guard FileManager.default.fileExists(atPath: dataPath.path) else { return false }
-        // Check architecture matches
-        guard let tag = try? String(contentsOf: archTagPath, encoding: .utf8) else { return false }
-        return tag.trimmingCharacters(in: .whitespacesAndNewlines) == currentArch
+    /// Rich installation state: missing / ready / inaccessible(errno) /
+    /// incomplete / incompatible. Uses lstat+read errors, never fileExists().
+    var installState: R20RootfsInstallState {
+        R20RootfsInspection.inspect(root: rootfsPath, expectedArch: currentArch)
+    }
+
+    var isInstalled: Bool { installState.isReady }
+
+    /// Stable identity for the current rootfs tree. The inode changes on
+    /// reset/replacement and the tag/meta fingerprints catch an in-place
+    /// rewrite. Used to reject a boot result for an obsolete tree.
+    func currentRootIdentity() -> String {
+        var rootInfo = stat()
+        guard lstat(rootfsPath.path, &rootInfo) == 0 else { return "missing" }
+        var dataInfo = stat()
+        let dataOK = lstat(dataPath.path, &dataInfo) == 0
+        var metaInfo = stat()
+        let metaOK = lstat(rootfsPath.appendingPathComponent("meta.db").path, &metaInfo) == 0
+        var tagInfo = stat()
+        let tagOK = lstat(archTagPath.path, &tagInfo) == 0
+        let stamp = "\(rootInfo.st_dev):\(rootInfo.st_ino):\(rootInfo.st_mtimespec.tv_sec).\(rootInfo.st_mtimespec.tv_nsec)"
+            + ":\(dataOK ? "\(dataInfo.st_ino):\(dataInfo.st_mtimespec.tv_sec).\(dataInfo.st_mtimespec.tv_nsec)" : "-")"
+            + ":\(metaOK ? "\(metaInfo.st_ino):\(metaInfo.st_size):\(metaInfo.st_mtimespec.tv_sec).\(metaInfo.st_mtimespec.tv_nsec)" : "-")"
+            + ":\(tagOK ? "\(tagInfo.st_ino):\(tagInfo.st_size):\(tagInfo.st_mtimespec.tv_sec).\(tagInfo.st_mtimespec.tv_nsec)" : "-")"
+        return "\(didResetWhileBooted ? "reset" : "live"):\(stamp)"
+    }
+
+    /// Called once during cold launch BEFORE the kernel can mount the old
+    /// tree. Committed new trees discard only the stale journal reference;
+    /// quarantined `.r20-rootfs-old-*` trees remain for explicit reclaim.
+    func recoverRootInstallIfNeeded() {
+        lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        guard !ISHKernel.shared.isBooted else { return }
+        let action = rootInstallEngine.recover()
+        if action == .waitForData {
+            logger.warning("[Rootfs] install journal recovery deferred; preserved all trees")
+        }
     }
 
     /// Why `isInstalled` came back false, as a short loggable string.
@@ -367,32 +409,8 @@ class RootfsManager {
         }
     }
 
-    /// Get the existing rootfs directory out of the way so a fresh copy can be
-    /// installed at `rootfsPath`.
-    ///
-    /// [T-rootfs-undeletable-blocks-install] Tries a plain recursive delete
-    /// first, and if that fails, MOVES the tree aside instead of giving up.
-    ///
-    /// Why the fallback is necessary: a recursive delete has to traverse every
-    /// entry, so one unreachable entry anywhere in the tree fails the whole
-    /// operation. Observed on a device on 2026-08-21 — a leftover test tree
-    /// under `data/root/` nested ~10 levels of 80-character directory names
-    /// deep pushed absolute paths past PATH_MAX (1024), and `removeItem` failed
-    /// with POSIX 63 ENAMETOOLONG ("File name too long"), surfaced by
-    /// Foundation as the thoroughly misleading "the file name
-    /// \"alpine-rootfs\" is invalid". Because the old code let that error
-    /// propagate, `installIfNeeded()` aborted BEFORE unzipping, so the rootfs
-    /// could never be reinstalled: every launch retried the same delete, hit
-    /// the same error, and iSH stayed permanently unbootable. Reinstalling from
-    /// the UI did not help either — that button calls this very function.
-    ///
-    /// `rename(2)` only touches the directory ENTRY, never the contents, so it
-    /// is unaffected by anything pathological inside — depth, name length, or
-    /// permissions. Moving the tree aside therefore succeeds where deleting it
-    /// cannot, and the install can proceed. We then attempt a best-effort
-    /// cleanup of the moved-aside tree; if that also fails the tree is left in
-    /// place (leaking disk) rather than blocking the user, and is logged so it
-    /// can be reclaimed later.
+    /// Explicit destructive reset only. Automatic installation uses the
+    /// journaled replacement engine and never calls this helper.
     private func discardOldRootfs() throws {
         defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
         let fm = FileManager.default
@@ -469,20 +487,6 @@ class RootfsManager {
             throw NSError(domain: "RootfsManager", code: 13,
                           userInfo: [NSLocalizedDescriptionKey: AppLocalized("RootFS path is not a real directory; installation stopped without changing it.")])
         }
-        if FileManager.default.fileExists(atPath: rootfsPath.path) && !isInstalled {
-            logger.warning("[Rootfs] arch tag missing or mismatched — will delete and reinstall \(currentArch). archTag=\(archTagDiagnostic()) path=\(rootfsPath.path)")
-            try discardOldRootfs()
-        }
-
-        guard !isInstalled else {
-            logger.info("[Rootfs] already installed (\(currentArch)) at \(rootfsPath.path)")
-            // [T-minisdev-rootfs-recovery] Reconcile a deployment that was
-            // interrupted between the host-directory rename and its fakefs
-            // metadata transaction before iSH mounts this filesystem.
-            MinisDevEnvironmentInstaller.recoverInterruptedOperations()
-            return
-        }
-
         guard let zipURL = Bundle.main.url(forResource: "alpine-rootfs", withExtension: "zip") else {
             throw NSError(
                 domain: "RootfsManager",
@@ -493,33 +497,94 @@ class RootfsManager {
         defer { MinisDevEnvironmentInstaller.invalidateRootHideDocumentsScan() }
 
         logger.info("[Rootfs] installing from \(zipURL.path)")
-
-        // Create destination directory
-        try FileManager.default.createDirectory(
-            at: rootfsPath,
-            withIntermediateDirectories: true,
-            attributes: nil
-        )
-
-        // Unzip using custom ZIP reader
-        try unzipFile(at: zipURL, to: rootfsPath)
-
-        // Write architecture tag so we detect mismatches on future launches
-        try currentArch.write(to: archTagPath, atomically: true, encoding: .utf8)
-
-        // Pre-create /var/minis/ shared directory structure
-        let minisSubdirs = ["var/minis/attachments", "var/minis/offloads", "var/minis/workspace", "var/minis/skills", "var/minis/shared"]
-        for subdir in minisSubdirs {
-            let dirPath = dataPath.appendingPathComponent(subdir)
-            try? FileManager.default.createDirectory(at: dirPath, withIntermediateDirectories: true)
+        // The existing tree is never deleted here. Extract+validate in a
+        // same-volume stage, journal prepared→oldMoved→installed→verified,
+        // and retain the old tree as an .r20-rootfs-old-* quarantine.
+        let zipURLForExtract = zipURL
+        let expectedArch = currentArch
+        let installedRoot = rootfsPath
+        let result: R20RootfsInstallResult
+        do {
+            result = try rootInstallEngine.install(hooks: R20RootfsInstallHooks(
+                extract: { stage in try self.unzipFile(at: zipURLForExtract, to: stage) },
+                verify: { candidate in
+                    try Self.validateRootfsTree(candidate, expectedArch: expectedArch)
+                    let dirs = ["var/minis/attachments", "var/minis/offloads", "var/minis/workspace", "var/minis/skills", "var/minis/shared"]
+                    for subdir in dirs {
+                        try? FileManager.default.createDirectory(at: candidate.appendingPathComponent("data").appendingPathComponent(subdir),
+                                                                 withIntermediateDirectories: true)
+                    }
+                }))
+        } catch let error as R20RootfsInstallError {
+            logger.warning("[Rootfs] install stopped without deleting old data: \(error.localizedDescription)")
+            throw NSError(domain: "RootfsManager", code: 21,
+                          userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
         }
-
+        if case .alreadyInstalled = result {
+            logger.info("[Rootfs] already installed (\(currentArch)) at \(installedRoot.path)")
+            MinisDevEnvironmentInstaller.recoverInterruptedOperations()
+            return
+        }
+        if case .replacedPreservingOld(let oldURL) = result {
+            logger.warning("[Rootfs] replaced rootfs; previous tree retained at \(oldURL.path)")
+        }
         // Flag fresh install so first-boot tasks (e.g. mirror auto-detect) can trigger.
         UserDefaults.standard.set(true, forKey: "rootfs.freshInstall")
-
+        invalidateRootfsSizeCache()
         MinisDevEnvironmentInstaller.recoverInterruptedOperations()
+        logger.info("[Rootfs] installation complete (\(currentArch)) at \(installedRoot.path)")
+    }
 
-        logger.info("[Rootfs] installation complete (\(currentArch)) at \(rootfsPath.path)")
+    /// Validate a staged or live RootFS before any mount: required fakefs
+    /// files/directories must be real (no symlinks), meta.db must be a readable
+    /// SQLite database containing iSH's `paths` and `stats` tables, and the
+    /// architecture tag must match.
+    private static func validateRootfsTree(_ candidate: URL, expectedArch: String) throws {
+        let manager = RootfsManager.shared
+        guard manager.isRealDirectoryWithoutFollowingSymlinks(candidate) else {
+            throw R20RootfsInstallError.invalidRootfs("rootfs root is not a real directory")
+        }
+        let data = candidate.appendingPathComponent("data", isDirectory: true)
+        let meta = candidate.appendingPathComponent("meta.db", isDirectory: false)
+        guard manager.isRealDirectoryWithoutFollowingSymlinks(data),
+              manager.isRegularFileWithoutFollowingSymlinks(meta) else {
+            throw R20RootfsInstallError.invalidRootfs("missing data/ or meta.db, or a symlink was used")
+        }
+        let tag = candidate.appendingPathComponent(R20RootfsInspection.archTag, isDirectory: false)
+        guard manager.isRegularFileWithoutFollowingSymlinks(tag),
+              let raw = try? String(contentsOf: tag, encoding: .utf8),
+              raw.trimmingCharacters(in: .whitespacesAndNewlines) == expectedArch else {
+            throw R20RootfsInstallError.invalidRootfs("architecture tag is missing or does not match \(expectedArch)")
+        }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(meta.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+              let db else {
+            throw R20RootfsInstallError.invalidRootfs("meta.db cannot be opened")
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw R20RootfsInstallError.invalidRootfs("meta.db quick_check failed to prepare")
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              let text = sqlite3_column_text(stmt, 0),
+              String(cString: text).lowercased() == "ok" else {
+            throw R20RootfsInstallError.invalidRootfs("meta.db integrity check did not return ok")
+        }
+        var tableStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('paths','stats')", -1, &tableStmt, nil) == SQLITE_OK,
+              let tableStmt else {
+            throw R20RootfsInstallError.invalidRootfs("meta.db schema cannot be read")
+        }
+        defer { sqlite3_finalize(tableStmt) }
+        var tables = Set<String>()
+        while sqlite3_step(tableStmt) == SQLITE_ROW {
+            if let name = sqlite3_column_text(tableStmt, 0) { tables.insert(String(cString: name)) }
+        }
+        guard tables == Set(["paths", "stats"]) else {
+            throw R20RootfsInstallError.invalidRootfs("meta.db is missing required fakefs tables")
+        }
     }
 
     /// Reset (delete) the rootfs, forcing a fresh install on next launch

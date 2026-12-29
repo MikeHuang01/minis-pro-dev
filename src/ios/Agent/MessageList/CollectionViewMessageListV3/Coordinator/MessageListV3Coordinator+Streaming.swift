@@ -188,7 +188,8 @@ extension CollectionViewMessageListV3.Coordinator {
             // Check if a deferred snapshot can now be applied (sheet dismissed).
             flushPendingSnapshotIfNeeded(caller: "flushStreamingLayout")
 
-            guard let cv = viewController?.collectionView,
+            guard !streamingTopScroll.isHolding,
+                  let cv = viewController?.collectionView,
                   let layout = viewController?.messageListLayout else { return }
 
             // Adaptive throttle: 100ms when auto-scrolling (user watching),
@@ -198,7 +199,12 @@ extension CollectionViewMessageListV3.Coordinator {
             if now.timeIntervalSince(lastStreamingLayoutTime) < interval {
                 // Schedule a trailing fire so the final update isn't lost.
                 if pendingStreamingLayout == nil {
+                    let expectedFollow = streamingTopScroll.followEpoch
+                    let expectedBinding = viewModelBindingGeneration
                     let work = DispatchWorkItem { [weak self] in
+                        guard let self,
+                              self.streamingTopScroll.isCurrentFollow(expectedFollow),
+                              self.viewModelBindingGeneration == expectedBinding else { return }
                         self?.pendingStreamingLayout = nil
                         self?.doFlushStreamingLayout()
                     }
@@ -215,7 +221,8 @@ extension CollectionViewMessageListV3.Coordinator {
         /// Actually perform the streaming layout flush + scroll.
         private func doFlushStreamingLayout() {
             lastStreamingLayoutTime = Date()
-            guard let layout = viewController?.messageListLayout else { return }
+            guard !streamingTopScroll.isHolding,
+                  let layout = viewController?.messageListLayout else { return }
             // Always invalidate layout — even during scrolling. The layout's
             // invalidationContext already skips contentOffsetAdjustment when
             // isTracking/isDecelerating, so this won't cause scroll jitter.
@@ -233,8 +240,14 @@ extension CollectionViewMessageListV3.Coordinator {
         /// signals without noticeable visual lag during streaming.
         func scheduleCoalescedScroll() {
             pendingScrollWork?.cancel()
+            let expectedFollow = streamingTopScroll.followEpoch
+            let expectedBinding = viewModelBindingGeneration
+            let expectedLayout = layoutWorkGeneration
             let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.streamingTopScroll.isCurrentFollow(expectedFollow),
+                      self.viewModelBindingGeneration == expectedBinding,
+                      self.layoutWorkGeneration == expectedLayout else { return }
                 let isTracking = self.viewController?.collectionView?.isTracking ?? false
                 if self.scrollMode != .autoScrolling || isTracking { return }
                 self.scrollToBottomNow()

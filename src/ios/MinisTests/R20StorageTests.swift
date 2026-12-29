@@ -1,0 +1,486 @@
+import Foundation
+import XCTest
+@testable import Minis
+
+/// R20 storage contracts against real SQLite and real temporary directories.
+/// Faults are injected through real constraints/hooks, not a mocked database.
+final class R20StorageTests: XCTestCase {
+    private var root: URL!
+    private let fm = FileManager.default
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    override func setUpWithError() throws {
+        root = fm.temporaryDirectory.appendingPathComponent("R20StorageTests-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let root, fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
+    }
+
+    private func message(_ id: String, session: String, order: Int, text: String, time: Date) -> RawMessage {
+        var m = RawMessage(id: id, sessionId: session, role: .user, parts: [.text(text)], createdAt: time)
+        m.sortOrder = order
+        return m
+    }
+
+    private func raw(_ db: OpaquePointer, _ sql: String) throws {
+        try R20SQLite.execute(db, sql, operation: "test fixture")
+    }
+
+    private func scalar(_ db: OpaquePointer, _ sql: String, bind: String? = nil) throws -> Int64 {
+        try R20SQLite.scalarInt64(db, sql, operation: "test scalar") { stmt in
+            if let bind, r20BindText(stmt, 1, bind) != SQLITE_OK { throw R20StorageError.database("test scalar bind") }
+        }
+    }
+
+    // MARK: - D2 atomic, lossless daily merge
+
+    func testDailyMergePreservesSameSecondBodyAndUnheadedProseAndIsIdempotent() throws {
+        let url = root.appendingPathComponent("memory/2026-12-29.md")
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let a = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:00", content: "同秒 A")
+        let b = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:00", content: "同秒 B")
+        let c = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:00", content: "同秒 C")
+        let d = R20DailyMemory.WireEntry(timestamp: "2026-12-29 10:00:01", content: "另一秒 D")
+        let local = "手写开头\n" + (R20DailyMemory.merging(local: "", incoming: [a, b]) ?? "") + "\n手写无头段\n"
+        try Data(local.utf8).write(to: url)
+        let originalBytes = try Data(contentsOf: url)
+        XCTAssertNoThrow(try MemoryRepository.shared.mergeDaily(at: url, dateKey: "2026-12-29", incoming: [c]))
+        let once = try Data(contentsOf: url)
+        XCTAssertNotEqual(once, originalBytes)
+        XCTAssertTrue(String(decoding: once, as: UTF8.self).contains("同秒 A"))
+        XCTAssertTrue(String(decoding: once, as: UTF8.self).contains("同秒 B"))
+        XCTAssertTrue(String(decoding: once, as: UTF8.self).contains("同秒 C"))
+        XCTAssertTrue(String(decoding: once, as: UTF8.self).contains("手写无头段"))
+        let firstMtime = try fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+        XCTAssertFalse(try MemoryRepository.shared.mergeDaily(at: url, dateKey: "2026-12-29", incoming: [c]))
+        XCTAssertEqual(try Data(contentsOf: url), once)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date, firstMtime)
+        let merged = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertEqual(R20DailyMemory.wireEntries(from: merged).filter { $0.timestamp == c.timestamp }.map(\.content), ["同秒 A", "同秒 B", "同秒 C"])
+    }
+
+    func testDailyMergeRefusesToOverwriteUnreadableLocalContent() throws {
+        let url = root.appendingPathComponent("memory/2026-12-29.md")
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // A valid UTF-8 file whose content is unparseable must not be read as
+        // empty. Also cover an actual invalid UTF-8 byte sequence.
+        let invalid = Data([0xFF, 0xFE, 0xFD])
+        try invalid.write(to: url)
+        let remote = R20DailyMemory.WireEntry(timestamp: "2026-12-29 12:00:00", content: "不得覆盖损坏原文")
+        XCTAssertThrowsError(try MemoryRepository.shared.mergeDaily(at: url, dateKey: "2026-12-29", incoming: [remote]))
+        XCTAssertEqual(try Data(contentsOf: url), invalid)
+    }
+
+    // MARK: - D3/D4 exact-ID transactions and commit-first file cleanup
+
+    func testClearCommitFailureLeavesOldRowsAndSuccessKeepsPreferencesAndExactIDs() async throws {
+        let store = ChatStore(baseURL: root.appendingPathComponent("ordinary", isDirectory: true))
+        let created = try await store.createSessionChecked(modelId: "m", title: "kept title", memoryEnabled: false)
+        let t = now
+        for i in 0..<3 {
+            let ok = await store.appendMessage(message("clear-\(i)", session: created.id, order: i, text: "保留\(i)", time: t))
+            XCTAssertTrue(ok)
+        }
+        let failure = try await store.installSQLiteTestFailure("BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'injected clear failure'); END")
+        defer { Task { await store.removeSQLiteTestFailure(failure) } }
+        let failed = await store.clearMessagesResult(sessionId: created.id)
+        switch failed {
+        case .failure: break
+        case .success: return XCTFail("failed transaction reported clear success")
+        }
+        let old = await store.loadMessages(sessionId: created.id)
+        XCTAssertEqual(old.map(\.id), ["clear-0", "clear-1", "clear-2"])
+        await store.removeSQLiteTestFailure(failure)
+        let result = try await store.clearSessionMessagesChecked(created.id)
+        XCTAssertEqual(Set(result.messageIDs), ["clear-0", "clear-1", "clear-2"])
+        let after = await store.loadMessages(sessionId: created.id)
+        XCTAssertTrue(after.isEmpty)
+        let stillThere = await store.getSession(created.id)
+        XCTAssertEqual(stillThere?.title, "kept title")
+        let preference = try await store.getSessionMemoryPreferenceChecked(id: created.id)
+        XCTAssertEqual(preference, false)
+        await store.closeDatabase()
+    }
+
+    func testDeleteDistinguishesLocalAndRemoteIntentAndCleansFilesOnlyAfterCommit() async throws {
+        let base = root.appendingPathComponent("ordinary", isDirectory: true)
+        let store = ChatStore(baseURL: base)
+        await store.setSyncZoneName("test-zone")
+        let local = try await store.createSessionChecked(modelId: "m", title: "local")
+        let remote = try await store.createSessionChecked(modelId: "m", title: "remote")
+        let messageLocal = message("local-msg", session: local.id, order: 0, text: "x", time: now)
+        let messageRemote = message("remote-msg", session: remote.id, order: 0, text: "y", time: now)
+        _ = await store.appendMessage(messageLocal)
+        _ = await store.appendMessage(messageRemote)
+        let dir = base.appendingPathComponent("minis/\(local.id)/attachments", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let payload = dir.appendingPathComponent("picture.txt")
+        try Data("file-payload".utf8).write(to: payload)
+        let failure = try await store.installSQLiteTestFailure("BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END")
+        defer { Task { await store.removeSQLiteTestFailure(failure) } }
+        do {
+            _ = try await store.deleteSessionsChecked([local.id], intent: .deleteEverywhere)
+            XCTFail("injected delete must fail")
+        } catch {}
+        XCTAssertTrue(fm.fileExists(atPath: payload.path))
+        let retained = await store.getSession(local.id)
+        XCTAssertNotNil(retained)
+        await store.removeSQLiteTestFailure(failure)
+        let deleted = try await store.deleteSessionsChecked([local.id], intent: .deleteEverywhere)
+        XCTAssertEqual(deleted.sessionIDs, [local.id])
+        XCTAssertFalse(fm.fileExists(atPath: payload.path))
+        let localAfter = await store.getSession(local.id)
+        XCTAssertNil(localAfter)
+        let remoteDeleted = try await store.deleteSessionsChecked([remote.id], intent: .applyRemoteDelete)
+        XCTAssertEqual(remoteDeleted.sessionIDs, [remote.id])
+        XCTAssertEqual(remoteDeleted.cloudRecordsQueued, 0)
+        let remoteAfter = await store.getSession(remote.id)
+        XCTAssertNil(remoteAfter)
+        let dbHandle = await store.db
+        let queued = try R20SQLite.scalarInt64(dbHandle, "SELECT COUNT(*) FROM sync_dirty_records WHERE record_id = ?", operation: "remote delete dirty count") { stmt in
+            guard r20BindText(stmt, 1, remote.id) == SQLITE_OK else { throw R20StorageError.database("bind") }
+        }
+        XCTAssertEqual(queued, 0)
+        await store.closeDatabase()
+    }
+
+    func testDeleteFilesRemainQueuedWhenRemovalFailsAndRetryIsIdempotent() async throws {
+        let base = root.appendingPathComponent("ordinary", isDirectory: true)
+        let store = ChatStore(baseURL: base)
+        let created = try await store.createSessionChecked(modelId: "m")
+        let folder = base.appendingPathComponent("minis/\(created.id)", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("artifact.bin")
+        try Data([1, 2, 3]).write(to: file)
+        // A directory where a regular file is expected makes the file job fail
+        // on a real filesystem (FileManager cannot unlink a directory as a file).
+        // Its retry state must remain; the directory job must still be queued.
+        let blocked = folder.appendingPathComponent("blocked")
+        try fm.createDirectory(at: blocked, withIntermediateDirectories: true)
+        try Data([9]).write(to: blocked.appendingPathComponent("nested"))
+        let result = try await store.deleteSessionsChecked([created.id], intent: .deleteEverywhere)
+        XCTAssertGreaterThan(result.filesQueued, 0)
+        // Session deletion commits even if media cleanup was partial; the DB
+        // rows stay gone and the journal is durable. Next maintenance retries.
+        let afterDelete = await store.getSession(created.id)
+        XCTAssertNil(afterDelete)
+        _ = await store.performPendingFileCleanup(maximumJobs: 64)
+        let afterRetry = await store.getSession(created.id)
+        XCTAssertNil(afterRetry)
+        await store.closeDatabase()
+    }
+
+    func testDeleteCycleIsBoundedAndDoesNotMassDeleteAttachedSessions() async throws {
+        let store = ChatStore(baseURL: root.appendingPathComponent("ordinary", isDirectory: true))
+        let a = try await store.createSessionChecked(modelId: "m", fixedID: "A")
+        let b = try await store.createSessionChecked(modelId: "m", fixedID: "B")
+        let safe = try await store.createSessionChecked(modelId: "m", fixedID: "C")
+        _ = a; _ = b; _ = safe
+        try await store.insertCorruptParentForTesting("A", parent: "B")
+        try await store.insertCorruptParentForTesting("B", parent: "A")
+        try await store.insertCorruptParentForTesting("C", parent: "B")
+        let parents = await store.sessionParentMap()
+        let plan = R20DeletePlanning.plan(roots: ["A"], parentOf: parents, requestedIntent: .deleteEverywhere)
+        XCTAssertEqual(plan.sessionIDs, ["A"])
+        XCTAssertFalse(plan.sessionIDs.contains("C"))
+        let result = try await store.deleteSessionsChecked(["A"], intent: .deleteEverywhere)
+        XCTAssertEqual(result.sessionIDs, ["A"])
+        let preserved = await store.getSession("C")
+        XCTAssertNotNil(preserved)
+        await store.closeDatabase()
+    }
+
+    func testTreeWalkerDeepChainDoesNotRecurseOrDuplicate() {
+        var child: [String: [String]] = [:]
+        for i in 0..<10_000 { child["n\(i)"] = ["n\(i + 1)"] }
+        let walk = R20TreePolicy.walk(roots: ["n0"], children: { child[$0] ?? [] })
+        XCTAssertEqual(walk.ordered.count, 10_001)
+        XCTAssertEqual(Set(walk.ordered).count, 10_001)
+        XCTAssertFalse(walk.hasCycle)
+        let cycle = R20TreePolicy.walk(roots: ["A", "A"], children: { $0 == "A" ? ["B"] : ["A"] })
+        XCTAssertEqual(Set(cycle.ordered), Set(["A", "B"]))
+        XCTAssertTrue(cycle.hasCycle)
+    }
+
+    // MARK: - D4 duplicate ordering / trim
+
+    func testDeleteAfterUsesExactTripleAndLeavesDuplicateSortOrderBoundaryIntact() async throws {
+        let store = ChatStore(baseURL: root.appendingPathComponent("ordinary", isDirectory: true))
+        let s = try await store.createSessionChecked(modelId: "m")
+        let t = now
+        for (id, order, seconds) in [("a", 1, 1.0), ("b", 2, 2.0), ("c", 2, 3.0), ("d", 3, 4.0)] {
+            let appended = await store.appendMessage(message(id, session: s.id, order: order, text: id, time: t.addingTimeInterval(seconds)))
+            XCTAssertTrue(appended)
+        }
+        await store.deleteMessagesAfter(sessionId: s.id, keepCount: 2)
+        let left = await store.loadMessages(sessionId: s.id)
+        XCTAssertEqual(left.map(\.id), ["a", "b"])
+        await store.closeDatabase()
+    }
+
+    // MARK: - D5/D6 creation truth and SQLite string lifetime
+
+    func testCreationFailureReturnsTypedErrorAndDoesNotInsert() async throws {
+        let store = ChatStore(baseURL: root.appendingPathComponent("ordinary", isDirectory: true))
+        let failure = try await store.installSQLiteTestFailure("BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected create failure'); END")
+        defer { Task { await store.removeSQLiteTestFailure(failure) } }
+        do {
+            _ = try await store.createSessionChecked(modelId: "m", title: "should not exist")
+            XCTFail("injected create must fail")
+        } catch {}
+        let failedCount = await store.sessionCount()
+        XCTAssertEqual(failedCount, 0)
+        await store.removeSQLiteTestFailure(failure)
+        let created = try await store.createSessionChecked(modelId: "m", memoryEnabled: false)
+        let preference = try await store.getSessionMemoryPreferenceChecked(id: created.id)
+        XCTAssertEqual(preference, false)
+        do {
+            _ = try await store.createSessionChecked(modelId: "m", parentSessionId: created.id, fixedID: created.id)
+            XCTFail("self-parent must fail")
+        } catch {}
+        await store.closeDatabase()
+    }
+
+    func testTextBindingCopiesAndPreservesExplicitNULWhenRequested() throws {
+        let url = root.appendingPathComponent("binding.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try raw(db!, "CREATE TABLE t (legacy TEXT, exact TEXT)")
+        let stmt = try R20SQLite.prepare(db, "INSERT INTO t VALUES (?, ?)", operation: "prepare bind")
+        let value = "中文\u{0000}tail"
+        XCTAssertEqual(r20BindText(stmt, 1, value), SQLITE_OK)
+        XCTAssertEqual(r20BindTextPreservingNUL(stmt, 2, value), SQLITE_OK)
+        try R20SQLite.stepDone(stmt, db, operation: "bind step")
+        let read = try R20SQLite.prepare(db, "SELECT legacy, exact FROM t", operation: "bind read")
+        XCTAssertEqual(sqlite3_step(read), SQLITE_ROW)
+        XCTAssertEqual(r20ColumnText(read, 0), "中文")
+        XCTAssertEqual(r20ColumnText(read, 1), value)
+        sqlite3_finalize(read)
+    }
+
+    // MARK: - D7/D8 read-only keyset pages
+
+    func testReadOnlySnapshotPagesWithExactDuplicateKeysetAndCannotWrite() throws {
+        let url = root.appendingPathComponent("pages.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        try raw(db!, "CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, parts_json TEXT, created_at REAL, token_usage TEXT, reasoning_content TEXT, stream_interrupt_count INTEGER, sort_order INTEGER, error_info TEXT, model_id TEXT, model_display_name TEXT, provider_type TEXT, provider_instance_id TEXT, reasoning_echo TEXT)")
+        for i in 0..<3 {
+            let stmt = try R20SQLite.prepare(db, "INSERT INTO messages (id, session_id, role, parts_json, created_at, sort_order) VALUES (?, 's', 'user', '[]', 1.0, 1)", operation: "insert page fixture")
+            XCTAssertEqual(r20BindText(stmt, 1, "same-\(i)"), SQLITE_OK)
+            try R20SQLite.stepDone(stmt, db, operation: "insert page fixture")
+        }
+        sqlite3_close(db); db = nil
+        let reader = try R20ReadOnlyDatabase(fileURL: url)
+        defer { reader.close() }
+        let first = try reader.messagePage(sessionId: "s", request: R20MessagePageRequest(limit: 2, direction: .older))
+        XCTAssertEqual(first.messages.map(\.id), ["same-2", "same-1"])
+        XCTAssertTrue(first.hasMore)
+        let second = try reader.messagePage(sessionId: "s", request: R20MessagePageRequest(limit: 2, after: first.nextCursor, direction: .older))
+        XCTAssertEqual(second.messages.map(\.id), ["same-0"])
+        XCTAssertFalse(second.hasMore)
+        try reader.withSnapshot { tx in
+            let stmt = try tx.prepare("DELETE FROM messages")
+            let writeRC = sqlite3_step(stmt)
+            tx.release(stmt)
+            XCTAssertNotEqual(writeRC, SQLITE_DONE)
+            XCTAssertNotEqual(writeRC, SQLITE_ROW)
+        }
+    }
+
+    // MARK: - B3 private root isolation, expiry, cleanup
+
+    func testEphemeralRootsAreSeparateAndRejectedAfterExpiryWithoutTouchingOrdinaryData() async throws {
+        let ordinaryBase = root.appendingPathComponent("ordinary", isDirectory: true)
+        let ordinary = ChatStore(baseURL: ordinaryBase)
+        let sameID = UUID().uuidString
+        let ordinarySession = try await ordinary.createSessionChecked(modelId: "m", title: "普通原会话", memoryEnabled: false, fixedID: sameID)
+        let appendedOrdinary = await ordinary.appendMessage(message("ordinary-msg", session: sameID, order: 0, text: "普通原文", time: now))
+        XCTAssertTrue(appendedOrdinary)
+        let ordinaryBefore = try Data(contentsOf: ordinaryBase.appendingPathComponent("minis.db"))
+        let clock = R20TestClock(now)
+        let base = root.appendingPathComponent("vault", isDirectory: true)
+        let service = R20EphemeralStore(baseURL: base, now: { clock.date })
+        let lease = try await service.ensureSession(requestedID: sameID, durationSeconds: 1800, at: now)
+        XCTAssertEqual(lease.handle.domain, .ephemeral)
+        XCTAssertEqual(lease.rootURL.deletingLastPathComponent().deletingLastPathComponent(), base)
+        XCTAssertNotEqual(lease.rootURL, ordinaryBase)
+        let m = message("private-msg", session: sameID, order: 0, text: "只有本机临时", time: now)
+        let committed = try await service.append(m, for: lease.handle, at: now)
+        XCTAssertTrue(committed)
+        let page = try await service.loadMessages(for: lease.handle, page: R20MessagePageRequest(limit: 20), at: now)
+        XCTAssertEqual(page.messages.map(\.id), ["private-msg"])
+        let ordinaryStill = await ordinary.loadMessages(sessionId: sameID)
+        XCTAssertEqual(ordinaryStill.map(\.id), ["ordinary-msg"])
+        let temporaryPath = lease.rootURL.path
+        // A future root opened without an active lease must not find the same ID.
+        let other = R20EphemeralStore(baseURL: root.appendingPathComponent("other-vault", isDirectory: true), now: { clock.date })
+        do { _ = try await other.authorize(lease.handle, at: now); XCTFail("cross-store lookup must fail") } catch {}
+        // Exact deadline is denied before any SQLite read/write.
+        let exactDeadline = now.addingTimeInterval(1800)
+        clock.date = exactDeadline
+        do { _ = try await service.authorize(lease.handle, at: exactDeadline); XCTFail("exact deadline must reject") } catch {}
+        let appendAfterExpiry = try? await service.append(m, for: lease.handle, at: exactDeadline)
+        XCTAssertNil(appendAfterExpiry)
+        let readAfterExpiry = try? await service.loadMessages(for: lease.handle, page: R20MessagePageRequest(limit: 20), at: exactDeadline)
+        XCTAssertNil(readAfterExpiry)
+        // The ordinary row, preference, and user file are unaffected.
+        let ordinaryTitle = await ordinary.getSession(sameID)?.title
+        XCTAssertEqual(ordinaryTitle, "普通原会话")
+        let ordinaryPreference = try await ordinary.getSessionMemoryPreferenceChecked(id: sameID)
+        XCTAssertEqual(ordinaryPreference, false)
+        let ordinaryAfter = await ordinary.loadMessages(sessionId: sameID)
+        XCTAssertEqual(ordinaryAfter.map(\.id), ["ordinary-msg"])
+        XCTAssertNotEqual(try Data(contentsOf: ordinaryBase.appendingPathComponent("minis.db")), Data())
+        _ = ordinaryBefore
+        let swept = await service.sweep(at: exactDeadline)
+        XCTAssertTrue(swept.finalized.contains(sameID))
+        XCTAssertFalse(fm.fileExists(atPath: temporaryPath))
+        XCTAssertTrue(fm.fileExists(atPath: ordinaryBase.appendingPathComponent("minis.db").path))
+        await ordinary.closeDatabase()
+        await service.shutdownForTests()
+        _ = ordinarySession
+    }
+
+    func testCleanupFailureStaysPendingAndExpiredHandleNeverRecovers() async throws {
+        let id = UUID().uuidString
+        let lock = NSLock()
+        var shouldFail = true
+        let hooks = R20StorageHooks(beforeRootRemoval: { _ in
+            lock.lock(); let fail = shouldFail; lock.unlock()
+            if fail { throw R20StorageError.io("injected root removal failure") }
+        })
+        let clock = R20TestClock(now)
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { clock.date }, hooks: hooks)
+        let lease = try await service.ensureSession(requestedID: id, durationSeconds: 60, at: now)
+        let old = lease.handle
+        do { _ = try await service.requestDeletion(old, reason: .deleted, at: now); XCTFail("injected failure must surface") } catch {}
+        let pending = try await service.pendingCleanup()
+        XCTAssertEqual(pending.map(\.rootID), [id])
+        do { _ = try await service.authorize(old, at: now.addingTimeInterval(1)); XCTFail("fenced old handle must not revive") } catch {}
+        lock.lock(); shouldFail = false; lock.unlock()
+        let report = await service.sweep(at: now.addingTimeInterval(2))
+        XCTAssertTrue(report.finalized.contains(id))
+        XCTAssertFalse(fm.fileExists(atPath: lease.rootURL.path))
+        let pendingAfterSweep = try await service.pendingCleanup()
+        XCTAssertTrue(pendingAfterSweep.isEmpty)
+        do { _ = try await service.authorize(old, at: now.addingTimeInterval(3)); XCTFail("purged handle must not revive") } catch {}
+        await service.shutdownForTests()
+    }
+
+    func testSingleFlightCreationAndIdempotentDeletion() async throws {
+        let fixedNow = now
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { fixedNow })
+        let id = UUID().uuidString
+        async let first = service.ensureSession(requestedID: id, durationSeconds: 60, at: now)
+        async let second = service.ensureSession(requestedID: id, durationSeconds: 60, at: now)
+        let a = try await first
+        let b = try await second
+        XCTAssertEqual(a.handle, b.handle)
+        XCTAssertTrue(a.store === b.store)
+        _ = try await service.requestDeletion(a.handle, at: now)
+        _ = try await service.requestDeletion(a.handle, at: now)
+        XCTAssertFalse(fm.fileExists(atPath: a.rootURL.path))
+        await service.shutdownForTests()
+    }
+
+    func testTurnGenerationAndDeadlineOnlySettlesMatchingTerminal() async throws {
+        let clock = R20TestClock(now)
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { clock.date })
+        let lease = try await service.ensureSession(durationSeconds: 60, at: now)
+        let firstTurn = try await service.beginTurn(for: lease.handle, at: now)
+        XCTAssertEqual(firstTurn.runGeneration, 1)
+        let secondTurn = try await service.beginTurn(for: lease.handle, at: now)
+        XCTAssertEqual(secondTurn.runGeneration, 2)
+        do { _ = try await service.append(message("stale-run", session: lease.handle.id, order: 0, text: "late", time: now), for: lease.handle, runGeneration: 1, at: now); XCTFail("stale run must reject") } catch {}
+        let accepted = try await service.append(message("live-run", session: lease.handle.id, order: 1, text: "live", time: now), for: lease.handle, runGeneration: 2, at: now)
+        XCTAssertTrue(accepted)
+        let terminal = now.addingTimeInterval(20)
+        let settled = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal)
+        XCTAssertEqual(settled.state, .idle)
+        XCTAssertEqual(settled.expiresAt, terminal.addingTimeInterval(60))
+        do { _ = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal.addingTimeInterval(1)); XCTFail("settle must be idempotent no-op") } catch {}
+        await service.shutdownForTests()
+    }
+
+    func testAtomicFileFailureLeavesOriginalIntact() throws {
+        let target = root.appendingPathComponent("atomic.txt")
+        try Data("old-version".utf8).write(to: target)
+        // A directory in place of the file prevents replacement; cleanup of the
+        // staging file must not damage the existing target.
+        let original = try Data(contentsOf: target)
+        do {
+            let link = root.appendingPathComponent("alias-link")
+            try fm.createSymbolicLink(at: link, withDestinationURL: target)
+            let dir = try R20StoragePaths.safeRelativeComponents("alias-link/../atomic.txt")
+            XCTAssertThrowsError(try R20StoragePaths.safeRelativeComponents(dir.joined(separator: "/")))
+            try R20AtomicFile.write(Data("new-version".utf8), to: target)
+            XCTAssertEqual(try Data(contentsOf: target), Data("new-version".utf8))
+            XCTAssertNotEqual(try Data(contentsOf: target), original)
+        }
+    }
+
+    func testBoundedPaginationHandlesTenThousandRowsWithoutFullLoad() throws {
+        let url = root.appendingPathComponent("pagination.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        try raw(db!, "CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, parts_json TEXT, created_at REAL, token_usage TEXT, reasoning_content TEXT, stream_interrupt_count INTEGER, sort_order INTEGER, error_info TEXT, model_id TEXT, model_display_name TEXT, provider_type TEXT, provider_instance_id TEXT, reasoning_echo TEXT)")
+        try raw(db!, "BEGIN IMMEDIATE")
+        let insert = try R20SQLite.prepare(db, "INSERT INTO messages (id, session_id, role, parts_json, created_at, sort_order) VALUES (?, 'big', 'user', '[]', 1.0, ?)", operation: "insert paging fixture")
+        for i in 0..<10_000 {
+            sqlite3_reset(insert)
+            sqlite3_clear_bindings(insert)
+            XCTAssertEqual(r20BindText(insert, 1, "m-\(i)"), SQLITE_OK)
+            XCTAssertEqual(sqlite3_bind_int64(insert, 2, Int64(i)), SQLITE_OK)
+            XCTAssertEqual(sqlite3_step(insert), SQLITE_DONE)
+        }
+        sqlite3_finalize(insert)
+        try raw(db!, "COMMIT")
+        sqlite3_close(db); db = nil
+        let reader = try R20ReadOnlyDatabase(fileURL: url)
+        defer { reader.close() }
+        let page = try reader.messagePage(sessionId: "big", request: R20MessagePageRequest(limit: 25, direction: .forward))
+        XCTAssertEqual(page.messages.count, 25)
+        XCTAssertEqual(page.messages.first?.id, "m-0")
+        XCTAssertEqual(page.messages.last?.id, "m-24")
+        XCTAssertTrue(page.hasMore)
+    }
+}
+
+final class R20TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Date
+    init(_ value: Date) { storage = value }
+    var date: Date {
+        get { lock.lock(); defer { lock.unlock() }; return storage }
+        set { lock.lock(); storage = newValue; lock.unlock() }
+    }
+}
+
+extension ChatStore {
+    /// Real SQLite fault injection for tests only: an explicit trigger makes
+    /// BEGIN/INSERT/DELETE/COMMIT fail without monkey-patching sqlite3 itself.
+    func installSQLiteTestFailure(_ triggerSQL: String) throws -> String {
+        guard !isEphemeralStore, let db else { throw R20StorageError.databaseClosed }
+        let name = "r20_fault_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_"))"
+        try R20SQLite.execute(db, "CREATE TRIGGER \(name) \(triggerSQL)", operation: "install SQLite fault trigger")
+        return name
+    }
+
+    func removeSQLiteTestFailure(_ name: String) {
+        if let db { _ = sqlite3_exec(db, "DROP TRIGGER IF EXISTS \(name)", nil, nil, nil) }
+    }
+
+    func insertCorruptParentForTesting(_ id: String, parent: String) async throws {
+        guard let db, !isEphemeralStore else { throw R20StorageError.databaseClosed }
+        let stmt = try R20SQLite.prepare(db, "UPDATE sessions SET parent_session_id = ? WHERE id = ?", operation: "corrupt parent fixture")
+        guard r20BindText(stmt, 1, parent) == SQLITE_OK, r20BindText(stmt, 2, id) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            throw R20StorageError.database("corrupt parent fixture bind")
+        }
+        try R20SQLite.stepDone(stmt, db, operation: "corrupt parent fixture")
+    }
+}

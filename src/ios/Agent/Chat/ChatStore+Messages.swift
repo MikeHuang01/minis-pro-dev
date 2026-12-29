@@ -48,6 +48,30 @@ private struct R17PreparedMessage {
     let partFlags: Int
 }
 
+struct R20PreparedMessage: Sendable {
+    let message: RawMessage
+    let partsJSON: String
+    let usageJSON: String?
+    let partFlags: Int
+}
+
+enum R20MessageCoding {
+    static func prepare(_ messages: [RawMessage]) throws -> [R20PreparedMessage] {
+        var prepared: [R20PreparedMessage] = []
+        prepared.reserveCapacity(messages.count)
+        for message in messages {
+            do {
+                let partsJSON = try R17MessageWriteCoding.encodeJSON(message.parts)
+                let usageJSON: String? = try message.tokenUsage.map { try R17MessageWriteCoding.encodeJSON($0) }
+                prepared.append(R20PreparedMessage(message: message, partsJSON: partsJSON, usageJSON: usageJSON, partFlags: ChatStore.partFlags(for: message.parts)))
+            } catch {
+                throw R20StorageError.invalidArgument("message JSON encoding failed")
+            }
+        }
+        return prepared
+    }
+}
+
 private struct R17AppendOutcome {
     let committed: Bool
     let changedSessions: Set<String>
@@ -137,6 +161,7 @@ extension ChatStore {
 
     @discardableResult
     func appendMessage(_ message: RawMessage) -> Bool {
+        if isEphemeralStore { return appendProtectedMessages([message]) }
         return appendMessages([message])
     }
 
@@ -146,29 +171,65 @@ extension ChatStore {
     /// rolled back and no in-memory state / notification is touched.
     @discardableResult
     func appendMessages(_ messages: [RawMessage]) -> Bool {
+        if isEphemeralStore { return appendProtectedMessages(messages) }
         guard !messages.isEmpty else { return true }
         let outcome = performAppendMessages(messages)
         guard outcome.committed else { return false }
-        // R18 P1: message bodies changed — advance the sync-refresh revision. Only
-        // sessions that actually gained rows, so an empty/dropped batch and an
-        // idempotent replay (no changed session) correctly leave it alone.
+        finishCommittedAppendOutcome(outcome)
+        return true
+    }
+
+    /// State published only after a durable append COMMIT. Ordinary stores keep
+    /// the existing sync/prune/notification behavior; a private root has no
+    /// sync scheduling or background prune, and never emits ordinary UI hints.
+    private func finishCommittedAppendOutcome(_ outcome: R17AppendOutcome) {
         if !outcome.changedSessions.isEmpty {
             noteMessageWrite(sessionIds: outcome.changedSessions, reason: "appendMessages")
         }
-        for sessionId in outcome.changedSessions {
-            // PER-SESSION: only sessions that actually gained rows after COMMIT.
-            invalidateSessionListCache(sessionId: sessionId)
+        for sessionId in outcome.changedSessions { invalidateSessionListCache(sessionId: sessionId) }
+        if !isEphemeralStore {
+            for sessionId in outcome.changedSessions {
+                pendingSyncSessionIds.insert(sessionId)
+                pruneOldMessages(sessionId: sessionId)
+            }
+            if !outcome.changedSessions.isEmpty { scheduleSyncSendIfNeeded() }
+            for sessionId in outcome.notifySessions {
+                NotificationCenter.default.post(name: .sessionDidUpdate, object: sessionId)
+            }
         }
-        for sessionId in outcome.changedSessions {
-            pendingSyncSessionIds.insert(sessionId)
-            pruneOldMessages(sessionId: sessionId)
+    }
+
+    /// Result-returning ordinary and private append. For ordinary sessions the
+    /// existing commit bookkeeping is retained; a failure never reaches the UI
+    /// or sync after-COMMIT hooks.
+    func appendMessagesResult(_ messages: [RawMessage], expectedHandle: SessionHandle? = nil) -> Result<Void, R20StorageError> {
+        if let expectedHandle {
+            guard isEphemeralStore, expectedHandle.domain == .ephemeral, !closedForPrivateDomain,
+                  SessionGenerationStore.shared.isCurrent(expectedHandle),
+                  expectedHandle.generation == (mutationGenerations[expectedHandle.id].map({ $0 + 1 }) ?? expectedHandle.generation) else {
+                return .failure(.sessionClosed)
+            }
+            guard let deadline = privateDeadlineEpoch, deadline.isFinite else { return .failure(.sessionClosed) }
+            guard Date().timeIntervalSince1970 < deadline else { return .failure(.expired) }
+            for message in messages where message.sessionId != expectedHandle.id { return .failure(.invalidArgument("message belongs to another session")) }
+        } else if isEphemeralStore {
+            return .failure(.invalidArgument("private append requires an explicit handle"))
         }
-        if !outcome.changedSessions.isEmpty {
-            scheduleSyncSendIfNeeded()
-        }
-        for sessionId in outcome.notifySessions {
-            NotificationCenter.default.post(name: .sessionDidUpdate, object: sessionId)
-        }
+        guard !messages.isEmpty else { return .success(()) }
+        let outcome = performAppendMessages(messages)
+        guard outcome.committed else { return .failure(.database("message append did not commit")) }
+        finishCommittedAppendOutcome(outcome)
+        return .success(())
+    }
+
+    @discardableResult
+    private func appendProtectedMessages(_ messages: [RawMessage]) -> Bool {
+        guard !closedForPrivateDomain else { return false }
+        guard let deadline = privateDeadlineEpoch, deadline.isFinite,
+              Date().timeIntervalSince1970 < deadline else { return false }
+        let outcome = performAppendMessages(messages)
+        guard outcome.committed else { return false }
+        finishCommittedAppendOutcome(outcome)
         return true
     }
 
@@ -231,6 +292,25 @@ extension ChatStore {
 
         guard beginWriteTransaction() else { return .failed }
 
+        // Re-check inside the short write transaction, not only at UI entry.
+        // A closing/expired private store is rejected before the first INSERT.
+        if isEphemeralStore {
+            guard !closedForPrivateDomain else {
+                rollbackWriteTransaction()
+                return .failed
+            }
+            do {
+                guard try Self.privateDeadline(db, sessionId: message.sessionId) > Date().timeIntervalSince1970 else {
+                    rollbackWriteTransaction()
+                    return .failed
+                }
+            } catch {
+                rollbackWriteTransaction()
+                return .failed
+            }
+            syncZoneName = ""
+        }
+
         var insertedSessions = Set<String>()
         var notifySessions = Set<String>()
         var succeeded = true
@@ -238,6 +318,17 @@ extension ChatStore {
         for item in prepared {
             let message = item.message
             notifySessions.insert(message.sessionId)
+            if isEphemeralStore {
+                do {
+                    guard try Self.privateDeadline(db, sessionId: message.sessionId) > Date().timeIntervalSince1970 else {
+                        succeeded = false
+                        break
+                    }
+                } catch {
+                    succeeded = false
+                    break
+                }
+            }
 
             // Duplicate id: same session + same content is an idempotent replay
             // (skip the INSERT); anything else is a real conflict that fails
@@ -330,13 +421,15 @@ extension ChatStore {
             }
 
             // Always write dirty mark to DB immediately (crash-safe).
-            // Only the CloudKit upload trigger (scheduleSend) is deferred until
-            // COMMIT by the caller.
-            let messageDirtyOK = markDirty(recordType: "Message", recordId: message.id, scheduleSend: false)
-            guard messageDirtyOK else {
-                logger.error("[Store] dirty mark failed for Message mid=\(message.id.prefix(8))")
-                succeeded = false
-                break
+            // Private roots have no sync authority: no Message dirty rows are
+            // written, including if a stale caller tried to set a sync zone.
+            if !isEphemeralStore {
+                let messageDirtyOK = markDirty(recordType: "Message", recordId: message.id, scheduleSend: false)
+                guard messageDirtyOK else {
+                    logger.error("[Store] dirty mark failed for Message mid=\(message.id.prefix(8))")
+                    succeeded = false
+                    break
+                }
             }
 
             insertedSessions.insert(message.sessionId)
@@ -350,16 +443,21 @@ extension ChatStore {
                     succeeded = false
                     break
                 }
-                guard markDirty(recordType: "Session", recordId: sessionId, scheduleSend: false) else {
-                    logger.error("[Store] dirty mark failed for Session sid=\(sessionId.prefix(8))")
-                    succeeded = false
-                    break
+                if !isEphemeralStore {
+                    guard markDirty(recordType: "Session", recordId: sessionId, scheduleSend: false) else {
+                        logger.error("[Store] dirty mark failed for Session sid=\(sessionId.prefix(8))")
+                        succeeded = false
+                        break
+                    }
                 }
             }
         }
 
+        // SQLite is the only authority on the result of COMMIT. Do not return
+        // a success value when sqlite3_exec(COMMIT) failed (disk full / I/O).
         if succeeded {
             guard commitWriteTransaction() else { return .failed }
+            if isEphemeralStore { return R17AppendOutcome(committed: true, changedSessions: [], notifySessions: []) }
             return R17AppendOutcome(committed: true, changedSessions: insertedSessions, notifySessions: notifySessions)
         }
         rollbackWriteTransaction()
@@ -1253,38 +1351,75 @@ extension ChatStore {
     }
 
     func deleteMessages(sessionId: String) {
-        // PER-SESSION: empties one session's messages, changing its preview.
-        // The session row itself stays in the list.
-        invalidateSessionListCache(sessionId: sessionId)
-        // [T-ios-listsessions-perf] Every message is going, so the stored
-        // preview must go with it — otherwise the sidebar keeps showing the
-        // text of a message that no longer exists. Empty string, not NULL:
-        // NULL means "never computed" and would send this row back through
-        // the slow backfill path on the next refresh (see listSessions).
-        defer { storePreview(sessionId: sessionId, text: "", sortOrder: nil) }
-        // Mark every message dirty for cloud deletion BEFORE the DELETE so other
-        // devices remove them on next sync. Without this, Clear Chat wipes
-        // locally but iCloud re-hydrates the rows on the next pull.
-        let selSql = "SELECT id FROM messages WHERE session_id = ?"
-        var selStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, selSql, -1, &selStmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(selStmt, 1, (sessionId as NSString).utf8String, -1, nil)
-            while sqlite3_step(selStmt) == SQLITE_ROW {
-                let msgId = String(cString: sqlite3_column_text(selStmt, 0))
-                markDirty(recordType: "Message", recordId: msgId, operation: "delete")
-            }
+        if isEphemeralStore {
+            let handle = SessionHandle(domain: .ephemeral, id: sessionId, generation: 1)
+            guard r20ClearPrivateMessages(sessionId: sessionId, handle: handle) else { return }
+            return
         }
-        sqlite3_finalize(selStmt)
+        // Ordinary Clear goes through the fenced transactional path. On a
+        // failed BEGIN/DELETE/COMMIT the old transcript remains and is reported
+        // through lastMaintenanceError; there is no stale empty UI state here.
+        switch clearMessagesResult(sessionId: sessionId) {
+        case .success: break
+        case .failure(let error): lastMaintenanceError = error
+        }
+    }
 
-        let sql = "DELETE FROM messages WHERE session_id = ?"
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, nil)
-            sqlite3_step(stmt)
+    /// Compatibility alias used by the VM integration. Returns true only after
+    /// the corresponding SQLite transaction commits. Private clear is scoped to
+    /// the injected root and never emits sync tombstones, dirty rows or UI
+    /// events. The session row and its raw memory preference remain intact.
+    @discardableResult
+    func r20ClearMessagesChecked(sessionId: String, handle: SessionHandle) async -> Bool {
+        if handle.domain == .ephemeral {
+            guard isEphemeralStore, !closedForPrivateDomain, handle.id == sessionId,
+                  SessionGenerationStore.shared.isCurrent(handle) else { return false }
+            guard let deadline = privateDeadlineEpoch, deadline > Date().timeIntervalSince1970 else { return false }
+            return r20ClearPrivateMessages(sessionId: sessionId, handle: handle)
         }
-        sqlite3_finalize(stmt)
-        // R18 P1: every row of this session went away.
-        noteMessageWrite(sessionIds: [sessionId], reason: "deleteMessages")
+        guard !isEphemeralStore, handle.id == sessionId,
+              SessionGenerationStore.shared.isCurrent(handle) else { return false }
+        switch clearMessagesResult(sessionId: sessionId) {
+        case .success: return true
+        case .failure(let error):
+            lastMaintenanceError = error
+            return false
+        }
+    }
+
+    /// Private clear only commits an empty transcript for this root. No file or
+    /// ordinary-domain lookup is performed. The method is actor-isolated so the
+    /// generation/deadline check and SQLite commit have no suspension point.
+    private func r20ClearPrivateMessages(sessionId: String, handle: SessionHandle) -> Bool {
+        guard let db else { return false }
+        do {
+            try R20SQLite.withImmediateTransaction(db) { db in
+                guard try Self.privateDeadline(db, sessionId: sessionId) > Date().timeIntervalSince1970 else {
+                    throw R20StorageError.expired
+                }
+                let del = try R20SQLite.prepare(db, "DELETE FROM messages WHERE session_id = ?", operation: "private clear messages")
+                guard r20BindText(del, 1, sessionId) == SQLITE_OK else { sqlite3_finalize(del); throw R20StorageError.database("private clear bind") }
+                try R20SQLite.stepDone(del, db, operation: "private clear messages")
+                let dm = try R20SQLite.prepare(db, "DELETE FROM compact_markers WHERE session_id = ?", operation: "private clear markers")
+                guard r20BindText(dm, 1, sessionId) == SQLITE_OK else { sqlite3_finalize(dm); throw R20StorageError.database("private clear markers bind") }
+                try R20SQLite.stepDone(dm, db, operation: "private clear markers")
+                let preview = try R20SQLite.prepare(db, "UPDATE sessions SET preview_text = '', preview_sort_order = NULL WHERE id = ?", operation: "private clear preview")
+                guard r20BindText(preview, 1, sessionId) == SQLITE_OK else { sqlite3_finalize(preview); throw R20StorageError.database("private clear preview bind") }
+                try R20SQLite.stepDone(preview, db, operation: "private clear preview")
+                let fence = try R20SQLite.prepare(db, "INSERT INTO r20_session_fences (session_id, generation) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET generation = MAX(generation, excluded.generation)", operation: "private clear fence")
+                guard r20BindText(fence, 1, sessionId) == SQLITE_OK, sqlite3_bind_int64(fence, 2, Int64(clamping: handle.generation)) == SQLITE_OK else {
+                    sqlite3_finalize(fence)
+                    throw R20StorageError.database("private clear fence bind")
+                }
+                try R20SQLite.stepDone(fence, db, operation: "private clear fence")
+            }
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+            return false
+        }
+        invalidateSessionListCache(sessionId: sessionId)
+        noteMessageWrite(sessionIds: [sessionId], reason: "r20PrivateClear")
+        return true
     }
 
     /// [T-ios-rerun-from-tool-block-position] Rewrite a single message row's
@@ -1313,6 +1448,11 @@ extension ChatStore {
         guard let previewSession = sessionIdForMessage(messageId) else {
             logger.error("[updateMessageParts] target row not found id=\(messageId.prefix(8))")
             return .failure(.targetRowMissing)
+        }
+        if isEphemeralStore {
+            guard !closedForPrivateDomain, let deadline = privateDeadlineEpoch, deadline > Date().timeIntervalSince1970 else {
+                return .failure(.bookkeepingFailed)
+            }
         }
         let partsJSON: String
         do {
@@ -1357,11 +1497,13 @@ extension ChatStore {
         }
 
         // Mark dirty in the SAME transaction so the rewritten row syncs to
-        // iCloud only if the parts update commits.
-        guard markDirty(recordType: "Message", recordId: messageId, scheduleSend: false) else {
-            logger.error("[updateMessageParts] markDirty failed id=\(messageId.prefix(8))")
-            rollbackWriteTransaction()
-            return .failure(.bookkeepingFailed)
+        // iCloud only if the parts update commits. Private stores never sync.
+        if !isEphemeralStore {
+            guard markDirty(recordType: "Message", recordId: messageId, scheduleSend: false) else {
+                logger.error("[updateMessageParts] markDirty failed id=\(messageId.prefix(8))")
+                rollbackWriteTransaction()
+                return .failure(.bookkeepingFailed)
+            }
         }
         // [T-ios-listsessions-perf] Rewriting a message's parts can change the
         // preview in either direction (text replaced, or emptied out), so
@@ -1416,7 +1558,7 @@ extension ChatStore {
         // Otherwise resolve the keepCount-th row's sort_order (OFFSET keepCount-1,
         // ascending). If there are <= keepCount rows, the SELECT returns no row
         // and we delete nothing.
-        var boundarySortOrder: Int64? = nil  // nil → no row to delete after; keep all
+        var boundary: (sortOrder: Int64, createdAt: Double, id: String)? = nil  // nil → no row to delete after; keep all
         var deleteAll = false
         if keepCount <= 0 {
             deleteAll = true
@@ -1433,72 +1575,99 @@ extension ChatStore {
             // NOT deleted — i.e. duplicates make truncation conservative (keep
             // more), never destructive.
             let boundarySql = """
-                SELECT sort_order FROM messages
+                SELECT sort_order, created_at, id FROM messages
                 WHERE session_id = ?
                 ORDER BY sort_order ASC, created_at ASC, id ASC
                 LIMIT 1 OFFSET ?
                 """
             var bStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, boundarySql, -1, &bStmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(bStmt, 1, (sessionId as NSString).utf8String, -1, nil)
+                _ = r20BindText(bStmt, 1, sessionId)
                 sqlite3_bind_int64(bStmt, 2, Int64(keepCount - 1))
-                if sqlite3_step(bStmt) == SQLITE_ROW {
-                    boundarySortOrder = sqlite3_column_int64(bStmt, 0)
+                if sqlite3_step(bStmt) == SQLITE_ROW, let boundaryID = r20ColumnText(bStmt, 2) {
+                    boundary = (sqlite3_column_int64(bStmt, 0), sqlite3_column_double(bStmt, 1), boundaryID)
                 }
             }
             sqlite3_finalize(bStmt)
             // No keepCount-th row exists (session has <= keepCount rows): nothing
             // is after the kept set, so there is nothing to delete.
-            if boundarySortOrder == nil {
+            if boundary == nil {
                 logger.warning("[EditSync] [DeleteAfter] DONE sid=\(sessionId.prefix(8)) keepCount=\(keepCount) — session has \(beforeStats.count) rows (<= keepCount), nothing to delete")
                 return
             }
         }
 
-        // Mark deleted messages for iCloud sync removal before deleting locally.
+        // D4: identify the exact rows beyond the canonical triple boundary and
+        // only ever remove that ID set. This includes equal-sort_order rows with
+        // a later timestamp or larger ID, and never removes the boundary itself.
         let selectSql = deleteAll
-            ? "SELECT id FROM messages WHERE session_id = ?"
-            : "SELECT id FROM messages WHERE session_id = ? AND sort_order > ?"
-        var selectStmt: OpaquePointer?
+            ? "SELECT id FROM messages WHERE session_id = ? ORDER BY sort_order ASC, created_at ASC, id ASC"
+            : "SELECT id FROM messages WHERE session_id = ? AND (sort_order, created_at, id) > (?, ?, ?) ORDER BY sort_order ASC, created_at ASC, id ASC"
         var toDelete: [String] = []
-        if sqlite3_prepare_v2(db, selectSql, -1, &selectStmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(selectStmt, 1, (sessionId as NSString).utf8String, -1, nil)
-            if let boundary = boundarySortOrder {
-                sqlite3_bind_int64(selectStmt, 2, boundary)
+        do {
+            let selectStmt = try R20SQLite.prepare(db, selectSql, operation: "delete-after exact ID enumeration")
+            guard r20BindText(selectStmt, 1, sessionId) == SQLITE_OK else {
+                sqlite3_finalize(selectStmt)
+                throw R20StorageError.database("delete-after bind session")
             }
-            while sqlite3_step(selectStmt) == SQLITE_ROW {
-                let msgId = String(cString: sqlite3_column_text(selectStmt, 0))
-                toDelete.append(msgId)
-                markDirty(recordType: "Message", recordId: msgId, operation: "delete")
-                logger.warning("[EditSync] markDirty Message id=\(msgId.prefix(8)) op=delete — will push tombstone")
+            if let boundary {
+                guard sqlite3_bind_int64(selectStmt, 2, boundary.sortOrder) == SQLITE_OK,
+                      sqlite3_bind_double(selectStmt, 3, boundary.createdAt) == SQLITE_OK,
+                      r20BindText(selectStmt, 4, boundary.id) == SQLITE_OK else {
+                    sqlite3_finalize(selectStmt)
+                    throw R20StorageError.database("delete-after bind boundary")
+                }
             }
+            while true {
+                let rc = sqlite3_step(selectStmt)
+                if rc == SQLITE_ROW {
+                    guard let messageID = r20ColumnText(selectStmt, 0) else {
+                        sqlite3_finalize(selectStmt)
+                        throw R20StorageError.database("delete-after null message id")
+                    }
+                    toDelete.append(messageID)
+                } else {
+                    let finish = sqlite3_finalize(selectStmt)
+                    guard rc == SQLITE_DONE, finish == SQLITE_OK else {
+                        throw R20SQLite.error(db, "delete-after enumeration")
+                    }
+                    break
+                }
+            }
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+            return
         }
-        sqlite3_finalize(selectStmt)
-
-        let sql = deleteAll
-            ? "DELETE FROM messages WHERE session_id = ?"
-            : "DELETE FROM messages WHERE session_id = ? AND sort_order > ?"
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, nil)
-            if let boundary = boundarySortOrder {
-                sqlite3_bind_int64(stmt, 2, boundary)
+        guard !toDelete.isEmpty else { return }
+        do {
+            try R20SQLite.withImmediateTransaction(db) { db in
+                let placeholders = toDelete.map { _ in "?" }.joined(separator: ",")
+                let del = try R20SQLite.prepare(db, "DELETE FROM messages WHERE session_id = ? AND id IN (\(placeholders))", operation: "delete-after exact ID removal")
+                defer { sqlite3_finalize(del) }
+                guard r20BindText(del, 1, sessionId) == SQLITE_OK else { throw R20StorageError.database("delete-after bind session") }
+                for (index, id) in toDelete.enumerated() {
+                    guard r20BindText(del, Int32(index + 2), id) == SQLITE_OK else { throw R20StorageError.database("delete-after bind id") }
+                }
+                guard sqlite3_step(del) == SQLITE_DONE else { throw R20SQLite.error(db, "delete-after remove exact IDs") }
+                guard Int(sqlite3_changes(db)) == toDelete.count else { throw R20StorageError.database("delete-after affected unexpected row count") }
+                for messageID in toDelete {
+                    if !isEphemeralStore, !markDirty(recordType: "Message", recordId: messageID, operation: "delete", scheduleSend: false) {
+                        throw R20StorageError.database("delete-after dirty mark failed")
+                    }
+                }
             }
-            sqlite3_step(stmt)
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+            logger.error("[EditSync] [DeleteAfter] transactional truncate failed: \(error.localizedDescription)")
+            return
         }
-        let deletedRows = Int(sqlite3_changes(db))
-        sqlite3_finalize(stmt)
-
+        invalidateSessionListCache(sessionId: sessionId)
+        let previewOK = recomputeStoredPreview(sessionId: sessionId)
+        if !previewOK { lastMaintenanceError = .database("delete-after preview recompute failed") }
+        if !isEphemeralStore { scheduleSyncSendIfNeeded() }
         let afterStats = sessionWriteStats(sessionId: sessionId)
-        if deletedRows > 0 {
-            // R18 P1: truncation dropped rows from this session.
-            noteMessageWrite(sessionIds: [sessionId], reason: "deleteMessagesAfter")
-        }
-        let boundaryDesc = deleteAll ? "ALL" : String(boundarySortOrder ?? -1)
-        logger.warning("[EditSync] [DeleteAfter] DONE sid=\(sessionId.prefix(8)) keepCount=\(keepCount) boundarySortOrder=\(boundaryDesc) deletedRows=\(deletedRows) toDeleteMarked=\(toDelete.count) — after: count=\(afterStats.count) maxSortOrder=\(afterStats.maxSortOrder)")
-        if deletedRows > 0 {
-            let idSample = toDelete.prefix(10).map { String($0.prefix(8)) }.joined(separator: ",")
-            logger.warning("[EditSync] [DeleteAfter] deleted msg ids (first 10): \(idSample) — these tombstones should appear in next SyncCore outbound batch.deletes")
-        }
+        noteMessageWrite(sessionIds: [sessionId], reason: "deleteMessagesAfter")
+        let boundaryDesc = deleteAll ? "ALL" : String(boundary?.sortOrder ?? -1)
+        logger.warning("[EditSync] [DeleteAfter] DONE sid=\(sessionId.prefix(8)) keepCount=\(keepCount) boundary=\(boundaryDesc) deletedRows=\(toDelete.count) after: count=\(afterStats.count) maxSortOrder=\(afterStats.maxSortOrder)")
     }
 }

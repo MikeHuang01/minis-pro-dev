@@ -103,6 +103,21 @@ actor ChatStore {
 
     let dbURL: URL
 
+    /// True only for a real per-root private store opened by R20EphemeralStore.
+    /// Ordinary stores keep the original Library/MinisChat location and IDs.
+    private(set) var isEphemeralStore = false
+    /// Fenced synchronously by R20EphemeralStore before SQLite is closed.
+    private(set) var closedForPrivateDomain = false
+    /// Durable private-only deadline mirrored in r20_private_session (never
+    /// created or consulted in ordinary databases).
+    var privateDeadlineEpoch: Double?
+    /// In-process generation fences mirrored into r20_session_fences inside
+    /// delete/clear write transactions. Captured callbacks can be rejected
+    /// before touching rows, including when a same-id row is recreated.
+    var mutationGenerations: [String: UInt64] = [:]
+    var closingMutationSessions = Set<String>()
+    var lastMaintenanceError: R20StorageError?
+
     // [T-ios-listsessions-cache] Cache the last listSessions() result and only
     // recompute when a mutation that can change the list has fired. listSessions
     // parses every session's parts_json into fresh preview Strings (~1772 String
@@ -192,6 +207,45 @@ actor ChatStore {
         }
     }
 
+    /// Real per-session private store. The root was created and indexed by
+    /// R20EphemeralStore under the app-private vault. No ordinary database,
+    /// media bucket, sync zone or UserDefaults session key is opened or used.
+    static func ephemeral(baseURL: URL, handle: SessionHandle) async -> ChatStore {
+        let store = ChatStore(uncheckedBaseURL: baseURL, isEphemeral: true)
+        await store.preparePrivateStore(for: handle)
+        return store
+    }
+
+    private init(uncheckedBaseURL: URL, isEphemeral: Bool) {
+        self.dbURL = uncheckedBaseURL.appendingPathComponent("minis.db")
+        self.minisBaseURL = uncheckedBaseURL.appendingPathComponent("minis", isDirectory: true)
+        self.isEphemeralStore = isEphemeral
+        self.privateDeadlineEpoch = nil
+        if isEphemeral {
+            // The authority already created and protected the root. No try?
+            // directory fallback is allowed here.
+            AppLogger.withDeferredLogging {
+                openDatabase()
+                if db != nil {
+                    createTables()
+                    do {
+                        try hardenPrivateFiles()
+                    } catch {
+                        if let db { sqlite3_close(db) }
+                        db = nil
+                        closedForPrivateDomain = true
+                    }
+                }
+            }
+        }
+    }
+
+    private func preparePrivateStore(for handle: SessionHandle) {
+        guard isEphemeralStore, handle.domain == .ephemeral else { return }
+        privateDeadlineEpoch = nil
+        closedForPrivateDomain = false
+    }
+
     // MARK: - [T-ios-reboot-config-loss] Protected-data reboot guard
 
     /// True when the DB cannot actually serve queries after open. After a
@@ -259,6 +313,7 @@ actor ChatStore {
     // MARK: - Reload / Close (for backup & restore)
 
     func closeDatabase() {
+        if isEphemeralStore { closedForPrivateDomain = true }
         if let db {
             sqlite3_close(db)
             self.db = nil
@@ -277,6 +332,7 @@ actor ChatStore {
     var syncZoneName: String = ""
 
     func setSyncZoneName(_ name: String) {
+        guard !isEphemeralStore else { return }
         syncZoneName = name
     }
 

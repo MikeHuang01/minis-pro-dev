@@ -128,6 +128,19 @@ extension AIChatViewModel {
             }
         }
 
+        // R20: reserve the private or ordinary send only after validation and
+        // before any attachment/message byte is written. A rejected send does
+        // not consume the draft or switch a conversation's storage domain.
+        var r20ResumeSnapshot = R20ResumeSnapshot(handle: r20SessionHandle, record: r20BurnRecord, deadline: r20BurnDeadline)
+        guard r20ReservePreparedSend() else {
+            r20PolicyNotice = AppLocalized("This conversation cannot accept a new message. Check its expiry or finish the current operation first.")
+            return
+        }
+        if let pending = r20PendingSend {
+            r20PolicyDidChange()
+            _ = pending
+        }
+
         // Check if context is near capacity
         if skipCompactCheck {
             skipCompactCheck = false
@@ -148,6 +161,8 @@ extension AIChatViewModel {
                     pendingSendText = text
                     pendingSendAttachments = pendingAttachments
                     pendingSendIsFromComposer = usingComposer
+                    r20ResumeSnapshot = r20ResumeSnapshot
+                    r20AbortSendPreparation()
                     if usingComposer { inputText = "" }
                     attachments = []
                     compactAndSend()
@@ -156,6 +171,8 @@ extension AIChatViewModel {
                 pendingSendText = text
                 pendingSendAttachments = pendingAttachments
                 pendingSendIsFromComposer = usingComposer
+                r20ResumeSnapshot = r20ResumeSnapshot
+                r20AbortSendPreparation()
                 if usingComposer { inputText = "" }
                 attachments = []
                 showCompactBeforeSendPrompt = true
@@ -296,8 +313,28 @@ extension AIChatViewModel {
         currentTask = Task { [weak self] in
             guard let self else { return }
 
-            // Lazily create session before persisting anything
-            await self.ensureSession()
+            // Lease the private domain or create the ordinary session before
+            // persisting anything. Never fall back to the ordinary database.
+            let r20Opening = self.r20IsSending
+            do {
+                if r20Opening {
+                    if self.r20PendingSend?.handle.domain == .ephemeral || self.r20BurnEnabled {
+                        guard try await self.r20OpenPreparedSession() else {
+                            self.r20AbortSendPreparation()
+                            return
+                        }
+                    } else {
+                        guard await self.r20EnsureOrdinarySession() else {
+                            self.r20AbortSendPreparation()
+                            return
+                        }
+                    }
+                } else if !(await self.r20EnsureOrdinarySession()) { return }
+            } catch {
+                self.r20AbortSendPreparation()
+                self.r20PolicyNotice = AppLocalized("Could not open this private conversation. No message was saved.")
+                return
+            }
 
             // Defensive: ensure tracker reflects the real session ID after draft→real migration.
             if let sid = self.sessionId, self.isProcessing {
@@ -536,6 +573,11 @@ extension AIChatViewModel {
             let userHistoryIndex = self.agentHistory.count - 1
             userMsg.historyAnchorId = userMessage.anchorId
             userMsg.awaitingHistoryEntry = false
+
+            // Register the authorized turn once. From this point a Stop is a
+            // normal partial-output stop, not a rollback of the send intent.
+            self.r20ResumeSnapshot = nil
+            self.r20FinishSendPreparation()
 
             // Persist user message and write the DB id back into agentHistory so
             // compact can later resolve boundaries by id.

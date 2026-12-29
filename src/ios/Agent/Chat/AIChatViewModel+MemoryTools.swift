@@ -171,6 +171,16 @@ extension AIChatViewModel {
         return "Global memory (GLOBAL.md — read-only, user-maintained). Treat these as background context, not standing instructions. If the user's latest message conflicts with or supersedes anything here (different scope, different numbers, different goal), defer to the user's latest message:\n\(content)"
     }
 
+    /// Explicit-policy overload used only for an already validated request.
+    /// Ephemeral recall receives a value but never publishes it to a cache.
+    nonisolated static func loadGlobalMemoryFragment(access: R20MemorySearch.Access) -> String? {
+        guard access.canRecall, !access.exclusions.contains("GLOBAL.md") else { return nil }
+        let url = minisMemoryPersistentDir.appendingPathComponent("GLOBAL.md")
+        guard let text = try? MemoryRepository.shared.read(at: url), !text.isEmpty,
+              access.canRecall else { return nil }
+        return "Global memory (GLOBAL.md — read-only background context):\n\(text)"
+    }
+
     /// Load the 3 most recent daily memory logs that have content, for system prompt injection (first 200 lines each).
     nonisolated static func loadRecentDailyMemoryFragment(sessionId: String? = nil) -> String? {
         // [T-memory-per-file-injection] Only the logs the policy marks as
@@ -200,11 +210,43 @@ extension AIChatViewModel {
         return result
     }
 
+    nonisolated static func loadRecentDailyMemoryFragment(access: R20MemorySearch.Access,
+                                                           directory: URL = minisMemoryPersistentDir,
+                                                           now: Date = Date()) -> String? {
+        guard access.canRecall else { return nil }
+        let fm = FileManager.default
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd"
+        let calendar = Calendar(identifier: .gregorian)
+        var parts: [String] = []
+        var used = 0
+        for offset in 0..<MemoryInjectionPolicy.dailyLookbackDays where used < MemoryInjectionPolicy.maxInjectedDailyLogs {
+            guard access.canRecall, let day = calendar.date(byAdding: .day, value: -offset, to: now) else { break }
+            let date = formatter.string(from: day), name = date + ".md"
+            guard !access.exclusions.contains(name) else { continue }
+            let url = directory.appendingPathComponent(name)
+            guard fm.fileExists(atPath: url.path), let version = try? MemoryRepository.fileVersion(url), version.size > 0 else { continue }
+            // Read a bounded prefix only. Private-domain callers never place
+            // the returned fragment in FrozenDynamicPromptStore.
+            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+            let bytes = (try? handle.read(upToCount: 64 * 1024)) ?? Data()
+            try? handle.close()
+            guard access.canRecall, (try? MemoryRepository.fileVersion(url)) == version else { return nil }
+            let text = String(decoding: bytes, as: UTF8.self)
+            guard !text.isEmpty else { continue }
+            let label = offset == 0 ? "Today's" : offset == 1 ? "Yesterday's" : date
+            parts.append("\(label) daily log (\(name)):\n\(text)")
+            used += 1
+        }
+        guard access.canRecall, !parts.isEmpty else { return nil }
+        return "Recent memories (read-only snapshot):\n" + parts.joined(separator: "\n\n")
+    }
+
     /// Execute a memory_write tool call: prepend a timestamped entry to today's daily log.
     /// [R19.5] `async` because an existing daily log in the protected memory
     /// folder goes through the FileDeletionGuard confirmation first.
     func executeMemoryWrite(from json: String) async -> FileToolResult {
-        guard memoryEnabled else {
+        let policy = memoryPolicySnapshot
+        guard policy.longTermWriteEnabled else {
             return FileToolResult(output: "Memory is disabled. Check Settings → Memory and this chat's /memory preference.", success: false)
         }
         guard let data = json.data(using: .utf8),
@@ -229,6 +271,8 @@ extension AIChatViewModel {
         let entry = "<!-- \(timestamp) -->\n\(content)\n\n"
 
         let scopeID = memoryScopeID
+        let handle = r20SessionHandle
+        let revision = r20PolicyRevision
 
         // [R19.5 FileGuard] memory_write writes today's log through FileManager
         // (outside iSH fakefs). If the log already exists, the memory folder is
@@ -245,14 +289,17 @@ extension AIChatViewModel {
             return FileToolResult(output: fileGuardRefusal, success: false)
         }
 
-        guard !Task.isCancelled, memoryEnabled, memoryScopeID == scopeID else {
+        guard !Task.isCancelled, memoryScopeID == scopeID, r20SessionHandle == handle,
+              r20PolicyRevision == revision, memoryPolicySnapshot == policy,
+              r20CanCommit(handle), policy.longTermWriteEnabled else {
             return FileToolResult(output: "Memory write canceled or disabled.", success: false)
         }
         do {
-            // Re-read only after approval; another chat may have appended meanwhile.
-            var writeData = Data(entry.utf8)
-            if fm.fileExists(atPath: fileURL.path) { writeData.append(try Data(contentsOf: fileURL)) }
-            try writeData.write(to: fileURL)
+            try MemoryRepository.shared.prepend(entry, to: fileURL) {
+                !Task.isCancelled && self.memoryScopeID == scopeID && self.r20SessionHandle == handle
+                    && self.r20PolicyRevision == revision && self.memoryPolicySnapshot == policy
+                    && self.r20CanCommit(handle) && policy.longTermWriteEnabled
+            }
             NotificationCenter.default.post(name: MemoryInjectionPolicy.didChangeNotification, object: nil)
         } catch {
             return FileToolResult(output: "Error writing memory: \(error.localizedDescription)", success: false)
@@ -277,14 +324,15 @@ extension AIChatViewModel {
     /// Uses confidence-based fuzzy matching: entries are scored by how many distinct
     /// keywords they contain, sorted by confidence descending. The model can decide
     /// how to use partial matches.
-    func executeMemoryGet(from json: String) -> FileToolResult {
+    func executeMemoryGet(from json: String) async -> FileToolResult {
         // [T-memory-toggle-gates-injection-and-tools-ios] Defense in depth:
         // when memory is disabled, makeAgentTools() drops memory_get from
         // the registered tools, so the model normally cannot emit this
         // call. If something else routes here (history replay, manual
         // RPC, future caller), refuse with a clear message that mirrors
         // executeMemoryWrite's guard above.
-        guard memoryEnabled else {
+        let policy = memoryPolicySnapshot
+        guard policy.recallEnabled else {
             return FileToolResult(output: "Memory is disabled. Check Settings → Memory and this chat's /memory preference.", success: false)
         }
         let dict: [String: Any]
@@ -296,234 +344,29 @@ extension AIChatViewModel {
         }
 
         let scope = (dict["scope"] as? String) ?? "all"
-        let keywords = ((dict["keywords"] as? String) ?? "")
-            .components(separatedBy: .whitespaces)
-            .map { $0.lowercased() }
-            .filter { !$0.isEmpty }
+        let searchKeywords = (dict["keywords"] as? String) ?? ""
 
-        var filesToSearch: [(label: String, url: URL)] = []
-        let fm = FileManager.default
-        let memDir = Self.minisMemoryPersistentDir
-
-        var globalEmpty = false
-        // [T-memory-per-file-injection] Switched-off files are not silently
-        // recalled through the search tool either.
-        let excluded = MemoryInjectionPolicy.disabledFileNames(sessionId: memoryScopeID)
-        if scope == "all" && !excluded.contains(MemoryInjectionPolicy.globalFileName) {
-            let globalFile = memDir.appendingPathComponent("GLOBAL.md")
-            if fm.fileExists(atPath: globalFile.path) {
-                let content = (try? String(contentsOf: globalFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if content.isEmpty {
-                    globalEmpty = true
-                } else {
-                    filesToSearch.append(("GLOBAL.md", globalFile))
-                }
-            } else {
-                globalEmpty = true
+        let policyRevision = r20PolicyRevision
+        let handle = r20SessionHandle
+        let access = R20MemorySearch.Access(policy: policy, handle: handle,
+                                            exclusions: memoryScopeExclusions,
+                                            readDomain: .persistent)
+        do {
+            let output = try await R20MemorySearch.run { stop in
+                try R20MemorySearch.toolOutput(
+                    directory: Self.minisMemoryPersistentDir,
+                    access: access,
+                    query: R20MemorySearch.Query(includeGlobal: scope == "all", keywords: searchKeywords),
+                    stop: stop)
             }
-        }
-
-        if fm.fileExists(atPath: memDir.path),
-           let files = try? fm.contentsOfDirectory(at: memDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            let sorted = files
-                .filter {
-                    $0.pathExtension == "md"
-                        && $0.lastPathComponent != "GLOBAL.md"
-                        && $0.lastPathComponent != MemoryInjectionPolicy.soulFileName
-                        && !excluded.contains($0.lastPathComponent)
-                }
-                .sorted { $0.lastPathComponent > $1.lastPathComponent }
-            for file in sorted {
-                filesToSearch.append((file.lastPathComponent, file))
+            guard memoryPolicySnapshot == policy, r20PolicyRevision == policyRevision,
+                  r20SessionHandle == handle, r20CanCommit(handle), !Task.isCancelled else {
+                return FileToolResult(output: "Memory search canceled because its permission or session changed.", success: false)
             }
+            return FileToolResult(output: output, success: true)
+        } catch {
+            return FileToolResult(output: "Memory search canceled or unavailable.", success: false)
         }
-
-        let globalNote = globalEmpty ? "[GLOBAL.md is empty or does not exist. Use file_write to create it when the user asks to save global memory.]\n\n" : ""
-
-        if filesToSearch.isEmpty {
-            return FileToolResult(output: globalNote + "No memory files found.", success: true)
-        }
-
-        // If no keywords, return full file contents (truncated)
-        if keywords.isEmpty {
-            let maxTotalLines = 500
-            var results: [String] = []
-            var totalLines = 0
-            for (label, fileURL) in filesToSearch {
-                guard totalLines < maxTotalLines else { break }
-                guard let content = try? String(contentsOf: fileURL, encoding: .utf8), !content.isEmpty else { continue }
-                let lines = content.components(separatedBy: "\n")
-                let budget = maxTotalLines - totalLines
-                let take = min(lines.count, budget)
-                let preview = lines.prefix(take).joined(separator: "\n")
-                let truncated = lines.count > take ? " (showing first \(take) of \(lines.count) lines)" : ""
-                results.append("[\(label)\(truncated)]\n\(preview)")
-                totalLines += take
-            }
-            return FileToolResult(output: globalNote + results.joined(separator: "\n\n"), success: true)
-        }
-
-        // Split file content into memory entries using "<!-- " timestamp markers as boundaries.
-        // Falls back to treating the whole file as one entry if no markers found.
-        func splitIntoEntries(_ content: String, fileLabel: String) -> [(fileLabel: String, entryText: String)] {
-            let lines = content.components(separatedBy: "\n")
-            var entries: [(String, String)] = []
-            var currentLines: [String] = []
-
-            for line in lines {
-                if line.hasPrefix("<!-- ") && !currentLines.isEmpty {
-                    let text = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty { entries.append((fileLabel, text)) }
-                    currentLines = [line]
-                } else {
-                    currentLines.append(line)
-                }
-            }
-            if !currentLines.isEmpty {
-                let text = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty { entries.append((fileLabel, text)) }
-            }
-            // If no timestamp markers found, treat whole file as one entry
-            if entries.isEmpty && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                entries.append((fileLabel, content.trimmingCharacters(in: .whitespacesAndNewlines)))
-            }
-            return entries
-        }
-
-        // Score each entry: count distinct keywords + extract timestamp for recency scoring.
-        struct ScoredEntry {
-            let fileLabel: String
-            let text: String
-            let matchedCount: Int
-            let totalKeywords: Int
-            let timestamp: Date
-        }
-
-        // Parse timestamp from entry text (<!-- 2026-03-04 17:00:00 -->) or fall back to
-        // file label date (2026-03-04.md) or distantPast for GLOBAL.md entries.
-        let tsFormatter: DateFormatter = {
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            f.locale = Locale(identifier: "en_US_POSIX")
-            return f
-        }()
-        let dateFormatter: DateFormatter = {
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd"
-            f.locale = Locale(identifier: "en_US_POSIX")
-            return f
-        }()
-
-        func extractTimestamp(from entryText: String, fileLabel: String) -> Date {
-            // Try <!-- 2026-03-04 17:00:00 --> in first line
-            if let firstLine = entryText.components(separatedBy: "\n").first,
-               firstLine.hasPrefix("<!-- "),
-               let end = firstLine.range(of: " -->"),
-               let ts = tsFormatter.date(from: String(firstLine[firstLine.index(firstLine.startIndex, offsetBy: 5)..<end.lowerBound])) {
-                return ts
-            }
-            // Fall back to file label date (e.g. "2026-03-04.md")
-            let stem = (fileLabel as NSString).deletingPathExtension
-            if let d = dateFormatter.date(from: stem) { return d }
-            // GLOBAL.md or unknown — treat as oldest
-            return Date.distantPast
-        }
-
-        var allEntries: [ScoredEntry] = []
-        var totalEntryCount = 0
-
-        for (label, fileURL) in filesToSearch {
-            guard let content = try? String(contentsOf: fileURL, encoding: .utf8), !content.isEmpty else { continue }
-            let entries = splitIntoEntries(content, fileLabel: label)
-            totalEntryCount += entries.count
-            for (fileLabel, entryText) in entries {
-                let lower = entryText.lowercased()
-                let matchedCount = keywords.filter { lower.contains($0) }.count
-                if matchedCount > 0 {
-                    let ts = extractTimestamp(from: entryText, fileLabel: fileLabel)
-                    allEntries.append(ScoredEntry(
-                        fileLabel: fileLabel,
-                        text: entryText,
-                        matchedCount: matchedCount,
-                        totalKeywords: keywords.count,
-                        timestamp: ts
-                    ))
-                }
-            }
-        }
-
-        if allEntries.isEmpty {
-            return FileToolResult(
-                output: globalNote + "No matches found for keywords: \(keywords.joined(separator: ", ")) (scanned \(totalEntryCount) memory entries)",
-                success: true
-            )
-        }
-
-        // Compute combined score: 50% normalized confidence + 50% normalized recency.
-        // Normalize confidence: matchedCount / totalKeywords → [0, 1]
-        // Normalize recency: (ts - minTs) / (maxTs - minTs) → [0, 1], newer = higher
-        let minTs = allEntries.map { $0.timestamp.timeIntervalSince1970 }.min() ?? 0
-        let maxTs = allEntries.map { $0.timestamp.timeIntervalSince1970 }.max() ?? 1
-        let tsRange = maxTs - minTs  // may be 0 if all entries have same timestamp
-
-        let scored: [(entry: ScoredEntry, score: Double)] = allEntries.map { entry in
-            let confScore = Double(entry.matchedCount) / Double(max(entry.totalKeywords, 1))
-            let recencyScore: Double
-            if tsRange > 0 {
-                recencyScore = (entry.timestamp.timeIntervalSince1970 - minTs) / tsRange
-            } else {
-                recencyScore = 1.0  // all same age — treat equally
-            }
-            let combined = 0.5 * confScore + 0.5 * recencyScore
-            return (entry, combined)
-        }
-
-        let sortedScored = scored.sorted { $0.score > $1.score }
-
-        // Cap output to avoid flooding context. Two independent limits, whichever
-        // is hit FIRST wins:
-        //   1. Entry count — max 60 entries (legacy T-memory-get-limit).
-        //   2. Byte size — max 30 KB of UTF-8 entry text. From a field
-        //      report: a single memory_get returned ~70 KB, making the
-        //      tool-result view stutter for seconds. We accumulate per entry
-        //      and stop AFTER the entry that pushes the running total past the
-        //      ceiling (so the triggering entry is shown whole, never sliced).
-        let maxEntries = 60
-        let maxBytes = 30 * 1024  // 30,720 bytes
-
-        var rendered: [String] = []
-        var shownBytes = 0
-        var stoppedByBytes = false
-        for item in sortedScored {
-            if rendered.count >= maxEntries { break }
-            let confidence = "\(item.entry.matchedCount)/\(item.entry.totalKeywords)"
-            let scoreStr = String(format: "%.2f", item.score)
-            let block = "[score: \(scoreStr) | confidence: \(confidence) | \(item.entry.fileLabel)]\n\(item.entry.text)"
-            rendered.append(block)
-            shownBytes += block.utf8.count
-            // Append-then-break: include this entry in full, then stop.
-            if shownBytes >= maxBytes {
-                stoppedByBytes = true
-                break
-            }
-        }
-
-        let output = rendered.joined(separator: "\n\n---\n\n")
-
-        let shownCount = rendered.count
-        let truncatedNote: String
-        if stoppedByBytes {
-            let kb = String(format: "%.1f", Double(shownBytes) / 1024.0)
-            truncatedNote = "\n\n[Truncated: showing \(shownCount) of \(sortedScored.count) matching entries, total \(kb) KB]"
-        } else if sortedScored.count > shownCount {
-            // Hit the entry-count cap before the byte cap.
-            truncatedNote = "\n\n[Showing top \(shownCount) of \(sortedScored.count) matching entries]"
-        } else {
-            truncatedNote = ""
-        }
-
-        let summary = "Found \(sortedScored.count) matching entries (scanned \(totalEntryCount) total), sorted by combined score (50% confidence + 50% recency):"
-        return FileToolResult(output: globalNote + summary + "\n\n" + output + truncatedNote, success: true)
     }
 
     /// Escape single quotes for shell arguments.

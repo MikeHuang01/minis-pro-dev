@@ -98,6 +98,50 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
     private static let navigationTimeout: TimeInterval = 30
 
+    /// Captured at construction, never read from the currently selected chat.
+    /// Ordinary browsers retain their current default store. Private browsers
+    /// always build with a fresh nonPersistent store; `browserPrivacyMode` is
+    /// also checked before every tool action and again before committing files.
+    let browserPrivacyMode: BrowserPrivacyMode
+    private let ownsEphemeralStore: Bool
+    private let privateWebsiteStore: Bool
+    private let browserWebsiteDataStore: WKWebsiteDataStore
+    private let persistentBrowserSiteData: Bool
+    private var runtimeGate: (() -> Bool)?
+    var onRuntimeRevoked: (() -> Void)?
+    var onDownloadTransferChange: ((Bool, ObjectIdentifier) -> Void)?
+    var onWebViewReplaced: (() -> Void)?
+
+    var browserIsolation: BrowserNativeIsolation {
+        guard webView.configuration.websiteDataStore === browserWebsiteDataStore else { return .unavailable }
+        if privateWebsiteStore {
+            return webView.configuration.websiteDataStore.isPersistent ? .unavailable : .ephemeralNonPersistent
+        }
+        return webView.configuration.websiteDataStore === WKWebsiteDataStore.default() ? .ordinaryDefault : .unavailable
+    }
+
+    var browserCanRun: Bool {
+        BrowserPrivacyPolicy.allows(browserPrivacyMode, revoked: false, expired: false,
+                                    generationCurrent: runtimeGate?() ?? false,
+                                    nativeIsolation: browserIsolation)
+    }
+
+    func configureRuntimeGate(_ valid: @escaping () -> Bool) {
+        runtimeGate = valid
+    }
+
+    func allowsBrowserAction(_ action: BrowserPrivacyAction) -> Bool {
+        browserCanRun && BrowserPrivacyPolicy.allows(action, mode: browserPrivacyMode)
+    }
+
+    private static func browserDeniedMessage(_ action: BrowserPrivacyAction, _ mode: BrowserPrivacyMode) -> String {
+        if let reason = mode.denialReason { return reason }
+        if mode.isEphemeral {
+            return "Private browser: \(action.rawValue) is disabled because it can write outside the private browser data store. No file or login data was changed."
+        }
+        return "Browser access is no longer available for this session."
+    }
+
     /// [T-browser-executejs-unbounded-ios] GH#234. Wall-clock bound on a single
     /// `execute_js`. Deliberately BELOW BrowserTabPool.serialWaitTimeout (60s):
     /// the timeout ladder must be innermost-shortest, so a wedged script releases
@@ -127,12 +171,25 @@ final class BrowserUseManager: NSObject, ObservableObject {
     private(set) var currentViewport: (width: Int, height: Int) = (390, 844)
 
     init(profile: UserAgentProfile = .mobileSafari, customString: String? = nil,
-         viewportWidth: Int? = nil, viewportHeight: Int? = nil) {
+         viewportWidth: Int? = nil, viewportHeight: Int? = nil,
+         browserPrivacy: BrowserPrivacyMode = .ordinary(SessionHandle(id: "legacy-browser")),
+         ephemeralStore: WKWebsiteDataStore? = nil,
+         persistentBrowserSiteData: Bool = false) {
         self.currentProfile = profile
+        self.browserPrivacyMode = browserPrivacy
+        self.ownsEphemeralStore = browserPrivacy.isEphemeral
+        self.privateWebsiteStore = browserPrivacy.isEphemeral || (persistentBrowserSiteData && !browserPrivacy.isEphemeral)
+        self.persistentBrowserSiteData = persistentBrowserSiteData && !browserPrivacy.isEphemeral
+        self.browserWebsiteDataStore = browserPrivacy.isEphemeral
+            ? (ephemeralStore ?? WKWebsiteDataStore.nonPersistent())
+            : (persistentBrowserSiteData ? WKWebsiteDataStore.nonPersistent() : .default())
         let vp = Self.resolveViewport(profile: profile, width: viewportWidth, height: viewportHeight)
         self.currentViewport = vp
         self.webView = Self.makeWebView(profile: profile, customString: customString,
-                                        viewportWidth: vp.width, viewportHeight: vp.height)
+                                        viewportWidth: vp.width, viewportHeight: vp.height,
+                                        browserPrivacy: browserPrivacy,
+                                        websiteDataStore: browserWebsiteDataStore,
+                                        usesPrivateWebsiteStore: !browserPrivacy.isEphemeral && persistentBrowserSiteData)
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -145,11 +202,27 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
     /// Init with a pre-built configuration (used for window.open popups that share the opener's session).
     init(profile: UserAgentProfile, customString: String?, configuration: WKWebViewConfiguration,
-         viewportWidth: Int? = nil, viewportHeight: Int? = nil) {
+         viewportWidth: Int? = nil, viewportHeight: Int? = nil,
+         browserPrivacy: BrowserPrivacyMode = .ordinary(SessionHandle(id: "legacy-browser")),
+         ephemeralStore: WKWebsiteDataStore? = nil,
+         persistentBrowserSiteData: Bool = false) {
         self.currentProfile = profile
+        self.browserPrivacyMode = browserPrivacy
+        self.ownsEphemeralStore = browserPrivacy.isEphemeral
+        self.privateWebsiteStore = browserPrivacy.isEphemeral || (persistentBrowserSiteData && !browserPrivacy.isEphemeral)
+        self.persistentBrowserSiteData = persistentBrowserSiteData && !browserPrivacy.isEphemeral
+        self.browserWebsiteDataStore = browserPrivacy.isEphemeral
+            ? (ephemeralStore ?? WKWebsiteDataStore.nonPersistent())
+            : (persistentBrowserSiteData ? WKWebsiteDataStore.nonPersistent() : .default())
         let vp = Self.resolveViewport(profile: profile, width: viewportWidth, height: viewportHeight)
         self.currentViewport = vp
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: vp.width, height: vp.height), configuration: configuration)
+        // A WebKit popup configuration is supplied by the opener. Never trust
+        // it for a private domain: replace its store with this manager's own
+        // nonPersistent store. For ordinary mode, keep the opener's config.
+        let effective = Self.isolatedConfiguration(configuration, browserPrivacy: browserPrivacy,
+                                                   websiteDataStore: browserWebsiteDataStore,
+                                                   usesPrivateWebsiteStore: !browserPrivacy.isEphemeral && persistentBrowserSiteData)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: vp.width, height: vp.height), configuration: effective)
         wv.customUserAgent = Self.resolveUA(profile: profile, customString: customString)
         wv.allowsBackForwardNavigationGestures = true
         self.webView = wv
@@ -185,10 +258,15 @@ final class BrowserUseManager: NSObject, ObservableObject {
     private static func makeWebView(profile: UserAgentProfile,
                                     customString: String? = nil,
                                     viewportWidth: Int? = nil,
-                                    viewportHeight: Int? = nil) -> WKWebView {
+                                    viewportHeight: Int? = nil,
+                                    browserPrivacy: BrowserPrivacyMode = .ordinary(SessionHandle(id: "legacy-browser")),
+                                    websiteDataStore: WKWebsiteDataStore? = nil,
+                                    usesPrivateWebsiteStore: Bool = false) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.processPool = sharedProcessPool
-        config.websiteDataStore = .default()
+        config.websiteDataStore = browserPrivacy.isEphemeral
+            ? (websiteDataStore ?? WKWebsiteDataStore.nonPersistent())
+            : (usesPrivateWebsiteStore ? (websiteDataStore ?? WKWebsiteDataStore.nonPersistent()) : .default())
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.setURLSchemeHandler(Self.sharedMinisSchemeHandler, forURLScheme: "minis")
 
@@ -220,6 +298,59 @@ final class BrowserUseManager: NSObject, ObservableObject {
         webView.customUserAgent = resolveUA(profile: profile, customString: customString)
         webView.allowsBackForwardNavigationGestures = true
         return webView
+    }
+
+    private static func isolatedConfiguration(_ source: WKWebViewConfiguration,
+                                               browserPrivacy: BrowserPrivacyMode,
+                                               websiteDataStore: WKWebsiteDataStore,
+                                               usesPrivateWebsiteStore: Bool = false) -> WKWebViewConfiguration {
+        guard browserPrivacy.isEphemeral || usesPrivateWebsiteStore else { return source }
+        // WebKit rejects changing websiteDataStore on a configuration already
+        // handed to a web view. Copy the supported opener settings into a fresh
+        // configuration, and unconditionally replace the data store.
+        let config = WKWebViewConfiguration()
+        config.processPool = sharedProcessPool
+        config.websiteDataStore = websiteDataStore
+        // No shared WKUserContentController or JS preferences are inherited
+        // from the opener. This may drop opener-only fullscreen preferences;
+        // fail closed for private browsing instead of sharing page state.
+        config.setURLSchemeHandler(sharedMinisSchemeHandler, forURLScheme: "minis")
+        config.userContentController.addUserScript(printBridgeScript())
+        return config
+    }
+
+    /// Releases the native view's callbacks/observers. Never touches the
+    /// ordinary cookie store, even when this manager is ordinary.
+    func tearDownBrowserResources(erasePrivateStore: Bool = true) {
+        runtimeGate = nil
+        onRuntimeRevoked = nil
+        newWindowHandler = nil
+        closeHandler = nil
+        sessionIdProvider = nil
+        tabIdProvider = nil
+        for value in inflightDownloads.values {
+            if let download = value as? WKDownload { download.cancel { _ in } }
+            else if let task = value as? URLSessionDownloadTask { task.cancel() }
+        }
+        inflightDownloads.removeAll()
+        downloadDestinations.removeAll()
+        downloadCenterIds.removeAll()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.stopLoading()
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.printMessageHandlerName)
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView.evaluateJavaScript("if(window.__postActionObserver){window.__postActionObserver.disconnect();window.__postActionObserver=null;}", completionHandler: nil)
+        if let cont = navigationContinuation {
+            navigationContinuation = nil
+            cont.resume(throwing: CancellationError())
+        }
+        onDownloadTransferChange = nil
+        if erasePrivateStore, privateWebsiteStore {
+            browserWebsiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                                               modifiedSince: .distantPast) {}
+        }
     }
 
     /// Force a desktop-width viewport by replacing any `<meta name="viewport">` tag
@@ -284,7 +415,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
         printController.printFormatter = webView.viewPrintFormatter()
         printController.present(animated: true) { _, completed, error in
             if let error = error {
-                logger.error("Print dialog failed: \(error.localizedDescription)")
+                logger.error("Print dialog failed: \(BrowserLogSanitizer.error(error))")
             } else {
                 logger.info("Print dialog completed=\(completed)")
             }
@@ -302,10 +433,26 @@ final class BrowserUseManager: NSObject, ObservableObject {
     func execute(action input: BrowserActionInput) async throws -> BrowserActionResult {
         let mgrStart = CFAbsoluteTimeGetCurrent()
         logger.info("[MgrTiming] enter action=\(input.action.rawValue)")
+        let privacyAction: BrowserPrivacyAction
+        switch input.action {
+        case .screenshot: privacyAction = .screenshot
+        case .fetch: privacyAction = .fetch
+        case .getCookies: privacyAction = .getCookies
+        case .setCookies: privacyAction = .setCookies
+        case .executeJS: privacyAction = .executeJS
+        case .newTab: privacyAction = .windowOpen
+        default: privacyAction = .read
+        }
+        guard allowsBrowserAction(privacyAction),
+              webView.configuration.websiteDataStore === browserWebsiteDataStore else {
+            return .error(Self.browserDeniedMessage(privacyAction, browserPrivacyMode))
+        }
         // Backup + re-inject cookies (throttled to once per 60s) so login
         // cookies survive WebKit ITP's site-data wipes. Runs before the
         // action so a restored cookie is already in place for a navigate.
-        await CookieBackupStore.shared.syncIfNeeded()
+        if browserPrivacyMode.isOrdinary, !persistentBrowserSiteData {
+            await CookieBackupStore.shared.syncIfNeeded()
+        }
         var result: BrowserActionResult
         switch input.action {
         case .navigate:
@@ -362,7 +509,10 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
         // After visual-change actions: wait for DOM to settle, append change summary,
         // and take a snapshot for UI preview (not sent to model).
-        if result.success, Self.visualChangeActions.contains(input.action) {
+        guard allowsBrowserAction(privacyAction) else {
+            return .error(Self.browserDeniedMessage(privacyAction, browserPrivacyMode))
+        }
+        if result.success, Self.visualChangeActions.contains(input.action), allowsBrowserAction(privacyAction) {
             let settleStart = CFAbsoluteTimeGetCurrent()
             result = await waitForDomSettleAndSnapshot(result: result)
             let settleMs = Int((CFAbsoluteTimeGetCurrent() - settleStart) * 1000)
@@ -389,10 +539,12 @@ final class BrowserUseManager: NSObject, ObservableObject {
         //    Match the frame-resize approach in `screenshot()` so custom
         //    viewports render at their intended size even when the browser
         //    sheet is stretching the WKWebView to fill a different container.
+        let canSnapshot = BrowserPrivacyPolicy.canCreateScreenshotFile(browserPrivacyMode) && browserCanRun
         let snapStart = CFAbsoluteTimeGetCurrent()
         var snapshotPath: String? = nil
         let targetSize = CGSize(width: CGFloat(currentViewport.width),
                                 height: CGFloat(currentViewport.height))
+        if canSnapshot {
         let savedFrame = webView.frame
         let shouldResize = abs(savedFrame.size.width - targetSize.width) > 0.5 ||
                            abs(savedFrame.size.height - targetSize.height) > 0.5
@@ -414,7 +566,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
                 snapshotPath = fileURL.path
             }
         } catch {
-            logger.warning("Post-action snapshot failed: \(error.localizedDescription)")
+            logger.warning("Post-action snapshot failed: \(BrowserLogSanitizer.error(error))")
         }
         if shouldResize {
             // Restore to the configured viewport (not necessarily savedFrame,
@@ -424,6 +576,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
             restoreViewportFrame()
         }
 
+        }
         let snapMs = Int((CFAbsoluteTimeGetCurrent() - snapStart) * 1000)
         logger.info("[SettleTiming] snapshot elapsed=\(snapMs)ms")
 
@@ -724,7 +877,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
         // the concrete point where a navigate whose page pins the JS thread hangs
         // forever (the app is alive, so nothing else rescues it).
         let metaStart = CFAbsoluteTimeGetCurrent()
-        logger.info("[NavMeta] evalJS_start url=\(url.prefix(80))")
+        logger.info("[NavMeta] evalJS_start url_bytes=\(BrowserLogSanitizer.urlBytes(url))")
         var scrollX = 0, scrollY = 0, pageW = 0, pageH = 0
         do {
             if let js = try await evaluateJavaScriptBounded(
@@ -739,12 +892,12 @@ final class BrowserUseManager: NSObject, ObservableObject {
                 pageH = info["ph"] as? Int ?? 0
             }
             let ms = Int((CFAbsoluteTimeGetCurrent() - metaStart) * 1000)
-            logger.info("[NavMeta] evalJS_done elapsed=\(ms)ms url=\(url.prefix(80))")
+            logger.info("[NavMeta] evalJS_done elapsed=\(ms)ms url_bytes=\(BrowserLogSanitizer.urlBytes(url))")
         } catch is JSEvalTimeout {
             let ms = Int((CFAbsoluteTimeGetCurrent() - metaStart) * 1000)
-            logger.warning("[NavMeta] evalJS_TIMEOUT elapsed=\(ms)ms url=\(url.prefix(80)) — WebContent JS thread pinned; returning metadata without scroll/size. This is the backgrounded-hang chokepoint.")
+            logger.warning("[NavMeta] evalJS_TIMEOUT elapsed=\(ms)ms url_bytes=\(BrowserLogSanitizer.urlBytes(url)) — WebContent JS thread pinned; returning metadata without scroll/size. This is the backgrounded-hang chokepoint.")
         } catch {
-            logger.warning("[NavMeta] evalJS_error \(error.localizedDescription) url=\(url.prefix(80))")
+            logger.warning("[NavMeta] evalJS_error \(BrowserLogSanitizer.error(error)) url_bytes=\(BrowserLogSanitizer.urlBytes(url))")
         }
 
         var lines: [String] = []
@@ -762,6 +915,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
     private func navigate(to urlString: String?) async throws -> BrowserActionResult {
         let navStart = CFAbsoluteTimeGetCurrent()
+        guard allowsBrowserAction(.navigate) else {
+            return .error(Self.browserDeniedMessage(.navigate, browserPrivacyMode))
+        }
 
         guard let urlString, !urlString.isEmpty else {
             return .error("Missing 'url' parameter")
@@ -783,11 +939,11 @@ final class BrowserUseManager: NSObject, ObservableObject {
             return .error("Cannot navigate to \(scheme):// URLs. Only http://, https://, and minis:// are supported.")
         }
 
-        logger.info("[NavTiming] load_start url=\(url.absoluteString.prefix(100))")
+        logger.info("[NavTiming] load_start url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
 
         // Record the visit so this domain's cookie backup stays alive (keeps
         // it out of the 30-day retention sweep in CookieBackupStore).
-        if scheme == "http" || scheme == "https" {
+        if browserPrivacyMode.isOrdinary, !persistentBrowserSiteData, scheme == "http" || scheme == "https" {
             CookieBackupStore.shared.noteVisit(url: url)
         }
 
@@ -830,7 +986,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
                         // leaves the wait: this WARN = timed out (didFinish/didFail
                         // never came — network stall or the load never completed);
                         // absence of it = the delegate fired normally.
-                        logger.warning("[NavTiming] navigate_TIMEOUT after \(Int(Self.navigationTimeout))s — no didFinish/didFail; url=\(url.absoluteString.prefix(80))")
+                        logger.warning("[NavTiming] navigate_TIMEOUT after \(Int(Self.navigationTimeout))s — no didFinish/didFail; url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
                     }
                 }
             }
@@ -839,15 +995,24 @@ final class BrowserUseManager: NSObject, ObservableObject {
         navTimer.cancel()
 
         let navDoneMs = Int((CFAbsoluteTimeGetCurrent() - navStart) * 1000)
-        logger.info("[NavTiming] wait_returned elapsed=\(navDoneMs)ms url=\(url.absoluteString.prefix(100))")
+        logger.info("[NavTiming] wait_returned elapsed=\(navDoneMs)ms url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
 
-        currentURL = webView.url?.absoluteString ?? normalized
+        guard allowsBrowserAction(.navigate) else {
+            isLoading = false
+            if let cont = navigationContinuation {
+                navigationContinuation = nil
+                cont.resume(throwing: CancellationError())
+            }
+            return .error(Self.browserDeniedMessage(.navigate, browserPrivacyMode))
+        }
+
+        currentURL = browserPrivacyMode.isOrdinary ? (webView.url?.absoluteString ?? normalized) : ""
         pageTitle = webView.title ?? ""
         isLoading = false
 
         let meta = await navigationMetadata()
         let totalMs = Int((CFAbsoluteTimeGetCurrent() - navStart) * 1000)
-        logger.info("[NavTiming] total elapsed=\(totalMs)ms url=\(url.absoluteString.prefix(100))")
+        logger.info("[NavTiming] total elapsed=\(totalMs)ms url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
         // [T-browser-navigate-timeout-reports-success-ios] Report the timeout to
         // the CALLER, not just the log. The page may still be partially usable,
         // so this stays a non-error result carrying the metadata — but it now
@@ -875,6 +1040,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
     private static let fullPageMaxHeight: CGFloat = 32_768
 
     private func screenshot(fullPage: Bool = false) async throws -> BrowserActionResult {
+        guard allowsBrowserAction(.screenshot) else {
+            return .error(Self.browserDeniedMessage(.screenshot, browserPrivacyMode))
+        }
         let ssStart = CFAbsoluteTimeGetCurrent()
         logger.info("[ScreenshotTiming] enter fullPage=\(fullPage)")
         // If the webView's current bounds don't match the intended viewport
@@ -1077,20 +1245,6 @@ final class BrowserUseManager: NSObject, ObservableObject {
             if let str = raw as? String,
                let data = str.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let debug = json["debug"] as? [String: Any] {
-                    print("[getText] ===== DEBUG =====")
-                    print("[getText] readyState: \(debug["readyState"] ?? "?")")
-                    print("[getText] url: \(debug["url"] ?? "?")")
-                    print("[getText] title: \(debug["title"] ?? "?")")
-                    print("[getText] innerTextLength: \(debug["innerTextLength"] ?? "?")")
-                    print("[getText] textContentLength: \(debug["textContentLength"] ?? "?")")
-                    print("[getText] scrollHeight: \(debug["scrollHeight"] ?? "?"), viewportHeight: \(debug["viewportHeight"] ?? "?")")
-                    print("[getText] domElementCount: \(debug["domElementCount"] ?? "?")")
-                    print("[getText] visible/hidden sample: \(debug["visibleSample"] ?? "?")/\(debug["hiddenSample"] ?? "?")")
-                    print("[getText] innerText preview: \(debug["innerTextPreview"] ?? "")")
-                    print("[getText] textContent preview: \(debug["textContentPreview"] ?? "")")
-                    print("[getText] ===================")
-                }
                 if let error = json["error"] as? String {
                     return .error(error)
                 }
@@ -1111,9 +1265,6 @@ final class BrowserUseManager: NSObject, ObservableObject {
             if let str = raw as? String,
                let data = str.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let debug = json["debug"] {
-                    print("[getReadable] debug: \(debug)")
-                }
                 if let error = json["error"] as? String {
                     return .error(error)
                 }
@@ -1204,6 +1355,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
     // MARK: - Get Cookies
 
     private func getCookies(keywords: [String]?, fuzzy: Bool) async -> BrowserActionResult {
+        guard allowsBrowserAction(.getCookies) else {
+            return .error(Self.browserDeniedMessage(.getCookies, browserPrivacyMode))
+        }
         guard let pageURL = webView.url else {
             return .error("No page is currently loaded")
         }
@@ -1269,6 +1423,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
             return value.replacingOccurrences(of: "'", with: "'\\''")
         }
 
+        guard browserCanRun else {
+            return .error(Self.browserDeniedMessage(.getCookies, browserPrivacyMode))
+        }
         // Write env file
         let timestamp = Int(Date().timeIntervalSince1970)
         let safeDomain = rootDomain.replacingOccurrences(of: ".", with: "_")
@@ -1333,6 +1490,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
     /// Symmetric with `getCookies`. Each entry needs `name` + `value`; `domain`
     /// defaults to the current page host, `path` to "/".
     private func setCookies(_ cookies: [[String: Any]]?) async -> BrowserActionResult {
+        guard allowsBrowserAction(.setCookies) else {
+            return .error(Self.browserDeniedMessage(.setCookies, browserPrivacyMode))
+        }
         guard let pageURL = webView.url else {
             return .error("set_cookies: no page is loaded (navigate first)")
         }
@@ -1404,6 +1564,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
             // TODO [set-cookies-samesite]: wire through once a write path exists.
             _ = str(["sameSite", "same_site"])
 
+            guard browserCanRun, webView.configuration.websiteDataStore === store else {
+                return .error(Self.browserDeniedMessage(.setCookies, browserPrivacyMode))
+            }
             guard let cookie = HTTPCookie(properties: properties) else {
                 failures.append(name)
                 continue
@@ -1477,6 +1640,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
     // MARK: - Execute JS
 
     private func executeJS(script: String?) async throws -> BrowserActionResult {
+        guard allowsBrowserAction(.executeJS) else {
+            return .error(Self.browserDeniedMessage(.executeJS, browserPrivacyMode))
+        }
         guard let script, !script.isEmpty else {
             return .error("execute_js requires 'script'")
         }
@@ -1714,11 +1880,14 @@ final class BrowserUseManager: NSObject, ObservableObject {
     // MARK: - Fetch
 
     private func fetch(url urlString: String?) async throws -> BrowserActionResult {
+        guard allowsBrowserAction(.fetch) else {
+            return .error(Self.browserDeniedMessage(.fetch, browserPrivacyMode))
+        }
         guard let urlString, !urlString.isEmpty else {
             return .error("fetch requires 'url' parameter")
         }
 
-        logger.info("Fetching resource: \(urlString)")
+        logger.info("Fetching resource: url_bytes=\(BrowserLogSanitizer.urlBytes(urlString))")
 
         // Top-level script body — NO manual async-IIFE wrapper.
         // callAsyncJavaScript already wraps the script in an async function,
@@ -1872,14 +2041,18 @@ final class BrowserUseManager: NSObject, ObservableObject {
         // custom viewport survives an agent-driven UA flip.
         let vp = currentViewport
         let newView = Self.makeWebView(profile: newProfile, customString: customString,
-                                       viewportWidth: vp.width, viewportHeight: vp.height)
+                                       viewportWidth: vp.width, viewportHeight: vp.height,
+                                       browserPrivacy: browserPrivacyMode,
+                                       websiteDataStore: browserWebsiteDataStore,
+                                       usesPrivateWebsiteStore: persistentBrowserSiteData)
         newView.navigationDelegate = self
         newView.uiDelegate = self
 
         // If there's a current URL, reload in the new webview
-        let oldURL = webView.url
+        let oldURL = privateWebsiteStore ? nil : webView.url
 
         webView = newView
+        onWebViewReplaced?()
 
         if let url = oldURL {
             webView.load(URLRequest(url: url))
@@ -1898,12 +2071,16 @@ final class BrowserUseManager: NSObject, ObservableObject {
         currentViewport = (width, height)
 
         let newView = Self.makeWebView(profile: profile, customString: customUA,
-                                       viewportWidth: width, viewportHeight: height)
+                                       viewportWidth: width, viewportHeight: height,
+                                       browserPrivacy: browserPrivacyMode,
+                                       websiteDataStore: browserWebsiteDataStore,
+                                       usesPrivateWebsiteStore: persistentBrowserSiteData)
         newView.navigationDelegate = self
         newView.uiDelegate = self
 
-        let oldURL = webView.url
+        let oldURL = privateWebsiteStore ? nil : webView.url
         webView = newView
+        onWebViewReplaced?()
         if let url = oldURL {
             webView.load(URLRequest(url: url))
         }
@@ -1991,6 +2168,8 @@ final class BrowserUseManager: NSObject, ObservableObject {
     }
 
     func loadURL(_ urlString: String) {
+        guard browserCanRun else { return }
+        guard !browserPrivacyMode.isEphemeral || BrowserPrivacyPolicy.isWebScheme(urlString) else { return }
         var normalized = urlString
         if !normalized.contains("://") {
             normalized = "https://\(normalized)"
@@ -2005,8 +2184,9 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
     /// [T-ios-webview-error-ui] Retry the last requested URL after a failure.
     func retryFailedLoad() {
+        guard browserCanRun else { return }
         loadError = nil
-        if let url = lastRequestedURL {
+        if !privateWebsiteStore, let url = lastRequestedURL {
             let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.navigationTimeout)
             webView.load(request)
             isLoading = true
@@ -2354,7 +2534,9 @@ extension BrowserUseManager: WKNavigationDelegate {
             self.canGoForward = webView.canGoForward
 
             // Record in browsing history
-            BrowserHistoryStore.shared.record(url: self.currentURL, title: self.pageTitle)
+            if browserPrivacyMode.isOrdinary, !persistentBrowserSiteData {
+                BrowserHistoryStore.shared.record(url: self.currentURL, title: self.pageTitle)
+            }
 
             if let cont = self.navigationContinuation {
                 self.navigationContinuation = nil
@@ -2369,7 +2551,7 @@ extension BrowserUseManager: WKNavigationDelegate {
             // [T-ios-webview-error-ui] Show a Safari-style overlay in the
             // browser sheet instead of a blank page. Still thrown to the agent.
             self.loadError = WebLoadError(error: error, failedURL: self.lastRequestedURL)
-            logger.error("Navigation failed: \(error.localizedDescription)")
+            logger.error("Navigation failed: \(BrowserLogSanitizer.error(error))")
 
             if let cont = self.navigationContinuation {
                 self.navigationContinuation = nil
@@ -2383,7 +2565,7 @@ extension BrowserUseManager: WKNavigationDelegate {
             self.isLoading = false
             // [T-ios-webview-error-ui] see didFail above.
             self.loadError = WebLoadError(error: error, failedURL: self.lastRequestedURL)
-            logger.error("Provisional navigation failed: \(error.localizedDescription)")
+            logger.error("Provisional navigation failed: \(BrowserLogSanitizer.error(error))")
 
             if let cont = self.navigationContinuation {
                 self.navigationContinuation = nil
@@ -2481,8 +2663,13 @@ extension BrowserUseManager: WKNavigationDelegate {
     /// Adopt a WKDownload: become its delegate, keep it alive, and unblock any
     /// pending navigate() continuation (the "navigation" turned into a download).
     private func attachDownload(_ download: WKDownload) {
+        guard allowsBrowserAction(.download) else {
+            download.cancel { _ in }
+            return
+        }
         download.delegate = self
         inflightDownloads[ObjectIdentifier(download)] = download
+        onDownloadTransferChange?(true, ObjectIdentifier(download))
         isLoading = false
         if let cont = navigationContinuation {
             navigationContinuation = nil
@@ -2533,7 +2720,8 @@ extension BrowserUseManager: WKDownloadDelegate {
         completionHandler: @escaping (URL?) -> Void
     ) {
         Task { @MainActor in
-            guard let sid = self.sessionIdProvider?(), !sid.isEmpty else {
+            guard self.allowsBrowserAction(.download),
+                  let sid = self.sessionIdProvider?(), !sid.isEmpty else {
                 logger.warning("Download rejected — no session id to resolve a destination")
                 self.inflightDownloads.removeValue(forKey: ObjectIdentifier(download))
                 completionHandler(nil)
@@ -2575,6 +2763,7 @@ extension BrowserUseManager: WKDownloadDelegate {
         Task { @MainActor in
             let key = ObjectIdentifier(download)
             self.inflightDownloads.removeValue(forKey: key)
+            self.onDownloadTransferChange?(false, key)
             guard let dest = self.downloadDestinations.removeValue(forKey: key) else { return }
             let name = dest.lastPathComponent
             let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
@@ -2583,7 +2772,7 @@ extension BrowserUseManager: WKDownloadDelegate {
                 BrowserDownloadCenter.shared.finished(id: entryId, sizeText: sizeText)
             }
             logger.info("✅ Download finished: \(name) (\(sizeText))")
-            if let sid = self.sessionIdProvider?(), !sid.isEmpty {
+            if self.browserPrivacyMode.isOrdinary, let sid = self.sessionIdProvider?(), !sid.isEmpty {
                 // [T-browser-download-ux-v3] Name + size only — the full
                 // path/link made the bubble wrap badly, and path navigation
                 // is the downloads panel's "Show in Files" job now.
@@ -2600,6 +2789,7 @@ extension BrowserUseManager: WKDownloadDelegate {
         Task { @MainActor in
             let key = ObjectIdentifier(download)
             self.inflightDownloads.removeValue(forKey: key)
+            self.onDownloadTransferChange?(false, key)
             let dest = self.downloadDestinations.removeValue(forKey: key)
             let name = dest?.lastPathComponent ?? "file"
             if let entryId = self.downloadCenterIds.removeValue(forKey: key) {
@@ -2607,8 +2797,8 @@ extension BrowserUseManager: WKDownloadDelegate {
             }
             // Remove any partial file so a retried download can reuse the name.
             if let dest { try? FileManager.default.removeItem(at: dest) }
-            logger.error("Download failed: \(name) — \(error.localizedDescription)")
-            if let sid = self.sessionIdProvider?(), !sid.isEmpty {
+            logger.error("Download failed: \(BrowserLogSanitizer.error(error))")
+            if self.browserPrivacyMode.isOrdinary, let sid = self.sessionIdProvider?(), !sid.isEmpty {
                 self.notifySessionChat(sid: sid, text: "Download failed: \(name.middleTruncated()) — \(error.localizedDescription)", icon: "xmark.circle")
             }
         }
@@ -2616,6 +2806,7 @@ extension BrowserUseManager: WKDownloadDelegate {
 
     /// Post an ephemeral system-info notice into the owning session's chat.
     private func notifySessionChat(sid: String, text: String, icon: String) {
+        guard BrowserPrivacyPolicy.allows(.sessionNotice, mode: browserPrivacyMode) else { return }
         ViewModelCache.shared.get(for: sid)?.appendSystemInfo(text, icon: icon)
     }
 
@@ -2627,6 +2818,7 @@ extension BrowserUseManager: WKDownloadDelegate {
     private func cancelDownload(_ download: WKDownload) {
         let key = ObjectIdentifier(download)
         inflightDownloads.removeValue(forKey: key)
+        onDownloadTransferChange?(false, key)
         downloadCenterIds.removeValue(forKey: key)
         let dest = downloadDestinations.removeValue(forKey: key)
         download.cancel { _ in }
@@ -2656,7 +2848,7 @@ extension BrowserUseManager {
             pageURL: currentURL.isEmpty ? nil : currentURL,
             defaultResponse: defaultResponse
         ))
-        logger.info("[JSDialog] intercepted \(kind.rawValue) on \(self.currentURL) — answered \(defaultResponse)")
+        logger.info("[JSDialog] intercepted \(kind.rawValue) url_bytes=\(BrowserLogSanitizer.urlBytes(self.currentURL)) — answered \(defaultResponse)")
     }
 
     /// Drain the queue into a block of text for the model, or nil if empty.
@@ -2822,16 +3014,16 @@ final class MinisURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         let url = urlSchemeTask.request.url!
-        logger.info("[MinisScheme] start \(url.absoluteString)")
+        logger.info("[MinisScheme] start url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
 
         guard let fileURL = AIChatViewModel.resolveMinisURL(url) else {
-            logger.warning("[MinisScheme] not found: \(url.absoluteString)")
+            logger.warning("[MinisScheme] not found url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
 
         guard let data = try? Data(contentsOf: fileURL) else {
-            logger.warning("[MinisScheme] read failed: \(fileURL.path)")
+            logger.warning("[MinisScheme] read failed path_bytes=\(fileURL.path.utf8.count)")
             urlSchemeTask.didFailWithError(URLError(.cannotOpenFile))
             return
         }
@@ -2857,7 +3049,7 @@ final class MinisURLSchemeHandler: NSObject, WKURLSchemeHandler {
         urlSchemeTask.didReceive(response)
         urlSchemeTask.didReceive(data)
         urlSchemeTask.didFinish()
-        logger.info("[MinisScheme] served \(url.absoluteString) → \(fileURL.lastPathComponent) (\(data.count) bytes, \(mimeType))")
+        logger.info("[MinisScheme] served url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString)) bytes=\(data.count) type=\(mimeType)")
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {

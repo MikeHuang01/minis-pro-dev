@@ -463,6 +463,8 @@ struct AIChatView: View {
     @State var showSessionSkills = false
     @State var showSessionMCPs = false
     @State var showSessionMemory = false
+    @State var showR20BurnOptions = false
+    @State var r20InitializedDraft = false
     @State var showEnhancedCacheAlert = false
     @State var showTokenUsage = false
     // [T-ios-json-open-provider-import-prompt] A shared/opened JSON file that
@@ -876,7 +878,7 @@ struct AIChatView: View {
         // .background position — the gate silently never engaged. EquatableView
         // wrapping is the only guaranteed path to ==.
         .background(
-            ChatToolbarHost(key: chatToolbarKey, showsTrailing: !ChatNavMenuBarItem.isEnabled, title: {
+            ChatToolbarHost(key: chatToolbarKey, showsTrailing: !ChatNavMenuBarItem.isEnabled || ChatNavMenuBarItem.usesNativeSwiftUIFallback, title: {
                 chatNavPrincipalContent
             }, trailing: {
                 trailingMenu
@@ -1254,6 +1256,9 @@ struct AIChatView: View {
         .sheet(isPresented: $showSessionMemory) {
             SessionMemoryView(vm: cached.vm)
         }
+        .sheet(isPresented: $showR20BurnOptions) {
+            r20BurnOptions
+        }
         .sheet(isPresented: $showMoveToSheet) {
             // [T-ios-moveto-seed] Seed the picker with the last list the
             // sidebar loaded. Read synchronously here because ViewModelCache is
@@ -1462,6 +1467,7 @@ struct AIChatView: View {
             vm.draftId = draftId
             vm.remoteDeviceId = remoteDeviceId
             vm.initialGroupId = initialGroupId
+            r20InitializeDraftUI()
             // Snapshot total session count once so the New-Chat onboarding
             // grid only appears for first-time users (no prior sessions).
             // [T-ios-session-coldload-listsessions-block] Use the bare

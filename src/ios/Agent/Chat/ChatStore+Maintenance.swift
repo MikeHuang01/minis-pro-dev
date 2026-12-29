@@ -32,50 +32,100 @@ extension ChatStore {
     ///   (always keeps at least `pruneThreshold` messages).
     /// - Also cleans up stale compact markers.
     func pruneOldMessages(sessionId: String) {
-        // 1. Count total messages
-        var countStmt: OpaquePointer?
-        let countSql = "SELECT COUNT(*) FROM messages WHERE session_id = ?"
-        guard sqlite3_prepare_v2(db, countSql, -1, &countStmt, nil) == SQLITE_OK else { return }
-        sqlite3_bind_text(countStmt, 1, (sessionId as NSString).utf8String, -1, nil)
-        guard sqlite3_step(countStmt) == SQLITE_ROW else {
-            sqlite3_finalize(countStmt)
-            return
+        // Context trimming is a separate layer. D4: never physically discard
+        // raw history merely because a turn count crossed 2048. Old rows and
+        // compact-marker anchors remain available for replay, export and fork.
+        // Explicit archive/eviction requires its own product contract.
+        guard isEphemeralStore else { return }
+        return
+    }
+
+    /// Explicitly archives a closed user-turn prefix while preserving whole
+    /// tool-use/result groups and every referenced compact marker anchor. This
+    /// is opt-in; it is never invoked by appendMessages or by opening a session.
+    /// Ordinary domain only. Returns nil (and changes nothing) if a requested
+    /// boundary would split an incomplete group or lose a marker's source.
+    @discardableResult
+    func archiveOldestTurns(sessionId: String, maxRows: Int) -> Int? {
+        guard !isEphemeralStore, maxRows >= 0, db != nil else { return nil }
+        let select = "SELECT id, role, parts_json FROM messages WHERE session_id = ? ORDER BY sort_order ASC, created_at ASC, id ASC"
+        guard let db else { return nil }
+        var rows: [(id: String, role: String, parts: [ContentPart])] = []
+        do {
+            let stmt = try R20SQLite.prepare(db, select, operation: "archive select")
+            defer { sqlite3_finalize(stmt) }
+            guard r20BindText(stmt, 1, sessionId) == SQLITE_OK else { return nil }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = r20ColumnText(stmt, 0), let role = r20ColumnText(stmt, 1), let json = r20ColumnText(stmt, 2) else { return nil }
+                let parts = (try? JSONDecoder().decode([ContentPart].self, from: Data(json.utf8))) ?? []
+                rows.append((id, role, parts))
+            }
+        } catch { lastMaintenanceError = error as? R20StorageError; return nil }
+        let excess = rows.count - maxRows
+        guard excess > 0 else { return 0 }
+        var uses = Set<String>(), results = Set<String>(), seenUse = Set<String>(), seenResult = Set<String>()
+        for row in rows {
+            for part in row.parts {
+                switch part {
+                case .toolUse(let use): uses.insert(use.toolUseId)
+                case .toolResult(let result): results.insert(result.toolUseId)
+                default: break
+                }
+            }
         }
-        let totalCount = Int(sqlite3_column_int64(countStmt, 0))
-        sqlite3_finalize(countStmt)
-
-        // Phase A: DO NOT call deleteOldCompactMarkers here. Compact markers are
-        // append-only archive and must survive appendMessages. Old markers are only
-        // removed when the session itself is deleted (deleteSession path).
-
-        guard totalCount > Self.pruneThreshold else { return }
-
-        let deleteCount = totalCount - Self.pruneThreshold
-
-        // 2. Safety: deleteCount must be positive and must keep at least pruneThreshold rows
-        guard deleteCount > 0 && deleteCount < totalCount else {
-            logger.warning("[Prune] Unexpected deleteCount=\(deleteCount) total=\(totalCount) — skipping")
-            return
+        var protectedIDs = Set<String>()
+        let markerStmt = try? R20SQLite.prepare(db, "SELECT first_kept_message_id, boundary_message_id, last_compacted_message_id FROM compact_markers WHERE session_id = ?", operation: "archive marker anchors")
+        if let markerStmt {
+            defer { sqlite3_finalize(markerStmt) }
+            guard r20BindText(markerStmt, 1, sessionId) == SQLITE_OK else { return nil }
+            while sqlite3_step(markerStmt) == SQLITE_ROW {
+                for col: Int32 in 0..<3 { if let value = r20ColumnText(markerStmt, col), !value.isEmpty { protectedIDs.insert(value) } }
+            }
         }
-
-        // 3. Delete exactly deleteCount oldest rows by id (immune to sort_order duplicates)
-        let delSql = """
-            DELETE FROM messages WHERE id IN (
-                SELECT id FROM messages WHERE session_id = ?
-                ORDER BY sort_order ASC, created_at ASC, id ASC
-                LIMIT ?
-            )
-        """
-        var delStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, delSql, -1, &delStmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(delStmt, 1, (sessionId as NSString).utf8String, -1, nil)
-            sqlite3_bind_int64(delStmt, 2, Int64(deleteCount))
-            sqlite3_step(delStmt)
+        var candidates: [String] = []
+        for row in rows.prefix(excess) {
+            guard !protectedIDs.contains(row.id) else { break }
+            for part in row.parts {
+                switch part {
+                case .toolUse(let use): seenUse.insert(use.toolUseId)
+                case .toolResult(let result): seenResult.insert(result.toolUseId)
+                default: break
+                }
+            }
+            if !uses.subtracting(seenUse).isEmpty || !results.subtracting(seenResult).isEmpty { break }
+            candidates.append(row.id)
         }
-        sqlite3_finalize(delStmt)
-
-        let deleted = Int(sqlite3_changes(db))
-        logger.info("[Prune] session \(sessionId.prefix(8)): deleted \(deleted) oldest messages (was \(totalCount), threshold \(Self.pruneThreshold))")
+        guard !candidates.isEmpty else { return 0 }
+        let placeholders = candidates.map { _ in "?" }.joined(separator: ",")
+        do {
+            let outcome = try R20SQLite.withImmediateTransaction(db) { db -> Int in
+                let del = try R20SQLite.prepare(db, "DELETE FROM messages WHERE session_id = ? AND id IN (\(placeholders))", operation: "archive closed turns")
+                defer { sqlite3_finalize(del) }
+                guard r20BindText(del, 1, sessionId) == SQLITE_OK else { throw R20StorageError.database("archive bind session") }
+                for (index, id) in candidates.enumerated() {
+                    guard r20BindText(del, Int32(index + 2), id) == SQLITE_OK else { throw R20StorageError.database("archive bind id") }
+                }
+                let rc = sqlite3_step(del)
+                guard rc == SQLITE_DONE else { throw R20SQLite.error(db, "archive step") }
+                let removed = Int(sqlite3_changes(db))
+                guard removed == candidates.count else { throw R20StorageError.database("archive row count mismatch") }
+                let preview = try R20SQLite.prepare(db, "UPDATE sessions SET preview_text = COALESCE((SELECT parts_json FROM messages WHERE session_id = ? ORDER BY sort_order DESC LIMIT 1), ''), preview_sort_order = (SELECT MAX(sort_order) FROM messages WHERE session_id = ?) WHERE id = ?", operation: "archive preview recompute")
+                defer { sqlite3_finalize(preview) }
+                guard r20BindText(preview, 1, sessionId) == SQLITE_OK, r20BindText(preview, 2, sessionId) == SQLITE_OK, r20BindText(preview, 3, sessionId) == SQLITE_OK else { throw R20StorageError.database("archive bind preview") }
+                try R20SQLite.stepDone(preview, db, operation: "archive preview")
+                for id in candidates where !markDirty(recordType: "Message", recordId: id, operation: "delete", scheduleSend: false) {
+                    throw R20StorageError.database("archive dirty mark failed")
+                }
+                return removed
+            }
+            invalidateSessionListCache(sessionId: sessionId)
+            noteMessageWrite(sessionIds: [sessionId], reason: "explicitTurnArchive")
+            scheduleSyncSendIfNeeded()
+            return outcome
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+            return nil
+        }
     }
 
     /// Delete all compact markers except the latest one.

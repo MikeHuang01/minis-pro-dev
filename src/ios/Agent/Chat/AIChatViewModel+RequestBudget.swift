@@ -522,22 +522,18 @@ extension AIChatViewModel {
 
     /// Save large tool output to persistent storage.
     /// With bind mounts, writing to persistent storage is automatically visible to iSH.
-    func offloadToolOutput(_ output: String, toolName: String, toolId: String) -> OffloadResult {
-        let fm = FileManager.default
-        let sid = sessionId ?? "unknown"
-
-        // Write to persistent storage (bind-mounted, so iSH sees it automatically)
-        let persistDir = Self.minisOffloadsPersistentDir(for: sid)
-        try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
-
-        let timestamp = Int(Date().timeIntervalSince1970)
-        let sanitizedName = toolName.replacingOccurrences(of: "/", with: "_")
-        let fileName = "\(sanitizedName)_\(timestamp)_\(toolId.prefix(8)).txt"
-        let persistPath = persistDir.appendingPathComponent(fileName)
-        try? output.write(to: persistPath, atomically: true, encoding: .utf8)
-
-        let linuxPath = "\(Self.minisOffloadsLinuxDir)/\(fileName)"
-        return OffloadResult(linuxPath: linuxPath)
+    func offloadToolOutput(_ output: String, call: CallKey, messageID: UUID) async -> OffloadResult? {
+        let owner = call.batch.turn.handle
+        guard r20SessionHandle == owner else { return nil }
+        let source = R20OffloadStore.Source(owner: owner, batch: call.batch, messageID: messageID.uuidString, slot: call.slot)
+        let directory = Self.minisOffloadsPersistentDir(for: owner.id)
+        guard let artifact = try? await R20OffloadStore.shared.put(source: source, kind: .output,
+                                                                  directory: directory, text: output) else { return nil }
+        guard r20SessionHandle == owner, !Task.isCancelled else {
+            await R20OffloadStore.shared.discard(artifact)
+            return nil
+        }
+        return OffloadResult(linuxPath: "\(Self.minisOffloadsLinuxDir)/\(artifact.url.lastPathComponent)")
     }
 
 }

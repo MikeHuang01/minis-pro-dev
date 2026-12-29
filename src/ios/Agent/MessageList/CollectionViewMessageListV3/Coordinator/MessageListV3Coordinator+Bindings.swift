@@ -34,6 +34,7 @@ extension CollectionViewMessageListV3.Coordinator {
         /// initial defaults nobody would otherwise ever update.
         func rebindViewModelIfNeeded(_ newVM: AIChatViewModel) {
             if let current = vm, current === newVM { return }
+            let oldVM = vm
             viewModelBindingGeneration = UUID()
             let hadOld = vm != nil
             #if DEBUG
@@ -50,6 +51,11 @@ extension CollectionViewMessageListV3.Coordinator {
             lastSubscribedMessage = nil
             pendingStreamingLayout?.cancel(); pendingStreamingLayout = nil
             pendingScrollWork?.cancel(); pendingScrollWork = nil
+            layoutWorkGeneration &+= 1
+            streamingTopScroll.invalidate()
+            scrollCorrectionGate.invalidate()
+            oldVM?.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
+            newVM.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
             lastStreamingLayoutTime = .distantPast
             vm = newVM
             bindViewModel(newVM)
@@ -209,7 +215,9 @@ extension CollectionViewMessageListV3.Coordinator {
             // 2. Scroll signals
             MessageListRefresh.coalesced(vm.scrollToBottomSignal)
                 .sink { [weak self, weak vm] in
-                    guard let self, let vm, self.vm === vm, self.scrollMode == .autoScrolling else { return }
+                    guard let self, let vm, self.vm === vm,
+                          self.scrollMode == .autoScrolling,
+                          self.streamingTopScroll.canStreamingFollow else { return }
                     self.scrollToBottomNow()
                 }
                 .store(in: &subscriptions)
@@ -224,6 +232,11 @@ extension CollectionViewMessageListV3.Coordinator {
                     let cachedCount = layout?.debugCachedHeightCount ?? 0
                     let precalcCount = layout?.debugPrecalcHeightCount ?? 0
                     AppLogger(category: "ScrollDiag").info("[ScrollDiag][forceScrollToBottom] window=\(cv?.window != nil) contentSize=\(String(format: "%.0f", cv?.contentSize.height ?? 0)) bounds=\(String(format: "%.0f", cv?.bounds.height ?? 0)) adjInsetBot=\(String(format: "%.0f", cv?.adjustedContentInset.bottom ?? 0)) heightCache=\(cachedCount) precalc=\(precalcCount) visibleCells=\(cv?.visibleCells.count ?? 0)")
+                    // Explicit user/action jump to bottom is the only path
+                    // allowed to resume follow after a status-bar top jump.
+                    self.streamingTopScroll.manualJumpToBottom()
+                    self.scrollCorrectionGate.invalidate()
+                    self.vm?.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
                     self.vm?.setStreamingUIUpdatesSuspended(false)
                     self.scrollMode = .autoScrolling
                     // [T-send-composer-shrink-absorb] Sent on every send: the
@@ -279,6 +292,10 @@ extension CollectionViewMessageListV3.Coordinator {
                         self.applySnapshot(messages: msgs, caller: "bind3-sessionLoad")
                     }
                     if isFirstLoad {
+                        // A fresh session/list bind owns a new scroll state.
+                        self.streamingTopScroll.invalidate()
+                        self.scrollCorrectionGate.invalidate()
+                        self.vm?.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
                         // First load: scroll to bottom and clamp.
                         // 8s window (was 2s) so async video thumbnail
                         // generation can complete and the cell-height

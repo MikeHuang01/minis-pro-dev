@@ -341,7 +341,7 @@ extension AIChatViewModel {
     ///
     /// Exposed (not private) so the freeze can be inspected/reset in one place
     /// and so tests can compare a fresh build against a frozen one.
-    func buildDynamicPrompt() -> String {
+    func buildDynamicPrompt(memoryAccess: R20MemorySearch.Access? = nil, cacheTemporary: Bool = false) -> String {
         var parts: [String] = []
 
         // Clock + device languages. Date only (see approximateTimeString): an
@@ -394,9 +394,15 @@ extension AIChatViewModel {
         // memoryEnabled toggle. SOUL.md (identity / persona) is rendered by
         // SystemPromptBuilder.identitySection() in the static half and is NOT
         // affected by this toggle.
-        if memoryEnabled {
-            if let global = Self.loadGlobalMemoryFragment(sessionId: memoryScopeID) { parts.append(global) }
-            if let daily = Self.loadRecentDailyMemoryFragment(sessionId: memoryScopeID) { parts.append(daily) }
+        let policy = memoryAccess?.policy ?? memoryPolicySnapshot
+        if policy.recallEnabled {
+            if let memoryAccess {
+                if let global = Self.loadGlobalMemoryFragment(access: memoryAccess) { parts.append(global) }
+                if let daily = Self.loadRecentDailyMemoryFragment(access: memoryAccess) { parts.append(daily) }
+            } else {
+                if let global = Self.loadGlobalMemoryFragment(sessionId: memoryScopeID) { parts.append(global) }
+                if let daily = Self.loadRecentDailyMemoryFragment(sessionId: memoryScopeID) { parts.append(daily) }
+            }
 
             // [T-sysprompt-split-freeze] Say out loud that the excerpts above are
             // a snapshot. Freezing is invisible to the model otherwise: it would
@@ -409,6 +415,9 @@ extension AIChatViewModel {
                 + "or read /var/minis/memory/ with file_read (GLOBAL.md, YYYY-MM-DD.md).")
         }
 
+        if policy.mode == .recallOnly {
+            parts.append(policy.readOnlyDisclosure ?? "Only recall existing memory; do not save this session.")
+        }
         return parts
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -455,9 +464,34 @@ extension AIChatViewModel {
             FrozenDynamicPromptStore.shared.resetSession(sid)
         }
         let built = buildDynamicPrompt()
-        FrozenDynamicPromptStore.shared.store(built, for: key)
+        if !memoryPolicySnapshot.isEphemeral || cacheTemporary {
+            FrozenDynamicPromptStore.shared.store(built, for: key)
+        }
         AppLogger(category: "SysPrompt").info("[SysPrompt] froze dynamic half key=\(key.prefix(12)) chars=\(built.count)")
         return built
+    }
+
+    /// Use for a real outbound request. Unlike the estimator/synchronous UI
+    /// snapshot, this never stores an ephemeral plaintext prompt in the shared
+    /// frozen-prompt cache and it refuses a stale policy or session binding.
+    func loadBaseSystemPromptForRequest() async throws -> String {
+        let handle = r20SessionHandle
+        let policy = memoryPolicySnapshot
+        let revision = r20PolicyRevision
+        guard policy.mode != .disabled(.policyNotLoaded), policy.mode != .disabled(.expired),
+              policy.mode != .disabled(.helperSession) else { throw R20MemoryRequestError.memoryUnavailable }
+        let access = R20MemorySearch.Access(policy: policy, handle: handle,
+                                            exclusions: memoryScopeExclusions,
+                                            readDomain: .persistent)
+        // Prompt composition stays on the VM actor; bounded file-search work
+        // is performed by R20MemorySearch's utility lane. This path builds a
+        // one-shot value and never inserts ephemeral plaintext into the store.
+        let value = stableSystemPrompt + "\n\n" + buildDynamicPrompt(memoryAccess: access, cacheTemporary: false)
+        guard !Task.isCancelled, r20SessionHandle == handle, memoryPolicySnapshot == policy,
+              r20PolicyRevision == revision, SessionGenerationStore.shared.isCurrent(handle) else {
+            throw CancellationError()
+        }
+        return value
     }
 
     /// Drop this session's frozen dynamic half; the next access rebuilds it from
@@ -543,6 +577,10 @@ extension AIChatViewModel {
         }
         return "\n\nWeb Search status: DISABLED or not configured. The web_search tool is not registered. Do not claim you searched the web; the user can enable it and configure a Search API in Settings › Agent Tools."
     }
+}
+
+enum R20MemoryRequestError: Error {
+    case memoryUnavailable
 }
 
 // MARK: - Frozen dynamic half store [T-sysprompt-split]

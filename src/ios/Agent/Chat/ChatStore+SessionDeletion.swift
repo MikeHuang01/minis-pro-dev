@@ -21,81 +21,81 @@ private let memDiagLogger = AppLogger(category: "MemDiag")
 private let iCloudLogger = AppLogger(category: "iCloud")
 
 extension ChatStore {
+    /// Compatibility accessor for the raw preference. Use the checked variant
+    /// for persistence decisions: missing rows and read errors return false.
     func getMemoryEnabled(sessionId: String) -> Bool {
-        // Raw session preference only. A failed/missing read cannot authorize
-        // memory on an existing session. Unsaved drafts use their own VM state.
-        let sql = "SELECT memory_enabled FROM sessions WHERE id = ?"
-        var stmt: OpaquePointer?
-        var enabled = false
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, nil)
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                enabled = sqlite3_column_int(stmt, 0) != 0
-            }
-        }
-        sqlite3_finalize(stmt)
-        return enabled
+        (try? getSessionMemoryPreferenceChecked(id: sessionId)) ?? false
     }
 
+    /// Compatibility wrapper: SQLite failure is recorded, never reported as a
+    /// committed preference write. Call `setMemoryEnabledChecked` for a Result.
     func setMemoryEnabled(sessionId: String, enabled: Bool) {
-        let sql = "UPDATE sessions SET memory_enabled = ? WHERE id = ?"
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_int(stmt, 1, enabled ? 1 : 0)
-            sqlite3_bind_text(stmt, 2, (sessionId as NSString).utf8String, -1, nil)
-            sqlite3_step(stmt)
+        do {
+            try setMemoryEnabledChecked(sessionId: sessionId, enabled: enabled)
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
         }
-        sqlite3_finalize(stmt)
     }
 
+    /// Compatibility wrapper for ordinary callers. This routes only through
+    /// the ordinary store and never consults the private-domain index. New
+    /// transactions should use `deleteSessionsChecked` to get a typed failure.
     func deleteSession(_ id: String) {
-        // FULL: removes a row from the set.
-        invalidateSessionListCache()
-        // [T-p1-delegate-task] Cascade to child (helper) sessions FIRST — they
-        // are reachable only through this parent, so an orphaned child would
-        // be invisible yet still occupy storage and sync. Each goes through
-        // the full funnel (cloud tombstone + local rows + recent-delete mark).
-        for childId in childSessionIds(of: id) {
-            deleteSession(childId)
+        guard !isEphemeralStore else {
+            // Private destruction is whole-root and must be requested through
+            // R20EphemeralStore.requestDeletion(handle), not this legacy funnel.
+            lastMaintenanceError = .invalidArgument("private deletion requires a leased handle")
+            return
         }
-        // Queue cloud deletions BEFORE removing local rows so the SELECTs
-        // below can still enumerate child ids. Peers receive op=delete
-        // for the session + each child and apply them as hard deletes
-        // (see TombstoneManager.applyRemoteSessionDeletion).
-        markSessionForCloudDeletion(id)
-
-        deleteSessionLocalRowsOnly(id)
-
-        // [T-icloud-deleted-session-resurrection] Record a recent-delete
-        // tombstone so an inbound merge (e.g. fetchRecentV2 pulling the still-
-        // present cloud record before our delete tombstone lands) refuses to
-        // re-insert this session / its messages / its files. Pruned by the
-        // 30-day TTL on launch (ids are UUIDs, so it never blocks a real
-        // future session).
-        recordDeletedSessionTombstone(id)
+        do {
+            _ = try deleteSessionsChecked([id], intent: .deleteEverywhere)
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+        }
     }
 
-    /// Hard-delete a session and its children locally without queuing any
-    /// cloud delete rows. Used by the inbound side: when a peer device
-    /// pushes a SessionV2 op=delete, we apply it locally and STOP — the
-    /// cloud already has the deletion, re-queueing it would just create a
-    /// noisy round-trip and risk a delete-loop with peers that haven't
-    /// yet drained the same tombstone.
+    /// Explicit ordinary-only deletion for inbound remote tombstones. Private
+    /// roots cannot be selected here and never emit cloud dirty rows.
     func deleteSessionLocalOnly(_ id: String) {
-        // Inbound peer delete: the peer already tombstoned the children, so
-        // mirror the cascade locally without re-queueing cloud deletes.
-        for childId in childSessionIds(of: id) {
-            deleteSessionLocalOnly(childId)
+        guard !isEphemeralStore else {
+            lastMaintenanceError = .invalidArgument("private deletion requires a leased handle")
+            return
         }
-        deleteSessionLocalRowsOnly(id)
+        do {
+            _ = try deleteSessionsChecked([id], intent: .applyRemoteDelete)
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+        }
     }
 
-    /// [T-p1-delegate-task] Ids of the hidden child sessions of `parentId`.
-    /// `ids` plus every descendant child session, any depth.
-    /// [T-child-delete-storage] The one query every delete / measure path
-    /// uses to expand a user's selection to what really goes away.
+    /// Delete a session and descendants under an explicit intent. SQLite rows,
+    /// tombstones, dirty records and the file cleanup journal commit in one
+    /// transaction; files are removed only after COMMIT. The handle is optional
+    /// for legacy wrappers, required for new VM callers.
+    @discardableResult
+    func r20DeleteSessionChecked(_ id: String, handle: SessionHandle? = nil,
+                                 intent: R20MutationIntent = .deleteEverywhere) async -> Bool {
+        guard !isEphemeralStore else { return false }
+        if let handle {
+            guard handle.domain == .persistent, handle.id == id,
+                  SessionGenerationStore.shared.isCurrent(handle),
+                  mutationGenerations[id] == nil || mutationGenerations[id] == handle.generation else { return false }
+        }
+        do {
+            _ = try deleteSessionsChecked([id], intent: intent)
+            return true
+        } catch {
+            lastMaintenanceError = error as? R20StorageError
+            return false
+        }
+    }
+
+    /// Expand an ordinary tree without recursive stack use. Corrupt cyclic
+    /// records are quarantined and not silently adopted for deletion.
     func sessionIdsWithDescendants(_ ids: some Sequence<String>) -> [String] {
-        SessionTree.withDescendants(ids) { self.childSessionIds(of: $0) }
+        let parents = sessionParentMap()
+        let plan = R20DeletePlanning.plan(roots: Array(ids), parentOf: parents, requestedIntent: .deleteEverywhere)
+        return plan.sessionIDs
     }
 
     /// Single-integer query for the sweep's diagnostics. Binds its parameter

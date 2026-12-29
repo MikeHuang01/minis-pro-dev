@@ -51,6 +51,11 @@ extension CollectionViewMessageListV3.Coordinator {
         // MARK: - UIScrollViewDelegate
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            if streamingTopScroll.isHolding {
+                streamingTopScroll.userBeganDragging()
+                vm?.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
+                scrollCorrectionGate.invalidate()
+            }
             dragGeneration &+= 1
             #if DEBUG
             AppLogger(category: "ScrollDiag").info("[ScrollDiag][willBeginDragging] offset=\(String(format: "%.0f", scrollView.contentOffset.y)) contentSize=\(String(format: "%.0f", scrollView.contentSize.height)) visibleCells=\(viewController?.collectionView?.visibleCells.count ?? -1)")
@@ -165,6 +170,7 @@ extension CollectionViewMessageListV3.Coordinator {
             let historyThreshold: CGFloat = approachingHistory ? max(24, min(320, scrollView.bounds.height * 0.4)) : 24
             if scrollView.contentOffset.y <= historyThreshold,
                let vm, displayHistoryPagePlan != nil, !vm.isLoadingSession,
+               !streamingTopScroll.isHolding,
                !displayHistoryPageLoadInFlight, !displayHistoryExhausted {
                 // R19.2 P2: load the page ABOVE the rendered window from SQLite.
                 //
@@ -219,12 +225,15 @@ extension CollectionViewMessageListV3.Coordinator {
             // `scrollViewWillBeginDragging` and gets there first.
             let offsetY = scrollView.contentOffset.y
             if scrollMode == .autoScrolling,
+               !streamingTopScroll.isHolding,
                Self.isIndirectScroll(scrollView),
                !isAnimatingScrollToBottom,
                !clampAfterSessionLoad,
                offsetY < lastDidScrollOffsetY - indirectScrollExitThreshold {
                 AppLogger(category: "ScrollDiag").info("[ScrollDiag][indirectScrollExit] offset \(String(format: "%.0f", lastDidScrollOffsetY))→\(String(format: "%.0f", offsetY)) panState=\(scrollView.panGestureRecognizer.state.rawValue) touches=\(scrollView.panGestureRecognizer.numberOfTouches) tracking=\(scrollView.isTracking) decel=\(scrollView.isDecelerating) — auto→browse")
                 scrollMode = .userBrowsing
+                streamingTopScroll.userBeganDragging()
+                scrollCorrectionGate.invalidate()
                 // Same follow-ups willBeginDragging performs for a touch drag.
                 lastJumpedUserId = nil
                 viewController?.messageListLayout?.deferSelfSizing = true
@@ -307,8 +316,42 @@ extension CollectionViewMessageListV3.Coordinator {
             }
         }
 
-        func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        /// R20 U6: called when the status bar is tapped. Enter browsing mode
+        /// immediately, revoke the session-load clamp, cancel queued follow and
+        /// pagination work, and invalidate any older follow intent. Returning
+        /// true preserves native scroll-to-top; this is not a history load.
+        func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+            guard let cv = viewController?.collectionView, cv === scrollView else { return false }
+            // First invocation during a fresh jump takes ownership. UIKit may
+            // ask again while the same jump is already animating; preserve the
+            // idempotent hold for that jump, but do not ignore a newly requested
+            // top jump after the previous one completed (phase returned idle).
+            _ = streamingTopScroll.shouldScrollToTop()
+            dragGeneration &+= 1
             scrollMode = .userBrowsing
+            clampAfterSessionLoad = false
+            isAnimatingScrollToBottom = false
+            pendingScrollWork?.cancel()
+            pendingScrollWork = nil
+            pendingStreamingLayout?.cancel()
+            pendingStreamingLayout = nil
+            displayHistoryPageLoadGeneration = UUID()
+            displayHistoryPageLoadInFlight = false
+            scrollCorrectionGate.invalidate()
+            vm?.streamingDisplayCoordinator.setScrollFollowSuppressed(true)
+            viewController?.messageListLayout?.deferSelfSizing = true
+            return true
+        }
+
+        func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+            guard let cv = viewController?.collectionView, cv === scrollView else { return }
+            streamingTopScroll.didScrollToTop()
+            scrollMode = .userBrowsing
+            // Status-bar jumps are not drags, so no settle callback clears the
+            // defer flag we set when the jump began. Re-enable self-sizing on
+            // completion while keeping the browse hold; no bottom pin here.
+            viewController?.messageListLayout?.deferSelfSizing = false
+            syncScrollFlags()
         }
 
         /// [T-ios-defer-retry-never-consumed] Recursively walks a cell's subview
@@ -329,7 +372,7 @@ extension CollectionViewMessageListV3.Coordinator {
             // small trackpad scrolls on iPad from snapping back to the bottom
             // and jittering. [T-ios-trackpad-scroll-jitter]
             let atBottom = isWithinBottom(reacquireAutoScrollThreshold)
-            if atBottom {
+            if atBottom, !streamingTopScroll.isHolding {
                 scrollMode = .autoScrolling
             }
             guard let layout = viewController?.messageListLayout,
@@ -343,6 +386,14 @@ extension CollectionViewMessageListV3.Coordinator {
 
             // Re-enable self-sizing so future layout passes use real heights.
             layout.deferSelfSizing = false
+
+            // R20 U6: capture the stable item + viewport-relative position
+            // BEFORE any deferred height correction is consumed. This anchor
+            // is used once after layout; we never restore a raw numeric offset.
+            let needsHeightFlush = layout.deferredHeightCount > 0
+            let r20CapturedAnchor: ScrollViewportAnchorPolicy.Anchor<MessageListItem>? = needsHeightFlush
+                ? captureR20ViewportAnchor(in: cv)
+                : nil
 
             // [T-ios-defer-retry-never-consumed] Now that the defer window is
             // genuinely closed, let every visible markdown view apply a
@@ -369,7 +420,6 @@ extension CollectionViewMessageListV3.Coordinator {
             // A cell can short-circuit its hosting measure during a drag even
             // without parking a shrink. Keep its invalidation, but let UIKit
             // coalesce that pass unless there are actual heights to commit.
-            let needsHeightFlush = layout.deferredHeightCount > 0
             #if DEBUG
             // [SettleJitter] Evidence capture (H1): the flush below re-flows
             // frames from corrected heights but restores only the numeric
@@ -390,11 +440,10 @@ extension CollectionViewMessageListV3.Coordinator {
             layout.suppressContentOffsetAdjustment = false
             isFlushing = false
 
-            // Restore offset
-            if needsHeightFlush, scrollMode == .userBrowsing, abs(cv.contentOffset.y - savedOffset) > 0.5 {
-                cv.contentOffset.y = savedOffset
-            }
             if needsHeightFlush { cv.layoutIfNeeded() }
+            if needsHeightFlush, scrollMode == .userBrowsing || streamingTopScroll.isHolding {
+                applyR20ViewportCorrection(anchor: r20CapturedAnchor, in: cv)
+            }
 
             #if DEBUG
             // [SettleJitter] Post-flush: same anchor item, new frame. screenΔ
@@ -436,6 +485,40 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         // MARK: - R19.2 P2: DB-backed up-scroll
+
+        /// U6 viewport snapshot for the single post-height-correction pass.
+        /// Uses stable diffable item IDs rather than numeric indices or offsets.
+        func captureR20ViewportAnchor(in cv: UICollectionView) -> ScrollViewportAnchorPolicy.Anchor<MessageListItem>? {
+            let positions: [ScrollViewportAnchorPolicy.ItemPosition<MessageListItem>] = cv.indexPathsForVisibleItems.compactMap { ip in
+                guard let item = dataSource?.itemIdentifier(for: ip),
+                      let attrs = cv.layoutAttributesForItem(at: ip) else { return nil }
+                return .init(item: item, minY: attrs.frame.minY, height: attrs.frame.height)
+            }
+            return ScrollViewportAnchorPolicy.capture(
+                items: positions,
+                viewportMinY: cv.contentOffset.y,
+                offsetY: cv.contentOffset.y
+            )
+        }
+
+        func applyR20ViewportCorrection(anchor: ScrollViewportAnchorPolicy.Anchor<MessageListItem>?, in cv: UICollectionView) {
+            guard let anchor else { return }
+            let positions: [ScrollViewportAnchorPolicy.ItemPosition<MessageListItem>] = cv.indexPathsForVisibleItems.compactMap { ip in
+                guard let item = dataSource?.itemIdentifier(for: ip),
+                      let attrs = cv.layoutAttributesForItem(at: ip) else { return nil }
+                return .init(item: item, minY: attrs.frame.minY, height: attrs.frame.height)
+            }
+            let minOffset = -cv.adjustedContentInset.top
+            let maxOffset = max(minOffset, cv.contentSize.height - cv.bounds.height + cv.adjustedContentInset.bottom)
+            let correction = ScrollViewportAnchorPolicy.correction(
+                after: positions, anchor: anchor,
+                minOffsetY: minOffset, maxOffsetY: maxOffset
+            )
+            if ScrollViewportAnchorPolicy.shouldApply(correction, currentOffsetY: cv.contentOffset.y),
+               let correction {
+                cv.contentOffset.y = correction.targetOffsetY
+            }
+        }
 
         /// Fetch the page ABOVE the rendered window from SQLite and prepend it,
         /// preserving the reader's viewport anchor.
@@ -518,11 +601,12 @@ extension CollectionViewMessageListV3.Coordinator {
                 // A fast drag can travel several screens during the SQLite read.
                 // Preserve the position at insertion, not the one at request time.
                 let anchor = self.viewportAnchor(scrollView: scrollView)
+                let correctionEpoch = self.scrollCorrectionGate.begin(.pagination)
                 self.displayHistoryOlderPages = loaded.messages + self.displayHistoryOlderPages
                 self.displayHistoryOldestCursor = loaded.oldestCursor
                 self.displayHistoryExhausted = !loaded.hasEarlier
                 self.applySnapshot(messages: vm.messages, caller: "displayHistoryOlderPageDB")
-                self.restoreViewport(anchor: anchor, scrollView: scrollView)
+                self.restoreViewport(anchor: anchor, scrollView: scrollView, expectedEpoch: correctionEpoch)
             }
         }
 
@@ -546,9 +630,10 @@ extension CollectionViewMessageListV3.Coordinator {
                 return
             }
             let anchor = viewportAnchor(scrollView: scrollView)
+            let correctionEpoch = scrollCorrectionGate.begin(.pagination)
             displayHistoryPagePlan = next
             applySnapshot(messages: vm.messages, caller: "displayHistoryEarlier")
-            restoreViewport(anchor: anchor, scrollView: scrollView)
+            restoreViewport(anchor: anchor, scrollView: scrollView, expectedEpoch: correctionEpoch)
         }
 
         /// The first visible item plus its offset from the viewport top. Stable
@@ -564,14 +649,23 @@ extension CollectionViewMessageListV3.Coordinator {
 
         /// Put `anchor` back at the same viewport offset after rows were inserted
         /// above it. Deferred one runloop so layout has placed the new cells.
-        func restoreViewport(anchor: (MessageListItem, CGFloat)?, scrollView: UIScrollView) {
+        func restoreViewport(anchor: (MessageListItem, CGFloat)?, scrollView: UIScrollView, expectedEpoch: UInt64? = nil) {
             guard let anchor else { return }
             let generation = displayHistoryPageLoadGeneration
+            let layoutGeneration = layoutWorkGeneration
+            let bindingGeneration = viewModelBindingGeneration
             let cv = viewController?.collectionView
             DispatchQueue.main.async { [weak self, weak cv] in
                 guard let self, let cv, cv === scrollView, cv === self.viewController?.collectionView,
                       self.displayHistoryPageLoadGeneration == generation,
+                      self.layoutWorkGeneration == layoutGeneration,
+                      self.viewModelBindingGeneration == bindingGeneration,
+                      self.streamingTopScroll.canStreamingFollow,
                       self.scrollMode != .autoScrolling else { return }
+                if let expectedEpoch {
+                    guard self.scrollCorrectionGate.isCurrent(expectedEpoch) else { return }
+                    self.scrollCorrectionGate.finish(expectedEpoch)
+                }
                 cv.layoutIfNeeded()
                 guard let newIndex = self.previousSnapshotIds.firstIndex(of: anchor.0),
                       newIndex < cv.numberOfItems(inSection: 0),
@@ -579,7 +673,9 @@ extension CollectionViewMessageListV3.Coordinator {
                 // The original cell may already be offscreen after a large prepend.
                 let target = attributes.frame.minY - anchor.1
                 if target.isFinite, abs(target - scrollView.contentOffset.y) > 0.5 {
-                    scrollView.contentOffset.y = target
+                    let minOff = -scrollView.adjustedContentInset.top
+                    let maxOff = max(minOff, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+                    scrollView.contentOffset.y = min(max(target, minOff), maxOff)
                 }
             }
         }

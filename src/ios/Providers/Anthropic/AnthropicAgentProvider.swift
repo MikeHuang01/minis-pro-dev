@@ -644,6 +644,7 @@ final class AnthropicAgentProvider: AgentProvider {
                                   oldLinuxPath == linuxPath, oldReadback == readback else {
                                 if committed && !old.committed {
                                     resultByID[id] = (part, true)
+                                    continue
                                 } else if old.committed && !committed {
                                     continue
                                 } else {

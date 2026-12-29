@@ -87,8 +87,9 @@ enum R20RootfsInspection {
         var bytes = [UInt8](repeating: 0, count: Int(tagStat.st_size))
         var offset = 0
         while offset < bytes.count {
+            let total = bytes.count
             let got = bytes.withUnsafeMutableBytes { raw -> Int in
-                read(fd, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+                read(fd, raw.baseAddress!.advanced(by: offset), total - offset)
             }
             if got < 0 {
                 if errno == EINTR { continue }

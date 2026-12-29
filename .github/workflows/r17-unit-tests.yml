@@ -142,6 +142,11 @@ jobs:
           xcrun simctl bootstatus "$UDID" -b
 
       - name: Run R17–R19.8 behavior suites on iOS Simulator
+        env:
+          # Keep xcodebuild/XCTest output visible while the step is running so
+          # a wedged case can be identified from the live log instead of only
+          # after the whole job (or its upload step) finishes.
+          NSUnbufferedIO: "YES"
         run: |
           set -o pipefail
           mkdir -p test-results
@@ -153,6 +158,9 @@ jobs:
             -derivedDataPath "$PWD/DerivedDataTests" \
             -resultBundlePath "$PWD/test-results/R17SQLite.xcresult" \
             -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
             -only-testing:MinisTests/BackupRestorePermissionTests \
             -only-testing:MinisTests/BackupJSONLStreamReaderTests \
             -only-testing:MinisTests/BackupMessageRoundTripTests \

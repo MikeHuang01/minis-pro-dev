@@ -738,6 +738,10 @@ extension AIChatViewModel {
     /// Retry the next agent loop iteration (continue from where the error occurred,
     /// keeping all previously completed tool blocks and conversation history).
     func retry() {
+        guard r20CanUseGenericTools else {
+            r20PolicyNotice = AppLocalized("Retry is not available in temporary chats yet. Send a new message instead.")
+            return
+        }
         // R19.5 P2: needs the complete model history before trimming it.
         if deferUntilModelHistoryReady({ [weak self] in self?.retry() }) { return }
         settlePendingStop(before: "retry")  // [T-stop-cleanup-before-new-turn]
@@ -953,6 +957,10 @@ extension AIChatViewModel {
     /// Resume an interrupted agent loop. Injects a "Continue" user message
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
+        guard r20CanUseGenericTools else {
+            r20PolicyNotice = AppLocalized("Resume is not available in temporary chats yet. Send a new message instead.")
+            return
+        }
         // R19.5 P2: needs the complete model history (Continue injection etc.).
         if deferUntilModelHistoryReady({ [weak self] in self?.resume() }, onFailure: { [weak self] in
             guard let self, !self.isProcessing, self.canResume else { return }
@@ -1222,6 +1230,10 @@ extension AIChatViewModel {
     /// hidden user row the caller just appended to agentHistory (the user_ask
     /// Retry), so the visible transcript ends on the assistant instead.
     func resumeUnansweredUserTurn(afterHiddenNudge: Bool = false) {
+        guard r20CanUseGenericTools else {
+            r20PolicyNotice = AppLocalized("Resume is not available in temporary chats yet. Send a new message instead.")
+            return
+        }
         // R19.5 P2: needs the complete model history before starting the loop.
         if deferUntilModelHistoryReady({ [weak self] in self?.resumeUnansweredUserTurn(afterHiddenNudge: afterHiddenNudge) }) { return }
         settlePendingStop(before: "resumeUnansweredUserTurn")  // [T-stop-cleanup-before-new-turn]

@@ -4,6 +4,73 @@ import UIKit
 // R20 integration for real send/load/clear paths. These helpers are on the
 // MainActor, but all durable checks occur again inside the selected store.
 extension AIChatViewModel {
+    /// Reopen a durable private UUID using only its leased root. Raw rows go
+    /// through the same off-main display/model conversion as an ordinary load,
+    /// but every read, fingerprint and completion marker is private. Any
+    /// failure leaves the VM closed; no ordinary-store fallback exists.
+    func r20RecoverAndLoadPrivateSession() async -> Bool {
+        guard let sid = sessionId, r20Domain == .persistent,
+              R20PrivateRootLocator.hasRoot(id: sid), !isProcessing else { return false }
+        isLoadingSession = true
+        defer {
+            isLoadingSession = false
+            hasCompletedInitialLoad = true
+        }
+        do {
+            let saved = BurnPreferences.load()
+            let lease = try await R20EphemeralStore.shared.ensureSession(
+                requestedID: sid, durationSeconds: saved.lastDurationSeconds
+            )
+            guard lease.handle.id == sid, lease.handle.isEphemeral else { return false }
+            await r20RecoverEphemeralLease(lease)
+            guard r20Domain == .ephemeral, sessionId == sid,
+                  r20LeasedEphemeralStore === lease.store,
+                  r20CanCommit(r20SessionHandle) else { return false }
+
+            let rawMessages = await lease.store.loadMessages(sessionId: sid)
+            let showThinking = ProviderConfigStore.shared
+                .inferenceConfig(for: sid)?.thinkingLevel.isEnabled ?? false
+            let mediaBaseURL = lease.store.minisBaseURL
+            let prepared = await DisplayHistoryPreparer.prepareOffMain(
+                rawMessages: rawMessages, showThinking: showThinking,
+                mediaBaseURL: mediaBaseURL
+            )
+            let fingerprint = await lease.store.sessionMessageFingerprint(
+                sessionId: sid, deviceId: nil
+            )
+            // Preparation and the fingerprint yield. Commit only if this is
+            // still the same leased private conversation and its run gate.
+            guard self.sessionId == sid, r20Domain == .ephemeral,
+                  r20LeasedEphemeralStore === lease.store,
+                  r20CanCommit(r20SessionHandle) else { return false }
+            let resolver: (MediaRef) -> URL = { ref in
+                mediaBaseURL.appendingPathComponent(ref.relativePath)
+            }
+            let ui = Self.buildDisplayMessages(
+                rawMessages: rawMessages, displayDrafts: prepared.displayDrafts,
+                resolver: resolver
+            )
+            Self.finalizeOrphanedToolBlocks(in: ui)
+            for message in ui where message.role == .assistant {
+                UserAskNotSentGrouping.annotate(message.blocks)
+            }
+            r20ResetVolatilePresentation()
+            messages = ui
+            agentHistory = prepared.agentMessages
+            lastKnownDbSortOrder = rawMessages.last?.sortOrder ?? 0
+            lastKnownDbCount = rawMessages.count
+            lastKnownMessageFingerprint = fingerprint
+            r20MarkPrivateModelHistoryLoaded()
+            r20PolicyNotice = nil
+            return true
+        } catch {
+            // Expired or unrecoverable roots stay closed. Sweep uses the
+            // private-only cleanup journal and never touches ordinary data.
+            _ = await R20EphemeralStore.shared.sweep()
+            return false
+        }
+    }
+
     /// The draft ID must be a UUID so the very same private root can be opened
     /// by R20EphemeralStore without persisting an ordinary placeholder row.
     func r20ResetDraftIdentityFromDraftID(_ id: String?) {
@@ -54,6 +121,7 @@ extension AIChatViewModel {
         if sessionId == nil { sessionId = record.rootID }
         r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
         r20InvalidateFrozenPromptForPolicy()
+        r20EnsureDeadlineWatcher()
         return true
     }
 

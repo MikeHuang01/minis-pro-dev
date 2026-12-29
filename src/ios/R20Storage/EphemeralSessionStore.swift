@@ -252,6 +252,17 @@ actor R20EphemeralStore {
         return false
     }
 
+    /// Authoritative private lifecycle record for a live write handle. Used
+    /// after a relaunch to restore the UI's deadline and memory preference and
+    /// to settle any run that died with the previous process.
+    func lifecycleRecord(for handle: SessionHandle, at suppliedNow: Date? = nil) async throws -> R20EphemeralRecord {
+        _ = try await authorize(handle, at: suppliedNow)
+        guard let root = active[handle.id], root.writeHandle == handle, !root.closing else {
+            throw R20StorageError.sessionClosed
+        }
+        return root.record
+    }
+
     func leasedStore(for handle: SessionHandle, at suppliedNow: Date? = nil) async throws -> ChatStore {
         try await authorize(handle, at: suppliedNow).store
     }

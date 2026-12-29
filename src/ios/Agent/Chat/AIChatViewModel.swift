@@ -1460,6 +1460,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var r20PendingSend: R20PendingSend?
     var r20ResumeSnapshot: R20ResumeSnapshot?
     var r20EphemeralRunGeneration: UInt64 = 0
+    var r20DeadlineWatcher: Task<Void, Never>?
     var pendingR20ToolBatch: R20PendingToolBatch?
     var isRetryingR20ToolBatchSave = false
     private let fallbackMemoryDraftID = UUID().uuidString

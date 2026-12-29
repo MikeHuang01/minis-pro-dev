@@ -177,6 +177,8 @@ extension AIChatViewModel {
                 r20Domain = .persistent
                 r20DraftIdentity = pending.originalRootID
                 if sessionId == handle.id { sessionId = nil }
+                r20DeadlineWatcher?.cancel()
+                r20DeadlineWatcher = nil
                 // A root may already have been leased even though its first
                 // turn never committed. Fence it and let the service delete it
                 // through the normal journal; no ordinary database fallback.
@@ -217,28 +219,43 @@ extension AIChatViewModel {
     /// last committed activity is the conservative idle anchor.
     func r20RecoverEphemeralLease(_ lease: R20EphemeralLease, now: Date = Date()) async {
         guard lease.handle.isEphemeral else { return }
+        let service = R20EphemeralStore.shared
+        var durable: R20EphemeralRecord
+        do {
+            durable = try await service.lifecycleRecord(for: lease.handle, at: now)
+            if durable.state == .running {
+                // The previous process died while this run owned the root. No
+                // unknown external side effect is resumed: commit its terminal
+                // idle state first so a later send opens a fresh run epoch.
+                durable = try await service.settleTurn(
+                    for: lease.handle, runGeneration: durable.runGeneration, at: now
+                )
+            }
+        } catch {
+            return
+        }
         r20DraftIdentity = lease.handle.id
         r20LeasedEphemeralStore = lease.store
         r20EphemeralStore = .shared
         sessionId = lease.handle.id
         r20Domain = .ephemeral
         r20BurnEnabled = true
-        r20BurnDeadline = lease.expiresAt
+        r20BurnDeadline = durable.expiresAt ?? lease.expiresAt
+        r20EphemeralRunGeneration = 0
         let saved = BurnPreferences.load()
-        var record = r20BurnRecord ?? BurnSessionRecord(
-            rootID: lease.handle.id, handle: lease.handle, state: .draft,
-            durationSeconds: saved.lastDurationSeconds, lastActivityAt: now, idleSince: nil,
-            expiresAt: nil, reminderEnabled: saved.remindDayBefore,
-            suppressMemory: saved.suppressMemory, rawMemoryPreference: sessionMemoryEnabled,
-            policyRevision: r20PolicyRevision
+        let record = BurnSessionRecord(
+            rootID: lease.handle.id, handle: lease.handle, state: durable.state,
+            durationSeconds: durable.durationSeconds, lastActivityAt: durable.lastActivityAt ?? now,
+            idleSince: durable.idleSince, expiresAt: durable.expiresAt ?? lease.expiresAt,
+            reminderEnabled: saved.remindDayBefore, suppressMemory: durable.suppressMemory,
+            rawMemoryPreference: durable.rawMemoryPreference, policyRevision: durable.policyRevision,
+            runID: String(durable.runGeneration)
         )
-        record.handle = lease.handle
-        if record.state == .running || record.state == .draft {
-            record.recoverAfterRelaunch(at: now, observedClockWentBackward: false)
-        }
         r20BurnRecord = record
         r20BurnDurationSeconds = record.durationSeconds
+        sessionMemoryEnabled = record.rawMemoryPreference
         r20InvalidateFrozenPromptForPolicy()
+        r20EnsureDeadlineWatcher()
         if now >= lease.expiresAt { _ = await r20BurnNow() }
     }
 
@@ -254,6 +271,8 @@ extension AIChatViewModel {
         guard r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
         let handle = r20SessionHandle
         guard handle.isEphemeral else { return false }
+        r20DeadlineWatcher?.cancel()
+        r20DeadlineWatcher = nil
         if r20BurnRecord?.handle == handle { r20BurnRecord?.state = .closing }
         r20BurnDeadline = nil
         r20PolicyNotice = AppLocalized("This conversation is being deleted from this device.")
@@ -293,6 +312,32 @@ extension AIChatViewModel {
         } catch {
             r20PolicyNotice = AppLocalized("Could not delete all local files yet. Access stays closed and cleanup will retry.")
             return false
+        }
+    }
+
+    /// Monotonic deadline enforcement for a live private VM. The loop observes
+    /// the wall clock on every wake, tolerates suspension/clock jumps, and
+    /// revokes local presentation through the same fenced r20BurnNow path used
+    /// by the explicit Burn button. It is cancelled when the conversation is
+    /// aborted or purged.
+    func r20EnsureDeadlineWatcher() {
+        guard r20Domain == .ephemeral, r20BurnDeadline != nil else { return }
+        guard r20DeadlineWatcher == nil else { return }
+        r20DeadlineWatcher = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let now = Date()
+                guard let deadline = self.r20BurnDeadline else {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                if now >= deadline {
+                    _ = await self.r20BurnNow()
+                    return
+                }
+                let seconds = min(1.0, max(0.05, deadline.timeIntervalSince(now)))
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            }
         }
     }
 

@@ -401,13 +401,13 @@ extension AIChatViewModel {
         sessionCompactionCount = 0
         guard let sessionId else { return }
         if r20HasUnleasedPrivateRoot {
-            // A reopened private UUID is not a normal conversation. Ordinary
-            // reads could expose different rows and later writes could turn the
-            // private ID into an ordinary transcript. Stay closed until a
-            // proper lease-backed loader is installed.
+            // A reopened private UUID is never a normal conversation. Try the
+            // lease-backed loader; if it cannot open, stay closed rather than
+            // reading ordinary rows for the same UUID.
+            if await r20RecoverAndLoadPrivateSession() { return }
             r20ResetVolatilePresentation()
             hasCompletedInitialLoad = true
-            r20PolicyNotice = AppLocalized("This private conversation is unavailable until its private storage is reopened. It was not loaded from ordinary storage.")
+            r20PolicyNotice = AppLocalized("This private conversation could not be reopened. It may have expired or its private storage is unavailable. Nothing was loaded from ordinary storage.")
             return
         }
         let loadStart = CFAbsoluteTimeGetCurrent()
@@ -623,6 +623,16 @@ extension AIChatViewModel {
             for: self, sessionId: sessionId,
             generation: DisplayHistoryLoadTracker.shared.current(for: self)
         )
+    }
+
+    /// Register complete history read and converted from a leased private
+    /// store, without running the ordinary-store lazy loader.
+    func r20MarkPrivateModelHistoryLoaded() {
+        guard let sid = sessionId, r20Domain == .ephemeral else { return }
+        let generation = DisplayHistoryLoadTracker.shared.current(for: self)
+        let registry = LazyModelHistoryRegistry.shared
+        registry.reset(for: self, sessionId: sid, generation: generation, window: nil)
+        registry.finish(for: self, sessionId: sid, generation: generation, ok: true)
     }
 
     /// R19.5 P2: the single async gate every model-history consumer awaits

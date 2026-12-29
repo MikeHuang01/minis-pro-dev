@@ -1049,7 +1049,7 @@ struct ContentView: View {
             }
             activeToolSheet = nil
             Task { @MainActor in
-                sessions = await ChatStore.shared.listSessions().filter { !$0.isChild }
+                sessions = await r20VisibleSessionsIncludingPrivate()
                 folders = await ChatStore.shared.listFolders()
                 ViewModelCache.noteSessionsLoaded(sessions)
                 didInitialLoad = true
@@ -1197,7 +1197,7 @@ struct ContentView: View {
             }
             // [T-p1-delegate-task] Hidden child sessions never reach the
             // sidebar; they are entered from their parent's helper block.
-            sessions = await ChatStore.shared.listSessions().filter { !$0.isChild }
+            sessions = await r20VisibleSessionsIncludingPrivate()
             // [T-ios-moveto-seed] Hand the sidebar's freshly-loaded list to the
             // Move-to sheet's seed, so opening the picker paints populated
             // instead of waiting on the ChatStore actor.

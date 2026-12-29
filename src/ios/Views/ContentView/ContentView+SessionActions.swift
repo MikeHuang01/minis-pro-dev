@@ -73,6 +73,13 @@ extension ContentView {
     // MARK: - Actions
 
     func deleteSession(_ session: ChatSession) {
+        if session.source == "r20Ephemeral" {
+            MinisToast.show(R20UIStrings.text(
+                "请打开该临时会话并使用“立即焚毁”来删除。",
+                "Open this temporary chat and use Burn now to delete it."
+            ))
+            return
+        }
         // "Currently displayed" must use the same matching as the sidebar
         // highlight (isSessionHighlighted): a session created from a draft this
         // run keeps selectedSessionId at the DRAFT id while the sidebar row
@@ -135,6 +142,13 @@ extension ContentView {
 
     func deleteSelectedSessions() {
         let ids = selectedIds
+        if sessions.contains(where: { $0.source == "r20Ephemeral" && ids.contains($0.id) }) {
+            MinisToast.show(R20UIStrings.text(
+                "临时会话不能从这里批量删除；请逐个打开并使用“立即焚毁”。",
+                "Temporary chats cannot be bulk-deleted here; open each one and use Burn now."
+            ))
+            return
+        }
         // Same draft-id-aware matching as deleteSession: clear the selection
         // when ANY deleted id is the one currently displayed (including a
         // draft-created session whose selection id differs from its row id).

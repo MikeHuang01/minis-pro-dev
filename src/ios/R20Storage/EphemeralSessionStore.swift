@@ -493,6 +493,12 @@ actor R20EphemeralStore {
         }.sorted { ($0.createdAt, $0.handle.id) > ($1.createdAt, $1.handle.id) }
     }
 
+    /// Content-free lifecycle metadata for the private sidebar entries. Never
+    /// includes message text, title, model binding, uploads or paths.
+    func activeSessionMetadata(at suppliedNow: Date? = nil) async -> [R20EphemeralRecord] {
+        (try? await authority.activeRecords(at: suppliedNow)) ?? []
+    }
+
     // MARK: - Turn and deadline state machine
 
     /// Advances a turn's absolute deadline. A running turn may settle later;

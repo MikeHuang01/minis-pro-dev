@@ -222,10 +222,15 @@ final class BrowserLeasePolicy {
     /// a no-op and never releases the replacement's aliases.
     @discardableResult
     func rotateView(poolID: String, tabID: Int, at now: Date) -> BrowserLeaseTabKey? {
-        guard let old = tabs.keys.first(where: { $0.poolID == poolID && $0.tabID == tabID }),
+        // A replacement must rotate the NEWEST live generation for this numeric
+        // tab. Earlier generations can remain as tombstones while capacity is
+        // available; picking an arbitrary dictionary entry could collide with
+        // the current generation and falsely refuse a valid rotation.
+        guard let old = tabs.keys.filter({ $0.poolID == poolID && $0.tabID == tabID })
+            .max(by: { $0.generation < $1.generation }),
+              old.generation < UInt64.max,
               var current = tabs[old] else { return nil }
-        let next = BrowserLeaseTabKey(poolID: poolID, tabID: tabID,
-                                      generation: old.generation == UInt64.max ? UInt64.max - 1 : old.generation + 1)
+        let next = BrowserLeaseTabKey(poolID: poolID, tabID: tabID, generation: old.generation + 1)
         guard next != old, tabs[next] == nil else { return nil }
         current.key = next
         let oldIDs = Array(current.active.keys)
@@ -258,10 +263,18 @@ final class BrowserLeasePolicy {
               let alias = current.aliases[token.id] ?? Optional(token),
               alias.tab == current.key, current.active[alias.id] == .waiting else { return nil }
         current.active.removeValue(forKey: alias.id)
+        // Every alias of the same logical waiting action follows it into the
+        // executing role. In particular a token issued before setViewport can
+        // still release the action it started after that action is promoted.
+        let aliasIDs = current.aliases.compactMap { key, target in
+            target.id == alias.id ? key : nil
+        } + [alias.id, token.id]
         let promoted = mintToken(for: current.key, role: .executing)
         current.active[promoted.id] = .executing
-        current.aliases.removeValue(forKey: token.id)
         current.aliases.removeValue(forKey: alias.id)
+        for aliasID in aliasIDs {
+            current.aliases[aliasID] = promoted
+        }
         current.aliases[promoted.id] = promoted
         // This newly-started execution supersedes the previous completion.
         current.pendingGraceStart = nil
@@ -286,15 +299,14 @@ final class BrowserLeasePolicy {
         let currentKey = found.key
         var current = found
         guard let alias = current.aliases[token.id] ?? Optional(token),
-              alias.tab == current.key, alias.role == token.role else { return .noop }
+              alias.tab == current.key, let activeRole = current.active[alias.id] else { return .noop }
         // A token already used to release is removed from `aliases`; keep the
         // remapped tokens alive through view replacement and promotion only.
-        guard current.active[alias.id] == alias.role else { return .noop }
         current.active.removeValue(forKey: alias.id)
         current.aliases.removeValue(forKey: alias.id)
         current.aliases.removeValue(forKey: token.id)
-        let wasWaiting = token.role == .waiting
-        if !wasWaiting, token.role == .executing || token.role == .transfer {
+        let wasWaiting = activeRole == .waiting
+        if !wasWaiting, activeRole == .executing || activeRole == .transfer {
             // Record when real work finished, but never reset grace to the end
             // of the last waiter. If a waiter was queued, its own execution
             // will replace this pending start when it completes.

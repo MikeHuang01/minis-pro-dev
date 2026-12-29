@@ -296,9 +296,13 @@ actor R20EphemeralStore {
                 if current.closing && current.activeOperations == 0 {
                     let waiters = current.closeWaiters
                     current.closeWaiters.removeAll()
-                    active[handle.id] = current
                     for waiter in waiters { waiter.resume() }
                 }
+                // Always publish the decremented counter. A non-closing root has
+                // no waiter to wake, but losing this write-back leaks the count
+                // and makes a later expiry wait forever for an operation that
+                // already finished.
+                active[handle.id] = current
             }
         }
         let isProvisional = handle != root.writeHandle
@@ -421,9 +425,12 @@ actor R20EphemeralStore {
                 if current.closing && current.activeOperations == 0 {
                     let waiters = current.closeWaiters
                     current.closeWaiters.removeAll()
-                    active[handle.id] = current
                     for waiter in waiters { waiter.resume() }
                 }
+                // Publish every decrement, closing or not; otherwise a finished
+                // read leaves activeOperations at one and expiry/finalization
+                // blocks on closeWaiters that nothing will ever resume.
+                active[handle.id] = current
             }
         }
         let task = Task.detached(priority: .userInitiated) { () throws -> T in

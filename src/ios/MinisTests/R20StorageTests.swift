@@ -315,23 +315,17 @@ final class R20StorageTests: XCTestCase {
     // MARK: - B3 private root isolation, expiry, cleanup
 
     func testEphemeralRootsAreSeparateAndRejectedAfterExpiryWithoutTouchingOrdinaryData() async throws {
-        // Temporary diagnostic breadcrumbs for the macos-26 hang; visible in
-        // the xcodebuild console before XCTest prints the final result.
-        func step(_ label: String) { print("R20DBG ephemeral step: \(label)") }
-        step("begin")
         let ordinaryBase = root.appendingPathComponent("ordinary", isDirectory: true)
         let ordinary = ChatStore(baseURL: ordinaryBase)
         let sameID = UUID().uuidString
         let ordinarySession = try await ordinary.createSessionChecked(modelId: "m", title: "普通原会话", memoryEnabled: false, fixedID: sameID)
         let appendedOrdinary = await ordinary.appendMessage(message("ordinary-msg", session: sameID, order: 0, text: "普通原文", time: now))
         XCTAssertTrue(appendedOrdinary)
-        step("ordinary fixture appended")
         let ordinaryBefore = try Data(contentsOf: ordinaryBase.appendingPathComponent("minis.db"))
         let clock = R20TestClock(now)
         let base = root.appendingPathComponent("vault", isDirectory: true)
         let service = R20EphemeralStore(baseURL: base, now: { clock.date })
         let lease = try await service.ensureSession(requestedID: sameID, durationSeconds: 1800, at: now)
-        step("first lease ensured")
         XCTAssertEqual(lease.handle.domain, .ephemeral)
         XCTAssertEqual(lease.rootURL.deletingLastPathComponent().deletingLastPathComponent(), base)
         XCTAssertNotEqual(lease.rootURL, ordinaryBase)
@@ -339,47 +333,37 @@ final class R20StorageTests: XCTestCase {
         // sweep alone must discover its deadline and reclaim it.
         let sweepOnlyID = UUID().uuidString
         let sweepOnlyLease = try await service.ensureSession(requestedID: sweepOnlyID, durationSeconds: 60, at: now)
-        step("second lease ensured")
         XCTAssertNotEqual(sweepOnlyLease.rootURL, lease.rootURL)
         XCTAssertEqual(sweepOnlyLease.rootURL.deletingLastPathComponent().deletingLastPathComponent(), base)
         let m = message("private-msg", session: sameID, order: 0, text: "只有本机临时", time: now)
         let committed = try await service.append(m, for: lease.handle, at: now)
-        step("private append returned")
         XCTAssertTrue(committed)
         let page = try await service.loadMessages(for: lease.handle, page: R20MessagePageRequest(limit: 20), at: now)
-        step("private page loaded")
         XCTAssertEqual(page.messages.map(\.id), ["private-msg"])
         let ordinaryStill = await ordinary.loadMessages(sessionId: sameID)
-        step("ordinary history loaded")
         XCTAssertEqual(ordinaryStill.map(\.id), ["ordinary-msg"])
         let temporaryPath = lease.rootURL.path
         // A future root opened without an active lease must not find the same ID.
         let other = R20EphemeralStore(baseURL: root.appendingPathComponent("other-vault", isDirectory: true), now: { clock.date })
         do { _ = try await other.authorize(lease.handle, at: now); XCTFail("cross-store lookup must fail") } catch {}
-        step("cross-store lookup denied")
         // Exact deadline is denied before any SQLite read/write.
         let exactDeadline = now.addingTimeInterval(1800)
         clock.date = exactDeadline
         do { _ = try await service.authorize(lease.handle, at: exactDeadline); XCTFail("exact deadline must reject") } catch {}
-        step("exact deadline denied")
         let appendAfterExpiry = try? await service.append(m, for: lease.handle, at: exactDeadline)
-        step("expired append completed")
         XCTAssertNil(appendAfterExpiry)
         let readAfterExpiry = try? await service.loadMessages(for: lease.handle, page: R20MessagePageRequest(limit: 20), at: exactDeadline)
-        step("expired read completed")
         XCTAssertNil(readAfterExpiry)
         // The ordinary row, preference, and user file are unaffected.
         let ordinaryTitle = await ordinary.getSession(sameID)?.title
         XCTAssertEqual(ordinaryTitle, "普通原会话")
         let ordinaryPreference = try await ordinary.getSessionMemoryPreferenceChecked(id: sameID)
-        step("ordinary preference read")
         XCTAssertEqual(ordinaryPreference, false)
         let ordinaryAfter = await ordinary.loadMessages(sessionId: sameID)
         XCTAssertEqual(ordinaryAfter.map(\.id), ["ordinary-msg"])
         XCTAssertNotEqual(try Data(contentsOf: ordinaryBase.appendingPathComponent("minis.db")), Data())
         _ = ordinaryBefore
         let swept = await service.sweep(at: exactDeadline)
-        step("sweep returned")
         // authorize(at: exactDeadline) above already fenced and purged the
         // first root before denying the expired handle. Sweep must not report
         // it as newly finalized, but it must reclaim the untouched second root.
@@ -389,9 +373,7 @@ final class R20StorageTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: sweepOnlyLease.rootURL.path))
         XCTAssertTrue(fm.fileExists(atPath: ordinaryBase.appendingPathComponent("minis.db").path))
         await ordinary.closeDatabase()
-        step("ordinary db closed")
         await service.shutdownForTests()
-        step("private service shut down")
         _ = ordinarySession
     }
 
@@ -422,69 +404,50 @@ final class R20StorageTests: XCTestCase {
     }
 
     func testSingleFlightCreationAndIdempotentDeletion() async throws {
-        func step(_ label: String) { print("R20DBG singleflight step: \(label)") }
-        step("begin")
         let fixedNow = now
         let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { fixedNow })
         let id = UUID().uuidString
         async let first = service.ensureSession(requestedID: id, durationSeconds: 60, at: now)
         async let second = service.ensureSession(requestedID: id, durationSeconds: 60, at: now)
         let a = try await first
-        step("first lease ensured")
         let b = try await second
-        step("second lease ensured")
         XCTAssertEqual(a.handle, b.handle)
         XCTAssertTrue(a.store === b.store)
         _ = try await service.requestDeletion(a.handle, at: now)
-        step("first deletion returned")
         _ = try await service.requestDeletion(a.handle, at: now)
-        step("second deletion returned")
         XCTAssertFalse(fm.fileExists(atPath: a.rootURL.path))
         await service.shutdownForTests()
-        step("shutdown returned")
     }
 
     func testTurnGenerationAndDeadlineOnlySettlesMatchingTerminal() async throws {
-        func step(_ label: String) { print("R20DBG turn step: \(label)") }
-        step("begin")
         let clock = R20TestClock(now)
         let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { clock.date })
         let lease = try await service.ensureSession(durationSeconds: 60, at: now)
-        step("lease ensured")
         let firstTurn = try await service.beginTurn(for: lease.handle, at: now)
-        step("first turn started")
         XCTAssertEqual(firstTurn.runGeneration, 1)
         // Only an idle/draft root may start a turn: settle the first run before
         // opening the next generation.
         let firstTerminal = now.addingTimeInterval(5)
         let firstSettled = try await service.settleTurn(for: lease.handle, runGeneration: 1, at: firstTerminal)
-        step("first turn settled")
         XCTAssertEqual(firstSettled.state, .idle)
         XCTAssertEqual(firstSettled.expiresAt, firstTerminal.addingTimeInterval(60))
         let secondTurn = try await service.beginTurn(for: lease.handle, at: now.addingTimeInterval(6))
-        step("second turn started")
         XCTAssertEqual(secondTurn.runGeneration, 2)
         let secondStart = now.addingTimeInterval(6)
         do { _ = try await service.append(message("stale-run", session: lease.handle.id, order: 0, text: "late", time: secondStart), for: lease.handle, runGeneration: 1, at: secondStart); XCTFail("stale run must reject") } catch {}
-        step("stale append rejected")
         let accepted = try await service.append(message("live-run", session: lease.handle.id, order: 1, text: "live", time: secondStart), for: lease.handle, runGeneration: 2, at: secondStart)
-        step("live append returned")
         XCTAssertTrue(accepted)
         let terminal = now.addingTimeInterval(20)
         let settled = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal)
-        step("second turn settled")
         XCTAssertEqual(settled.state, .idle)
         XCTAssertEqual(settled.expiresAt, terminal.addingTimeInterval(60))
         // Repeating the exact matching terminal is an idempotent no-op: it
         // returns the already-idle record without extending grace again.
         let repeated = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal.addingTimeInterval(1))
-        step("repeated settle returned")
         XCTAssertEqual(repeated, settled)
         // A different run generation cannot settle the current idle root.
         do { _ = try await service.settleTurn(for: lease.handle, runGeneration: 1, at: terminal.addingTimeInterval(1)); XCTFail("stale terminal must reject") } catch {}
-        step("stale settle rejected")
         await service.shutdownForTests()
-        step("shutdown returned")
     }
 
     func testAtomicFileFailureLeavesOriginalIntact() throws {

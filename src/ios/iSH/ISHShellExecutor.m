@@ -1334,7 +1334,8 @@ static NSString *ISHDecodeUTF8Chunk(const uint8_t *b, NSUInteger len) {
     // queue blocks. The final completion publishes one bounded snapshot.
     NSMutableData *lineBuffer = [NSMutableData data];
     NSMutableData *pendingBytes = [NSMutableData data];
-    __block uint8_t utf8Carry[4];
+    uint8_t utf8CarryStorage[4] = {0};
+    uint8_t *utf8Carry = utf8CarryStorage;
     __block NSUInteger utf8CarryLen = 0;
     __block BOOL pendingCR = NO;
     void (^flushLine)(void) = ^{

@@ -121,6 +121,19 @@ extension ContentView {
         }
     }
 
+    /// A private root was burnt or expired. Its sidebar row is content-free;
+    /// drop it immediately and leave the conversation if it is on screen.
+    func handleR20PrivatePurged(_ note: Notification) {
+        guard let id = note.object as? String else { return }
+        if isSessionHighlighted(id) { selectedSessionId = nil }
+        if !isWideLayout, currentStackSessionId == id {
+            navigationPath = []
+            currentStackSessionId = nil
+        }
+        sessions.removeAll { $0.id == id }
+        refreshSessionList()
+    }
+
     /// [T-child-delete-storage] Before the rows go: stop every running agent
     /// under these sessions and drop their in-memory state, for the
     /// selection AND its descendants (the store's delete funnel removes rows
@@ -177,6 +190,13 @@ extension ContentView {
 
     /// Remove persistent minis files for a session (Library/MinisChat/minis/<sessionId>/).
     func regenerateTitle(for session: ChatSession) {
+        if session.source == "r20Ephemeral" {
+            MinisToast.show(R20UIStrings.text(
+                "临时会话标题不会发送给后台模型。",
+                "Temporary chat titles are not sent to a background model."
+            ))
+            return
+        }
         regenerateTitle(sessionId: session.id)
     }
 

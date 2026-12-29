@@ -827,6 +827,7 @@ struct ContentView: View {
             // of them, as deleting from the sidebar does. Settings is a sheet, so
             // on iPhone that conversation can be open underneath it.
             .onReceive(NotificationCenter.default.publisher(for: .sessionsDeletedElsewhere), perform: handleSessionsDeletedElsewhere)
+            .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge), perform: handleR20PrivatePurged)
         }
         .onReceive(
             NotificationCenter.default.publisher(for: .sessionDidCreate),

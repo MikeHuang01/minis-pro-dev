@@ -7,6 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E5R20B01 /* AIChatViewModel+R20Burn.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R20F01 /* AIChatViewModel+R20Burn.swift */; };
+		E5R20B02 /* AIChatViewModel+R20Integration.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R20F02 /* AIChatViewModel+R20Integration.swift */; };
+		E5R20B03 /* AIChatViewModel+R20Privacy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R20F03 /* AIChatViewModel+R20Privacy.swift */; };
+		E5R20B04 /* ChatStore+R20Domain.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R20F04 /* ChatStore+R20Domain.swift */; };
+		E5R20B05 /* ChatStore+R20Mutations.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R20F05 /* ChatStore+R20Mutations.swift */; };
+		E5R20B06 /* ChatStore+R20Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5R20F06 /* ChatStore+R20Storage.swift */; };
 		C14B00000400000000000000 /* Compat14Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14F00000400000000000000 /* Compat14Views.swift */; };
 		C14B00000300000000000000 /* Compat14VAD.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14F00000300000000000000 /* Compat14VAD.swift */; };
 		C14B00000100000000000000 /* Compat14Core.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14F00000100000000000000 /* Compat14Core.swift */; };
@@ -821,6 +827,12 @@ AAE180152F8ECCF400B66650 /* SessionCacheCostPolicy.swift in Sources */ = {isa = 
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		E5R20F01 /* AIChatViewModel+R20Burn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+R20Burn.swift"; sourceTree = "<group>"; };
+		E5R20F02 /* AIChatViewModel+R20Integration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+R20Integration.swift"; sourceTree = "<group>"; };
+		E5R20F03 /* AIChatViewModel+R20Privacy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+R20Privacy.swift"; sourceTree = "<group>"; };
+		E5R20F04 /* ChatStore+R20Domain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+R20Domain.swift"; sourceTree = "<group>"; };
+		E5R20F05 /* ChatStore+R20Mutations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+R20Mutations.swift"; sourceTree = "<group>"; };
+		E5R20F06 /* ChatStore+R20Storage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatStore+R20Storage.swift"; sourceTree = "<group>"; };
 		C14F00000400000000000000 /* Compat14Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Compat14Views.swift; sourceTree = "<group>"; };
 		C14F00000300000000000000 /* Compat14VAD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Compat14VAD.swift; sourceTree = "<group>"; };
 		C14F00000100000000000000 /* Compat14Core.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Compat14Core.swift; sourceTree = "<group>"; };
@@ -2692,6 +2704,12 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				E5VMC0013 /* AIChatViewModel+Offloading.swift */,
 				E5VMC0014 /* AIChatViewModel+SSEStream.swift */,
 				E5VMC0015 /* AIChatViewModel+Persistence.swift */,
+				E5R20F01 /* AIChatViewModel+R20Burn.swift */,
+				E5R20F02 /* AIChatViewModel+R20Integration.swift */,
+				E5R20F03 /* AIChatViewModel+R20Privacy.swift */,
+				E5R20F04 /* ChatStore+R20Domain.swift */,
+				E5R20F05 /* ChatStore+R20Mutations.swift */,
+				E5R20F06 /* ChatStore+R20Storage.swift */,
 				E5VMC0016 /* AIChatViewModel+BackgroundTask.swift */,
 				E5VMC0017 /* AIChatViewModel+ConcurrentTools.swift */,
 				E53000014 /* ChatStore.swift */,
@@ -3588,6 +3606,12 @@ AAE180142F8ECCF400B66650 /* SessionCacheCostPolicy.swift */ = {isa = PBXFileRefe
 				E5VMC0003 /* AIChatViewModel+Offloading.swift in Sources */,
 				E5VMC0004 /* AIChatViewModel+SSEStream.swift in Sources */,
 				E5VMC0005 /* AIChatViewModel+Persistence.swift in Sources */,
+				E5R20B01 /* AIChatViewModel+R20Burn.swift in Sources */,
+				E5R20B02 /* AIChatViewModel+R20Integration.swift in Sources */,
+				E5R20B03 /* AIChatViewModel+R20Privacy.swift in Sources */,
+				E5R20B04 /* ChatStore+R20Domain.swift in Sources */,
+				E5R20B05 /* ChatStore+R20Mutations.swift in Sources */,
+				E5R20B06 /* ChatStore+R20Storage.swift in Sources */,
 				E5VMC0006 /* AIChatViewModel+BackgroundTask.swift in Sources */,
 				E5VMC0007 /* AIChatViewModel+ConcurrentTools.swift in Sources */,
 				E5LD00001 /* ToolLoopDetector.swift in Sources */,

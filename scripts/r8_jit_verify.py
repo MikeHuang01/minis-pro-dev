@@ -70,7 +70,9 @@ chk('per-image speed claims require accepted paths, not a nonempty catalog',
     and aojit.count('AOJIT image availability could not be read.') == 1)
 ao_refresh = between(aojit, 'Button { model.refreshRuntime() } label: {', '.disabled(model.refreshingRuntime')
 chk('AOJIT refresh is icon-only with an accessible label and a stable progress slot',
-    'LinuxRowAccessory(symbol: "arrow.clockwise", busy: model.refreshingRuntime)' in ao_refresh
+    'LinuxRefreshGlyph(token: model.runtimeRefreshToken)' in ao_refresh
+    and 'struct LinuxRefreshGlyph: View' in runtime_section
+    and 'Image(systemName: "arrow.clockwise")' in runtime_section
     and '.accessibilityLabel(Text(AppLocalized("Refresh")))' in ao_refresh and '.accessibilityValue(Text(status))' in ao_refresh
     and 'Label(AppLocalized("Refresh")' not in ao_refresh)
 chk('AOJIT distinguishes an incomplete report from a complete registry with a missing path',

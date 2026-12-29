@@ -46,7 +46,9 @@ check(!view.contains("if vm.isLoading && vm.report != nil"), "range switching do
 check(view.contains(".onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in vm.refresh() }")
       && view.contains(".onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in vm.refresh() }"),
       "calendar and time-zone refreshes invalidate positive page cache")
-check(view.contains("fetchUsageRows(since: UsageAggregator.boundedRangeStart(query))"), "bounded ranges only fetch their eligible rows")
+check(view.contains("let since = UsageAggregator.boundedRangeStart(query)")
+      && view.contains("ChatStore.shared.fetchUsageRows(since: since)"),
+      "bounded ranges only fetch their eligible rows")
 check(view.contains("private var cachedRows: [String: [UsageRow]]")
       && view.contains("private var cachedReports: [ReportCacheKey: UsageReport]")
       && view.contains("alternateQuery.groupBy = query.groupBy == .provider ? .model : .provider")

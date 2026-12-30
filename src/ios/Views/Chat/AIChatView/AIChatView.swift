@@ -1933,14 +1933,24 @@ struct R22BurnCover: View {
 
 private struct R21Embers: View {
     @State private var dispersed = false
+    private func particle(_ index: Int) -> some View {
+        let ash = index.isMultiple(of: 3)
+        let color: Color = ash ? .secondary : .orange
+        let diameter = CGFloat(2 + index % 4)
+        let dx = CGFloat((index * 53) % 187 - 93)
+        let rise = CGFloat(30 + (index * 19) % 151)
+        let fall = CGFloat(28 + (index * 11) % 85)
+        let displacement = CGSize(width: dx, height: ash ? fall : -rise)
+        return Circle().fill(color)
+            .frame(width: diameter, height: diameter)
+            .offset(dispersed ? displacement : CGSize.zero)
+            .opacity(dispersed ? 0 : 1)
+    }
+
     var body: some View {
         ZStack {
             ForEach(0..<28, id: \.self) { i in
-                Circle().fill(i.isMultiple(of: 3) ? Color.secondary : Color.orange)
-                    .frame(width: CGFloat(2 + i % 4), height: CGFloat(2 + i % 4))
-                    .offset(x: dispersed ? CGFloat((i * 53) % 187 - 93) : 0,
-                            y: dispersed ? CGFloat(i.isMultiple(of: 3) ? 28 + i * 11 % 85 : -(30 + i * 19 % 151)) : 0)
-                    .opacity(dispersed ? 0 : 1)
+                particle(i)
             }
         }
         .onAppear { withAnimation(.easeOut(duration: 0.56)) { dispersed = true } }

@@ -370,7 +370,7 @@ class ISHTerminalViewModel: ObservableObject {
         // always a frozen first frame. Hand it to the dedicated boot thread and
         // resume here once it reports back; `kernelStatus`-style state is not
         // involved because the terminal owns its own start sequence.
-        if !ISHKernel.shared.isBooted {
+        do {
             logger.info("[StartShell] booting the kernel on the dedicated boot thread")
             // `logger` is an instance property, so a non-escaping closure that
             // only needs it is cleaner without capturing `self` at all.
@@ -408,6 +408,13 @@ class ISHTerminalViewModel: ObservableObject {
                     if err < 0 {
                         return .failed("Failed to boot kernel: \(err)")
                     }
+                    // A terminal can be the first caller. Install all shared
+                    // hooks before publishing success to waiting chats.
+                    installSessionFileChangeTracker(kernel: ISHKernel.shared)
+                    MinisFsRouter.shared.installHook()
+                    FileDeletionGuard.shared.reloadConfiguration()
+                    FileGuardBridge.installSafely()
+                    RootfsManager.shared.applyDefaultMountOverlay()
                     return .booted
                 }
             }, completion: { [weak self] outcome in
@@ -424,42 +431,10 @@ class ISHTerminalViewModel: ObservableObject {
                     self.isShellStarted = false
                     return
                 }
-                self.finishKernelStart(totalStart: totalStart,
-                                       sessionId: sessionId,
-                                       initCommand: initCommand)
-            })
-            return
-        }
-
-        logger.info("[StartShell] kernel already booted, skipping install+boot")
-        finishKernelStart(totalStart: totalStart, sessionId: sessionId, initCommand: initCommand)
-    }
-
-    /// The half of `startShell` that runs once the kernel is booted: rootfs
-    /// overlay, mirror auto-detect, the session mount and then the shell.
-    ///
-    /// Split out for [T-kernel-boot-off-main] so the boot can complete off the
-    /// main thread instead of being run inline from `.onAppear`.
-    private func finishKernelStart(totalStart: CFAbsoluteTime,
-                                   sessionId: String?,
-                                   initCommand: String?) {
-        // [T-kernel-boot-off-main] The bundle overlay copies ~19 files and
-        // writes a meta.db row for each. Small, but it is pure filesystem work
-        // that has no business running inside the `.onAppear` transaction, so
-        // it goes to a background queue and the shell start resumes on the main
-        // actor afterwards. Nothing below depends on iSH's thread-local
-        // `current`, so any queue is safe.
-        let overlayStart = CFAbsoluteTimeGetCurrent()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            RootfsManager.shared.applyDefaultMountOverlay()
-            let elapsed = (CFAbsoluteTimeGetCurrent() - overlayStart) * 1000
-            Task { @MainActor in
-                guard let self else { return }
-                self.logger.info("[StartShell] applyDefaultMountOverlay: \(String(format: "%.1f", elapsed))ms")
                 self.continueKernelStart(totalStart: totalStart,
                                          sessionId: sessionId,
                                          initCommand: initCommand)
-            }
+            })
         }
     }
 

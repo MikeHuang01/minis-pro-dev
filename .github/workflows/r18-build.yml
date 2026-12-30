@@ -69,6 +69,9 @@ jobs:
       - name: Verify official repository refresh verdicts
         run: python3 scripts/tests/test_device_package_refresh.py
 
+      - name: Exercise kernel reuse after writes and replacement
+        run: python3 scripts/tests/test_kernel_reuse.py
+
       - name: Upload standalone test logs
         if: always()
         uses: actions/upload-artifact@v4

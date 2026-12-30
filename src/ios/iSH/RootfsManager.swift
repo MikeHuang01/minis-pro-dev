@@ -353,23 +353,24 @@ class RootfsManager {
 
     var isInstalled: Bool { installState.isReady }
 
-    /// Stable identity for the current rootfs tree. The inode changes on
-    /// reset/replacement and the tag/meta fingerprints catch an in-place
-    /// rewrite. Used to reject a boot result for an obsolete tree.
-    func currentRootIdentity() -> String {
-        var rootInfo = stat()
-        guard lstat(rootfsPath.path, &rootInfo) == 0 else { return "missing" }
-        var dataInfo = stat()
-        let dataOK = lstat(dataPath.path, &dataInfo) == 0
-        var metaInfo = stat()
-        let metaOK = lstat(rootfsPath.appendingPathComponent("meta.db").path, &metaInfo) == 0
-        var tagInfo = stat()
-        let tagOK = lstat(archTagPath.path, &tagInfo) == 0
-        let stamp = "\(rootInfo.st_dev):\(rootInfo.st_ino):\(rootInfo.st_mtimespec.tv_sec).\(rootInfo.st_mtimespec.tv_nsec)"
-            + ":\(dataOK ? "\(dataInfo.st_ino):\(dataInfo.st_mtimespec.tv_sec).\(dataInfo.st_mtimespec.tv_nsec)" : "-")"
-            + ":\(metaOK ? "\(metaInfo.st_ino):\(metaInfo.st_size):\(metaInfo.st_mtimespec.tv_sec).\(metaInfo.st_mtimespec.tv_nsec)" : "-")"
-            + ":\(tagOK ? "\(tagInfo.st_ino):\(tagInfo.st_size):\(tagInfo.st_mtimespec.tv_sec).\(tagInfo.st_mtimespec.tv_nsec)" : "-")"
-        return "\(didResetWhileBooted ? "reset" : "live"):\(stamp)"
+    /// Mount identity, not content freshness. SQLite commits and new directory
+    /// entries are expected while the same kernel is running. Only the static
+    /// architecture tag has a content stamp. Missing members are never reusable.
+    func currentRootIdentity() -> String? {
+        func member(_ url: URL, directory: Bool, tag: Bool = false) -> String? {
+            var info = stat()
+            guard lstat(url.path, &info) == 0,
+                  (info.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG) else { return nil }
+            let id = "\(info.st_dev):\(info.st_ino)"
+            if !tag { return id }
+            return "\(id):\(info.st_size):\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
+        }
+        guard !didResetWhileBooted,
+              let root = member(rootfsPath, directory: true),
+              let data = member(dataPath, directory: true),
+              let meta = member(rootfsPath.appendingPathComponent("meta.db"), directory: false),
+              let tag = member(archTagPath, directory: false, tag: true) else { return nil }
+        return [root, data, meta, tag].joined(separator: "/")
     }
 
     /// Called once during cold launch BEFORE the kernel can mount the old

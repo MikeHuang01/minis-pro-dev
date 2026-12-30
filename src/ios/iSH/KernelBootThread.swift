@@ -60,8 +60,8 @@ enum KernelBootThread {
     private static var waiters: [(KernelBootOutcome) -> Void] = []
     /// A completed non-destructive boot is reusable while the same on-disk
     /// rootfs identity stays in place. Resets/replacements change that identity;
-    /// the old attempt's late completion is then settled as retryable instead
-    /// of poisoning the next request with a result for the wrong tree.
+    /// the old kernel stays parked. Every later caller must receive the same
+    /// terminal failure rather than queueing work on a thread that cannot run.
     private static var successfulRootIdentity: String?
     /// Held so the Thread object outlives its `main` body.
     private static var thread: Thread?
@@ -91,15 +91,16 @@ enum KernelBootThread {
     static func perform(work: @escaping () -> KernelBootOutcome,
                         completion: @escaping @MainActor (KernelBootOutcome) -> Void) {
         lock.lock()
-        let rootIdentity = RootfsManager.shared.currentRootIdentity()
-        if let outcome, outcome.isReusableBoot, successfulRootIdentity != rootIdentity {
+        if let outcome, outcome.isReusableBoot,
+           successfulRootIdentity != RootfsManager.shared.currentRootIdentity() {
             // The rootfs changed while the parked host thread still belongs
             // to the old tree. Never treat it as booted for the new rootfs.
-            self.outcome = nil
+            let failure = KernelBootOutcome.failed(R20UIStrings.text("Linux 文件系统已更换或暂时无法核实。请彻底退出并重新打开 Minis Pro，无需重置文件系统。", "The Linux filesystem changed or could not be verified. Quit and reopen Minis Pro. No reset is needed."))
+            self.outcome = failure
             successfulRootIdentity = nil
             log.warning("[KernelBootThread] rootfs identity changed; refusing stale boot outcome")
             lock.unlock()
-            Task { @MainActor in completion(.failed(AppLocalized("Quit and reopen Minis so the Linux Shell can start on the updated RootFS."))) }
+            Task { @MainActor in completion(failure) }
             return
         }
         if let outcome {
@@ -157,7 +158,7 @@ enum KernelBootThread {
     }
 
     /// Record the attempt and answer its waiters; transient gates can be retried.
-    private static func settle(_ initialResult: KernelBootOutcome, rootIdentity: String) {
+    private static func settle(_ initialResult: KernelBootOutcome, rootIdentity: String?) {
         var result = initialResult
         lock.lock()
         guard outcome == nil, workInFlight else { lock.unlock(); return }
@@ -167,14 +168,14 @@ enum KernelBootThread {
             // Bind successful boot to the rootfs identity observed after the
             // work returned. A reset that raced with the boot must not make a
             // stale mounted host thread reusable.
-            if rootIdentity == RootfsManager.shared.currentRootIdentity(),
+            if let rootIdentity, rootIdentity == RootfsManager.shared.currentRootIdentity(),
                !RootfsManager.shared.didResetWhileBooted {
                 outcome = result
                 successfulRootIdentity = rootIdentity
             } else {
-                outcome = nil
                 successfulRootIdentity = nil
-                result = .failed(AppLocalized("The RootFS changed while the Shell was starting. Quit and reopen Minis, then try again."))
+                result = .failed(R20UIStrings.text("启动时无法确认 Linux 文件系统。请彻底退出并重新打开 Minis Pro。", "The Linux filesystem could not be verified during startup. Quit and reopen Minis Pro."))
+                outcome = result
             }
         } else {
             outcome = result

@@ -65,10 +65,8 @@ enum KernelAutoBoot {
     /// on the main actor with exactly one outcome.
     static func ensureBooted(reason: String,
                              completion: @escaping @MainActor (KernelAutoBootOutcome) -> Void) {
-        if ISHKernel.shared.isBooted {
-            Task { @MainActor in completion(.booted) }
-            return
-        }
+        // Native boot alone does not guarantee that post-boot wiring finished
+        // or that the original mount is still valid. Join the shared result.
         // 维护状态是临时门禁，不得将其固化为启动线程的最终失败结果。
         guard !RootfsMaintenanceState.shared.isActive else {
             Task { @MainActor in completion(.maintenance) }

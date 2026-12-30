@@ -342,10 +342,10 @@ final class R20InteractionTests: XCTestCase {
         XCTAssertFalse(press.changed(to: startingPoint, at: 10.81))
         XCTAssertEqual(press.ended(at: startingPoint, time: 10.82), .rejected(.longPress))
         XCTAssertNil(press.contactID)
-        XCTAssertTrue(press.began(fromButton: true, location: startingPoint, origin: centre, at: 11))
+        XCTAssertNotNil(press.began(fromButton: true, location: startingPoint, origin: centre, at: 11))
         press.resetContact()
         XCTAssertFalse(press.isPressing)
-        XCTAssertTrue(press.began(fromButton: true, location: startingPoint, origin: centre, at: 12), "system reset permits a later independent tap")
+        XCTAssertNotNil(press.began(fromButton: true, location: startingPoint, origin: centre, at: 12), "system reset permits a later independent tap")
     }
 
     func testTouchTargetIs44InsideTextAndDoesNotUseZeroDistanceTap() {

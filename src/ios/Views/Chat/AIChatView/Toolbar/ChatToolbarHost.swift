@@ -868,11 +868,12 @@ enum ChatNavMenuBarItem {
         UserDefaults.standard.object(forKey: "chat.navMenu.barItem") as? Bool ?? true
     }
     static var usesNativeSwiftUIFallback: Bool { UserDefaults.standard.bool(forKey: "chat.navMenu.nativeSwiftUI") }
-    /// Enabled by default so the overflow menu uses measured complete rows.
-    /// An explicit false value in UserDefaults preserves the original UIKit
-    /// UIMenu path as a rollback switch.
+    /// Default OFF: the chat overflow stays on the original UIKit UIMenu bar
+    /// item, which is the appearance users expect. Setting
+    /// `chat.navMenu.customOverlay` to true explicitly opts into the measured
+    /// complete-row overlay fallback.
     static var usesCustomOverlay: Bool {
-        UserDefaults.standard.object(forKey: "chat.navMenu.customOverlay") as? Bool ?? true
+        UserDefaults.standard.object(forKey: "chat.navMenu.customOverlay") as? Bool ?? false
     }
 }
 

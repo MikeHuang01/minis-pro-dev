@@ -53,7 +53,7 @@ check("Token Usage remains the final tail action", order("Token Usage") > order(
 let overlay = (try? String(contentsOf: ios.appendingPathComponent("Views/Chat/AIChatView/Toolbar/ChatMenuOverlay.swift"), encoding: .utf8)) ?? ""
 let trailing = (try? String(contentsOf: ios.appendingPathComponent("Views/Chat/AIChatView/AIChatView+TrailingMenu.swift"), encoding: .utf8)) ?? ""
 let view = (try? String(contentsOf: ios.appendingPathComponent("Views/Chat/AIChatView/AIChatView.swift"), encoding: .utf8)) ?? ""
-check("custom overlay defaults on but preserves an explicit native-menu fallback", host.contains("object(forKey: \"chat.navMenu.customOverlay\") as? Bool ?? true") && trailing.contains("!ChatNavMenuBarItem.usesCustomOverlay"))
+check("custom overlay defaults off so the original native UIMenu stays in use unless explicitly opted in", host.contains("object(forKey: \"chat.navMenu.customOverlay\") as? Bool ?? false") && trailing.contains("!ChatNavMenuBarItem.usesCustomOverlay"))
 check("real overlay is mounted at top trailing and uses the existing menu actions", view.contains("ChatMenuOverlayPanel(menu: trailingMenuButton") && view.contains(".compatOverlay(alignment: .topTrailing)") && overlay.contains("var overlayItems"))
 check("rows have measured dynamic height, 44pt hit area, and complete-row policy", overlay.contains("ChatMenuOverlayRowHeightsKey") && overlay.contains("frame(minHeight: 44)") && overlay.contains("completePrefixHeight"))
 check("outside tap, escape, reduce motion, and VoiceOver focus are handled", overlay.contains("onTapGesture { isPresented = false }") && overlay.contains("accessibilityAction(.escape)") && overlay.contains("accessibilityReduceMotion") && overlay.contains("focusEllipsisButton"))

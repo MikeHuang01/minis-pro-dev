@@ -1,6 +1,5 @@
 import SwiftUI
 import Foundation
-import UIKit
 
 /// A shortcut to the existing engine preference, not evidence of live execution.
 /// The live meter is the only row allowed to report an active translator.
@@ -34,15 +33,10 @@ struct RuntimeJITToggle: View {
 
 /// The inset-grouped Form uses a 20pt content margin and a 24pt accessory
 /// slot at the default text size. Size the slot, not the individual glyph.
-///
-/// [T-refresh-feedback] The slot cross-fades between the symbol and the
-/// spinner instead of swapping view identity, so starting or finishing a
-/// refresh reads as one control changing state rather than a blink.
 struct LinuxRowAccessory: View {
     let symbol: String
     var busy = false
     @ScaledMetric(relativeTo: .body) private var slot: CGFloat = 24
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(symbol: String, busy: Bool = false) {
         self.symbol = symbol
@@ -51,96 +45,28 @@ struct LinuxRowAccessory: View {
 
     var body: some View {
         ZStack {
-            Image(systemName: symbol)
-                .font(.body)
-                .foregroundStyle(.tint)
-                .opacity(busy ? 0 : 1)
-            // Only install the spinner while it is actually needed: an idle
-            // hidden UIActivityIndicator would keep animating behind opacity 0.
             if busy {
-                ProgressView()
-                    .controlSize(.small)
-                    .transition(.opacity)
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: symbol).font(.body).foregroundStyle(.tint)
             }
         }
         .frame(width: max(24, slot))
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: busy)
         .accessibilityHidden(true)
     }
 }
 
 /// A Form's automatic button style selects the whole UIKit cell, including
 /// its old square highlight during a resize. Keep feedback on the label.
-///
-/// [T-refresh-feedback] The label now owns transient feedback state (the
-/// same pattern as `SettingsNavigationButtonStyle`): touch-down dims it
-/// immediately and ticks one light impact (only on the down edge, so holding
-/// does not buzz repeatedly); release fades back over 0.16 s. Reduce Motion
-/// skips the fade but keeps the steady pressed dim and the tick, so a tap is
-/// still answered instantly.
 struct LinuxActionStyle: ButtonStyle {
     static let insets = EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20)
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        LinuxActionLabel(configuration: configuration,
-                         reduceMotion: reduceMotion,
-                         isEnabled: isEnabled)
-    }
-
-    private struct LinuxActionLabel: View {
-        let configuration: ButtonStyleConfiguration
-        let reduceMotion: Bool
-        let isEnabled: Bool
-        @State private var wasPressed = false
-
-        var body: some View {
-            configuration.label
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-                .opacity(configuration.isPressed ? 0.45 : 1)
-                .animation((configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.16),
-                           value: configuration.isPressed)
-                .onChange(of: configuration.isPressed) { pressed in
-                    defer { wasPressed = pressed }
-                    guard pressed, !wasPressed, isEnabled else { return }
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                }
-                .onDisappear { wasPressed = false }
-        }
-    }
-}
-
-/// Shared refresh glyph for settings probes and status refresh actions.
-/// [T-refresh-feedback] A fixed geometry and one short, eased clockwise turn
-/// answer accepted refreshes without a perpetual spinner or scale bounce.
-/// Reduce Motion leaves the glyph static; button press feedback remains owned
-/// by LinuxActionStyle, and busy controls keep their existing disabled state.
-struct LinuxRefreshGlyph: View {
-    /// Incremented once per accepted refresh start.
-    let token: Int
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .body) private var slot: CGFloat = 24
-    @State private var angle: Double = 0
-    @State private var seenToken: Int?
-
-    var body: some View {
-        Image(systemName: "arrow.clockwise")
-            .font(.body)
-            .foregroundStyle(.tint)
-            .rotationEffect(.degrees(reduceMotion ? 0 : angle))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.42), value: seenToken)
-            .frame(width: max(24, slot))
-            .accessibilityHidden(true)
-            .onAppear { seenToken = token }
-            .onChange(of: token) { newToken in
-                guard newToken != seenToken else { return }
-                if !reduceMotion { angle += 360 }
-                seenToken = newToken
-            }
-            .onChange(of: reduceMotion) { reduced in if reduced { angle = 0 } }
+        configuration.label
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.45 : 1)
     }
 }
 
@@ -149,11 +75,10 @@ struct RuntimeJITRegionUsageView: View {
     @AppStorage(LinuxAcceleration.modeKey) private var mode: String = LinuxAcceleration.optimized
     @State private var live: RuntimeJITCapability.LiveState?
     @State private var isRefreshing = false
-    @State private var refreshToken = 0
 
     var body: some View {
         Button {
-            Task { await refresh(userInitiated: true) }
+            Task { await refresh() }
         } label: {
             HStack(spacing: 8) {
                 reading(AppLocalized("JIT runtime")) {
@@ -163,10 +88,7 @@ struct RuntimeJITRegionUsageView: View {
                         Text(status)
                     }
                 }
-                // [T-refresh-feedback] Keep the glyph in place and answer an
-                // accepted manual refresh with the same short turn as AOJIT
-                // and device capability probes. Automatic samples stay silent.
-                LinuxRefreshGlyph(token: refreshToken)
+                LinuxRowAccessory(symbol: "arrow.clockwise", busy: isRefreshing)
             }
         }
         .buttonStyle(LinuxActionStyle())
@@ -248,17 +170,8 @@ struct RuntimeJITRegionUsageView: View {
     }
 
     @MainActor private func refresh() async {
-        await refresh(userInitiated: false)
-    }
-
-    /// - Parameter userInitiated: `true` only for a tap on the row. The
-    ///   glyph's turn is reserved for that explicit request; the automatic
-    ///   sample on appearance, mode change or foregrounding stays silent so
-    ///   the row does not animate by itself when the page opens.
-    @MainActor private func refresh(userInitiated: Bool) async {
         guard !isRefreshing else { return }
         isRefreshing = true
-        if userInitiated { refreshToken &+= 1 }
         defer { isRefreshing = false }
         live = await Task.detached(priority: .utility) {
             guard ISHKernel.shared.isBooted else { return RuntimeJITCapability.LiveState.waiting }

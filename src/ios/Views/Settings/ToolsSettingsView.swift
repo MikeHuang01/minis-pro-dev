@@ -470,48 +470,29 @@ struct ContextManagementView: View {
 /// Keep one stable last cell and let it self-size. Inserting sibling cells
 /// after a pressed last row made Form replace its bottom mask and animate
 /// its footer independently of the probe result on iOS 16.
-///
-/// [T-capabilities-feedback] Keep Form's cell geometry stable while toggling
-/// the details. UIKit Form can independently animate row-height changes and
-/// produce a bounce/ghosted label, so expansion is immediate and only the
-/// chevron gets a short rotation/fade. The details stay lazy: nothing probes
-/// until the first expansion. Reduce Motion keeps the glyph static.
 private struct LinuxCapabilitiesDisclosure: View {
     let jitSupport: String
     let refreshSupport: () -> Void
     @State private var showDeviceCapabilities = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// A plain Binding: the accessibility representation below drives it and
-    /// every user path goes through `setExpanded(_:)` for the same transaction.
     private var expansion: Binding<Bool> {
-        Binding(get: { showDeviceCapabilities }, set: { setExpanded($0) })
-    }
-
-    private static let chevronAnimation: Animation = .easeOut(duration: 0.16)
-
-    private func setExpanded(_ expanded: Bool) {
-        guard expanded != showDeviceCapabilities else { return }
-        let transaction = Transaction(animation: nil)
-        withTransaction(transaction) { showDeviceCapabilities = expanded }
+        Binding(get: { showDeviceCapabilities }, set: { expanded in
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showDeviceCapabilities = expanded }
+        })
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                setExpanded(!showDeviceCapabilities)
+                expansion.wrappedValue = !showDeviceCapabilities
             } label: {
                 HStack(spacing: 8) {
                     Text(AppLocalized("Device Capabilities")).foregroundColor(.primary)
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.forward")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.tint)
-                        .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
-                        .opacity(showDeviceCapabilities ? 0.82 : 1)
-                        .frame(width: 24)
-                        .accessibilityHidden(true)
-                        .animation(reduceMotion ? nil : Self.chevronAnimation, value: showDeviceCapabilities)
+                    LinuxRowAccessory(symbol: showDeviceCapabilities ? "chevron.down" : "chevron.forward")
+                        .imageScale(.small).fontWeight(.semibold)
                 }
             }
             .buttonStyle(LinuxActionStyle())
@@ -522,9 +503,6 @@ private struct LinuxCapabilitiesDisclosure: View {
                     Text(AppLocalized("Device Capabilities"))
                 }
             }
-            // Do not animate the Form row's height: UIKit owns that geometry.
-            // Keeping the details in-place avoids competing layout
-            // transactions and preserves the user's current scroll position.
             if showDeviceCapabilities {
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
             }
@@ -1626,7 +1604,6 @@ struct JITSetupSheet: View {
     @Binding var attached: Bool?
     @Environment(\.presentationMode) private var presentationMode
     @State private var message: String?
-    @State private var checkAgainToken = 0
 
     /// Where an uninstalled StikDebug can be fetched. Opening this is the only
     /// thing the app can do when the URL scheme is not registered: a sideloaded
@@ -1746,7 +1723,6 @@ struct JITSetupSheet: View {
                     .buttonStyle(SettingsRowButtonStyle())
                     .listRowInsets(EdgeInsets())
                     Button {
-                        checkAgainToken &+= 1
                         attached = JITBootstrap.debuggerAttached
                         // [T-jit-husk-parity] Take the region while it is there.
                         if attached == true { JITBootstrap.claimIfPossible() }
@@ -1754,13 +1730,9 @@ struct JITSetupSheet: View {
                             ? AppLocalized("Debugger attached — JIT will install on the next boot.")
                             : AppLocalized("No debugger is attached yet.")
                     } label: {
-                        HStack {
-                            Text(LKey("Check Again"))
-                            Spacer()
-                            LinuxRefreshGlyph(token: checkAgainToken)
-                        }
+                        Label(LKey("Check Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
                     }
-                    .buttonStyle(LinuxActionStyle())
+                    .buttonStyle(SettingsRowButtonStyle())
                     .listRowInsets(EdgeInsets())
                 } footer: {
                     if let message { Text(message) }

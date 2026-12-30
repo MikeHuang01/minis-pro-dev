@@ -1,10 +1,11 @@
 //
 // ChatMenuOverlay.swift
 //
-// Right-top anchored fallback for the chat overflow menu. UIKit's UIMenu does
-// not expose its internal viewport height, so this view owns a small native-style
-// surface and snaps only at complete row boundaries. The original UIMenu remains
-// available through ChatNavMenuBarItem.usesCustomOverlay == false.
+// Right-top anchored opt-in alternative for the chat overflow menu. UIKit's
+// UIMenu does not expose its internal viewport height, so this view owns a
+// small native-style surface and snaps only at complete row boundaries.
+// The original UIKit UIMenu is the default; set `chat.navMenu.customOverlay`
+// to true explicitly to use this overlay.
 //
 
 import SwiftUI

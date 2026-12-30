@@ -90,6 +90,7 @@ struct ModelPickerConfig {
     var explicitPreferModality: [ModelModality]?
 
     var groupScope: GroupScope = .all
+    var conversationGroupsOnly = false
 
     var candidateFilter: ((ModelEntry) -> Bool)?
     var isDisabled: ((ModelEntry) -> Bool)?
@@ -621,7 +622,7 @@ struct UnifiedModelPicker: View {
     private var visibleGroups: [ModelGroup] {
         switch config.groupScope {
         case .all:
-            let groups = store.modelGroups
+            let groups = config.conversationGroupsOnly ? store.conversationModelGroups : store.modelGroups
             let query = debouncedSearch.lowercased()
             guard !query.isEmpty else { return groups }
             return groups.filter { matchScore($0.name, query: query) > 0 }
@@ -646,7 +647,7 @@ struct UnifiedModelPicker: View {
     private var currentLocation: ModelPickerLocation? {
         guard config.showsCurrentModelLocator, !isMulti else { return nil }
         return ModelPickerLocation.resolve(group: config.currentGroupId?(), entry: config.currentEntryId?(),
-            hasGroup: { id in config.showGroups && store.modelGroups.contains { $0.id == id } },
+            hasGroup: { id in config.showGroups && (config.conversationGroupsOnly ? store.conversationModelGroups : store.modelGroups).contains { $0.id == id } },
             hasEntry: { id in
                 sections?.contains { section in
                     id.hasPrefix(section.instance.id + "/") && section.entries.contains { $0.id == id }

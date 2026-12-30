@@ -3,6 +3,18 @@ import XCTest
 @testable import Minis
 
 final class R20MemoryContractTests: XCTestCase {
+    func testCloudRoundTripOfUnheadedRemoteAndSameSecondBlocks() throws {
+        let local = "<!-- 2026-03-04 17:00:00 -->\nA\n<!-- 2026-03-04 17:00:00 -->\nB"
+        let remote = "手写前言\r\n<!-- 2026-03-04 17:00:00 -->\r\nC\r\n"
+        let bytes = try JSONEncoder().encode(R20DailyMemory.wireEntries(from: remote))
+        let entries = try JSONDecoder().decode([R20DailyMemory.WireEntry].self, from: bytes)
+        let merged = try XCTUnwrap(R20DailyMemory.merging(local: local, incoming: entries))
+        XCTAssertTrue(merged.hasPrefix(local))
+        XCTAssertEqual(R20DailyMemory.wireEntries(from: merged).map { $0.content.trimmingCharacters(in: .newlines) }, ["A", "B", "手写前言", "C"])
+        XCTAssertNil(R20DailyMemory.merging(local: merged, incoming: entries))
+        XCTAssertNil(R20DailyMemory.merging(local: merged, incoming: R20DailyMemory.wireEntries(from: merged)))
+    }
+
     func testEmptyMalformedCommentAndCRLFKeepBodyAndNeverTrap() {
         let text = "<!-- -->\r\n苹果\r\n<!-- 2026-03-04 17:00:00 -->\r\n正文 🍎\r\n"
         let entries = R20DailyMemory.wireEntries(from: text)

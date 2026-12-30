@@ -82,6 +82,7 @@ struct BrowserSheetView: View {
                         AgentBrowsingOverlay(onTakeover: onTakeover.map { takeover in
                             {
                                 tookOver = true
+                                visibleTabId = pool.selectedTabId
                                 _ = pool.beginUserTakeover(tabId: pool.selectedTabId)
                                 takeover()
                             }
@@ -231,7 +232,7 @@ struct BrowserSheetView: View {
                 }
                 addressText = manager?.currentURL ?? ""
                 pool.noteBrowserSheetPresented(true)
-                if let tab = pool.tabs.first(where: { $0.id == pool.selectedTabId }) {
+                if tookOver, let tab = pool.tabs.first(where: { $0.id == pool.selectedTabId }) {
                     visibleTabId = tab.id
                     _ = pool.beginUserTakeover(tabId: tab.id)
                 }

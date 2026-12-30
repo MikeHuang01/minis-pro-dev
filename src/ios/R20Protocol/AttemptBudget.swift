@@ -3,6 +3,7 @@ import Foundation
 /// Per-logical-request retry allowance. One instance must be shared by the
 /// provider and fallback layer; callers reserve before every physical send.
 final class AttemptBudget: @unchecked Sendable {
+    static let defaultMaxAttempts = 6
     enum Outcome: Sendable { case direct, retry, emptyResponse, routeChange }
     enum Decision: Equatable, Sendable { case send, exhausted, cancelled, committedTool }
 
@@ -12,6 +13,11 @@ final class AttemptBudget: @unchecked Sendable {
     private var storedCommittedTool = false
 
     var attempts: Int { lock.lock(); defer { lock.unlock() }; return storedAttempts }
+    /// Advisory only: transports still reserve atomically immediately before sending.
+    var canAttempt: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return remaining > 0 && !storedCommittedTool
+    }
 
     init(maxAttempts: Int) { remaining = max(1, maxAttempts) }
 
@@ -38,7 +44,7 @@ enum RetryDelayPolicy {
     static func delay(attempt: Int, retryAfter: TimeInterval?, base: TimeInterval = 1,
                       cap: TimeInterval = 30) -> TimeInterval {
         if let retryAfter, retryAfter.isFinite, retryAfter >= 0 { return min(retryAfter, cap) }
-        let exponent = min(max(attempt - 1, 0), 20)
+        let exponent = min(max(attempt, 1), 21) - 1
         return min(max(base, 0) * pow(2, Double(exponent)), max(cap, 0))
     }
 }
@@ -51,6 +57,7 @@ enum LogicalRequestBudgetContext {
     /// Scope budget lifetime to one logical request. Cancellation propagates
     /// naturally through the operation; the scope is restored on every exit.
     static func withRequest<T>(maxAttempts: Int, operation: () async throws -> T) async rethrows -> T {
-        try await $current.withValue(AttemptBudget.begin(maxAttempts: maxAttempts), operation: operation)
+        if current != nil { return try await operation() }
+        return try await $current.withValue(AttemptBudget.begin(maxAttempts: maxAttempts), operation: operation)
     }
 }

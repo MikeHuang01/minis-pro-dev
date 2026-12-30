@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 private let logger = AppLogger(category: "AIChatVM")
 
@@ -369,10 +370,19 @@ extension AIChatViewModel {
     /// remembered per tool call so a re-applied plan writes nothing.
     func trimOffloader() -> ContextTrimPlanner.Offloader {
         { [self] content, toolId, toolName in
-            let key = "\(sessionId ?? "unknown")|\(toolName)|\(toolId)"
-            if let known = trimOffloadPaths[key] { return known }
-            let path = offloadContextContent(content, toolId: toolId, toolName: toolName)
-            guard !path.isEmpty else { return nil }
+            guard let sid = sessionId, !r20WillUsePrivateStorage, !Task.isCancelled else { return nil }
+            // A call can carry several large arguments and be replayed with
+            // different bytes. Never bind their notices to one shared file.
+            let version = Data(SHA256.hash(data: Data(content.utf8))).base64EncodedString()
+            let kind: R20OffloadStore.Kind = toolName.hasPrefix("args-") ? .input : .output
+            let key = "\(sid)|\(r20SessionHandle.generation)|\(kind.rawValue)|\(toolName)|\(toolId)|\(version)"
+            if let known = trimOffloadPaths[key] {
+                let url = Self.minisOffloadsPersistentDir(for: sid).appendingPathComponent("tools", isDirectory: true)
+                    .appendingPathComponent(URL(fileURLWithPath: known).lastPathComponent)
+                if FileManager.default.isReadableFile(atPath: url.path) { return known }
+                trimOffloadPaths.removeValue(forKey: key)
+            }
+            guard let path = offloadContextContent(content, toolId: toolId, kind: kind) else { return nil }
             trimOffloadPaths[key] = path
             return path
         }
@@ -582,8 +592,16 @@ extension AIChatViewModel {
         // literal stays in the bubble text, cards are born with the row, the
         // drain writes files to the planned ids.
         let pastePlanned = planPastedCards(for: text)
-        let queuedPrompt = QueuedPrompt(text: text, attachments: atts,
+        let activeMessages = messages.filter {
+            $0.role != .compactDivider && $0.role != .systemInfo && !$0.isCompactedHistory && !$0.isQueued
+        }
+        var queuedPrompt = QueuedPrompt(text: text, attachments: atts,
                                         pastePlan: pastePlanned.plan)
+        if activeMessages.count > 1, fromComposer, text != AppLocalized(Self.userAskRetryDraftKey), !commitComposerPrompt(&queuedPrompt) {
+            inputText = text
+            attachments = atts
+            return
+        }
         promptQueue.append(queuedPrompt)
         let chatMsg = ChatMessage(role: .user, content: text, isQueued: true)
         chatMsg.queuedPromptId = queuedPrompt.id
@@ -593,9 +611,6 @@ extension AIChatViewModel {
         scrollToBottomSignal.send()
 
         // Find the last active non-queued message as compact target
-        let activeMessages = messages.filter {
-            $0.role != .compactDivider && $0.role != .systemInfo && !$0.isCompactedHistory && !$0.isQueued
-        }
         guard activeMessages.count > 1, let lastActive = activeMessages.last else {
             // Not enough to compact — send the queued message directly
             promptQueue.removeAll { $0.id == queuedPrompt.id }

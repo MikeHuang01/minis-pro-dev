@@ -324,6 +324,8 @@ final class BrowserUseManager: NSObject, ObservableObject {
     func tearDownBrowserResources(erasePrivateStore: Bool = true) {
         runtimeGate = nil
         onRuntimeRevoked = nil
+        onWebViewReplaced = nil
+        onDownloadTransferChange = nil
         newWindowHandler = nil
         closeHandler = nil
         sessionIdProvider = nil
@@ -337,6 +339,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
         downloadCenterIds.removeAll()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        if #available(iOS 15.0, *) { webView.pauseAllMediaPlayback(completionHandler: nil) }
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.printMessageHandlerName)
         webView.configuration.userContentController.removeAllUserScripts()
@@ -346,8 +349,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
             navigationContinuation = nil
             cont.resume(throwing: CancellationError())
         }
-        onDownloadTransferChange = nil
-        if erasePrivateStore, privateWebsiteStore {
+        if erasePrivateStore, privateWebsiteStore, !browserWebsiteDataStore.isPersistent {
             browserWebsiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
                                                modifiedSince: .distantPast) {}
         }

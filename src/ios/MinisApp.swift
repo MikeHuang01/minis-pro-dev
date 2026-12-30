@@ -17,7 +17,7 @@ extension Bundle {
     /// The language-specific `.lproj` bundle currently in use, or `nil` for system default.
     var languageBundle: Bundle? {
         get { objc_getAssociatedObject(self, &Self.overrideBundleKey) as? Bundle }
-        set { objc_setAssociatedObject(self, &Self.overrideBundleKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
+        set { objc_setAssociatedObject(self, &Self.overrideBundleKey, newValue, .OBJC_ASSOCIATION_RETAIN) }
     }
 
     /// Call once at launch to swizzle `localizedString(forKey:value:table:)`.
@@ -90,6 +90,7 @@ struct MinisApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
     @AppStorage("appLanguage") private var appLanguage: String = ""
+    @State private var activeLanguage = UserDefaults.standard.string(forKey: "appLanguage") ?? ""
     @StateObject private var shareCoordinator = ShareCoordinator.shared
     @ObservedObject private var fontSettings = FontSettings.shared
     @ObservedObject private var configConfirmGate = ConfigConfirmationGate.shared
@@ -274,17 +275,13 @@ struct MinisApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: .rootfsMaintenanceExited)) { _ in
                     ExternalURLOpenRouter.shared.replayIfPossible()
                 }
-                // Force a full ContentView rebuild whenever the user-selected
-                // language changes. Without this, SwiftUI keeps Text/Label
-                // bodies that were already materialized in their original
-                // localization — String(localized:) is only re-evaluated when
-                // the owning view's body re-runs, and many setting/dashboard
-                // sections (iCloud Sync, Appearance, etc.) hold cached strings
-                // captured at first render. Bundle.setLanguage swizzles new
-                // lookups but does not invalidate the existing view tree.
-                // Re-keying the root drops + re-mounts every descendant,
-                // re-running their bodies under the new languageBundle.
-                .id(appLanguage)
+                // The settings picker and agent both write appLanguage. Apply
+                // the bundle before publishing the new locale; replacing the
+                // root identity here also destroys navigation and the draft.
+                .onChange(of: appLanguage) { code in
+                    Bundle.setLanguage(code.isEmpty ? nil : code)
+                    activeLanguage = code
+                }
                 // Confirmation gate for every minis-config write. Mounted
                 // at the root so the sheet appears regardless of which
                 // screen is active when the agent triggers a change.
@@ -341,7 +338,7 @@ struct MinisApp: App {
                 .preferredColorScheme(
                     appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil
                 )
-                .environment(\.locale, appLanguage.isEmpty ? .current : Locale(identifier: appLanguage))
+                .environment(\.locale, activeLanguage.isEmpty ? .current : Locale(identifier: activeLanguage))
                 .compat14DynamicTypeSize(fontSettings.appBaseScale.dynamicTypeSize)
                 .onOpenURL { url in
                     ExternalURLOpenRouter.shared.receive(url, source: .swiftUIOnOpenURL)

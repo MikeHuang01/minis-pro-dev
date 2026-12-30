@@ -592,6 +592,12 @@ actor EphemeralSessionAuthority {
         }
         for entry in try pendingCleanup() where !seen.contains(entry.rootID) {
             if excludingRoots.contains(entry.rootID) { continue }
+            // Repair interruptions between the two journal writes made by build 30.
+            if entry.reason == .orphan, entry.generation == 1, try readRecord(entry.rootID) == nil {
+                _ = try normalizedRoot(entry.rootID)
+                try writeRecord(R20EphemeralRecord(rootID: entry.rootID, generation: 1, phase: .closing,
+                                                   expiresAt: nil, createdAt: entry.enqueuedAt, updatedAt: time))
+            }
             tickets.append(entry)
             seen.insert(entry.rootID)
         }
@@ -606,9 +612,9 @@ actor EphemeralSessionAuthority {
             if record == nil {
                 // A root that never received a record has no lifecycle row yet;
                 // create a closing record before removing its directory.
-                try writePending(entry)
                 let orphan = R20EphemeralRecord(rootID: id, generation: 1, phase: .closing, expiresAt: nil, createdAt: time, updatedAt: time)
                 try writeRecord(orphan)
+                try writePending(entry)
             } else {
                 try writePending(entry)
             }

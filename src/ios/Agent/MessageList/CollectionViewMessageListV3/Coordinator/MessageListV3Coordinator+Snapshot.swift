@@ -36,7 +36,49 @@ extension CollectionViewMessageListV3.Coordinator {
                 alog.warning("[AttachmentSize] infra missing")
                 return
             }
-            let visibleIPs = cv.indexPathsForVisibleItems.sorted()
+            let sources = Set(coalescedUrls.filter { !$0.isEmpty })
+            let global = sources.isEmpty || sources.contains("appearance-style") || sources.contains("<nil>")
+            // A media header/decode notification belongs to one or more
+            // blocks, not the entire transcript. Include offscreen matches;
+            // do not remount unrelated map/web/image providers on every hit.
+            var affected = Set<MessageListItem>()
+            var refreshedInPlace = Set<MessageListItem>()
+            if !global {
+                // Keep mounted providers alive. A decoded image can have a
+                // canonical URL different from the literal Markdown source.
+                for ip in cv.indexPathsForVisibleItems {
+                    guard let item = dataSource?.itemIdentifier(for: ip), let cell = cv.cellForItem(at: ip) else { continue }
+                    Self.forEachMarkdownTextView(in: cell) { text in
+                        let storage = text.textStorage
+                        var ranges: [NSRange] = []
+                        storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+                            if let image = value as? ImageAttachment,
+                               sources.contains(ImageAttachment.canonicalizeMarkdownImageSource(image.source)) {
+                                ranges.append(range)
+                            } else if let video = value as? VideoAttachment, sources.contains(video.source) {
+                                ranges.append(range)
+                            }
+                        }
+                        guard !ranges.isEmpty else { return }
+                        for range in ranges {
+                            text.layoutManager.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
+                        }
+                        text.setNeedsLayout()
+                        text.invalidateIntrinsicContentSize()
+                        affected.insert(item)
+                        refreshedInPlace.insert(item)
+                    }
+                }
+                for message in snapshotMessages {
+                    for block in message.blocks where sources.contains(where: { block.content.contains($0) }) {
+                        affected.insert(.assistantBlock(message.id, block.id))
+                    }
+                }
+            }
+            let visibleIPs = cv.indexPathsForVisibleItems.filter { ip in
+                guard let item = dataSource?.itemIdentifier(for: ip) else { return false }
+                return global || affected.contains(item)
+            }
             var cleared = 0
             for ip in visibleIPs {
                 if let cell = cv.cellForItem(at: ip) as? SelfSizingCell {
@@ -47,29 +89,19 @@ extension CollectionViewMessageListV3.Coordinator {
                     alog.info("[AttachmentSize] clear idx=\(ip.item) frameH=\(String(format: "%.1f", before))")
                 }
             }
-            // [T-attachment-cell-offscreen 2026-05-24]
-            // A markdown-inline video/image whose initial estimate
-            // was too small (e.g. text-only block estimator
-            // returning ~50pt) is pushed off-screen by the cold
-            // scroll-to-bottom — the visible-cells-only invalidate
-            // above then misses it, and the cell stays at the
-            // 200pt placeholder until an unrelated reconfigure
-            // runs many seconds later. Always invalidate the
-            // layout's height cache for ALL items so the next
-            // measurement pass picks up the new attachmentBounds.
-            let totalItems = self.dataSource?.snapshot().itemIdentifiers.count ?? 0
-            for idx in 0..<totalItems {
-                layout.invalidateHeight(at: idx)
+            guard var snap = dataSource?.snapshot() else { return }
+            let refresh = global ? snap.itemIdentifiers : Array(affected.filter { snap.indexOfItem($0) != nil })
+            guard !refresh.isEmpty else { return }
+            let totalItems = refresh.count
+            for item in refresh {
+                if let index = snap.indexOfItem(item) { layout.invalidateHeight(at: index) }
             }
-            if let snapshot = self.dataSource?.snapshot() {
-                // Reconfigure every item — cheap (no diff), forces
-                // every cell that gets re-displayed to re-measure.
-                // We still see a visible reflow only on cells in
-                // viewport; off-screen cells just get a corrected
-                // cached height for next display.
-                var snap = snapshot
-                snap.compatReconfigureItems(snapshot.itemIdentifiers)
-                self.dataSource?.apply(snap, animatingDifferences: false)
+            let binding = viewModelBindingGeneration
+            let generation = displayHistoryPageLoadGeneration
+            let reconfigure = refresh.filter { !refreshedInPlace.contains($0) }
+            if !reconfigure.isEmpty {
+                snap.compatReconfigureItems(reconfigure)
+                UIView.performWithoutAnimation { self.dataSource?.apply(snap, animatingDifferences: false) }
             }
             // [T-attachment-defer-invalidate 2026-05-24]
             // Defer invalidateLayout to the next runloop. reconfigureItems
@@ -85,11 +117,15 @@ extension CollectionViewMessageListV3.Coordinator {
             // when the user navigates back). Letting the runloop
             // turn first ensures the new attributedString is
             // mounted in the hosting view before we re-measure.
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak cv, affected] in
+                guard let self, let cv, self.viewModelBindingGeneration == binding,
+                      self.displayHistoryPageLoadGeneration == generation,
+                      cv === self.viewController?.collectionView else { return }
                 // Clear cell-side caches AGAIN after the
                 // reconfigure has propagated, then ask UIKit to
                 // re-measure.
                 for ip in cv.indexPathsForVisibleItems {
+                    guard let item = self.dataSource?.itemIdentifier(for: ip), global || affected.contains(item) else { continue }
                     (cv.cellForItem(at: ip) as? SelfSizingCell)?.clearCachedHeight()
                 }
                 layout.invalidateLayout()
@@ -101,7 +137,7 @@ extension CollectionViewMessageListV3.Coordinator {
                     self.scrollToLastItem()
                 }
             }
-            alog.info("[AttachmentSize] coalesced=\(coalescedUrls.count) urls=\(coalescedUrls.map { $0.suffix(40) }.joined(separator: ",")) cleared=\(cleared)/\(visibleIPs.count) totalInvalidated=\(totalItems) clamp=\(self.clampAfterSessionLoad)")
+            alog.info("[AttachmentSize] coalesced=\(coalescedUrls.count) cleared=\(cleared)/\(visibleIPs.count) totalInvalidated=\(totalItems) clamp=\(self.clampAfterSessionLoad)")
         }
 
         // MARK: - Snapshot
@@ -138,20 +174,27 @@ extension CollectionViewMessageListV3.Coordinator {
             // chat bubble regardless of which path produced it — replacing the
             // former reliance on a single filter inside loadSession, which other
             // rebuild paths bypassed (the leak seen 2026-07-24).
-            let messages = rawMessages.contains(where: { $0.isInternalBridge })
+            let transcript = rawMessages.contains(where: { $0.isInternalBridge })
                 ? rawMessages.filter { !$0.isInternalBridge }
                 : rawMessages
             // [R19.2 P2] A session switch or a transcript-shape change invalidates
             // any DB pages loaded for the previous window.
-            if displayHistoryPageSessionId != vm.sessionId {
-                displayHistoryOlderPages.removeAll()
-                displayHistoryExhausted = false
-                displayHistoryOldestCursor = nil
-                displayHistoryPageLoadGeneration = UUID()
-                displayHistoryPageLoadInFlight = false
-            }
-            if displayHistoryPagePlan == nil || displayHistoryPageSessionId != vm.sessionId
-                || displayHistoryPagePlan?.totalRowCount != messages.count {
+            let previousCount = displayHistoryPagePlan?.totalRowCount ?? 0
+            let samePrefix = displayHistoryPageSessionId == vm.sessionId && previousCount > 0
+                && transcript.count >= previousCount && displayHistoryRowIDs.count == previousCount
+                && displayHistoryRowKinds.count == previousCount
+                && displayHistoryRowIDs.indices.allSatisfy { i in
+                    transcript[i].id == displayHistoryRowIDs[i] && Self.historyRowKind(transcript[i]) == displayHistoryRowKinds[i]
+                }
+            if samePrefix, let plan = displayHistoryPagePlan, transcript.count > previousCount,
+               scrollMode == .userBrowsing || !displayHistoryOlderPages.isEmpty {
+                // A live append must not discard the reader's older pages.
+                displayHistoryRowKinds.append(contentsOf: transcript.dropFirst(previousCount).map { Self.historyRowKind($0) })
+                displayHistoryRowIDs.append(contentsOf: transcript.dropFirst(previousCount).map(\.id))
+                displayHistoryPagePlan = DisplayHistoryPagePlan(totalRowCount: transcript.count,
+                    loadedStart: plan.loadedStart, loadedCount: transcript.count - plan.loadedStart)
+            } else if !samePrefix || previousCount != transcript.count {
+                let messages = transcript
                 // R19.2 P2: the rendered window is about to be recomputed from the
                 // new tail. Prepended DB pages were anchored to the OLD window
                 // boundary, so keeping them could duplicate rows that the new
@@ -166,58 +209,37 @@ extension CollectionViewMessageListV3.Coordinator {
                 // not finish later and seed the recomputed plan with old rows.
                 displayHistoryPageLoadGeneration = UUID()
                 displayHistoryPageLoadInFlight = false
-                let rowKinds = messages.map { message -> DisplayHistoryRowKind in
-                    if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
-                    if message.role == .user { return .userTurn }
-                    if message.role == .systemInfo { return .systemInfo }
-                    return .assistant
-                }
-                // R19.2 P2: the FIRST screen is bounded by a DB-order-aware
-                // turn-aligned window (`boundedFirstScreenStart`), not a blind
-                // trailing slice. `vm.messages` keeps every row; only the
-                // rendered window is bounded. Short sessions still return 0 and
-                // render exactly as before.
-                let windowRows = messages.enumerated().map { index, message in
-                    DisplayHistoryPagePolicy.DisplayWindowRow(
-                        sourceSortOrder: message.sourceSortOrder ?? index,
-                        isTurnBoundary: rowKinds[index] != .assistant)
-                }
-                let alignedStart = DisplayHistoryPagePolicy.boundedFirstScreenStart(
-                    rows: windowRows,
-                    maxRows: displayHistoryPageSize)
+                let rowKinds = messages.map { Self.historyRowKind($0) }
+                displayHistoryRowKinds = rowKinds
+                displayHistoryRowIDs = messages.map(\.id)
+                // Same turn alignment as boundedFirstScreenStart, directly
+                // over the cached kinds instead of allocating a second plan.
+                let proposed = max(0, messages.count - max(1, displayHistoryPageSize))
+                let alignedStart = DisplayHistoryPagePlan.turnAlignedStart(proposed, rows: rowKinds, limit: messages.count)
                 displayHistoryPagePlan = DisplayHistoryPagePlan(
                     totalRowCount: messages.count,
                     loadedStart: alignedStart,
                     loadedCount: messages.count - alignedStart)
                 displayHistoryPageSessionId = vm.sessionId
             }
-            let pagePlan = displayHistoryPagePlan ?? DisplayHistoryPagePlan.initial(totalRowCount: messages.count, pageSize: displayHistoryPageSize)
-            let windowMessages = Array(messages[pagePlan.loadedRange])
+            let pagePlan = displayHistoryPagePlan ?? DisplayHistoryPagePlan.initial(totalRowCount: transcript.count, pageSize: displayHistoryPageSize)
+            let windowMessages = Array(transcript[pagePlan.loadedRange])
             // [R19.2 P2] Prepended DB pages render ABOVE the in-memory window.
             // They are distinct ChatMessage objects (built from their own rows),
             // so identities never collide with the window's.
-            let displayMessages: [ChatMessage] = displayHistoryOlderPages.isEmpty
-                ? windowMessages
-                : displayHistoryOlderPages + windowMessages
-            if let firstWindowRow = windowMessages.first(where: { $0.sourceSortOrder != nil }),
-               let firstSort = firstWindowRow.sourceSortOrder,
-               let cursorSessionId = vm.sessionId {
-                // Keep the up-scroll anchor in step with every re-apply.
-                if displayHistoryOldestCursor == nil {
-                    let cursorGeneration = displayHistoryPageLoadGeneration
-                    let sourceMessageId = firstWindowRow.sourceMessageId
-                    Task { @MainActor [weak self] in
-                        let resolved = await vm.displayCursorForRenderedRow(
-                            sortOrder: firstSort, sourceMessageId: sourceMessageId
-                        )
-                        guard let self,
-                              self.displayHistoryPageLoadGeneration == cursorGeneration,
-                              self.vm === vm, vm.sessionId == cursorSessionId,
-                              self.displayHistoryOldestCursor == nil else { return }
-                        self.displayHistoryOldestCursor = resolved
-                    }
-                }
+            var displayMessages: [ChatMessage] = []
+            if displayHistoryOlderPages.isEmpty {
+                displayMessages = windowMessages
+            } else {
+                displayMessages.reserveCapacity(displayHistoryOlderPages.reduce(windowMessages.count) { $0 + $1.count })
+                for page in displayHistoryOlderPages.reversed() { displayMessages.append(contentsOf: page) }
+                displayMessages.append(contentsOf: windowMessages)
             }
+            // Every messageIndex lookup, including height seeds, must use the
+            // same window as the cell provider, never the unpaged transcript.
+            let messages = displayMessages
+            // Resolve the cursor lazily under the page loader's single-flight
+            // guard. First paint and streaming diffs need no speculative SQL.
             // [T-subagent-callback-visible] Every sub agent callback renders,
             // progress and final alike.
             //
@@ -435,6 +457,7 @@ extension CollectionViewMessageListV3.Coordinator {
 
             // Rebuild O(1) lookup indices
             messageIndex.removeAll(keepingCapacity: true)
+            blockResolutionCache.removeAll(keepingCapacity: true)
             for (i, msg) in displayMessages.enumerated() {
                 messageIndex[msg.id] = i
             }
@@ -509,6 +532,7 @@ extension CollectionViewMessageListV3.Coordinator {
                     var nextRun = 0
                     var bi = 0
                     let blocks = message.blocks
+                    for (offset, block) in blocks.enumerated() { blockResolutionCache[block.id] = offset }
                     // [T-thinking-plain] Appearance → Thinking Blocks → Hidden:
                     // thinking blocks get no row (left out, not drawn empty).
                     let hideThinking = ThinkingPlainStyle.hidesThinking
@@ -710,17 +734,16 @@ extension CollectionViewMessageListV3.Coordinator {
                 // below. It used `messages.first(where: { $0.id == msgId })`
                 // for every `.wholeMessage` row, i.e. one full scan per user
                 // bubble → O(N²) on a long project transcript, paid again on
-                // every streaming block-count change. Built over `messages`
-                // (the same array the old `first(where:)` searched), NOT over
-                // `messageIndex` — that one is indexed on the rendered window
-                // (`displayMessages`) and would be off by the page start once
-                // history paging prepends rows. First occurrence wins, exactly
+                // every streaming block-count change. First occurrence wins, exactly
                 // like `first(where:)`.
                 var messageById: [UUID: ChatMessage] = [:]
                 messageById.reserveCapacity(messages.count)
                 for message in messages where messageById[message.id] == nil {
                     messageById[message.id] = message
                 }
+                let deferDistantText: Bool
+                if #available(iOS 17, *) { deferDistantText = false }
+                else { deferDistantText = previousSnapshotIds.isEmpty && scrollMode == .autoScrolling }
                 for (i, item) in newItems.enumerated() {
                     // [T-ios-scroll-decel-height-drift] Register the stable
                     // content key for this index so a later self-size writes the
@@ -840,10 +863,18 @@ extension CollectionViewMessageListV3.Coordinator {
                     case .assistantBlock(let msgId, let blockId):
                         guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else { continue }
                         let msg = messages[msgIdx]
-                        guard let block = msg.blocks.first(where: { $0.id == blockId }) else { continue }
+                        guard let block = resolvedBlock(blockId, in: msg) else { continue }
 
                         switch block.kind {
                         case .text:
+                            // Older systems: seed distant rows cheaply on cold
+                            // open. This is an estimate, never a measured key.
+                            if deferDistantText, i + 32 < newItems.count, !isGrowing {
+                                let scale = FontSettings.shared.scaledMessage(16)
+                                layout.setEstimatedHeight(Self.estimateTextBlockHeight(block.content, width: cvWidth,
+                                    scale: scale, lineHeight: scale * 1.4), at: i)
+                                continue
+                            }
                             // Use TextKit layout for accurate height pre-calculation.
                             // [T-ios-listsessions-perf] Cached by CONTENT (see
                             // HeightCacheKey) rather than by the attributed
@@ -937,7 +968,7 @@ extension CollectionViewMessageListV3.Coordinator {
                                 // The +4 padding compensation now lives inside
                                 // estimateTextBlockHeight, so all estimate paths
                                 // agree — no per-call-site fudge here.
-                                let est = Self.estimateItemHeight(item, messages: messages, width: cvWidth)
+                                let est = Self.estimateItemHeight(item, messages: messages, width: cvWidth, knownBlock: block)
                                 layout.setEstimatedHeight(est, at: i)
                             }
                         case .thinking:
@@ -945,7 +976,7 @@ extension CollectionViewMessageListV3.Coordinator {
                             // or header + capped content height when expanded. Hard-coded 88
                             // caused a -48pt correction per cell on first render, producing a
                             // contentSize-shrink jitter chain when scrolling through history.
-                            let est = Self.estimateItemHeight(item, messages: messages, width: cvWidth)
+                            let est = Self.estimateItemHeight(item, messages: messages, width: cvWidth, knownBlock: block)
                             layout.setEstimatedHeight(est, at: i)
                         case .readImageTool:
                             // In V3 block cells, readImageTool renders as a

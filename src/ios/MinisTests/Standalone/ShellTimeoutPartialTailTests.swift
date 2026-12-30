@@ -38,12 +38,9 @@ func source(_ rel: String) -> String {
 
 let coord = source("Agent/ISH/ISHExecutionCoordinator.swift")
 
-// Read the cap from the shipping source so the model tracks it.
-let cap: Int = {
-    guard let r = coord.range(of: "static let kMaxPartialOutputChars = ") else { return 256_000 }
-    let digits = coord[r.upperBound...].prefix { $0.isNumber || $0 == "_" }.filter { $0 != "_" }
-    return Int(String(digits)) ?? 256_000
-}()
+let executor = source("iSH/ISHShellExecutor.m")
+let cap = 192 * 1024
+check("tail budget matches the shipping ring", executor.contains("tailBytes:192 * 1024"))
 
 // MARK: - Model of the shipped mirror (head-keeping)
 
@@ -107,18 +104,14 @@ check("the notice precedes the kept output and matches what was dropped",
 // MARK: - Source invariant on the shipping code
 
 print("\n▶️  source invariants (ISHExecutionCoordinator)")
-if !coord.isEmpty {
-    // Locate recordPartial's body.
-    let recordSrc: String = {
-        guard let r = coord.range(of: "func recordPartial(_ line: String) {") else { return "" }
-        return String(coord[r.lowerBound...].prefix(900))
-    }()
-    check("recordPartial exists", !recordSrc.isEmpty)
-    let dropsNewLines = recordSrc.contains("guard partialChars < Self.kMaxPartialOutputChars else {")
-        && recordSrc.contains("return\n")
-    check("recordPartial keeps the TAIL once over the cap (BUG if this fails: newest lines are discarded)",
-          !dropsNewLines)
-}
+check("snapshot comes from the current execution's byte ring",
+      coord.contains("let partial = gate.token.snapshot()") && executor.contains("_ring = ctx.outputRing;")
+      && executor.contains("return [ring outputText]") && executor.contains("__weak ISHShellExecutionContext *_context;"))
+check("tail wraps in place and counts omissions", executor.contains("_tailStart = (_tailStart + length) % _tailLimit;")
+      && executor.contains("_dropped = _total - _head.length - _tail.length;"))
+check("a write larger than the whole tail retains its newest bytes", executor.contains("src + length - _tailLimit"))
+check("multi-byte text crossing the head/tail split is decoded together without loss",
+      executor.contains("if (!omitted) [headCopy appendData:tailCopy];"))
 
 print(failures == 0 ? "\n✅ ALL PASS" : "\n❌ \(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

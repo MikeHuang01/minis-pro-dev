@@ -30,6 +30,39 @@ struct SessionMemoryView: View {
     }
 
     var body: some View {
+        if vm.r20WillUsePrivateStorage {
+            privateMemorySettings
+        } else {
+            ordinaryMemorySettings
+        }
+    }
+
+    // No ordinary file editor, SOUL switch, reset menu, or UserDefaults writes
+    // while viewing a private root. All reads share the card's consent gate.
+    private var privateMemorySettings: some View {
+        CompatNavigationStack {
+            List {
+                Section {
+                    R21SessionMemoryToggle(vm: vm, compact: false)
+                } footer: {
+                    if vm.isProcessing {
+                        Text(R20UIStrings.text("请在回答结束后更改记忆设置。", "Change memory after this reply finishes."))
+                    } else {
+                        Text(vm.r20MemoryPolicy.r20DisplayDisclosure ?? R20UIStrings.text("本次对话不使用记忆。", "This chat does not use memory."))
+                    }
+                }
+            }
+            .navigationTitle(LKey("Memories in Session"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .compatTopBarTrailing) {
+                    Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
+                }
+            }
+        }
+    }
+
+    private var ordinaryMemorySettings: some View {
         let request = fileRequest
         let activity = toolMemories
         // Keep the same rows mounted across file-only refreshes. Never show

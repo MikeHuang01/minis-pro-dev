@@ -18,6 +18,46 @@ import os.log
 private let logger = AppLogger(category: "ChatStore")
 private let iCloudLogger = AppLogger(category: "iCloud")
 
+// Installed lazily, never on singleton initialization or a private database.
+// Source writes only touch ordinary tables. Even a SQLite build without FTS5
+// can continue writing a database last opened on a more capable device.
+enum ChatSearchSchema {
+    static let install = """
+        CREATE TABLE r21_search_docs(
+            doc INTEGER PRIMARY KEY, kind INTEGER NOT NULL, source TEXT NOT NULL,
+            dirty INTEGER NOT NULL DEFAULT 1, UNIQUE(kind,source));
+        CREATE INDEX r21_search_pending ON r21_search_docs(doc) WHERE dirty=1;
+        INSERT INTO r21_search_docs(kind,source) SELECT 0,id FROM sessions;
+        INSERT INTO r21_search_docs(kind,source) SELECT 1,id FROM messages;
+        """
+
+    static let triggers: String = [("sessions", "title", 0), ("messages", "parts_json", 1)].map { table, column, kind in
+        func enqueue(_ row: String) -> String {
+            """
+            INSERT INTO r21_search_docs(kind,source) VALUES(\(kind),\(row).id)
+                ON CONFLICT(kind,source) DO UPDATE SET dirty=1 WHERE dirty=0;
+            """
+        }
+        return """
+        CREATE TRIGGER r21_\(table)_insert AFTER INSERT ON \(table) BEGIN \(enqueue("NEW")) END;
+        CREATE TRIGGER r21_\(table)_delete AFTER DELETE ON \(table) BEGIN \(enqueue("OLD")) END;
+        CREATE TRIGGER r21_\(table)_update AFTER UPDATE OF id,\(column) ON \(table)
+            BEGIN \(enqueue("OLD")) \(enqueue("NEW")) END;
+        """
+    }.joined(separator: "\n")
+
+    static let reset = """
+        DROP TRIGGER IF EXISTS r21_sessions_insert;
+        DROP TRIGGER IF EXISTS r21_sessions_update;
+        DROP TRIGGER IF EXISTS r21_sessions_delete;
+        DROP TRIGGER IF EXISTS r21_messages_insert;
+        DROP TRIGGER IF EXISTS r21_messages_update;
+        DROP TRIGGER IF EXISTS r21_messages_delete;
+        DROP TABLE IF EXISTS r21_search_text;
+        DROP TABLE IF EXISTS r21_search_docs;
+        """
+}
+
 extension ChatStore {
     // MARK: - Database Setup
 

@@ -317,6 +317,12 @@ struct LinuxDeviceCapabilities: View {
     @ObservedObject private var device = PermissionDeviceCapabilities.shared
     @AppStorage(DeviceRootExecution.enabledKey) private var runAsRoot: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var refreshToken = 0
+
+    // The visibility flag publishes before the first probe completes. Do
+    // not insert entitlement rows and then resize again for the root toggle.
+    // Subsequent probes keep the last complete reading visible.
+    private var awaitingFirstSample: Bool { device.isProbing && device.rootExecution == nil }
 
     @ViewBuilder private func detailRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Divider()
@@ -327,22 +333,18 @@ struct LinuxDeviceCapabilities: View {
     }
 
     var body: some View {
-        // [T-settings-order-bot] One self-sizing block. Rows that depend on
-        // the background probe (the checking row, the jailbreak-only rows and
-        // the root toggle) fade/resize with the same ease as the disclosure
-        // instead of popping in while the user is looking at the card.
         VStack(alignment: .leading, spacing: 0) {
-            detailRow { LabeledContent(AppLocalized("JIT support"), value: jitSupport) }
-            if device.isProbing && !device.isJailbroken {
-                detailRow {
-                    HStack {
-                        Text(AppLocalized("Checking…")).foregroundColor(.secondary)
-                        Spacer()
-                        LinuxRowAccessory(symbol: "arrow.clockwise", busy: true)
-                    }
+            HStack {
+                LabeledContent(AppLocalized("JIT support"), value: jitSupport)
+                if awaitingFirstSample {
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel(Text(AppLocalized("Checking…")))
                 }
             }
-            if device.isJailbroken {
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            if device.isJailbroken && !awaitingFirstSample {
                 detailRow { LabeledContent(AppLocalized("System File Access"), value: fileAccessText) }
                 detailRow { LabeledContent(AppLocalized("Root Execution"), value: rootText) }
                 // [T-signing-entitlements] What the installer actually kept.
@@ -365,14 +367,16 @@ struct LinuxDeviceCapabilities: View {
                 }
                 Divider()
                 Button {
+                    guard !device.isProbing else { return }
+                    refreshToken &+= 1
                     device.probe()
                     refreshSupport()
                 } label: {
                     HStack(spacing: 8) {
                         Text(device.isProbing ? AppLocalized("Checking…") : AppLocalized("Probe Again"))
-                            .foregroundStyle(.tint)
+                            .foregroundColor(.accentColor)
                         Spacer(minLength: 0)
-                        LinuxRowAccessory(symbol: "arrow.clockwise", busy: device.isProbing)
+                        LinuxRefreshGlyph(token: refreshToken)
                     }
                 }
                 .buttonStyle(LinuxActionStyle())
@@ -392,9 +396,8 @@ struct LinuxDeviceCapabilities: View {
                 .foregroundColor(.secondary)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.isProbing)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.isJailbroken)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.rootExecution)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24),
+                   value: device.isJailbroken && !awaitingFirstSample)
     }
 
     private func entitlementLine(_ name: String, _ present: Bool) -> some View {

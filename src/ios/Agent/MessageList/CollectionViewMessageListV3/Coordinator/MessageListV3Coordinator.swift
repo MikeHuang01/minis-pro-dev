@@ -122,8 +122,20 @@ extension CollectionViewMessageListV3 {
         /// one. Pruned alongside `cellBridges`.
         var lastFooterShapeByMessage: [UUID: FooterHeightShape] = [:]
         var snapshotMessages: [ChatMessage] = []
+        // Index only, never retain blocks across snapshots. Verify the ID on
+        // every hit because a live message can mutate before the next diff.
+        var blockResolutionCache: [UUID: Int] = [:]
+
+        func resolvedBlock(_ id: UUID, in message: ChatMessage) -> AssistantBlock? {
+            if let i = blockResolutionCache[id], message.blocks.indices.contains(i), message.blocks[i].id == id {
+                return message.blocks[i]
+            }
+            return message.blocks.first { $0.id == id }
+        }
         /// UI-only history window. Never applied to vm.messages / agentHistory.
         var displayHistoryPagePlan: DisplayHistoryPagePlan?
+        var displayHistoryRowKinds: [DisplayHistoryRowKind] = []
+        var displayHistoryRowIDs: [UUID] = []
         var displayHistoryPageSize: Int = DisplayHistoryPagePlan.defaultPageSize
         var displayHistoryPageSessionId: String?
         /// R19.2 P2: EXTRA display rows loaded from SQLite ABOVE the in-memory
@@ -134,8 +146,9 @@ extension CollectionViewMessageListV3 {
         /// Ascending by `sourceSortOrder`; `vm.messages` remains the complete
         /// transcript for search / export / tool folding. Rows here are only
         /// PREPENDED to the rendered window.
-        var displayHistoryOlderPages: [ChatMessage] = []
-        /// True when SQLite has no row above `displayHistoryOlderPages.first`
+        // Newest page first. Append in O(1), flatten only for a snapshot.
+        var displayHistoryOlderPages: [[ChatMessage]] = []
+        /// True when SQLite has no row above `displayHistoryOlderPages.last?.first`
         /// (or above the in-memory window when the pages are empty).
         var displayHistoryExhausted = false
         /// The DB cursor of the OLDEST row currently rendered; the anchor for

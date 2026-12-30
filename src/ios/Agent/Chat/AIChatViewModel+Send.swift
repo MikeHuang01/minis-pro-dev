@@ -270,7 +270,7 @@ extension AIChatViewModel {
         // Close any stale tool blocks still showing as streaming/running from a
         // previous interrupted response so the UI stops showing loading indicators.
         for msg in messages where msg.role == .assistant {
-            for block in msg.blocks where !BackgroundToolRegistry.contains(block.toolUseId) {
+            for block in msg.blocks where !BackgroundToolRegistry.contains(block.id.uuidString) {
                 if let status = block.toolStatus {
                     switch status {
                     case .streaming, .running:

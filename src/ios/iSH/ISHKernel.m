@@ -6,6 +6,7 @@
 //
 
 #import "ISHKernel.h"
+#import "ISHShellExecutor.h"
 #import "CurrentRoot.h"
 #import "ISHTTYOutputQueue.h"
 #import "../Diagnostics/CrashSignalHandler.h"   // minis_crash_signal_record
@@ -659,11 +660,8 @@ static void ish_memory_governor_start(void) {
 }
 
 static void embedded_die_handler(const char *msg) {
-    // Log to stderr (captured by LoggingManager)
-    char buf[4096];
-    int len = snprintf(buf, sizeof(buf), "\n=== iSH FATAL: %s ===\n", msg);
-    write(STDERR_FILENO, buf, len);
-    NSLog(@"ISHKernel: die() called: %s", msg);
+    (void)msg; // Guest failure text can contain user input.
+    NSLog(@"ISHKernel: fatal guest error");
 
     // Block all signals and suspend this thread forever.
     // pthread_exit() triggers SIGTRAP on iOS in certain thread states,
@@ -1553,6 +1551,9 @@ static void handle_process_exit(struct task *task, int code) {
         return;
 
     pid_t pid = task->pid;
+    // Resolve this generation before the guest releases the PID. The executor
+    // only captures identity here; no user callback runs under pids_lock.
+    [ISHShellExecutor observeExitOfTask:task pid:pid rawStatus:code];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter]
             postNotificationName:ISHProcessExitedNotification
@@ -1597,7 +1598,7 @@ static void handle_process_exit(struct task *task, int code) {
     BOOL on = [self isAOJITEnabled];
     const char *cmd = on ? "on" : "off";
     int rc = jit_control(cmd, strlen(cmd));
-    NSLog(@"ISHKernel: [AOJIT] %s (rc=%d)", cmd, rc);
+    NSLog(@"ISHKernel: [AOJIT] rc=%d", rc);
 }
 
 + (NSString *)jitRuntimeStatusReport {
@@ -1763,7 +1764,7 @@ static void handle_process_exit(struct task *task, int code) {
     // ledger install stays because it is the fallback regime if the governor
     // can never measure (footprint mode never activates).
     ish_memory_governor_start();
-    // [T-ish-cpu-top] Continuous per-thread CPU attribution in the daily log
+    // [T-ish-cpu-top] Optional high-load thread counters (off by default)
     // (defined with the governor code further down).
     extern void ish_cpu_top_start(void);
     ish_cpu_top_start();
@@ -1783,7 +1784,7 @@ static void handle_process_exit(struct task *task, int code) {
         NSLog(@"ISHKernel: mount_root failed: %d", err);
         return err;
     }
-    NSLog(@"ISHKernel: Root filesystem mounted at %@", _dataPath);
+    NSLog(@"ISHKernel: Root filesystem mounted");
 
     // Register the rootfs's canonical (symlink-resolved) host path with
     // fakefs so fakefs_bind_mount_resolve_path can suppress
@@ -1794,7 +1795,6 @@ static void handle_process_exit(struct task *task, int code) {
     // where the user's home tree happens to contain the sandbox.
     char canonical_data_path[PATH_MAX];
     if (realpath(_dataPath.fileSystemRepresentation, canonical_data_path) != NULL) {
-        NSLog(@"ISHKernel: rootfs canonical data path = %s", canonical_data_path);
         fakefs_set_rootfs_data_path(canonical_data_path);
     } else {
         NSLog(@"ISHKernel: realpath(_dataPath) failed (errno=%d), bind-mount cycle guard disabled", errno);
@@ -2059,15 +2059,15 @@ static void handle_process_exit(struct task *task, int code) {
 
     BOOL ok = [data writeToFile:_dnsHostPath options:NSDataWritingAtomic error:&error];
     if (!ok) {
-        NSLog(@"ISHKernel: [DNS] atomic write failed (%@) — retrying", error);
+        NSLog(@"ISHKernel: [DNS] atomic write failed (%ld) — retrying", (long)error.code);
         error = nil;
         ok = [data writeToFile:_dnsHostPath options:0 error:&error];
     }
 
     if (ok) {
-        NSLog(@"ISHKernel: [DNS] write OK — %lu bytes at %@", (unsigned long)data.length, _dnsHostPath);
+        NSLog(@"ISHKernel: [DNS] write OK — %lu bytes", (unsigned long)data.length);
     } else {
-        NSLog(@"ISHKernel: [DNS] write FAILED — %@", error);
+        NSLog(@"ISHKernel: [DNS] write failed (%ld)", (long)error.code);
     }
 }
 
@@ -2107,7 +2107,7 @@ static void handle_process_exit(struct task *task, int code) {
 #if TARGET_OS_SIMULATOR
     // Upstream skips the simulator too — /tmp is writable there, and the
     // simulator's container path is long enough to risk the sun_path limit.
-    NSLog(@"ISHKernel: [UnixSock] simulator — keeping default prefix '%s'", sock_tmp_prefix);
+    NSLog(@"ISHKernel: [UnixSock] simulator default prefix");
 #else
     NSString *tempDir = NSTemporaryDirectory();
 
@@ -2146,8 +2146,7 @@ static void handle_process_exit(struct task *task, int code) {
     }
 
     sock_tmp_prefix = strdup(prefix.UTF8String);
-    NSLog(@"ISHKernel: [UnixSock] prefix → %s (%zu/%zu bytes of sun_path)",
-          sock_tmp_prefix, prefixLen, kSunPathMax);
+    NSLog(@"ISHKernel: [UnixSock] prefix length %zu/%zu", prefixLen, kSunPathMax);
 #endif
 }
 
@@ -2171,7 +2170,7 @@ static void handle_process_exit(struct task *task, int code) {
         // Seed with fallback DNS so the file is never empty
         [@"nameserver 8.8.8.8\nnameserver 8.8.4.4\n"
          writeToFile:_dnsHostPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSLog(@"ISHKernel: [DNS] seeded host resolv.conf at %@", _dnsHostPath);
+        NSLog(@"ISHKernel: [DNS] seeded host resolver");
     }
 
     // Bind mount: /etc/resolv.conf -> Library/MinisChat/dns/resolv.conf
@@ -2206,7 +2205,7 @@ static void handle_process_exit(struct task *task, int code) {
         // (even though it won't auto-appear in iSH without the bind mount)
         return;
     }
-    NSLog(@"ISHKernel: [DNS] bind mount OK: /etc/resolv.conf -> %@", _dnsHostPath);
+    NSLog(@"ISHKernel: [DNS] bind mount OK");
 
     // Now populate with actual system DNS
     [self configureDns];
@@ -2384,7 +2383,7 @@ static void handle_process_exit(struct task *task, int code) {
         task_start(current);
     });
 
-    NSLog(@"ISHKernel: Shell launch initiated: %@", command[0]);
+    NSLog(@"ISHKernel: Shell launch initiated");
     return 0;
 }
 
@@ -2427,8 +2426,7 @@ static void handle_process_exit(struct task *task, int code) {
                                 hostPath.fileSystemRepresentation,
                                 readOnly ? true : false);
     if (err < 0) {
-        NSLog(@"ISHKernel: bindMount %@ -> %@ (ro=%d) failed: %d",
-              linuxPath, hostPath, readOnly, err);
+        NSLog(@"ISHKernel: bindMount (ro=%d) failed: %d", readOnly, err);
     }
     return err;
 }
@@ -2488,7 +2486,7 @@ static void handle_process_exit(struct task *task, int code) {
         NSString *commandWithNewline = [commandString stringByAppendingString:@"\n"];
         [self sendInputString:commandWithNewline];
 
-        NSLog(@"ISHKernel: Executing command and waiting: %@", commandString);
+        NSLog(@"ISHKernel: Executing command and waiting");
     });
 }
 
@@ -2527,7 +2525,7 @@ static void handle_process_exit(struct task *task, int code) {
 
             if (match) {
                 // Found a prompt - command is complete
-                NSLog(@"ISHKernel: Detected command completion (prompt pattern: %@)", pattern);
+                NSLog(@"ISHKernel: Detected command completion");
 
                 // Extract the output (everything before the prompt)
                 NSString *commandOutput = buffer;
@@ -2911,6 +2909,17 @@ static int ish_throttle_trampoline(void) {
 
 static dispatch_queue_t  g_gov_queue;
 static dispatch_source_t g_gov_timer;
+static uint64_t g_gov_generation;
+static uint64_t g_gov_foreground_cpu, g_gov_pause_cpu;
+
+static dispatch_queue_t gov_queue(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_gov_queue = dispatch_queue_create("com.openminis.ish.cpugovernor",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    return g_gov_queue;
+}
 static uint64_t g_gov_cpu_ns[GOV_SLOTS];   // cumulative process CPU (ns), ring
 static uint64_t g_gov_wall_ns[GOV_SLOTS];  // wall stamp per sample (see gov_tick)
 static int      g_gov_head;                // next write slot
@@ -2989,15 +2998,19 @@ static void gov_tick(void) {
     // Sensor failure (rusage returned 0): skip the sample entirely — pushing
     // a 0 would make the unsigned W subtraction underflow into permanent RED.
     if (cpu == 0) return;
+    if (cpu <= g_gov_foreground_cpu) return;
+    cpu -= g_gov_foreground_cpu;
+    // Transition ticks must not evict a minute of debt through rapid toggles.
+    int newest = (g_gov_head + GOV_SLOTS - 1) % GOV_SLOTS;
+    if (!g_gov_count || g_gov_wall_ns[newest] / GOV_CADENCE_NS != now / GOV_CADENCE_NS) {
+        newest = g_gov_head;
+        g_gov_head = (g_gov_head + 1) % GOV_SLOTS;
+        if (g_gov_count < GOV_SLOTS) g_gov_count++;
+    }
+    g_gov_cpu_ns[newest] = cpu;
+    g_gov_wall_ns[newest] = now;
 
-    g_gov_cpu_ns[g_gov_head] = cpu;
-    g_gov_wall_ns[g_gov_head] = now;
-    int newest = g_gov_head;
-    g_gov_head = (g_gov_head + 1) % GOV_SLOTS;
-    if (g_gov_count < GOV_SLOTS) g_gov_count++;
-
-    // W: CPU-s consumed across the window (up to 60s; shorter right after
-    // begin, which matches the OS opening a fresh budget at backgrounding).
+    // W: background CPU across a rolling wall minute, including earlier stints.
     //
     // [T-gov-wall-window] Walk back by WALL TIME, not sample count: dispatch
     // timers stall under suspension/pressure, so "600 samples ago" can be
@@ -3091,21 +3104,19 @@ static void gov_tick(void) {
     }
 }
 
-- (void)beginBackgroundCPUGovernor {
-    if (g_gov_timer) return;  // idempotent
-    if (!g_gov_queue)
-        g_gov_queue = dispatch_queue_create("com.openminis.ish.cpugovernor",
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-
-    g_gov_head = 0;
-    g_gov_count = 0;
-    g_gov_zone = 0;
+static void gov_begin_locked(void) {
+    if (g_gov_timer) return;
+    const uint64_t generation = ++g_gov_generation;
+    // Preserve the ring and hysteresis. Exclude only measured foreground CPU;
+    // failed reads conservatively charge the gap rather than erasing debt.
+    uint64_t resumed = gov_process_cpu_ns();
+    if (g_gov_pause_cpu && resumed > g_gov_pause_cpu)
+        g_gov_foreground_cpu += resumed - g_gov_pause_cpu;
+    g_gov_pause_cpu = 0;
     g_gov_begin_ts = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     g_gov_last_log_ts = g_gov_begin_ts;
 
-    // Fresh throttle stats so the cold-start seed reflects THIS background
-    // stint, and install the hook (ratio stays 0 until the first gov_tick
-    // decides — GREEN start means full speed, per design).
+    // Reset only per-stint telemetry; the first tick reuses rolling debt.
     atomic_store_explicit(&g_throttle_tick_total, 0, memory_order_relaxed);
     atomic_store_explicit(&g_throttle_sleep_total, 0, memory_order_relaxed);
     atomic_store_explicit(&g_throttle_sleep_ns_total, 0, memory_order_relaxed);
@@ -3114,35 +3125,40 @@ static void gov_tick(void) {
     ish_set_timer_tick_hook(ish_throttle_trampoline);
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_gov_queue);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, GOV_CADENCE_NS),
                               GOV_CADENCE_NS, 50ULL * 1000000ULL /* 50ms leeway */);
-    dispatch_source_set_event_handler(timer, ^{ gov_tick(); });
-    // Serialize the final ratio reset onto the governor queue so a
-    // concurrent in-flight gov_tick cannot re-arm the throttle after end.
-    dispatch_source_set_cancel_handler(timer, ^{
-        atomic_store_explicit(&g_throttle_ratio_q16, 0, memory_order_release);
+    dispatch_source_set_event_handler(timer, ^{
+        if (generation == g_gov_generation && g_gov_timer) gov_tick();
     });
+    // No asynchronous cancellation cleanup: end owns the reset on this queue.
     g_gov_timer = timer;
-    atomic_store_explicit(&g_gov_pub_zone, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_gov_pub_w_ms, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_gov_pub_r_milli, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_gov_pub_t_ms, 0, memory_order_relaxed);
+    gov_tick();
     atomic_store_explicit(&g_gov_pub_running, 1, memory_order_relaxed);
     dispatch_resume(timer);
     NSLog(@"ISHKernel: [Governor] BEGIN budget=48s/60s ceiling=%.0fs soft=%.0fs redExit=%.0fs cadence=%llums",
           GOV_HARD_CPU_S, GOV_SOFT_CPU_S, GOV_RED_EXIT_CPU_S, GOV_CADENCE_NS / 1000000ULL);
 }
 
-- (void)endBackgroundCPUGovernor {
+static void gov_end_locked(void) {
     if (!g_gov_timer) return;
     uint64_t sleeps = atomic_load_explicit(&g_throttle_sleep_total, memory_order_relaxed);
     uint64_t sleep_ns = atomic_load_explicit(&g_throttle_sleep_ns_total, memory_order_relaxed);
     double t = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - g_gov_begin_ts) / 1e9;
+    ++g_gov_generation;
     dispatch_source_cancel(g_gov_timer);
+    g_gov_pause_cpu = gov_process_cpu_ns();
+    atomic_store_explicit(&g_throttle_ratio_q16, 0, memory_order_release);
     g_gov_timer = nil;
     atomic_store_explicit(&g_gov_pub_running, 0, memory_order_relaxed);
     NSLog(@"ISHKernel: [Governor] END after %.1fs — lastZone=%s sleeps=%llu totalSleep=%.1fs",
           t, gov_zone_name(g_gov_zone), sleeps, (double)sleep_ns / 1e9);
+}
+- (void)beginBackgroundCPUGovernor {
+    dispatch_async(gov_queue(), ^{ gov_begin_locked(); });
+}
+
+- (void)endBackgroundCPUGovernor {
+    dispatch_async(gov_queue(), ^{ gov_end_locked(); });
 }
 
 - (NSDictionary<NSString *, id> *)backgroundCPUGovernorStatus {
@@ -3198,121 +3214,69 @@ static void gov_tick(void) {
 
 #pragma mark - CPU Top diagnostic (per-thread CPU attribution, every 10 s)
 
-// [T-ish-cpu-top] Answers "which thread is burning CPU right now, and what is
-// it doing" from inside the app, in every scenario: foreground or background,
-// fork storm or idle drain, iSH guest or app-side thread. A `bt all` or an
-// Instruments trace needs Xcode attached and shows one instant; this samples
-// continuously and lands in the daily log next to the [Governor] lines.
-//
-// Every 10 s: walk task_threads(), read THREAD_EXTENDED_INFO (cumulative
-// user+system time, run state, pthread name), diff against the previous
-// sample, rank by CPU delta and log the top 6. Threads that are iSH guest
-// tasks are mapped back to guest pid / comm / last syscall by sweeping the
-// pid table under a TRYLOCK of pids_lock — a diagnostic never blocks on a
-// kernel lock; a skipped sweep just prints the host thread name.
-//
-// Two numbers make the line self-explanatory in the two very different
-// hot-CPU regimes we have seen:
-//   live%  = CPU of threads that still exist, i.e. the ranked list. A hot
-//            long-lived thread (tsproxy, LoggingManager, the UI) shows here.
-//   churn% = proc% - live%: CPU spent by threads that already exited — a
-//            fork+exec storm, where each guest lives a few ms and the ranked
-//            list looks innocent. That regime is then explained by the
-//            forks/s and the path-cache counters on the same line (misses
-//            split by reason: slot / gen / ttl / flags).
-// Quiet below 25% of one core; a heartbeat every 60 s keeps idle visible.
+// Opt-in only. Seed a thread baseline on high CPU, then log numerical
+// deltas while load remains high. Do not collect guest commands or names.
 
 #define CPUTOP_INTERVAL_NS  (10ULL * 1000000000ULL)
 #define CPUTOP_TOP_N        6
 #define CPUTOP_MIN_PROC_PCT 25.0
 #define CPUTOP_MAX_THREADS  1024
-#define CPUTOP_HEARTBEAT    6   // ticks: one line per minute even when quiet
 
 typedef struct { mach_port_t port; uint64_t cpu_us; } cputop_prev_t;
-typedef struct { mach_port_t port; uint64_t delta_us; int run_state; char name[MAXTHREADNAMESIZE]; } cputop_hot_t;
+typedef struct { uint64_t delta_us; int run_state; } cputop_hot_t;
 static dispatch_source_t g_cputop_timer;
-static cputop_prev_t g_cputop_prev[CPUTOP_MAX_THREADS];
-static int g_cputop_prev_n;
+// At most half full. Multiplicative hashing spreads Mach port indices.
+#define CPUTOP_SLOTS (2 * CPUTOP_MAX_THREADS)
+static cputop_prev_t g_cputop_frames[2][CPUTOP_SLOTS];
+static unsigned g_cputop_frame;
 static uint64_t g_cputop_last_ts, g_cputop_last_proc_ns, g_cputop_last_forks, g_cputop_last_pc[6], g_cputop_last_fr[3];
-static unsigned g_cputop_ticks;
-static mach_port_t g_cputop_main_port;
-
-static const char *cputop_syscall_name(unsigned nr) {
-    switch (nr) {
-        case 17: return "getcwd";   case 34: return "mkdirat";  case 35: return "unlinkat";
-        case 56: return "openat";   case 57: return "close";    case 63: return "read";
-        case 64: return "write";    case 73: return "ppoll";    case 78: return "readlinkat";
-        case 79: return "fstatat";  case 80: return "fstat";    case 93: return "exit";
-        case 94: return "exit_group"; case 98: return "futex";  case 101: return "nanosleep";
-        case 124: return "sched_yield"; case 172: return "getpid"; case 202: return "accept";
-        case 203: return "connect"; case 206: return "sendto";  case 207: return "recvfrom";
-        case 214: return "brk";     case 215: return "munmap";  case 220: return "clone";
-        case 221: return "execve";  case 222: return "mmap";    case 226: return "mprotect";
-        case 260: return "wait4";   default: return "sys";
-    }
-}
-
-static uint64_t cputop_prev_lookup(mach_port_t port) {
-    for (int i = 0; i < g_cputop_prev_n; i++)
-        if (g_cputop_prev[i].port == port) return g_cputop_prev[i].cpu_us;
-    return 0;
-}
-
-// Fill guest details for the hot threads. TRYLOCK only: skipping is free.
-static void cputop_describe_guests(cputop_hot_t *hot, int nhot, char out[][96]) {
-    for (int i = 0; i < nhot; i++) out[i][0] = '\0';
-    if (trylock(&pids_lock) != 0) return;
-    for (int i = 1; i < MAX_PID; i++) {
-        struct pid *p = pid_get(i);
-        if (p == NULL || p->task == NULL) continue;
-        struct task *t = p->task;
-        // An exited (zombie / leaked) task's pthread_t is no longer valid to
-        // query; only live tasks are mapped.
-        if (t->zombie || t->exiting || t->thread == 0) continue;
-        mach_port_t tp = pthread_mach_thread_np(t->thread);
-        for (int h = 0; h < nhot; h++) {
-            if (hot[h].port != tp) continue;
-            char comm[17]; memcpy(comm, t->comm, 16); comm[16] = '\0';
-            unsigned sysc = t->group ? atomic_load(&t->group->syscall_count) : 0;
-            snprintf(out[h], 96, " guest pid=%d comm=%s last=%s(%u) sys=%u blk=%d",
-                     t->pid, comm, cputop_syscall_name(t->syscall_restart_num),
-                     t->syscall_restart_num, sysc, t->blocking ? 1 : 0);
-        }
-    }
-    unlock(&pids_lock);
+static cputop_prev_t *cputop_slot(cputop_prev_t *frame, mach_port_t port) {
+    unsigned idx = ((uint32_t)port * 2654435761u) >> 21; // 11 bits for 2048 slots
+    while (frame[idx].port && frame[idx].port != port)
+        idx = (idx + 1) % CPUTOP_SLOTS;
+    return &frame[idx];
 }
 
 static void cputop_tick(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     uint64_t proc_ns = gov_process_cpu_ns();
+    static uint64_t lastProbe, lastCPU;
+    double load = lastProbe && now > lastProbe && proc_ns > lastCPU && lastCPU
+        ? 100.0 * (double)(proc_ns - lastCPU) / (double)(now - lastProbe) : 0;
+    lastProbe = now;
+    lastCPU = proc_ns;
+    if (load < CPUTOP_MIN_PROC_PCT) {
+        g_cputop_last_ts = 0;
+        return;
+    }
     uint64_t forks = atomic_load(&ish_guest_forks);
     uint64_t pc[6]; path_cache_stats(pc);
     uint64_t fr[3]; ish_fork_rate_stats(&fr[0], &fr[1], &fr[2]);   // [T-ish-fork-rate] throttled, bypassed, slept ns
-    g_cputop_ticks++;
 
     thread_act_array_t threads = NULL; mach_msg_type_number_t nthreads = 0;
     if (task_threads(mach_task_self(), &threads, &nthreads) != KERN_SUCCESS) return;
 
     cputop_hot_t hot[CPUTOP_TOP_N]; int nhot = 0;
     uint64_t live_us = 0;
-    cputop_prev_t next[CPUTOP_MAX_THREADS]; int next_n = 0;
+    cputop_prev_t *prev = g_cputop_frames[g_cputop_frame];
+    cputop_prev_t *next = g_cputop_frames[g_cputop_frame ^ 1];
+    memset(next, 0, sizeof(g_cputop_frames[0]));
     for (mach_msg_type_number_t i = 0; i < nthreads; i++) {
         thread_extended_info_data_t info; mach_msg_type_number_t cnt = THREAD_EXTENDED_INFO_COUNT;
-        if (thread_info(threads[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &cnt) == KERN_SUCCESS) {
+        if (i < CPUTOP_MAX_THREADS && thread_info(threads[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &cnt) == KERN_SUCCESS) {
             // pth_user_time / pth_system_time are cumulative NANOSECONDS (uint64_t)
             // in thread_extended_info, not time_value_t.
             uint64_t cpu_us = (info.pth_user_time + info.pth_system_time) / 1000ULL;
-            uint64_t prev = cputop_prev_lookup(threads[i]);
-            uint64_t delta = cpu_us > prev ? cpu_us - prev : cpu_us;   // port names recycle: never negative
+            uint64_t prior = cputop_slot(prev, threads[i])->cpu_us;
+            uint64_t delta = cpu_us >= prior ? cpu_us - prior : cpu_us;
             live_us += delta;
-            if (next_n < CPUTOP_MAX_THREADS) { next[next_n].port = threads[i]; next[next_n].cpu_us = cpu_us; next_n++; }
+            *cputop_slot(next, threads[i]) = (cputop_prev_t){threads[i], cpu_us};
             // keep the top N by delta (tiny insertion sort)
             int pos = nhot;
             while (pos > 0 && hot[pos - 1].delta_us < delta) pos--;
             if (pos < CPUTOP_TOP_N) {
                 for (int k = (nhot < CPUTOP_TOP_N ? nhot : CPUTOP_TOP_N - 1); k > pos; k--) hot[k] = hot[k - 1];
-                hot[pos].port = threads[i]; hot[pos].delta_us = delta; hot[pos].run_state = info.pth_run_state;
-                strlcpy(hot[pos].name, info.pth_name[0] ? info.pth_name : (threads[i] == g_cputop_main_port ? "main" : "-"), sizeof hot[pos].name);
+                hot[pos].delta_us = delta; hot[pos].run_state = info.pth_run_state;
                 if (nhot < CPUTOP_TOP_N) nhot++;
             }
         }
@@ -3320,7 +3284,7 @@ static void cputop_tick(void) {
         mach_port_deallocate(mach_task_self(), threads[i]);
     }
     vm_deallocate(mach_task_self(), (vm_address_t)threads, nthreads * sizeof(thread_t));
-    memcpy(g_cputop_prev, next, next_n * sizeof(cputop_prev_t)); g_cputop_prev_n = next_n;
+    g_cputop_frame ^= 1;
 
     if (g_cputop_last_ts == 0) {   // first sample only seeds the baselines
         g_cputop_last_ts = now; g_cputop_last_proc_ns = proc_ns; g_cputop_last_forks = forks;
@@ -3335,17 +3299,14 @@ static void cputop_tick(void) {
     for (int k = 0; k < 3; k++) dfr[k] = fr[k] - g_cputop_last_fr[k];
     g_cputop_last_ts = now; g_cputop_last_proc_ns = proc_ns; g_cputop_last_forks = forks; memcpy(g_cputop_last_pc, pc, sizeof pc); memcpy(g_cputop_last_fr, fr, sizeof fr);
 
-    if (proc_pct < CPUTOP_MIN_PROC_PCT && (g_cputop_ticks % CPUTOP_HEARTBEAT) != 0) return;
-
-    char guest[CPUTOP_TOP_N][96]; cputop_describe_guests(hot, nhot, guest);
     NSMutableString *line = [NSMutableString stringWithFormat:
         @"ISHKernel: [CPUTop] proc=%.0f%% live=%.0f%% churn=%.0f%% threads=%u ival=%.1fs forks=+%llu (%.0f/s) forkrate thr=+%llu byp=+%llu slept=%.0fms pathcache hit=+%llu miss=+%llu[slot=%llu gen=%llu ttl=%llu flags=%llu] inval=+%llu",
         proc_pct, live_pct, churn_pct, nthreads, ival, dforks, dforks / ival, dfr[0], dfr[1], (double)dfr[2] / 1e6,
         dpc[0], dpc[1] + dpc[2] + dpc[3] + dpc[4], dpc[1], dpc[2], dpc[3], dpc[4], dpc[5]];
     for (int h = 0; h < nhot; h++) {
         if (hot[h].delta_us == 0) break;
-        [line appendFormat:@" | #%d %s %.1f%%%s%s", h + 1, hot[h].name, 100.0 * (double)hot[h].delta_us / 1e6 / ival,
-            hot[h].run_state == TH_STATE_RUNNING ? " R" : "", guest[h]];
+        [line appendFormat:@" | #%d %.1f%%%s", h + 1, 100.0 * (double)hot[h].delta_us / 1e6 / ival,
+            hot[h].run_state == TH_STATE_RUNNING ? " R" : ""];
     }
     NSLog(@"%@", line);
 }
@@ -3388,16 +3349,19 @@ void ish_fork_rate_governor_start(void) {
 }
 
 void ish_cpu_top_start(void) {
-    if (g_cputop_timer) return;
-    // pthread_main_thread_np() is not in the iOS SDK; the main queue always
-    // runs on the main thread, so capture its port from there.
-    dispatch_async(dispatch_get_main_queue(), ^{ g_cputop_main_port = pthread_mach_thread_np(pthread_self()); });
+    if (g_cputop_timer || ![NSUserDefaults.standardUserDefaults boolForKey:@"ISHCPUTopDiagnostics"]) return;
     dispatch_queue_t q = dispatch_queue_create("com.openminis.ish.cputop",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     g_cputop_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     dispatch_source_set_timer(g_cputop_timer, dispatch_time(DISPATCH_TIME_NOW, CPUTOP_INTERVAL_NS),
                               CPUTOP_INTERVAL_NS, 1ULL * 1000000000ULL /* 1s leeway */);
-    dispatch_source_set_event_handler(g_cputop_timer, ^{ cputop_tick(); });
+    dispatch_source_set_event_handler(g_cputop_timer, ^{
+        if (![NSUserDefaults.standardUserDefaults boolForKey:@"ISHCPUTopDiagnostics"]) {
+            dispatch_source_cancel(g_cputop_timer);
+            return;
+        }
+        cputop_tick();
+    });
     dispatch_resume(g_cputop_timer);
     NSLog(@"ISHKernel: [CPUTop] started interval=%llus topN=%d minProc=%.0f%%", CPUTOP_INTERVAL_NS / 1000000000ULL, CPUTOP_TOP_N, CPUTOP_MIN_PROC_PCT);
 }

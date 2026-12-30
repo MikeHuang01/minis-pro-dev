@@ -1266,14 +1266,25 @@ extension ConfigRegistry {
                           "legacy_light": "Classic light", "legacy_dark": "Classic dark"],
             defaultIndex: 0
         ))
-        r.register(AppStorageStringField(
+        r.register(ClosureField(
             path: "appearance.language",
             displayName: "App language",
             description: "BCP-47 code (zh-Hans, en, ja, …) or empty for system.",
-            userDefaultsKey: "appLanguage",
-            defaultValue: "",
-            maxLength: 16,
-            readable: ConfigReadable(.custom(languagePhrase))
+            valueSchema: .string(maxLength: 16, regex: nil),
+            risk: .normal,
+            revertable: true,
+            readable: ConfigReadable(.custom(languagePhrase)),
+            reader: { .string(UserDefaults.standard.string(forKey: "appLanguage") ?? "") },
+            writer: { value in
+                guard case .string(let code) = value else { throw ConfigError.typeMismatch(expected: "string") }
+                guard code.isEmpty || (code != "Base" && Bundle.main.localizations.contains(code)) else {
+                    throw ConfigError.invalidValue("Use a language included in the app, or an empty string for System.")
+                }
+                // Agent writes can produce a notification before SwiftUI's
+                // next frame. Update app-localized strings synchronously.
+                Bundle.setLanguage(code.isEmpty ? nil : code)
+                UserDefaults.standard.set(code, forKey: "appLanguage")
+            }
         ))
         r.register(AppStorageIntCodedEnumField(
             path: "appearance.launchScreen",
@@ -1472,7 +1483,9 @@ extension ConfigRegistry {
     @MainActor private static func languagePhrase(_ v: ConfigValue) -> ReadableArg {
         guard case .string(let code) = v else { return ConfigReadableRenderer.genericPhrase(v) }
         if code.isEmpty { return .key("System") }
-        return .text(Locale.current.localizedString(forIdentifier: code) ?? code)
+        let language = UserDefaults.standard.string(forKey: "appLanguage") ?? ""
+        let locale = language.isEmpty ? Locale.current : Locale(identifier: language)
+        return .text(locale.localizedString(forIdentifier: code) ?? code)
     }
 
     /// [T-config-readable] A TTS voice identifier → the voice's name.

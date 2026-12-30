@@ -253,11 +253,15 @@ extension AIChatViewModel {
         userAskDeferredThisRun = userAskDecision.deferred
         userAskAskedThisRun = false  // [T-user-ask-fallback]
         logger.info("[UserAsk] exposure=\(userAskDecision.exposed) deferred=\(userAskDecision.deferred) reason=\(userAskDecision.reason)")
-        if !memoryPreferenceReady, let sid = sessionId, !isHelper {
+        if !memoryPreferenceReady, let sid = sessionId, !isHelper, !r20SessionHandle.isEphemeral {
+            let preferenceOwner = r20SessionHandle
             let revision = memoryPreferenceRevision
             await memorySaveTask?.value
+            guard !Task.isCancelled, sessionId == sid, preferenceOwner == r20SessionHandle,
+                  r20CanCommit(preferenceOwner) else { throw CancellationError() }
             let preference = await ChatStore.shared.getMemoryEnabled(sessionId: sid)
-            guard sessionId == sid, !Task.isCancelled else { throw CancellationError() }
+            guard !Task.isCancelled, sessionId == sid, preferenceOwner == r20SessionHandle,
+                  r20CanCommit(preferenceOwner) else { throw CancellationError() }
             if revision == memoryPreferenceRevision { memoryEnabled = preference }
         }
         var tools = makeAgentTools(searchEntryId: activeEntryId)
@@ -969,8 +973,7 @@ extension AIChatViewModel {
                 for part in msg.parts {
                     switch part {
                     case .text(let t):
-                        let preview = String(t.prefix(200))
-                        partSummaries.append("text(\(t.count)ch): \"\(preview)\(t.count > 200 ? "..." : "")\"")
+                        partSummaries.append("text(\(t.utf8.count) bytes)")
                     case .toolUse(let id, let name, _, _):
                         // Anthropic ids start with the literal 8-char prefix
                         // `toolu_01`, so `prefix(8)` collapses every Anthropic
@@ -980,12 +983,10 @@ extension AIChatViewModel {
                         // so concurrent calls are visibly distinct.
                         partSummaries.append("tool_use(\(name), id:\(id.prefix(20)))")
                     case .toolResult(let id, let name, let content, let isError, let imgData, _, _, _, _):
-                        let head = String(content.prefix(200))
-                        let tail = content.count > 400 ? String(content.suffix(200)) : ""
                         let errTag = isError ? " [ERROR]" : ""
                         let imgTag = imgData != nil ? " [IMG]" : ""
                         // Same prefix(20) as the .toolUse branch above — see note there.
-                        partSummaries.append("tool_result(\(name), id:\(id.prefix(20)), \(content.count)ch\(errTag)\(imgTag)): head=\"\(head)\(content.count > 200 ? "..." : "")\"" + (tail.isEmpty ? "" : " tail=\"...\(tail)\""))
+                        partSummaries.append("tool_result(\(name), id:\(id.prefix(20)), \(content.utf8.count) bytes\(errTag)\(imgTag))")
                     case .imageData(_, let mime, _):
                         partSummaries.append("image(\(mime))")
                     }
@@ -1150,11 +1151,15 @@ extension AIChatViewModel {
             // tool call instead of a model request; everything downstream
             // (card, tool_use commit, execution, tool_result) is the normal
             // path, and the next iteration is the only model request.
+            // One allowance per logical request, including empty reminders,
+            // interrupted streams and every fallback hop (not per turn/session).
+            let requestBudget = AttemptBudget.begin(maxAttempts: AttemptBudget.defaultMaxAttempts)
             let stream: AsyncThrowingStream<AgentStreamEvent, Error>
             if let preset = takePresetToolStream(tools: tools) {
                 stream = preset
             } else {
                 stream = try await streamWithGroupFallback(
+                    requestBudget: requestBudget,
                     provider: provider,
                     messages: contextHistory,
                     baseSystemPrompt: baseSystemPrompt,
@@ -1352,6 +1357,7 @@ extension AIChatViewModel {
                 let result = try await processStreamEvents(
                     stream: stream,
                     msgIdx: msgIdx,
+                    expectedMessageID: runMsgId,
                     provider: provider,
                     firstTokenClock: activeFirstTokenClock
                 )
@@ -1420,6 +1426,7 @@ extension AIChatViewModel {
                         // group path, which moves to the next member (or fails
                         // with the reason).
                         reminderStream = try await streamWithGroupFallback(
+                            requestBudget: requestBudget,
                             provider: provider,
                             messages: reminderHistory,
                             baseSystemPrompt: baseSystemPrompt,
@@ -1436,6 +1443,7 @@ extension AIChatViewModel {
                     } else {
                         let retryStartEntry = activeEntryId
                         reminderStream = try await streamWithAutoRetry(
+                            requestBudget: requestBudget,
                             provider: provider,
                             messages: reminderHistory,
                             systemPrompt: userSystemPrompt,
@@ -1450,6 +1458,7 @@ extension AIChatViewModel {
                     let reminderResult = try await processStreamEvents(
                         stream: reminderStream,
                         msgIdx: msgIdx,
+                        expectedMessageID: runMsgId,
                         provider: provider,
                         firstTokenClock: activeFirstTokenClock
                     )
@@ -1466,6 +1475,8 @@ extension AIChatViewModel {
                     streamResult = result
                 }
             } catch let streamError as LLMError where streamError.isRetryable || streamError.isFallbackable {
+                try Task.checkCancellation()
+                guard requestBudget.canAttempt else { throw streamError }
                 // [T-fallback-midstream-fallbackable] `isRetryable` and
                 // `isFallbackable` are DISJOINT sets (see LLMError's two
                 // switches): retryable = networkError/transientError,
@@ -1500,7 +1511,7 @@ extension AIChatViewModel {
                 // screen even though it was still in the DB (reappearing only on reload).
                 // Mirror resume()/Stop's `removeSubrange(committedBlockCount...)` boundary.
                 await MainActor.run {
-                    guard msgIdx < messages.count else { return }
+                    guard messages.indices.contains(msgIdx), messages[msgIdx].id == runMsgId else { return }
                     Self.clearUncommittedStreamTail(messages[msgIdx], committedBlockCount: committedBlockCount)
                     messages[msgIdx].streamInterruptCount += 1
                     // [T-retry-log-sheet] Waiting on the model again: bring the
@@ -1537,6 +1548,7 @@ extension AIChatViewModel {
                     }
                     msgIdx = resynced
                     streamResult = try await streamWithGroupFallbackUntilContent(
+                        requestBudget: requestBudget,
                         provider: provider,
                         messages: applyRequestImageBudget(effectiveAgentHistory()),
                         baseSystemPrompt: baseSystemPrompt,
@@ -1563,6 +1575,7 @@ extension AIChatViewModel {
                     do {
                         let retryStartEntry = activeEntryId
                         let retryStream = try await streamWithAutoRetry(
+                            requestBudget: requestBudget,
                             provider: provider,
                             messages: applyRequestImageBudget(effectiveAgentHistory()),
                             systemPrompt: userSystemPrompt,
@@ -1570,12 +1583,14 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
+                            initialError: streamError,
                             entryId: &activeEntryId
                         )
                         if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
                         let retryResult = try await processStreamEvents(
                             stream: retryStream,
                             msgIdx: msgIdx,
+                            expectedMessageID: runMsgId,
                             provider: provider,
                             firstTokenClock: activeFirstTokenClock
                         )
@@ -1624,6 +1639,7 @@ extension AIChatViewModel {
                         // Use streamWithGroupFallbackUntilContent to keep cycling through
                         // group entries until one returns non-empty content.
                         streamResult = try await streamWithGroupFallbackUntilContent(
+                            requestBudget: requestBudget,
                             provider: provider,
                             messages: applyRequestImageBudget(effectiveAgentHistory()),
                             baseSystemPrompt: baseSystemPrompt,
@@ -2003,6 +2019,7 @@ extension AIChatViewModel {
                 if let persistedId = await persistAgentMessage(assistantMessage, historyIndex: assistantAgentIdx, tokenUsage: turnUsage, thoughtSignatures: sigMap, streamInterruptCount: interruptCount, modelEntryId: activeEntryId),
                    assistantAgentIdx < agentHistory.count {
                     agentHistory[assistantAgentIdx].dbMessageId = persistedId
+                    if !streamResult.assistantText.isEmpty { acknowledgeComposerTurn(before: msgIdx) }
                     // [T-error-persist-ios] Persist this turn's error state AFTER the
                     // row exists + dbMessageId is assigned, keyed by that id, so the
                     // indicator survives reload. Write UNCONDITIONALLY (incl. nil) so a
@@ -2164,7 +2181,8 @@ extension AIChatViewModel {
                     key: BatchKey(turn: TurnKey(handle: owner, runID: toolRunID), step: turnCount),
                     toolIDs: toolEntries.map(\.id)
                   ) else { throw R20ToolBatchFailure.rejected }
-            let ownerMessageID = messages[msgIdx].id
+            guard messages.indices.contains(msgIdx), messages[msgIdx].id == runMsgId else { throw CancellationError() }
+            let ownerMessageID = runMsgId
             var deferredAssistantRaw = await buildRawMessage(assistantMessage, thoughtSignatures: sigMap,
                                                              modelEntryId: activeEntryId,
                                                              expectedSession: owner, reservedID: batchPlan.assistantID)
@@ -2272,6 +2290,7 @@ extension AIChatViewModel {
                 }
             }
             var outcomesByIndex: [Int: ToolExecOutcome] = [:]
+            requestBudget.markToolCommitted()
             await withTaskGroup(of: (Int, ToolExecOutcome).self) { group in
                 var added = 0
                 var harvested = 0
@@ -2318,54 +2337,47 @@ extension AIChatViewModel {
                                 snapshotEntry: nil, snapshotItem: nil, cancelled: true
                             ))
                         }
-                        // [T-background-long-tools] Background mode: a shell call
-                        // still running after the threshold is answered now and
-                        // keeps running; its result wakes the agent later.
-                        // [T-explicit-background-shell] The model asked for a
-                        // background task (run_in_background): same path, a
-                        // 2-second grace so a quick command still answers inline.
-                        if !owner.isEphemeral, let threshold = LongToolMode.explicitBackgroundThreshold(for: tu)
-                            ?? LongToolMode.backgroundThreshold(for: tu.name) {
-                            let toolTask = Task { @MainActor in
-                                await self.executeSingleToolUse(
-                                     tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor, call: call, messageID: ownerMessageID
-                                )
-                            }
-                            if let finished = await LongToolMode.race(toolTask, seconds: threshold) {
-                                return (idx, finished)
-                            }
-                            if Task.isCancelled {
-                                toolTask.cancel()
-                                return (idx, await toolTask.value)
-                            }
-                            return (idx, await self.moveToolToBackground(toolTask, tu: tu, call: call, afterSeconds: threshold))
-                        }
-                        // [T-stop-single-tool] A shell command runs in its own
-                        // task so the running-tasks sheet can stop just this
-                        // one; stopping the whole turn still reaches it.
+                        // Foreground registration covers the grace period too.
+                        // The registry and PID channel use the immutable block
+                        // UUID, never the provider's reusable wire ID.
                         if tu.name == "shell_execute" {
-                            let toolTask = Task { @MainActor in
-                                await self.executeSingleToolUse(
-                                     tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor, call: call, messageID: ownerMessageID
-                                )
+                            let threshold = owner.isEphemeral ? nil : (LongToolMode.explicitBackgroundThreshold(for: tu)
+                                ?? LongToolMode.backgroundThreshold(for: tu.name))
+                            let jobID = tu.jobID
+                            let handoff = RaceGate()
+                            let toolTask = await MainActor.run {
+                                // No suspension before registration: the MainActor
+                                // task cannot run its first instruction until then.
+                                let task = Task { @MainActor in
+                                    await self.executeSingleToolUse(
+                                        tu: tu, msgIdx: msgIdx, tools: toolsSnapshot, searchEntryId: searchEntrySnapshot, batchBudget: imageBudgetActor, call: call, messageID: ownerMessageID
+                                    )
+                                }
+                                ForegroundToolRegistry.insert(jobID,
+                                    title: (tu.args["tool_title"] as? String) ?? (tu.args["command"] as? String) ?? tu.name,
+                                    sessionId: owner.id, cancel: {
+                                        task.cancel()
+                                        _ = AIChatViewModel.stopShellJob(jobID)
+                                    })
+                                if Task.isCancelled { task.cancel() }
+                                return task
                             }
-                            let toolSid = await self.sessionId
-                            ForegroundToolRegistry.insert(tu.id,
-                                                          title: (tu.args["tool_title"] as? String) ?? (tu.args["command"] as? String) ?? tu.name,
-                                                          sessionId: toolSid,
-                                                          cancel: {
-                                                              // R18.1 E4: single-tool stop cancels
-                                                              // this task AND signals only this
-                                                              // job's PID (never a sibling's).
-                                                              toolTask.cancel()
-                                                              _ = AIChatViewModel.stopShellJob(tu.id)
-                                                          })
+                            defer { ForegroundToolRegistry.remove(jobID) }
                             let outcome = await withTaskCancellationHandler {
-                                await toolTask.value
+                                if let threshold {
+                                    if let finished = await LongToolMode.race(toolTask, seconds: threshold) { return finished }
+                                    if !Task.isCancelled, !toolTask.isCancelled,
+                                       let promoted = await self.moveToolToBackground(toolTask, tu: tu, call: call, handoff: handoff, afterSeconds: threshold) {
+                                        return promoted
+                                    }
+                                    toolTask.cancel()
+                                }
+                                return await toolTask.value
                             } onCancel: {
+                                guard handoff.claim() else { return }
                                 toolTask.cancel()
+                                _ = AIChatViewModel.stopShellJob(jobID)
                             }
-                            ForegroundToolRegistry.remove(tu.id)
                             return (idx, outcome)
                         }
                         let outcome = await self.executeSingleToolUse(
@@ -2627,7 +2639,7 @@ extension AIChatViewModel {
         // Safety net: force-close any tool blocks still stuck in non-terminal status.
         // This can happen when stream interruptions, retries, or edge cases leave
         // tool blocks in .streaming or .running without transitioning to success/failed/cancelled.
-        for block in messages[msgIdx].blocks where !BackgroundToolRegistry.contains(block.toolUseId) {
+        for block in messages[msgIdx].blocks where !BackgroundToolRegistry.contains(block.id.uuidString) {
             switch block.toolStatus {
             case .streaming:
                 // [T-ios-concurrent-toolcall-dup-id] PRIMARY SUSPECT for the

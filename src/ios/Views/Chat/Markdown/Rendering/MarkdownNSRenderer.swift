@@ -350,7 +350,7 @@ final class MarkdownNSRenderer {
         } else {
             // Content changed or first time — create fresh object so TextKit recalculates bounds.
             // The previous view will be updated in-place by updateAttachmentViews via codeBlockViewCache.
-            attachment = CodeBlockAttachment(code: trimmed, language: language, theme: theme, quoteDepth: quoteDepth, contentFingerprint: contentHash)
+            attachment = CodeBlockAttachment(code: trimmed, language: language, theme: theme, quoteDepth: quoteDepth, contentFingerprint: contentHash, allowReplyCard: idx < 4 && quoteDepth == 0)
             attachment.blockIndex = idx
             codeBlockAttachmentCache[idx] = attachment
             codeBlockContentHashes[idx] = contentHash

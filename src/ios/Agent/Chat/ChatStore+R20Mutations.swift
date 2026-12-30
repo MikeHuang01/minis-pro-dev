@@ -141,6 +141,7 @@ extension ChatStore {
         // I/O failure cannot cause a ghost session to return or claim rollback.
         for (id, next) in committedGenerations { mutationGenerations[id] = next }
         for id in plan.sessionIDs {
+            if !isEphemeralStore { ComposerOutbox.clear(id) }
             closingMutationSessions.remove(id)
             invalidateSessionListCache()
             noteMessageWrite(sessionIds: [id], reason: "r20TransactionalDelete")
@@ -218,6 +219,7 @@ extension ChatStore {
             throw error
         }
         if let committedGeneration { mutationGenerations[sessionID] = committedGeneration }
+        if !isEphemeralStore { ComposerOutbox.clear(sessionID) }
         closingMutationSessions.remove(sessionID)
         invalidateSessionListCache(sessionId: sessionID)
         noteMessageWrite(sessionIds: [sessionID], reason: "r20TransactionalClear")

@@ -35,21 +35,36 @@ extension AIChatViewModel {
     }
 
     var r20MemoryPolicy: MemoryPolicySnapshot {
-        let expired = r20BurnDeadline.map { Date() >= $0 } ?? false
+        let now = Date()
+        let expired = (r20BurnDeadline.map { now >= $0 } ?? false) || r20BurnRecord?.isExpired(at: now) == true
+        let isPrivate = r20WillUsePrivateStorage
+        let consent = isPrivate ? r20BurnRecord?.readOnlyRecallOverride : nil
         return MemoryPolicySnapshot.resolve(
             policyLoaded: r20IsPolicyLoaded,
             expired: expired,
             isHelper: isHelper,
             globalMemoryEnabled: (UserDefaults.standard.object(forKey: "memory.global.enabled") as? Bool) ?? true,
-            rawSessionMemory: sessionMemoryEnabled,
-            isEphemeral: r20WillUsePrivateStorage,
+            rawSessionMemory: consent ?? sessionMemoryEnabled,
+            isEphemeral: isPrivate,
             isBurnEnabled: r20BurnEnabled,
-            suppressMemoryForBurn: r20BurnRecord?.suppressMemory ?? BurnPreferences.load().suppressMemory,
+            suppressMemoryForBurn: consent == nil && (r20BurnRecord?.suppressMemory ?? BurnPreferences.load().suppressMemory),
             policyRevision: r20PolicyRevision
         )
     }
 
     var memoryPolicySnapshot: MemoryPolicySnapshot { r20MemoryPolicy }
+
+    func r21SetPrivateRecall(_ enabled: Bool, owner: SessionHandle) {
+        guard owner == r20SessionHandle, r20WillUsePrivateStorage, r20BurnEnabled,
+              !isProcessing, !r20IsSending, !isHelper, r20IsPolicyLoaded,
+              var record = r20BurnRecord, !record.isExpired(at: Date()),
+              record.state == .draft || record.state == .idle,
+              r20MemoryPolicy.globalMemoryEnabled,
+              enabled != r20MemoryPolicy.recallEnabled else { return }
+        record.readOnlyRecallOverride = enabled
+        r20BurnRecord = record
+        r20PolicyDidChange()
+    }
 
     /// Device exclusions are shared with ordinary recall. Session exclusions
     /// are never looked up in ordinary UserDefaults for a private session.

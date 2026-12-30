@@ -467,20 +467,9 @@ struct ContextManagementView: View {
     }
 }
 
-/// Keep one stable last cell and let it self-size. Inserting sibling cells
-/// after a pressed last row made Form replace its bottom mask and animate
-/// its footer independently of the probe result on iOS 16.
-///
-/// [T-capabilities-feedback] Tapping this row used to flicker and then snap
-/// open: the expansion ran through a transaction with every animation
-/// disabled; the chevron swapped glyphs; and the first expansion triggered a
-/// background probe whose rows popped in with no transition. The header is
-/// now always the same Button in the same VStack (only the details are
-/// conditional), the chevron keeps one glyph and rotates 90°, and the reveal
-/// is a single eased `withAnimation` (details fade in; same curve on the
-/// chevron). Reduce Motion falls back to the plain no-animation transaction.
-/// The details stay lazy: nothing probes until the first expansion, and
-/// LinuxDeviceCapabilities eases rows that arrive from that background probe.
+/// Keep the disclosure button in its own stable Form row. In a single
+/// self-sizing cell UIKit centres the header between old and new bounds
+/// while SwiftUI is still laying out the asynchronous probe results.
 private struct LinuxCapabilitiesDisclosure: View {
     let jitSupport: String
     let refreshSupport: () -> Void
@@ -509,7 +498,7 @@ private struct LinuxCapabilitiesDisclosure: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        Group {
             Button {
                 setExpanded(!showDeviceCapabilities)
             } label: {
@@ -518,7 +507,7 @@ private struct LinuxCapabilitiesDisclosure: View {
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.forward")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(.tint)
+                        .foregroundColor(.accentColor)
                         .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
                         .frame(width: 24)
                         .accessibilityHidden(true)
@@ -533,13 +522,11 @@ private struct LinuxCapabilitiesDisclosure: View {
                     Text(AppLocalized("Device Capabilities"))
                 }
             }
-            // The expanded details are a fade-only layer in the same cell:
-            // no move/slide, so the row's height is driven by the single
-            // eased layout while opacity follows the same curve. VoiceOver's
-            // accessibility representation above also goes through
-            // `setExpanded(_:)` via `expansion`, so it gets that same curve.
+            // One sibling below the stable header, never an insertion per
+            // entitlement. The Form supplies the first separator itself.
             if showDeviceCapabilities {
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
+                    .clipped()
                     .transition(.opacity)
             }
         }
@@ -607,6 +594,7 @@ struct ToolsSettingsView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                .tint(Color.accentColor)
 
                 RuntimeJITToggle(mode: $accelMode, facts: jitFacts) { showJITSetup = true }
                 if accelMode == LinuxAcceleration.jit {
@@ -667,6 +655,7 @@ struct ToolsSettingsView: View {
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+                    .tint(Color.accentColor)
                 } else {
                     HStack(spacing: 10) {
                         Image(systemName: CompatSymbol.resolve("iphone"))

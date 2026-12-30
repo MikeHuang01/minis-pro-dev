@@ -192,7 +192,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 signature = (content.utf8.count &* 31 &+ attachments) &* 2 &+ (queued ? 1 : 0)
                 build = { "w|\(queued ? "q|" : "")\(attachments)|\(content.utf8.count)|\(content.hashValue)" }
             case .assistantBlock(let mid, let bid):
-                guard let b = msg(mid)?.blocks.first(where: { $0.id == bid }) else { return nil }
+                guard let message = msg(mid), let b = resolvedBlock(bid, in: message) else { return nil }
                 let expanded: Bool
                 switch b.kind {
                 case .text: expanded = false
@@ -200,7 +200,7 @@ extension CollectionViewMessageListV3.Coordinator {
                 default: return nil
                 }
                 let content = b.content, kind = b.kind == .text ? "t" : "k"
-                signature = content.utf8.count &* 2 &+ (expanded ? 1 : 0)
+                signature = ((content.utf8.count &* 31 &+ b.contentUpdateSeq) &* 2) &+ (expanded ? 1 : 0)
                 build = { "b|\(kind)|\(expanded ? 1 : 0)|\(content.utf8.count)|\(content.hashValue)" }
             default:
                 return nil
@@ -211,7 +211,8 @@ extension CollectionViewMessageListV3.Coordinator {
             return key
         }
 
-        static func estimateItemHeight(_ item: MessageListItem, messages: [ChatMessage], width: CGFloat) -> CGFloat {
+        static func estimateItemHeight(_ item: MessageListItem, messages: [ChatMessage], width: CGFloat,
+                                       knownBlock: AssistantBlock? = nil) -> CGFloat {
             let scale = FontSettings.shared.scaledMessage(16)
             let lineHeight = scale * 1.4
             // [T-ios-user-attach-estimate-mismatch] The former `hPad` local died
@@ -267,8 +268,8 @@ extension CollectionViewMessageListV3.Coordinator {
                 // [T-scroll-estimate-fidelity] Same formula as the snapshot seed.
                 return AssistantHeaderMetrics.formulaHeight()
             case .assistantBlock(let msgId, let blockId):
-                guard let msg = messages.first(where: { $0.id == msgId }),
-                      let block = msg.blocks.first(where: { $0.id == blockId }) else { return 44 }
+                let resolved = knownBlock?.id == blockId ? knownBlock : messages.first(where: { $0.id == msgId })?.blocks.first(where: { $0.id == blockId })
+                guard let block = resolved else { return 44 }
                 switch block.kind {
                 case .text:
                     if let attrStr = block.cachedAttributedString {

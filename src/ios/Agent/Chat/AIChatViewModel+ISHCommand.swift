@@ -353,9 +353,10 @@ extension AIChatViewModel {
             let key = CommandTaskRegistry.shared.begin(
                 jobId: probeJobId, sessionId: self.sessionId, source: .probe,
                 title: "bash probe", timeout: timeout)
+            let executionId = UUID()
             let r = try? await ISHExecutionCoordinator.shared.execute(
                 sessionId: sid, command: command, timeout: timeout,
-                ownerId: self.sessionId, jobId: probeJobId,
+                ownerId: self.sessionId, jobId: probeJobId, executionId: executionId,
                 lineCallback: { _ in }, partialCallback: { _ in },
                 pidCallback: { pid in
                     if pid > 0 {
@@ -365,9 +366,7 @@ extension AIChatViewModel {
                             disposition = .killImmediately
                         }
                         if disposition == .killImmediately {
-                            ISHExecutionCoordinator.killQueue.async {
-                                ISHShellExecutor.killProcessGroup(pid)
-                            }
+                            ISHExecutionCoordinator.cancelExecution(executionId)
                         }
                     } else {
                         CommandTaskRegistry.shared.clearPID(key)
@@ -487,6 +486,7 @@ extension AIChatViewModel {
         // stays nil so the entry records an abort, not a fake exit status.
         let result: ISHCommandResult
         do {
+            let executionId = UUID()
             result = try await ISHExecutionCoordinator.shared.execute(
                 sessionId: sid,
                 command: command,
@@ -496,7 +496,7 @@ extension AIChatViewModel {
                 ownerId: sessionId,
                 // R19 E4: job id lets the single-job stop arm the 3s abandon
                 // for exactly this coordinator entry.
-                jobId: commandJobId,
+                jobId: commandJobId, executionId: executionId,
                 // ISHShellExecutor dispatches every line on the main queue
                 // already (ISHShellExecutor.m:780/812), so we're guaranteed to
                 // run on the main thread here. Calling the MainActor-isolated
@@ -532,9 +532,7 @@ extension AIChatViewModel {
                         disposition = .killImmediately
                     }
                     if disposition == .killImmediately {
-                        ISHExecutionCoordinator.killQueue.async {
-                            ISHShellExecutor.killProcessGroup(pid)
-                        }
+                        ISHExecutionCoordinator.cancelExecution(executionId)
                     }
                     guard disposition == .accepted else { return }
                     // Unlike lineCallback, pidCallback is invoked from the
@@ -1113,17 +1111,12 @@ final class DeviceShellProcessHandle: @unchecked Sendable {
         return cancelled
     }
 
-    /// SIGTERM for a graceful exit, SIGKILL 1.5 s later for anything that ignored it.
+    // Only the worker owning waitpid can signal the child. A delayed PID-only
+    // callback could target another process after waitpid releases this PID.
     func cancel() {
         lock.lock()
         cancelled = true
-        let target = pid
         lock.unlock()
-        guard target > 0 else { return }
-        _ = kill(-target, SIGTERM)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
-            _ = kill(-target, SIGKILL)
-        }
     }
 }
 
@@ -1397,7 +1390,11 @@ enum DeviceShellExecutor {
                     onLine: (String) -> Void,
                     onPartial: (String) -> Void,
                     onSpawn: (pid_t) -> Void = { _ in },
-                    useRootPersona: Bool? = nil) -> Result {
+                     useRootPersona: Bool? = nil) -> Result {
+        guard !handle.isCancelled else {
+            return Result(output: "[device-shell] Cancelled before launch", exitCode: 130, timedOut: false)
+        }
+        let startedAt = ProcessInfo.processInfo.systemUptime
         let shell = shellPath
         var pipeFDs: [Int32] = [0, 0]
         guard pipe(&pipeFDs) == 0 else {
@@ -1466,47 +1463,53 @@ enum DeviceShellExecutor {
 
         // Parent no longer writes.
         _ = close(writeFD)
+        _ = handle.attach(pid)
         onSpawn(pid)
-        if handle.attach(pid) {
-            // A stop request landed between spawn and attach.
-            _ = kill(-pid, SIGTERM)
-        }
-
-        let startedAt = Date()
+        var status: Int32 = 0
+        var exitAt: TimeInterval?
+        var eof = false
+        var failure: String?
+        var drainClipped = false
         var raw = Data()
         var pendingLine: [UInt8] = []
         var buf = [UInt8](repeating: 0, count: 8192)
         var timedOut = false
-        var termSentAt: Date?
-        var killSent = false
         var outputClipped = false
         let maxBytes = 16 * 1024 * 1024
 
         while true {
-            let now = Date()
-            let elapsed = now.timeIntervalSince(startedAt)
-
-            if !timedOut, elapsed >= timeout {
-                timedOut = true
-                termSentAt = now
-                _ = kill(-pid, SIGTERM)
+            let now = ProcessInfo.processInfo.systemUptime
+            let elapsed = now - startedAt
+            if exitAt == nil {
+                let waited = waitpid(pid, &status, WNOHANG)
+                if waited == pid {
+                    exitAt = now
+                } else if waited < 0 {
+                    if errno == EINTR { continue }
+                    failure = "waitpid failed (errno \(errno))"
+                    break // Ownership unknown: never send another signal.
+                }
             }
-            if let sentAt = termSentAt, !killSent, now.timeIntervalSince(sentAt) >= killGrace {
-                killSent = true
-                _ = kill(-pid, SIGKILL)
+            if let exitAt {
+                if eof { break }
+                if now - exitAt >= 1.5 { drainClipped = true; break }
+            } else if handle.isCancelled || failure != nil || elapsed >= timeout {
+                timedOut = !handle.isCancelled && failure == nil
+                // Transfer ownership exactly once. Do not keep the tool result
+                // waiting for the grace interval or an uninterruptible child.
+                Self.reapLater(pid, phase: .terminate)
+                break
             }
-            // A grandchild that inherited the pipe keeps it open after we killed
-            // the group; do not hang on it once the grace period is over.
-            if let sentAt = termSentAt, now.timeIntervalSince(sentAt) > killGrace + 1.0 { break }
+            if eof { usleep(20_000); continue }
 
-            let waitMs: Int32 = termSentAt == nil
-                ? Int32(max(20.0, min(200.0, (timeout - elapsed) * 1000.0)))
-                : 100
+            let waitMs = Int32(max(1.0, min(100.0, (exitAt.map { $0 + 1.5 - now } ?? (timeout - elapsed)) * 1000)))
             var descriptor = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
             let polled = poll(&descriptor, 1, waitMs)
             if polled < 0 {
                 if errno == EINTR { continue }
-                break
+                failure = "poll failed (errno \(errno))"
+                eof = true
+                continue
             }
             if polled == 0 { continue }
 
@@ -1517,7 +1520,9 @@ enum DeviceShellExecutor {
                     outputClipped = true
                     continue
                 }
-                raw.append(chunk)
+                let room = maxBytes - raw.count
+                raw.append(contentsOf: chunk.prefix(room))
+                if readCount > room { outputClipped = true }
 
                 // Stream complete lines as they arrive (live tool output).
                 let bytes = [UInt8](chunk)
@@ -1539,9 +1544,10 @@ enum DeviceShellExecutor {
                     onPartial(String(tail))
                 }
             } else if readCount == 0 {
-                break
-            } else if errno != EINTR {
-                break
+                eof = true
+            } else if errno != EINTR && errno != EAGAIN {
+                failure = "read failed (errno \(errno))"
+                eof = true
             }
         }
 
@@ -1549,19 +1555,6 @@ enum DeviceShellExecutor {
             onLine(String(decoding: pendingLine, as: UTF8.self))
         }
 
-        var status: Int32 = 0
-        var reaped = false
-        let reapDeadline = Date().addingTimeInterval(killGrace + 2.0)
-        while Date() < reapDeadline {
-            let reapedPid = waitpid(pid, &status, WNOHANG)
-            if reapedPid == pid { reaped = true; break }
-            if reapedPid < 0 && errno != EINTR { break }
-            usleep(10_000)
-        }
-        if !reaped {
-            _ = kill(-pid, SIGKILL)
-            _ = waitpid(pid, &status, 0)
-        }
         _ = close(readFD)
 
         // POSIX wait-status decoding. WIFEXITED()/WEXITSTATUS() are C macros and
@@ -1571,6 +1564,10 @@ enum DeviceShellExecutor {
         let exitCode: Int
         if timedOut {
             exitCode = 124
+        } else if failure != nil {
+            exitCode = 125 // Already spawned: do not retry as a launch failure.
+        } else if handle.isCancelled {
+            exitCode = 130
         } else if signalBits == 0 {
             exitCode = Int((status >> 8) & 0xff)
         } else if signalBits != 0x7f {
@@ -1580,10 +1577,38 @@ enum DeviceShellExecutor {
         }
 
         var output = String(decoding: raw, as: UTF8.self)
+        if let failure { output += "\n[device-shell] \(failure); output may be incomplete." }
+        if drainClipped { output += "\n[device-shell] Post-exit drain expired; output truncated." }
         if outputClipped {
             output += "\n\n[device-shell] Output exceeded \(maxBytes / (1024 * 1024)) MB — later output was dropped."
         }
         return Result(output: output, exitCode: exitCode, timedOut: timedOut)
+    }
+
+    // Exclusive handoff from the consumer. Never block a worker or signal a
+    // process once ownership is lost, even on a kernel wait error.
+    private static let reapQueue = DispatchQueue(label: "com.minis.device.reap", qos: .utility)
+    private enum ReapPhase: Sendable { case terminate, escalate, wait }
+    private static func reapLater(_ child: pid_t, phase: ReapPhase, delay: TimeInterval = 0) {
+        reapQueue.asyncAfter(deadline: .now() + delay) {
+            var status: Int32 = 0
+            let result = waitpid(child, &status, WNOHANG)
+            if result < 0 && errno == EINTR {
+                reapLater(child, phase: phase, delay: 0.01)
+                return
+            }
+            guard result == 0 else { return }
+            switch phase {
+            case .terminate:
+                _ = kill(-child, SIGTERM)
+                reapLater(child, phase: .escalate, delay: killGrace)
+            case .escalate:
+                _ = kill(-child, SIGKILL)
+                reapLater(child, phase: .wait, delay: 0.05)
+            case .wait:
+                reapLater(child, phase: .wait, delay: 0.5)
+            }
+        }
     }
 
     // MARK: Hybrid probe helpers
@@ -1697,7 +1722,7 @@ extension AIChatViewModel {
                     // Stop landed between spawn and this callback: signal only
                     // this child's process group (it is a host process, NOT an
                     // iSH guest pid).
-                    _ = kill(-pid, SIGTERM)
+                    handle.cancel()
                 } else if disposition == .accepted {
                     Task { @MainActor [weak self] in self?.syncRunningCommandSlot() }
                 }
@@ -1720,7 +1745,7 @@ extension AIChatViewModel {
         }
 
         let finalState: CommandTaskState = result.timedOut
-            ? .timedOut : (Task.isCancelled ? .cancelled : .completed)
+            ? .timedOut : (Task.isCancelled || handle.isCancelled ? .cancelled : .completed)
         CommandTaskRegistry.shared.finish(key, state: finalState, exitCode: result.exitCode)
         if result.timedOut { _ = CommandTaskRegistry.shared.markTimedOut(key) }
         if runningCommandPid == handle.currentPid {
@@ -1765,16 +1790,19 @@ extension AIChatViewModel {
         let box = DeviceShellCallbackBox(onLine: { _ in }, onPartial: { _ in })
         let handle = DeviceShellProcessHandle()
         CommandTaskRegistry.shared.attachCancellation(probeKey) { handle.cancel() }
-        let outcome: DeviceShellExecutor.Result = await withCheckedContinuation {
-            (continuation: CheckedContinuation<DeviceShellExecutor.Result, Never>) in
-            DispatchQueue.global(qos: .utility).async {
-                let result = DeviceShellExecutor.run(probe, timeout: max(2.0, timeout), handle: handle,
-                                                     onLine: box.line, onPartial: box.partial)
-                continuation.resume(returning: result)
+        let outcome: DeviceShellExecutor.Result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    let result = DeviceShellExecutor.run(probe, timeout: max(2.0, timeout), handle: handle,
+                                                         onLine: box.line, onPartial: box.partial)
+                    continuation.resume(returning: result)
+                }
             }
+        } onCancel: {
+            handle.cancel()
         }
         CommandTaskRegistry.shared.finish(probeKey,
-            state: outcome.timedOut ? .timedOut : .completed, exitCode: outcome.exitCode)
+            state: outcome.timedOut ? .timedOut : (handle.isCancelled ? .cancelled : .completed), exitCode: outcome.exitCode)
         if outcome.timedOut { _ = CommandTaskRegistry.shared.markTimedOut(probeKey) }
         return outcome.exitCode == 0
     }

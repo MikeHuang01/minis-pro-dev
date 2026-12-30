@@ -39,6 +39,10 @@ func block(_ src: String, _ marker: String) -> String {
     guard let start = src.range(of: marker) else { return "/* MISSING: \(marker) */" }
     var depth = 0
     var i = start.lowerBound
+    // Skip the default validation closure in the privacy-aware initializer.
+    if marker.hasPrefix("    init("), let body = src[i...].range(of: ") {") {
+        i = body.lowerBound
+    }
     var seenOpen = false
     while i < src.endIndex {
         let c = src[i]
@@ -65,7 +69,10 @@ let config = source("Shared/Config/ConfigRegistry+Builtins.swift")
 // MARK: - 1. Run the shipping code
 
 let liftedFromPool = [
+    "    init(privacy: BrowserPrivacyMode",
     "    func acquireTab() -> Int {",
+    "    func ensureTabForUI() {",
+    "    private func createTabWithCapacity(",
     "    func newTab(url: String? = nil, owner: String? = nil) -> BrowserActionResult {",
     "    func openWithConfiguration(_ configuration: WKWebViewConfiguration, url: URL?) -> WKWebView? {",
     "    private func rebuildDeadTab(oldId: Int) -> (newId: Int, deadURL: String) {",
@@ -116,13 +123,23 @@ struct StubLogger {
 }
 let logger = StubLogger()
 final class StubPublisher { var sends = 0; func send() { sends += 1 } }
-final class WKWebViewConfiguration {}
+final class WKWebsiteDataStore {
+    static let ordinary = WKWebsiteDataStore()
+    static func `default`() -> WKWebsiteDataStore { ordinary }
+    static func nonPersistent() -> WKWebsiteDataStore { WKWebsiteDataStore() }
+}
+final class WKWebViewConfiguration { var websiteDataStore = WKWebsiteDataStore.default() }
 final class WKWebView {}
+struct SessionHandle: Equatable, Sendable { let id: String; var isEphemeral = false }
+struct StubSlot { func cancelAllWaiters() {} }
 
 /// Records what the pool asks of a tab and keeps the state the real manager
 /// keeps (profile, viewport, UA string), with the real manager's rules: a
 /// non-empty custom string wins, else the profile's own UA.
 final class BrowserUseManager {
+    static var allocations = 0
+    var tornDown = false
+    func tearDownBrowserResources(erasePrivateStore: Bool) { tornDown = true }
     private(set) var currentProfile: UserAgentProfile
     private(set) var currentViewport: (width: Int, height: Int)
     private(set) var effectiveUserAgent: String?
@@ -136,15 +153,19 @@ final class BrowserUseManager {
         if let custom, !custom.isEmpty { return custom }
         return profile.userAgentString ?? UserAgentProfile.mobileSafari.userAgentString!
     }
-    init(profile: UserAgentProfile, customString: String?, viewportWidth: Int? = nil, viewportHeight: Int? = nil) {
+    init(profile: UserAgentProfile, customString: String?, viewportWidth: Int? = nil, viewportHeight: Int? = nil,
+         browserPrivacy: BrowserPrivacyMode, ephemeralStore: WKWebsiteDataStore?) {
+        Self.allocations += 1
         currentProfile = profile
         if let w = viewportWidth, let h = viewportHeight, w > 0, h > 0 { currentViewport = (w, h) }
         else { currentViewport = profile.viewportSize }
         effectiveUserAgent = Self.ua(profile, customString)
     }
     convenience init(profile: UserAgentProfile, customString: String?, configuration: WKWebViewConfiguration,
-                     viewportWidth: Int? = nil, viewportHeight: Int? = nil) {
-        self.init(profile: profile, customString: customString, viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+                     viewportWidth: Int? = nil, viewportHeight: Int? = nil,
+                     browserPrivacy: BrowserPrivacyMode, ephemeralStore: WKWebsiteDataStore?) {
+        self.init(profile: profile, customString: customString, viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+                  browserPrivacy: browserPrivacy, ephemeralStore: ephemeralStore)
         viaPopupConfiguration = true
     }
     func setUserAgent(profile: UserAgentProfile, customString: String? = nil) {
@@ -168,14 +189,17 @@ final class BrowserUseManager {
 final class BrowserTabPoolRegistry {
     static let shared = BrowserTabPoolRegistry()
     static let globalTabCap = 8
-    @discardableResult func requestSlot(for pool: BrowserTabPool) -> Bool { true }
+    var admit = true
+    func requestSlot(for pool: BrowserTabPool) -> Bool { admit }
+    func register(_ pool: BrowserTabPool) {}
+    func rescheduleMaintenance() {}
 }
 
 final class BrowserTabPool {
     struct Tab {
         let id: Int
         let manager: BrowserUseManager
-        var inUse: Bool
+        let generation: UInt64
         var lastActivityDate = Date()
     }
     static let maxTabs = 10
@@ -193,8 +217,32 @@ final class BrowserTabPool {
     let objectWillChange = StubPublisher()
     var activeManager: BrowserUseManager? { tabs.first { $0.id == selectedTabId }?.manager }
 
-    // The shipping init reads the global defaults the same way (pinned in [2]).
-    init() { syncGlobalDefaultsFromStore() }
+    static weak var debugInstance: BrowserTabPool?
+    static func storedIdleTimeout() -> TimeInterval { BrowserLeasePolicy.defaultIdleTimeout }
+    let browserPrivacyMode: BrowserPrivacyMode
+    let ephemeralWebsiteDataStore: WKWebsiteDataStore?
+    let validateHandle: () -> Bool
+    func privacyIsValid() -> Bool { validateHandle() }
+    func allowsBrowserAction(_ action: BrowserPrivacyAction) -> Bool {
+        privacyIsValid() && BrowserPrivacyPolicy.allows(action, mode: browserPrivacyMode)
+    }
+    let policy = BrowserLeasePolicy(capacity: BrowserTabPool.maxTabs)
+    let poolID = UUID().uuidString
+    var tabSlots: [Int: StubSlot] = [:]
+    var transferTokens: [ObjectIdentifier: BrowserLeaseToken] = [:]
+    var tabGenerations: [Int: UInt64] = [:]
+    var savedURLs: [Int: String] = [:]
+    var isVisible = false
+    func refreshSelectedTabVisibility() {}
+    func isTabInUse(_ tab: Tab) -> Bool {
+        policy.isAgentInUse(poolID: poolID, tabID: tab.id, generation: tab.generation, at: Date())
+    }
+    var nextGeneration: UInt64 = 0
+    func attachTab(manager: BrowserUseManager, id: Int) -> Tab {
+        nextGeneration += 1
+        let key = policy.registerTab(poolID: poolID, tabID: id, generation: nextGeneration, at: Date())
+        return Tab(id: id, manager: manager, generation: key?.generation ?? 0)
+    }
 
     func isPrivileged(_ owner: String?) -> Bool { true }
     func tabIds(ownedBy owner: String) -> [Int] { [] }
@@ -217,7 +265,7 @@ final class BrowserTabPool {
     // ---- lifted from BrowserTabPool.swift ----
 """#
 
-let scenarios = #"""
+let scenarios = ##"""
 
 let store = FakeDefaults.shared
 func stored(_ k: String) -> String { store.string(forKey: k) ?? "nil" }
@@ -247,10 +295,29 @@ check("window.open popup → desktop, 1280x800", aPopup.viaPopupConfiguration &&
 check("the old tab is still untouched after its siblings were created", a0.calls.isEmpty && a0.isMobile && a0.size(390, 844))
 let rebuiltId = chatA.replaceDeadTab(0)
 let aRebuilt = chatA.manager(rebuiltId)
+check("dead manager released and no orphaned lease", a0.tornDown && chatA.policy.totalTabs == chatA.tabs.count)
 check("the replacement for a dead tab → desktop, 1280x800", rebuiltId != 0 && aRebuilt.currentProfile == .desktopSafari && aRebuilt.size(1280, 800))
 check("a pool created earlier still holds the old default until it creates a tab", chatA2.userAgentProfile == .mobileSafari)
 _ = chatA2.acquireTab()
 check("acquireTab (its first tab) → desktop, 1280x800", chatA2.manager(0).currentProfile == .desktopSafari && chatA2.manager(0).size(1280, 800))
+
+let prefetch = BrowserTabPool()
+let allocationBaseline = BrowserUseManager.allocations
+BrowserTabPoolRegistry.shared.admit = false
+prefetch.ensureTabForUI()
+_ = prefetch.acquireTab()
+check("capacity denial blocks new_tab", !prefetch.newTab().success)
+check("capacity denial blocks window.open", prefetch.openWithConfiguration(WKWebViewConfiguration(), url: nil) == nil)
+check("no denied path allocated a manager or published a tab", BrowserUseManager.allocations == allocationBaseline && prefetch.tabs.isEmpty)
+BrowserTabPoolRegistry.shared.admit = true
+let revoked = BrowserTabPool(validatePrivacy: { false })
+revoked.ensureTabForUI()
+check("revocation rejects creation before allocation", !revoked.newTab().success && BrowserUseManager.allocations == allocationBaseline)
+store.set("mobile_safari", forKey: "BrowserUserAgentProfile")
+prefetch.ensureTabForUI()
+prefetch.ensureTabForUI()
+check("UI prefetch re-reads defaults and creates exactly one tab", prefetch.tabs.count == 1 && prefetch.manager(0).isMobile && BrowserUseManager.allocations == allocationBaseline + 1)
+store.set("desktop_safari", forKey: "BrowserUserAgentProfile")
 
 print("1c. A new chat")
 let chatB = BrowserTabPool()
@@ -352,11 +419,12 @@ check("no tab: the global default", UserAgentProfile.panelProfile(activeTab: nil
 check("the two icons differ", UserAgentProfile.mobileSafari.icon != UserAgentProfile.desktopSafari.icon)
 
 exit(failures == 0 ? 0 : 1)
-"""#
+"""##
 
 print("1. The shipping pool code, run against a recording tab")
 let realDefaults = "UserDefaults.standard"
-let harness = prelude + "\n" + keyLines + "\n\n" + liftedFromPool.replacingOccurrences(of: realDefaults, with: "FakeDefaults.shared")
+let policies = source("R20Interaction/BrowserLeasePolicy.swift") + "\n" + source("R20Interaction/BrowserPrivacyPolicy.swift")
+let harness = policies + "\n" + prelude + "\n" + keyLines + "\n\n" + liftedFromPool.replacingOccurrences(of: realDefaults, with: "FakeDefaults.shared")
     + "\n}\n\n// ---- lifted from BrowserUseActions.swift ----\n" + liftedFromActions + "\n" + scenarios
 check("every declaration was found in the sources", !harness.contains("/* MISSING") && !harness.contains("/* UNTERMINATED"))
 check("the harness cannot reach real defaults", !harness.contains(realDefaults))
@@ -377,7 +445,7 @@ if failures == 0 {
     let text = String(data: data, encoding: .utf8) ?? ""
     print(text, terminator: "")
     let passed = text.components(separatedBy: "✅").count - 1
-    check("harness ran to the end (\(passed) checks) and exited 0", p.terminationStatus == 0 && passed >= 40)
+    check("harness ran to the end (\(passed) checks) and exited 0", p.terminationStatus == 0 && passed >= 55)
     try? FileManager.default.removeItem(at: dir)
 }
 
@@ -400,10 +468,22 @@ check("makeManager re-reads the global defaults first",
 let popup = block(pool, "    func openWithConfiguration(_ configuration: WKWebViewConfiguration, url: URL?) -> WKWebView? {")
 check("the popup re-reads them before building its manager",
       index(popup, "syncGlobalDefaultsFromStore()") > 0 && index(popup, "syncGlobalDefaultsFromStore()") < index(popup, "BrowserUseManager(profile:"))
-check("acquireTab, the UI prefetch, new_tab and the implicit fan-out all go through makeManager",
-      poolCode.components(separatedBy: "let manager = makeManager()").count - 1 == 4)
+let creation = block(poolCode, "    private func createTabWithCapacity(")
+let stages = ["guard privacyIsValid()", "BrowserTabPoolRegistry.shared.requestSlot(for: self)",
+              "let manager = makeManager()", "attachTab(manager: manager, id: nextId)",
+              "guard tab.generation > 0", "tabs.append(tab)"].map { index(creation, $0) }
+check("ordinary creation admits before allocating, then registers before publishing",
+      stages.allSatisfy { $0 >= 0 } && zip(stages, stages.dropFirst()).allSatisfy { $0.0 < $0.1 }
+      && poolCode.components(separatedBy: "let manager = makeManager()").count - 1 == 1)
+for entry in ["    func acquireTab()", "    func ensureTabForUI()", "    func newTab(url:", "    private func ensureDefaultTab("] {
+    check("\(entry) routes through capacity-checked creation", block(poolCode, entry).contains("createTabWithCapacity("))
+}
+check("implicit fan-out uses the shared factory without reloading an evicted URL",
+      code(execInner).contains("createTabWithCapacity(url: nil, owner: nil, select: false, restore: false)"))
 check("a dead tab is replaced through newTab", block(pool, "    private func rebuildDeadTab(oldId: Int) -> (newId: Int, deadURL: String) {").contains("let r = newTab(url: nil)"))
-check("init reads the defaults through the same function", block(pool, "    init() {").contains("syncGlobalDefaultsFromStore()"))
+let poolInit = block(poolCode, "    init(privacy: BrowserPrivacyMode")
+check("privacy-aware pool init syncs defaults before registry publication",
+      index(poolInit, "syncGlobalDefaultsFromStore()") > 0 && index(poolInit, "syncGlobalDefaultsFromStore()") < index(poolInit, "BrowserTabPoolRegistry.shared.register(self)"))
 check("the sync never walks the tabs", !block(pool, "    func syncGlobalDefaultsFromStore() {").contains("tabs"))
 
 let settingsSetter = code(block(pool, "    func setUserAgentProfile(_ profile: UserAgentProfile) {"))

@@ -74,55 +74,25 @@ extension AIChatViewModel {
         """
     }
 
-    /// Save context content to disk for later retrieval via file_read.
-    /// Returns the Linux-visible path where the file was saved.
-    /// Derive a short unique suffix from a tool ID for use in file names.
-    /// Anthropic IDs are `toolu_01XXXX...` (prefix is always `toolu_01`),
-    /// so we take the last 12 characters to guarantee uniqueness.
-    private nonisolated static func shortToolId(_ toolId: String) -> String {
-        String(toolId.suffix(12))
+    /// No fallback to the ordinary store for a private or unbound VM.
+    private func historyOffloadTarget(id: String, slot: Int) -> (source: R20OffloadStore.Source, directory: URL)? {
+        guard let sid = sessionId, !sid.isEmpty, !Task.isCancelled, !r20WillUsePrivateStorage else { return nil }
+        let source = R20OffloadStore.Source(owner: r20SessionHandle, batch: nil, messageID: id, slot: slot)
+        return (source, Self.minisOffloadsPersistentDir(for: sid).appendingPathComponent("tools", isDirectory: true))
     }
 
-    func offloadContextContent(_ content: String, toolId: String, toolName: String, ext: String = "txt") -> String {
-        let fm = FileManager.default
-        let sid = sessionId ?? "unknown"
-        let persistDir = Self.minisOffloadsPersistentDir(for: sid)
-            .appendingPathComponent("tools", isDirectory: true)
-        try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
-
-        let sanitizedName = toolName.isEmpty ? "tool" : toolName.replacingOccurrences(of: "/", with: "_")
-        let shortId = Self.shortToolId(toolId)
-        let fileName = "\(sanitizedName)_\(shortId).\(ext)"
-        let persistPath = persistDir.appendingPathComponent(fileName)
-        try? content.write(to: persistPath, atomically: true, encoding: .utf8)
-
-        return "\(Self.minisOffloadsLinuxDir)/tools/\(fileName)"
+    func offloadContextContent(_ content: String, toolId: String, kind: R20OffloadStore.Kind, slot: Int = 0) -> String? {
+        guard let target = historyOffloadTarget(id: toolId, slot: slot),
+              let saved = try? R20OffloadStore.store(source: target.source, kind: kind, directory: target.directory,
+                                                     bytes: Data(content.utf8), mime: nil) else { return nil }
+        return "\(Self.minisOffloadsLinuxDir)/tools/\(saved.url.lastPathComponent)"
     }
 
-    /// Save context image data to disk for later retrieval.
-    /// Returns the Linux-visible path where the file was saved.
-    private func offloadContextImage(_ data: Data, toolId: String, mimeType: String) -> String {
-        let fm = FileManager.default
-        let sid = sessionId ?? "unknown"
-        let persistDir = Self.minisOffloadsPersistentDir(for: sid)
-            .appendingPathComponent("tools", isDirectory: true)
-        try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
-
-        let ext: String
-        switch mimeType {
-        case "image/png": ext = "png"
-        case "image/jpeg": ext = "jpg"
-        case "image/gif": ext = "gif"
-        case "image/webp": ext = "webp"
-        default: ext = "bin"
-        }
-
-        let shortId = Self.shortToolId(toolId)
-        let fileName = "image_\(shortId).\(ext)"
-        let persistPath = persistDir.appendingPathComponent(fileName)
-        try? data.write(to: persistPath)
-
-        return "\(Self.minisOffloadsLinuxDir)/tools/\(fileName)"
+    private func offloadContextImage(_ data: Data, toolId: String, mimeType: String) -> String? {
+        guard let target = historyOffloadTarget(id: toolId, slot: 0),
+              let saved = try? R20OffloadStore.store(source: target.source, kind: .image, directory: target.directory,
+                                                     bytes: data, mime: mimeType) else { return nil }
+        return "\(Self.minisOffloadsLinuxDir)/tools/\(saved.url.lastPathComponent)"
     }
 
     /// Decode the pixel dimensions of an image blob without fully decoding it.
@@ -328,7 +298,8 @@ extension AIChatViewModel {
                     if let op = originalPath, Self.isPersistentMinisPath(op) {
                         snapshotPath = nil
                     } else {
-                        snapshotPath = offloadContextImage(data, toolId: id, mimeType: mime ?? "image/jpeg")
+                        guard let saved = offloadContextImage(data, toolId: id, mimeType: mime ?? "image/jpeg") else { continue }
+                        snapshotPath = saved
                         snapshotsWritten += 1
                     }
 
@@ -351,7 +322,7 @@ extension AIChatViewModel {
                     // Standalone image (user attachment) — no tool id, no
                     // recoverable original path. Always snapshot.
                     let synthId = "img-\(sessionId ?? "s")-\(mi)-\(pi)"
-                    let snap = offloadContextImage(data, toolId: synthId, mimeType: mime)
+                    guard let snap = offloadContextImage(data, toolId: synthId, mimeType: mime) else { continue }
                     snapshotsWritten += 1
                     let placeholder = Self.imagePlaceholderText(
                         data: data, originalPath: nil, snapshotPath: snap
@@ -461,6 +432,7 @@ extension AIChatViewModel {
     ///   regardless of current context usage. Used after compaction to unconditionally slim down
     ///   the kept messages.
     func offloadContextIfNeeded(model: LLMModel, lastContextTokens: Int, force: Bool = false) {
+        guard !r20WillUsePrivateStorage, sessionId != nil, !Task.isCancelled else { return }
         // [T-ctx-user-cap] Build the policy the same way the capacity guards do,
         // or a 32K user cap lands in the native small-window tier and disables
         // offload (offloadThreshold == 0) for a model with ample room for it.
@@ -796,26 +768,27 @@ extension AIChatViewModel {
             var linuxPath = ""
 
             switch part {
-            case .toolResult(let id, let name, let content, let isError, let imgData, let imgMime, _, _, _):
-                // Offload text content
-                if content.count > 500 {
-                    linuxPath = offloadContextContent(content, toolId: id, toolName: name)
+            case .toolResult(let id, let name, let content, let isError, let imgData, let imgMime, let pageURL, _, let readback):
+                guard let target = historyOffloadTarget(id: agentHistory[candidate.msgIdx].dbMessageId ?? id, slot: candidate.partIdx),
+                      let saved = try? R20OffloadStore.storeResult(source: target.source, directory: target.directory,
+                                                                   content: content, image: imgData, mime: imgMime),
+                      !saved.isEmpty else {
+                    // Leave the original part intact; a full disk should not
+                    // produce hundreds of failed writes in the same pass.
+                    return
                 }
-                // Offload image data
-                if let imgData = imgData, imgData.count > 1024 {
-                    let imgPath = offloadContextImage(imgData, toolId: id, mimeType: imgMime ?? "image/png")
-                    if linuxPath.isEmpty { linuxPath = imgPath }
-                }
-
-                let stub = "\(Self.offloadedStubPrefix) Content (~\(candidateTokens) tokens, \(candidate.bytes) bytes) saved to: \(linuxPath)\nUse file_read tool to retrieve if needed."
+                linuxPath = saved.map { "\(Self.minisOffloadsLinuxDir)/tools/\($0.url.lastPathComponent)" }
+                    .joined(separator: "\nImage saved to: ")
+                let hint = imgData == nil ? "Use file_read tool to retrieve if needed." : "Use read_image for the image and file_read for text if needed."
+                let stub = "\(Self.offloadedStubPrefix) Content (~\(candidateTokens) tokens, \(candidate.bytes) bytes) saved to: \(linuxPath)\n\(hint)"
                 agentHistory[candidate.msgIdx].parts[candidate.partIdx] = .toolResult(
-                    id: id, name: name, content: stub, isError: isError
+                    id: id, name: name, content: stub, isError: isError, pageURL: pageURL, isOffloadReadback: readback
                 )
 
             case .toolUse(let id, let name, let input, _):
-                if let content = input["content"] as? String {
-                    linuxPath = offloadContextContent(content, toolId: id, toolName: name)
-                }
+                guard let content = input["content"] as? String,
+                      let saved = offloadContextContent(content, toolId: id, kind: .input, slot: candidate.partIdx) else { return }
+                linuxPath = saved
                 var newInput = input
                 // [T-offload-stub-system-reminder issue #374] A pruned ARGUMENT
                 // gets the <system-reminder> notice, not the old content-shaped
@@ -830,7 +803,8 @@ extension AIChatViewModel {
                 )
 
             case .imageData(let data, let mime, _):
-                linuxPath = offloadContextImage(data, toolId: candidate.toolId, mimeType: mime)
+                guard let saved = offloadContextImage(data, toolId: candidate.toolId, mimeType: mime) else { return }
+                linuxPath = saved
                 let stub = "\(Self.offloadedStubPrefix) Image (~\(candidateTokens) tokens, \(candidate.bytes) bytes) saved to: \(linuxPath)\nUse file_read tool to retrieve if needed."
                 agentHistory[candidate.msgIdx].parts[candidate.partIdx] = .text(stub)
 

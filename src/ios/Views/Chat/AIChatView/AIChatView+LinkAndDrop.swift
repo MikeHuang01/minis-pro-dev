@@ -158,7 +158,9 @@ extension AIChatView {
         // rootfs, …) reach Settings instead of falling through to the
         // file-resource resolver below — which would treat e.g. `logs`
         // as a missing chat file and surface the "file not found" alert.
-        if url.host == "settings" {
+        // Session links are navigation, never local files. Preserve the
+        // existing intent route and its normal session access checks.
+        if url.host == "settings" || url.host == "session" || url.host == "sessions" {
             DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
             return .handled
         }

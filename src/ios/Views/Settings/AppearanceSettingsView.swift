@@ -584,26 +584,9 @@ struct AppearanceSettingsView: View {
             Section {
                 ForEach(supportedLanguages) { lang in
                     Button {
-                        // Persist a reopen-hint BEFORE flipping appLanguage —
-                        // the @AppStorage write triggers the root
-                        // `.id(appLanguage)` rebuild in MinisApp.swift, which
-                        // drops the entire view tree including the Settings
-                        // sheet. ContentView/SettingsSheet read this flag on
-                        // re-mount and reopen the sheet + push back to the
-                        // Appearance page so the user lands where they were
-                        // with all strings rendered in the new language.
-                        UserDefaults.standard.set("appearance", forKey: "pendingSettingsReopen")
-                        // [T-ios-stacknav-transition-attributegraph-race] The
-                        // `.id(appLanguage)` re-key below is the app's only
-                        // unconditional WHOLE-TREE teardown, and a chat can be
-                        // streaming underneath this sheet while it happens —
-                        // the same hosting-subgraph race the push/pop observers
-                        // guard, with every mounted vm outgoing at once. Pin
-                        // them all across the re-mount. No-ops when nothing is
-                        // processing, which is the overwhelmingly common case.
-                        ViewModelCache.shared.suspendAllForTreeRemount()
+                        // MinisApp updates the locale in-place for both this
+                        // picker and agent changes, preserving the current sheet.
                         appLanguage = lang.id
-                        Bundle.setLanguage(lang.id.isEmpty ? nil : lang.id)
                     } label: {
                         HStack(spacing: 12) {
                             if !lang.flag.isEmpty {

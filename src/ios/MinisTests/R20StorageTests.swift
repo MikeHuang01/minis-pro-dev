@@ -35,6 +35,30 @@ final class R20StorageTests: XCTestCase {
         }
     }
 
+    func testPrivateRecallConsentStaysInLiveChatAndNeverAllowsWrites() throws {
+        let handle = SessionHandle(domain: .ephemeral, id: UUID().uuidString, generation: 1)
+        for original in [false, true] {
+            var record = BurnSessionRecord(rootID: handle.id, handle: handle, state: .draft,
+                durationSeconds: 1800, lastActivityAt: now, idleSince: nil, expiresAt: nil,
+                reminderEnabled: true, suppressMemory: true, rawMemoryPreference: original, policyRevision: 0)
+            record.readOnlyRecallOverride = true
+            XCTAssertTrue(record.acceptSend(at: now))
+            XCTAssertEqual(record.readOnlyRecallOverride, true)
+            let policy = MemoryPolicySnapshot.resolve(policyLoaded: true, expired: false,
+                isHelper: false, globalMemoryEnabled: true, rawSessionMemory: true,
+                isEphemeral: true, isBurnEnabled: true, suppressMemoryForBurn: false, policyRevision: 1)
+            XCTAssertTrue(policy.recallEnabled)
+            XCTAssertFalse(policy.longTermWriteEnabled)
+            XCTAssertFalse(policy.allowsPersistentMemoryEditing)
+            let encoded = try JSONEncoder().encode(record)
+            XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("readOnlyRecallOverride"))
+            let decoded = try JSONDecoder().decode(BurnSessionRecord.self, from: encoded)
+            XCTAssertNil(decoded.readOnlyRecallOverride)
+            XCTAssertTrue(decoded.suppressMemory)
+            XCTAssertEqual(decoded.rawMemoryPreference, original)
+        }
+    }
+
     // MARK: - D2 atomic, lossless daily merge
 
     func testDailyMergePreservesSameSecondBodyAndUnheadedProseAndIsIdempotent() throws {

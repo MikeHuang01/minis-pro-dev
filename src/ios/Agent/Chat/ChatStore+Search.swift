@@ -211,6 +211,291 @@ extension ChatStore {
     }
     // END searchHitLine
 
+    func searchSessions(query: String) async -> [SearchResult] {
+        guard !isEphemeralStore, !closedForPrivateDomain, let db,
+              !SearchKeywords.terms(query).isEmpty, !Task.isCancelled else { return [] }
+        let defaults = UserDefaults.standard
+        var indexed = !defaults.bool(forKey: "R21DisableSearchIndex")
+        if indexed {
+            do {
+                let rebuild = defaults.bool(forKey: "R21RebuildSearchIndex")
+                try ChatSearchReader.install(on: db, rebuild: rebuild)
+                if rebuild { defaults.removeObject(forKey: "R21RebuildSearchIndex") }
+                // Never make the first query wait for a whole history backfill.
+                // One small batch covers normal edits; larger imports are drained
+                // in the background while searches use the pre-index path.
+                if try ChatSearchReader.refreshBatch(on: db) {
+                    indexed = false
+                    Task(priority: .utility) { await ChatSearchBackfill.shared.drain(self) }
+                }
+            } catch { indexed = false }
+        }
+        guard !Task.isCancelled else { return [] }
+        let url = dbURL, useIndex = indexed
+        let worker = Task.detached(priority: .userInitiated) {
+            ChatSearchReader.read(url: url, query: query, indexed: useIndex)
+        }
+        return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+    }
+
+    fileprivate func refreshSearchBatch() throws -> Bool {
+        guard !isEphemeralStore, !closedForPrivateDomain, let db,
+              !UserDefaults.standard.bool(forKey: "R21DisableSearchIndex") else { return false }
+        return try ChatSearchReader.refreshBatch(on: db)
+    }
+}
+
+private actor ChatSearchBackfill {
+    static let shared = ChatSearchBackfill()
+    private var active = Set<ObjectIdentifier>()
+
+    func drain(_ store: ChatStore) async {
+        let key = ObjectIdentifier(store)
+        guard active.insert(key).inserted else { return }
+        defer { active.remove(key) }
+        while !Task.isCancelled, (try? await store.refreshSearchBatch()) == true {
+            await Task.yield()
+        }
+    }
+}
+
+private struct ChatSearchReader {
+    typealias SearchResult = ChatStore.SearchResult
+    let db: OpaquePointer
+
+    static func read(url: URL, query: String, indexed: Bool) -> [SearchResult] {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let db = handle, !Task.isCancelled else { return [] }
+        sqlite3_busy_timeout(db, 250)
+        sqlite3_progress_handler(db, 512, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        #if DEBUG
+        // PROFILE's final argument is elapsed nanoseconds, not the SQL text.
+        // Never expand or log the statement: bindings contain user data.
+        sqlite3_trace_v2(db, UInt32(SQLITE_TRACE_PROFILE), { _, _, pointer, duration in
+            guard let pointer, let duration else { return 0 }
+            let scans = sqlite3_stmt_status(OpaquePointer(pointer), SQLITE_STMTSTATUS_FULLSCAN_STEP, 1)
+            let ns = duration.load(as: Int64.self)
+            if ns >= 10_000_000 { logger.info("[Search] read ns=\(ns) fullscan=\(scans)") }
+            return 0
+        }, nil)
+        #endif
+        let reader = Self(db: db)
+        if indexed, let hits = try? reader.projectedSearch(terms: SearchKeywords.terms(query)) {
+            return Task.isCancelled ? [] : hits
+        }
+        guard !Task.isCancelled else { return [] }
+        let hits = reader.searchSessions(query: query)
+        return Task.isCancelled ? [] : hits
+    }
+
+    private enum Failure: Error { case unavailable }
+
+    private static func execute(_ db: OpaquePointer, _ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Failure.unavailable }
+    }
+
+    private static func prepare(_ db: OpaquePointer, _ sql: String) throws -> OpaquePointer {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw Failure.unavailable }
+        return stmt
+    }
+
+    static func install(on db: OpaquePointer, rebuild: Bool) throws {
+        if !rebuild, let stmt = try? prepare(db, "SELECT doc FROM r21_search_docs LIMIT 0") {
+            sqlite3_finalize(stmt)
+            return
+        }
+        try execute(db, "SAVEPOINT search_install")
+        do {
+            try execute(db, ChatSearchSchema.reset)
+            try execute(db, ChatSearchSchema.install)
+            try execute(db, ChatSearchSchema.triggers)
+            // Probe both the extension and the tokenizer, not the OS version.
+            if sqlite3_exec(db, "CREATE VIRTUAL TABLE r21_search_text USING fts5(body,tokenize='trigram')", nil, nil, nil) != SQLITE_OK {
+                try execute(db, "CREATE TABLE r21_search_text(doc INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            }
+            try execute(db, "RELEASE search_install")
+        } catch {
+            try? execute(db, "ROLLBACK TO search_install; RELEASE search_install")
+            throw error
+        }
+    }
+
+    static func refreshBatch(on db: OpaquePointer) throws -> Bool {
+        let pending = try prepare(db, """
+            SELECT d.doc,d.kind,CASE d.kind WHEN 0 THEN coalesce(s.title,'') ELSE m.parts_json END,
+                   coalesce(s.id,m.id) FROM r21_search_docs d
+            LEFT JOIN sessions s ON d.kind=0 AND s.id=d.source
+            LEFT JOIN messages m ON d.kind=1 AND m.id=d.source
+            WHERE d.dirty=1 ORDER BY d.doc LIMIT 32
+            """)
+        defer { sqlite3_finalize(pending) }
+        try execute(db, "SAVEPOINT search_batch")
+        do {
+            var rows: [(Int64, String?)] = []
+            var bytes = 0
+            while bytes < 512 * 1024 {
+                let rc = sqlite3_step(pending)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW, !Task.isCancelled else { throw Failure.unavailable }
+                let id = sqlite3_column_int64(pending, 0)
+                guard sqlite3_column_type(pending, 3) != SQLITE_NULL else { rows.append((id,nil)); continue }
+                bytes += Int(sqlite3_column_bytes(pending, 2))
+                let raw = String(cString: sqlite3_column_text(pending, 2))
+                rows.append((id, sqlite3_column_int(pending, 1) == 0 ? raw : projection(raw)))
+            }
+            sqlite3_reset(pending)
+            if !rows.isEmpty {
+                let remove = try prepare(db, "DELETE FROM r21_search_text WHERE rowid=?1")
+                defer { sqlite3_finalize(remove) }
+                let insert = try prepare(db, "INSERT INTO r21_search_text(rowid,body) VALUES(?1,?2)")
+                defer { sqlite3_finalize(insert) }
+                let clean = try prepare(db, "UPDATE r21_search_docs SET dirty=0 WHERE doc=?1")
+                defer { sqlite3_finalize(clean) }
+                let purge = try prepare(db, "DELETE FROM r21_search_docs WHERE doc=?1")
+                defer { sqlite3_finalize(purge) }
+                for (id, text) in rows {
+                    for stmt in (text == nil ? [remove, purge] : [remove, insert, clean]) {
+                        sqlite3_reset(stmt)
+                        sqlite3_bind_int64(stmt, 1, id)
+                        if stmt == insert, let text {
+                            guard sqlite3_bind_text(stmt, 2, text, -1, searchBindTransient) == SQLITE_OK else { throw Failure.unavailable }
+                        }
+                        guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.unavailable }
+                    }
+                }
+            }
+            // A full batch may have more work. Check the partial index so a
+            // search at the exact boundary need not take the legacy path.
+            var more = false
+            if !rows.isEmpty {
+                let remaining = try prepare(db, "SELECT 1 FROM r21_search_docs WHERE dirty=1 LIMIT 1")
+                defer { sqlite3_finalize(remaining) }
+                let status = sqlite3_step(remaining)
+                guard status == SQLITE_ROW || status == SQLITE_DONE else { throw Failure.unavailable }
+                more = status == SQLITE_ROW
+            }
+            try execute(db, "RELEASE search_batch")
+            return more
+        } catch {
+            sqlite3_reset(pending)
+            try? execute(db, "ROLLBACK TO search_batch; RELEASE search_batch")
+            throw error
+        }
+    }
+
+    private static func visible(_ raw: String) -> String {
+        var t = RawMessage.stripSystemReminders(raw)
+        while let start = t.range(of: "<user-attached-files>") {
+            let end = t.range(of: "</user-attached-files>", range: start.upperBound..<t.endIndex)?.upperBound ?? t.endIndex
+            t.removeSubrange(start.lowerBound..<end)
+        }
+        return RawMessage.stripAttachmentMarkers(t)
+    }
+
+    private static func projection(_ raw: String) -> String {
+        guard let parts = try? JSONDecoder().decode([ContentPart].self, from: Data(raw.utf8)) else { return "" }
+        var fields: [String] = []
+        for part in parts {
+            switch part {
+            case .text(let text): fields.append(visible(text))
+            case .toolUse(let call): fields += (toolInputStrings(call.input) + [call.input]).map(visible)
+            case .toolResult(let result): fields.append(visible(result.output))
+            default: break
+            }
+        }
+        return fields.joined(separator: "\n").replacingOccurrences(of: "\0", with: "\n")
+    }
+
+    private static func searchHitLine(in text: String, terms: [String]) -> String? {
+        ChatStore.searchHitLine(in: text, terms: terms)
+    }
+
+    private func projectedSearch(terms: [String]) throws -> [SearchResult] {
+        // A dirty source means a writer committed between refresh and this
+        // read. Never publish stale rows or miss a newly inserted message.
+        let version = try Self.prepare(db, "PRAGMA data_version")
+        defer { sqlite3_finalize(version) }
+        func revision() throws -> Int64 {
+            defer { sqlite3_reset(version) }
+            guard sqlite3_step(version) == SQLITE_ROW else { throw Failure.unavailable }
+            return sqlite3_column_int64(version, 0)
+        }
+        let start = try revision()
+        let state = try Self.prepare(db, """
+            SELECT sql FROM sqlite_master WHERE name='r21_search_text'
+            AND NOT EXISTS (SELECT 1 FROM r21_search_docs WHERE dirty=1)
+            """)
+        defer { sqlite3_finalize(state) }
+        guard sqlite3_step(state) == SQLITE_ROW else { throw Failure.unavailable }
+        let virtual = String(cString: sqlite3_column_text(state, 0)).contains("VIRTUAL TABLE")
+        sqlite3_reset(state)
+        // Short or mixed OR queries must scan the visible projection. MATCH
+        // can only return terms containing at least three Unicode scalars.
+        let match = virtual && terms.allSatisfy { $0.unicodeScalars.count >= 3 && !$0.utf8.contains(0) }
+        let predicate = match ? "r21_search_text MATCH ?1" : SearchKeywords.anyLike("body", termCount: terms.count)
+        let next = match ? 2 : terms.count + 1
+        let stmt = try Self.prepare(db, """
+            WITH page AS (
+                SELECT rowid AS doc FROM r21_search_text WHERE \(predicate) AND rowid > ?\(next)
+                ORDER BY rowid LIMIT 128
+            )
+            SELECT p.doc,s.id,s.title,s.model_id,s.created_at,s.updated_at,s.category,
+                   m.parts_json,m.sort_order,m.created_at,m.id
+            FROM page p JOIN r21_search_docs d ON d.doc=p.doc
+            LEFT JOIN messages m ON d.kind=1 AND m.id=d.source
+            JOIN sessions s ON s.id=CASE d.kind WHEN 0 THEN d.source ELSE m.session_id END
+            ORDER BY p.doc
+            """)
+        defer { sqlite3_finalize(stmt) }
+        if match {
+            let expression = terms.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: " OR ")
+            sqlite3_bind_text(stmt, 1, expression, -1, Self.searchBindTransient)
+        } else { Self.bindSearchPatterns(terms, to: stmt) }
+        var results: [String: SearchResult] = [:]
+        var newest: [String: (Int64, Double, String)] = [:]
+        var cursor: Int64 = 0
+        while true {
+            sqlite3_bind_int64(stmt, Int32(next), cursor)
+            var count = 0
+            while true {
+                guard !Task.isCancelled else { throw Failure.unavailable }
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw Failure.unavailable }
+                count += 1
+                cursor = sqlite3_column_int64(stmt, 0)
+                let id = String(cString: sqlite3_column_text(stmt, 1))
+                let title = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+                let titleHit = title.map { SearchKeywords.firstHit(in: $0, terms: terms) != nil } ?? false
+                var snippet: String?
+                if let message = sqlite3_column_text(stmt, 10) {
+                    let key = (sqlite3_column_int64(stmt, 8), sqlite3_column_double(stmt, 9), String(cString: message))
+                    if let best = newest[id], best >= key { continue }
+                    snippet = searchSnippet(fromPartsJSON: String(cString: sqlite3_column_text(stmt, 7)), terms: terms)
+                    guard snippet != nil else { continue }
+                    newest[id] = key
+                } else if !titleHit || results[id] != nil { continue }
+                let session = ChatSession(id: id, title: title,
+                    category: sqlite3_column_text(stmt, 6).map { String(cString: $0) },
+                    modelId: String(cString: sqlite3_column_text(stmt, 3)),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)), lastMessage: snippet)
+                results[id] = SearchResult(session: session, matchSnippet: snippet, titleMatched: titleHit)
+            }
+            sqlite3_reset(stmt)
+            guard try revision() == start else { throw Failure.unavailable }
+            if count < 128 { break }
+        }
+        return results.values.sorted(by: Self.newestFirst)
+    }
+
+    private static func newestFirst(_ a: SearchResult, _ b: SearchResult) -> Bool {
+        (a.session.updatedAt, a.session.createdAt, a.session.id) > (b.session.updatedAt, b.session.createdAt, b.session.id)
+    }
+
     /// [T-search-hit-line] The display line for a matched message: the first
     /// hit in its visible text, then in its tool calls' inputs, then in their
     /// outputs. Tool hits are prefixed with 🔧 (and the tool name where the
@@ -228,12 +513,8 @@ extension ChatStore {
         }
         for part in parts {
             guard case .text(var t) = part else { continue }
-            t = RawMessage.stripSystemReminders(t)
-            if let start = t.range(of: "<user-attached-files>") {
-                let endBound = t.range(of: "</user-attached-files>")?.upperBound ?? t.endIndex
-                t = String(t[t.startIndex..<start.lowerBound] + t[endBound...])
-            }
-            t = RawMessage.stripAttachmentMarkers(t)
+            // visible applies RawMessage.stripSystemReminders(t) and strips <user-attached-files>.
+            t = Self.visible(t)
             if let line = Self.searchHitLine(in: t, terms: terms) { return readable(line) }
         }
         for part in parts {
@@ -242,12 +523,12 @@ extension ChatStore {
             // the line is real text rather than escaped JSON ("…\\n4. …");
             // the raw JSON only as a last resort (a hit in a key name).
             for text in Self.toolInputStrings(tu.input) + [tu.input] {
-                if let line = Self.searchHitLine(in: text, terms: terms) { return "🔧 \(tu.name): \(line)" }
+                if let line = Self.searchHitLine(in: Self.visible(text), terms: terms) { return "🔧 \(tu.name): \(line)" }
             }
         }
         for part in parts {
             guard case .toolResult(let tr) = part,
-                  let line = Self.searchHitLine(in: tr.output, terms: terms) else { continue }
+                  let line = Self.searchHitLine(in: Self.visible(tr.output), terms: terms) else { continue }
             return "🔧 \(line)"
         }
         return nil
@@ -314,7 +595,7 @@ extension ChatStore {
         var results: [SearchResult] = []
         var visibleOnly = true
         if sqlite3_prepare_v2(db, visibleSQL, -1, &stmt, nil) != SQLITE_OK {
-            logger.warning("[Search] visible-field query unavailable (\(String(cString: sqlite3_errmsg(db)))) — raw-JSON fallback")
+            logger.warning("[Search] visible-field query unavailable — raw-JSON fallback")
             sqlite3_finalize(stmt)
             stmt = nil
             visibleOnly = false
@@ -367,6 +648,6 @@ extension ChatStore {
         if dropped > 0 {
             logger.info("[Search] dropped \(dropped) session(s) with no visible hit (visibleOnly=\(visibleOnly), budgetLeft=\(fallbackBudget))")
         }
-        return results
+        return results.sorted(by: Self.newestFirst)
     }
 }

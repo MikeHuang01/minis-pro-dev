@@ -184,10 +184,9 @@ final class BrowserLeasePolicy {
                  role: BrowserLeaseRole, at now: Date) -> BrowserLeaseGrant {
         let key = BrowserLeaseTabKey(poolID: poolID, tabID: tabID, generation: generation)
         guard var current = state(for: key) else { return .unavailable }
-        if role == .transfer, current.active.values.contains(.transfer) {
-            return .busy(retryAfter: queueRetryHint)
-        }
-        if role != .userTakeover && role != .visible && current.active.values.contains(.userTakeover) {
+        // Each native download has its own lifetime, including downloads
+        // initiated by the user during takeover.
+        if (role == .waiting || role == .executing) && current.active.values.contains(.userTakeover) {
             return .busy(retryAfter: queueRetryHint)
         }
         // Visible and takeover are logically single per tab. Returning the
@@ -207,6 +206,9 @@ final class BrowserLeasePolicy {
         // A live role itself is protection. Do not leave the old grace wakeup
         // UIs to run concurrently; the pending start is retained only to hand
         // off if a waiting action is cancelled before it ever executes.
+        if let grace = current.graceDeadline, grace > now {
+            current.pendingGraceStart = grace.addingTimeInterval(-postActionGrace)
+        }
         current.graceDeadline = nil
         current.idleSince = now
         current.active[token.id] = role
@@ -256,7 +258,8 @@ final class BrowserLeasePolicy {
     /// Only a still-waiting token can be promoted. Deferred A→B work keeps its
     /// waiting count until promotion, so finishing A never opens a grace gap.
     func promoteToExecuting(_ token: BrowserLeaseToken, at now: Date) -> BrowserLeaseToken? {
-        guard token.role == .waiting, let found = state(for: token) else { return nil }
+        guard token.role == .waiting, let found = state(for: token),
+              !found.active.values.contains(.userTakeover) else { return nil }
         let currentKey = found.key
         var current = found
         guard
@@ -304,8 +307,7 @@ final class BrowserLeasePolicy {
         // A token already used to release is removed from `aliases`; keep the
         // remapped tokens alive through view replacement and promotion only.
         current.active.removeValue(forKey: alias.id)
-        current.aliases.removeValue(forKey: alias.id)
-        current.aliases.removeValue(forKey: token.id)
+        current.aliases = current.aliases.filter { $0.value.id != alias.id }
         let wasWaiting = activeRole == .waiting
         if !wasWaiting, activeRole == .executing || activeRole == .transfer {
             // Record when real work finished, but never reset grace to the end
@@ -345,11 +347,6 @@ final class BrowserLeasePolicy {
     func hasRole(_ role: BrowserLeaseRole, poolID: String, tabID: Int, generation: UInt64, at now: Date) -> Bool {
         let key = BrowserLeaseTabKey(poolID: poolID, tabID: tabID, generation: generation)
         guard let current = state(for: key) else { return false }
-        if role == .executing {
-            // User takeover is stronger than the agent action; treating it as
-            // protected for both eviction and further agent writes is deliberate.
-            return current.active.values.contains(.userTakeover)
-        }
         return current.active.values.contains(role)
     }
 
@@ -452,19 +449,10 @@ final class BrowserLeasePolicy {
         return earliest
     }
 
-    /// Nearest time a pure-maintenance pass has useful work: either a grace
-    /// flag needs refreshing or an idle tab becomes eligible. Backgrounding
-    /// removes this wakeup; foreground recomputes from the real registry.
+    /// Grace is evaluated lazily on admission. No flag needs a timer, and a
+    /// TTL shorter than grace must not spin on an already elapsed deadline.
     func nextMaintenanceDeadline(at now: Date) -> Date? {
-        guard !isMaintenancePaused else { return nil }
-        var earliest: Date?
-        for current in tabs.values where current.active.isEmpty {
-            var due = current.idleDeadline
-            if let grace = current.graceDeadline, grace > now { due = min(due, grace) }
-            if due < now { due = now }
-            if earliest == nil || due < earliest! { earliest = due }
-        }
-        return earliest
+        nextIdleDeadline(at: now)
     }
 
     private func idleCandidates(at now: Date, reason: BrowserExpiryReason,

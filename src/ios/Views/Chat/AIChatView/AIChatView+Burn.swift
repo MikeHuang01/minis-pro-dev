@@ -68,84 +68,84 @@ private struct R20BlankSessionCards: View {
     let onSkills: () -> Void
     let onMCPs: () -> Void
     let onMemory: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var accent: Color {
+        scheme == .dark ? Color(red: 1, green: 0.60, blue: 0.35) : Color(red: 0.72, green: 0.23, blue: 0.07)
+    }
+
+    private func icon(_ name: String, color: Color = .secondary) -> some View {
+        Image(systemName: CompatSymbol.resolve(name)).foregroundColor(color)
+            .frame(width: 20).accessibilityHidden(true)
+    }
 
     var body: some View {
         let burn = vm.r20BurnEnabled
         let policy = vm.r20MemoryPolicy
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 0) {
                 Toggle(isOn: Binding(get: { vm.r20BurnEnabled }, set: setBurn)) {
-                    Label(R20UIStrings.burnTitle, systemImage: burn ? "flame.fill" : "flame")
-                        .foregroundColor(burn ? .orange : .secondary)
-                }.tint(.orange)
-                    .frame(minHeight: 44)
-                if burn {
-                    Text(R20UIStrings.text("停止对话 \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) 后焚毁", "Burn after \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) of inactivity"))
-                        .font(.footnote).foregroundColor(.secondary)
-                        .padding(.leading, 28).padding(.bottom, 10)
-                }
-                if burn {
-                    Divider()
-                    HStack(spacing: 8) {
-                        Label(R20UIStrings.text("时长", "Duration"), systemImage: "clock")
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Menu {
-                            ForEach(BurnPreferences.presetDurations, id: \.self) { duration in
-                                Button { setDuration(duration) } label: {
-                                    if vm.r20BurnDurationSeconds == duration {
-                                        Label(R20UIStrings.duration(duration), systemImage: "checkmark")
-                                    } else { Text(R20UIStrings.duration(duration)) }
-                                }
+                    HStack(spacing: 12) {
+                        icon("flame.fill", color: burn ? accent : .secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(R20UIStrings.burnTitle).foregroundColor(.primary)
+                            if burn {
+                                Text(R20UIStrings.text("停止对话 \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) 后焚毁", "Burn after \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) of inactivity"))
+                                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(R20UIStrings.duration(vm.r20BurnDurationSeconds)).foregroundColor(.orange)
-                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.orange)
-                            }.contentShape(Rectangle())
                         }
                     }
-                    .frame(minHeight: 44)
+                }.tint(Color(red: 1, green: 0.42, blue: 0.08))
+                    .frame(minHeight: 46)
+                if burn {
+                    Divider().padding(.leading, 32).padding(.trailing, -12)
+                    HStack(spacing: 12) {
+                        icon("timer", color: accent)
+                        BurnDurationPicker(value: vm.r20BurnDurationSeconds,
+                                           title: R20UIStrings.text("时长", "Duration"),
+                                           valueColor: accent, onSelect: setDuration)
+                    }
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(burn ? LinearGradient(colors: [Color.orange.opacity(0.16), Color.yellow.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing) : LinearGradient(colors: [Color(uiColor: .secondarySystemGroupedBackground)], startPoint: .top, endPoint: .bottom))
+            .padding(.leading, 14).padding(.trailing, 12).padding(.vertical, 1)
+            .background(burn ? Color(red: 1, green: 0.42, blue: 0.1).opacity(scheme == .dark ? 0.18 : 0.095) : Color(uiColor: .secondarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(burn ? Color.orange.opacity(0.30) : .clear, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(burn ? accent.opacity(0.35) : .clear, lineWidth: 0.8).allowsHitTesting(false))
 
             VStack(spacing: 0) {
                 toolRow(R20UIStrings.text("技能", "Skills"), image: "puzzlepiece.extension", count: skillCount, action: onSkills)
-                Divider()
+                Divider().padding(.leading, 32).padding(.trailing, -12)
                 toolRow("MCP", image: "wrench.and.screwdriver", count: mcpCount, action: onMCPs)
-                Divider()
+                Divider().padding(.leading, 32).padding(.trailing, -12)
                 HStack(spacing: 8) {
                     Button(action: onMemory) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label(R20UIStrings.text("记忆", "Memory"), systemImage: "brain.head.profile")
-                            if let disclosure = policy.r20DisplayDisclosure {
-                                Text(disclosure).font(.footnote).foregroundColor(.secondary)
+                        HStack(spacing: 12) {
+                            icon("brain.head.profile")
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(R20UIStrings.text("记忆", "Memory"))
+                                if let disclosure = policy.r20DisplayDisclosure {
+                                    Text(disclosure).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    Spacer(minLength: 4)
-                    Toggle(AppLocalized("Memory"), isOn: Binding(
-                        get: { vm.r20MemoryPolicy.recallEnabled },
-                        set: { vm.setSessionMemoryEnabled($0) }
-                    ))
-                    .labelsHidden()
-                    .disabled(!vm.r20MemoryPolicy.r20CanChangePreference)
+                    R21SessionMemoryToggle(vm: vm, compact: true)
                 }
-                .frame(minHeight: 44)
+                .frame(minHeight: 46)
             }
-            .padding(.horizontal, 14).padding(.vertical, 4)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .padding(.leading, 14).padding(.trailing, 12).padding(.vertical, 1)
+            .background(Color(uiColor: .secondarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 16))
             Text(R20UIStrings.text("只影响这个会话，之后可在“…”菜单更改。", "Only affects this chat. Change it later from the “…” menu."))
-                .font(.footnote).foregroundColor(.secondary)
+                .font(.caption).foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 14)
         }
+        .font(.callout)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: burn)
         .frame(maxWidth: 380)
     }
 
@@ -163,12 +163,13 @@ private struct R20BlankSessionCards: View {
 
     private func toolRow(_ title: String, image: String, count: Int, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Label(title, systemImage: CompatSymbol.resolve(image))
+            HStack(spacing: 12) {
+                icon(image)
+                Text(title)
                 Spacer(minLength: 4)
                 Text(R20UIStrings.text("\(count) 个开启", "\(count) enabled"))
                     .font(.subheadline).foregroundColor(.secondary)
-                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                Image(systemName: "chevron.forward").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
             }
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -256,11 +257,46 @@ private struct R20BurnOptionsView: View {
     }
 }
 
+struct R21SessionMemoryToggle: View {
+    @ObservedObject var vm: AIChatViewModel
+    let compact: Bool
+    @State private var pendingOwner: SessionHandle?
+    @AppStorage("memory.global.enabled") private var masterEnabled = true
+
+    var body: some View {
+        let owner = vm.r20SessionHandle
+        let policy = vm.r20MemoryPolicy
+        let toggle = Toggle(AppLocalized("memory_session_enabled"), isOn: Binding(
+            get: { masterEnabled && vm.r20MemoryPolicy.recallEnabled },
+            set: { value in
+                guard owner == vm.r20SessionHandle, masterEnabled else { return }
+                if vm.r20WillUsePrivateStorage {
+                    if value { pendingOwner = owner }
+                    else { vm.r21SetPrivateRecall(false, owner: owner) }
+                } else { vm.setSessionMemoryEnabled(value) }
+            }))
+        Group {
+            if compact { toggle.labelsHidden() } else { toggle }
+        }
+        .disabled(!masterEnabled || !policy.r20CanChangePreference || (policy.isEphemeral && vm.isProcessing))
+        .alert(R20UIStrings.text("仅为本次对话读取记忆？", "Read memories for this chat only?"),
+               isPresented: Binding(get: { pendingOwner != nil }, set: { if !$0 { pendingOwner = nil } }),
+               presenting: pendingOwner) { captured in
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(R20UIStrings.text("允许只读", "Allow read-only access")) {
+                vm.r21SetPrivateRecall(true, owner: captured)
+            }
+        } message: { _ in
+            Text(R20UIStrings.text("已有记忆可能随请求发给模型。本次对话不会写入长期记忆，也不改变其他对话的设置。", "Existing memories may be sent to the model. This chat will not write long-term memories or change other chats."))
+        }
+    }
+}
+
 extension MemoryPolicySnapshot {
     var r20CanChangePreference: Bool {
-        guard globalMemoryEnabled, !(isBurnEnabled && suppressMemoryForBurn) else { return false }
+        guard globalMemoryEnabled else { return false }
         switch mode {
-        case .disabled(.policyNotLoaded), .disabled(.expired), .disabled(.helperSession), .disabled(.globalDisabled), .disabled(.burnSuppression): return false
+        case .disabled(.policyNotLoaded), .disabled(.expired), .disabled(.helperSession), .disabled(.globalDisabled): return false
         default: return true
         }
     }

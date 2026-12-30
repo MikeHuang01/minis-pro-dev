@@ -596,8 +596,9 @@ check("shell execution uses terminal lease after tool permission/delay paths",
       && ishCommandSource.contains("executeCommandHoldingTerminalLease"))
 
 print("\n3. E4 per-job state wiring")
-check("shell tool publishes its tool-use id as the job id (task-local)",
-      concurrentToolsSource.contains("ShellToolTaskContext.$jobId.withValue(tu.id)")
+check("shell tool publishes its block-scoped job id, not the reusable provider id",
+      concurrentToolsSource.contains("ShellToolTaskContext.$jobId.withValue(tu.jobID)")
+      && !concurrentToolsSource.contains("ShellToolTaskContext.$jobId.withValue(tu.id)")
       && concurrentToolsSource.contains("try await executeCommand(command, timeout: timeout, lineCallback:"))
 check("runRaw begins a registry entry under the VM's own session id",
       ishCommandSource.contains("jobId: commandJobId, sessionId: self.sessionId, source: .ish")
@@ -606,7 +607,8 @@ check("pidCallback records spawn per job and kills a spawn-after-stop PID only",
       ishCommandSource.contains("var disposition = CommandTaskRegistry.shared.recordSpawn(taskKey, pid: pid)")
       && ishCommandSource.contains("if disposition == .accepted, Task.isCancelled {")
       && ishCommandSource.contains("if disposition == .killImmediately {")
-      && ishCommandSource.contains("ISHShellExecutor.killProcessGroup(pid)"))
+      && ishCommandSource.contains("ISHExecutionCoordinator.cancelExecution(executionId)")
+      && !ishCommandSource.contains("ISHShellExecutor.killProcessGroup(pid)"))
 check("runRaw finishes only its own entry on both success and throw",
       ishCommandSource.contains("CommandTaskRegistry.shared.finish(taskKey, state: .timedOut, exitCode: result.exitCode)")
       && ishCommandSource.contains("CommandTaskRegistry.shared.markAbandoned(taskKey)")
@@ -616,13 +618,15 @@ check("legacy runningCommandPid slot is projected from per-job live snapshots",
       && concurrentToolsSource.contains("func syncRunningCommandSlot()")
       && ishCommandSource.contains("self?.syncRunningCommandSlot()"))
 check("single-tool stop cancels the task and signals only that job's PID",
-      agentLoopSource.contains("_ = AIChatViewModel.stopShellJob(tu.id)")
+      agentLoopSource.contains("let jobID = tu.jobID")
+      && agentLoopSource.contains("_ = AIChatViewModel.stopShellJob(jobID)")
       && concurrentToolsSource.contains("nonisolated static func stopShellJob(_ jobId: String) -> Int")
       && concurrentToolsSource.contains("let targets = CommandTaskRegistry.shared.requestStop(jobId: jobId)"))
 check("single-job stop arms coordinator grace and abandon by jobId",
       coordinatorSource.contains("func armAbandon(jobId: String")
       && coordinatorSource.contains("jobId: String? = nil")
-      && concurrentToolsSource.contains("ISHExecutionCoordinator.armAbandon(jobId: jobId"))
+      && concurrentToolsSource.contains("ISHExecutionCoordinator.armAbandon(jobId: jobId, after: 0)")
+      && !concurrentToolsSource.contains("ISHShellExecutor.killProcessGroup(target.pid)"))
 check("batch stop still clears the legacy slot and closes registry entries for this VM",
       backgroundTaskSource.contains("CommandTaskRegistry.shared.requestStopAll(sessionId: sessionId)")
       && backgroundTaskSource.contains("runningCommandPids.removeAll()")

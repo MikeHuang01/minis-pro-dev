@@ -284,6 +284,14 @@ struct BurnSessionRecord: Codable, Equatable, Sendable {
     var policyRevision: UInt64
     var runID: String? = nil
 
+    // Per-live-chat consent only. Do not encode it or let it overwrite the
+    // ordinary chat preference (including on a draft mode round trip).
+    var readOnlyRecallOverride: Bool? = nil
+    private enum CodingKeys: String, CodingKey {
+        case rootID, handle, state, durationSeconds, lastActivityAt, idleSince, expiresAt
+        case reminderEnabled, suppressMemory, rawMemoryPreference, policyRevision, runID
+    }
+
     func isExpired(at now: Date) -> Bool {
         state == .purged || state == .closing || expiresAt.map { now >= $0 } ?? false
     }

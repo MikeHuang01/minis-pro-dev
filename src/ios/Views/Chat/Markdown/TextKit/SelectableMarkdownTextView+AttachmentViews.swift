@@ -328,6 +328,7 @@ extension SelectableMarkdownTextView {
                     }
                 } else if let codeBlock = attachment as? CodeBlockAttachment {
                     // Code block with same object identity (content unchanged) — just track for future reuse
+                    if existingView is ReplyCardHost { existingView.frame.size.width = boundingRect.width }
                     codeBlockViewCache[codeBlock.blockIndex] = existingView
                 } else if let tableAttach = attachment as? TableAttachment {
                     // In-place content update during streaming markdown: the
@@ -417,7 +418,9 @@ extension SelectableMarkdownTextView {
             } else if let codeBlock = attachment as? CodeBlockAttachment {
                 // New attachment object (content changed or first time).
                 // Try to reuse the previous view at the same index via updateExistingView.
-                if let previousView = codeBlockViewCache[codeBlock.blockIndex] {
+                if let card = codeBlock.replyCard {
+                    view = ReplyCardHost(card, width: boundingRect.width, attachment: codeBlock)
+                } else if let previousView = codeBlockViewCache[codeBlock.blockIndex], !(previousView is ReplyCardHost) {
                     codeBlock.updateExistingView(previousView)
                     view = previousView
                     // Trust the height computed by updateExistingView from the

@@ -54,6 +54,54 @@ func percentEncodePathSegmentIdempotent(_ seg: String) -> String {
 
 // MARK: - Minis URL Resolution (bridged from AIChatView)
 
+/// Memoize only a first-choice session hit. A cached fallback (including
+/// double-decoded paths) could mask a newly created higher-priority file.
+/// NSCache synchronizes access; values contain no file contents or handles.
+private final class MinisLinkResolutionCache: @unchecked Sendable {
+    static let shared = MinisLinkResolutionCache()
+    private struct Version: Equatable {
+        let path: String
+        let inode: UInt64
+        let size: UInt64
+        let modified: Date
+
+        init?(_ candidate: URL) {
+            let real = candidate.resolvingSymlinksInPath()
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: real.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let inode = attrs[.systemFileNumber] as? NSNumber,
+                  let size = attrs[.size] as? NSNumber,
+                  let modified = attrs[.modificationDate] as? Date else { return nil }
+            self.path = real.path
+            self.inode = inode.uint64Value
+            self.size = size.uint64Value
+            self.modified = modified
+        }
+    }
+    private final class Entry {
+        let url: URL
+        let version: Version
+        init(url: URL, version: Version) { self.url = url; self.version = version }
+    }
+    private let entries = NSCache<NSString, Entry>()
+    private init() { entries.countLimit = 128; entries.totalCostLimit = 256 * 1024 }
+
+    func lookup(_ key: NSString) -> URL? {
+        guard let entry = entries.object(forKey: key) else { return nil }
+        guard let version = Version(entry.url), version == entry.version else {
+            entries.removeObject(forKey: key)
+            return nil
+        }
+        return entry.url
+    }
+
+    func remember(_ url: URL, key: NSString) {
+        guard let version = Version(url) else { return }
+        entries.setObject(Entry(url: url, version: version), forKey: key,
+                          cost: key.length * 2 + url.absoluteString.utf8.count + version.path.utf8.count)
+    }
+}
+
 /// Resolves a `minis://` URL to a local file URL.
 /// Keeps resolution behavior aligned with AIChatView's minis resolver.
 func resolveMinisFileURLForNativeText(url: URL) -> URL? {
@@ -68,25 +116,25 @@ func resolveMinisFileURLForNativeText(url: URL) -> URL? {
     // one (the inline-markdown image resolver) was the remaining single-decode
     // holdout, so double-encoded non-ASCII inline image names still failed here.
     // [T-ios-file-preview-stale-cache, completing T-fix-double-encoding 2026-06-01]
+    let sessionBase = AIChatViewModel.activeSessionId.map {
+        AIChatViewModel.minisPersistentBase.appendingPathComponent($0, isDirectory: true)
+    }
+    let cacheKey = sessionBase.map { ($0.absoluteString + "\u{0}" + url.absoluteString) as NSString }
+    if let cacheKey, let cached = MinisLinkResolutionCache.shared.lookup(cacheKey) { return cached }
     let subPaths = MinisURLPathDecoding.subPathCandidates(for: url)
-    imgLogger.info("[MinisImage][Resolve] BEGIN url=\(url.absoluteString) host=\(host) subPaths=\(subPaths) activeSession=\(AIChatViewModel.activeSessionId ?? "nil")")
     let fm = FileManager.default
 
     // Primary: active session persistent storage
-    if let sid = AIChatViewModel.activeSessionId {
-        for subPath in subPaths {
-            let persistURL = AIChatViewModel.minisPersistentBase
-                .appendingPathComponent(sid, isDirectory: true)
+    if let sessionBase, let cacheKey {
+        for (index, subPath) in subPaths.enumerated() {
+            let persistURL = sessionBase
                 .appendingPathComponent(host, isDirectory: true)
                 .appendingPathComponent(subPath)
-            imgLogger.info("[MinisImage][Resolve] checking session path=\(persistURL.path)")
             if fm.fileExists(atPath: persistURL.path) {
-                let size = (try? fm.attributesOfItem(atPath: persistURL.path)[.size] as? Int64) ?? -1
-                imgLogger.info("[MinisImage][Resolve] FOUND in active session=\(sid) path=\(persistURL.path) size=\(size)")
+                if index == 0 { MinisLinkResolutionCache.shared.remember(persistURL, key: cacheKey) }
                 return persistURL
             }
         }
-        imgLogger.info("[MinisImage][Resolve] NOT in active session=\(sid)")
     } else {
         imgLogger.info("[MinisImage][Resolve] no active session — skipping session lookup")
     }

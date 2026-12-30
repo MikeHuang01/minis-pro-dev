@@ -1085,57 +1085,8 @@ enum ChatStoreSyncHydrators {
 
     // MARK: - Memory Daily (per-day log, Set Union merge)
 
-    /// Lightweight entry parsed from a daily log block delimited by <!-- timestamp -->.
-    private struct MemoryEntry: Codable, Equatable {
-        let timestamp: String   // "YYYY-MM-DD HH:mm:ss" — dedup key
-        let content: String     // block body (everything after the <!-- --> line)
-    }
-
-    /// Parse a daily log file into its constituent MemoryEntry blocks.
-    /// Splits on "<!-- " prefix lines (used as block boundaries by executeMemoryWrite).
-    private static func parseMemoryEntries(from text: String) -> [MemoryEntry] {
-        let lines = text.components(separatedBy: "\n")
-        var entries: [MemoryEntry] = []
-        var currentTimestamp: String? = nil
-        var currentLines: [String] = []
-
-        for line in lines {
-            if line.hasPrefix("<!-- "), line.hasSuffix(" -->") {
-                // Flush previous block
-                if let ts = currentTimestamp {
-                    let body = currentLines.joined(separator: "\n")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !body.isEmpty {
-                        entries.append(MemoryEntry(timestamp: ts, content: body))
-                    }
-                }
-                // Start new block — extract timestamp between "<!-- " and " -->"
-                let inner = String(line.dropFirst(5).dropLast(4))
-                currentTimestamp = inner
-                currentLines = []
-            } else {
-                currentLines.append(line)
-            }
-        }
-        // Flush last block
-        if let ts = currentTimestamp {
-            let body = currentLines.joined(separator: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !body.isEmpty {
-                entries.append(MemoryEntry(timestamp: ts, content: body))
-            }
-        }
-        return entries
-    }
-
-    /// Serialise a list of MemoryEntry back into daily log file format (newest first).
-    private static func serialiseMemoryEntries(_ entries: [MemoryEntry]) -> String {
-        let sorted = entries.sorted { $0.timestamp > $1.timestamp }
-        return sorted.map { "<!-- \($0.timestamp) -->\n\($0.content)\n" }
-                     .joined(separator: "\n")
-    }
-
     private static func buildMemoryDaily(dateKey: String) async -> PortableRecord? {
+        guard R20DailyMemory.validDay(dateKey) else { return nil }
         // Only sync last 30 days
         let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd"
@@ -1145,31 +1096,29 @@ enum ChatStoreSyncHydrators {
 
         let url = AIChatViewModel.minisMemoryPersistentDir
                     .appendingPathComponent("\(dateKey).md")
-        guard let text = try? String(contentsOf: url, encoding: .utf8),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let version = try? MemoryRepository.fileVersion(url),
+              let text = try? MemoryRepository.shared.read(at: url),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (try? MemoryRepository.fileVersion(url)) == version
         else { return nil }
 
-        let entries = parseMemoryEntries(from: text)
+        let entries = R20DailyMemory.wireEntries(from: text)
         guard !entries.isEmpty else { return nil }
 
         guard let jsonData = try? JSONEncoder().encode(entries),
               let jsonStr = String(data: jsonData, encoding: .utf8) else { return nil }
 
-        let mtime: Date = {
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-               let d = attrs[.modificationDate] as? Date { return d }
-            return Date()
-        }()
-
+        let mtime = Date(timeIntervalSince1970: version.modificationTime)
         let synced = SyncedMemoryDaily(id: dateKey, entriesJson: jsonStr, updatedAt: mtime)
         return SyncableTypeRegistry.shared.metadata(for: "MemoryDailyV2")?.buildPortable(synced)
     }
 
     private static func mergeMemoryDaily(record: PortableRecord) async {
         guard let dateKey = stringField(record, "dateKey"),
+              R20DailyMemory.validDay(dateKey),
               let entriesJson = stringField(record, "entriesJson"),
               let remoteEntries = try? JSONDecoder().decode(
-                  [MemoryEntry].self, from: Data(entriesJson.utf8))
+                  [R20DailyMemory.WireEntry].self, from: Data(entriesJson.utf8))
         else {
             logger.warning("[SyncCore] mergeMemoryDaily: missing or unparseable fields")
             return
@@ -1177,63 +1126,11 @@ enum ChatStoreSyncHydrators {
 
         let url = AIChatViewModel.minisMemoryPersistentDir
                     .appendingPathComponent("\(dateKey).md")
-        let fm = FileManager.default
-
-        // Read existing local entries
-        var localEntries: [MemoryEntry] = []
-        if fm.fileExists(atPath: url.path),
-           let localText = try? String(contentsOf: url, encoding: .utf8) {
-            localEntries = parseMemoryEntries(from: localText)
-        }
-
-        // Set Union by timestamp key.
-        // - Same timestamp + same content → idempotent (skip).
-        // - Same timestamp + different content → keep BOTH as independent
-        //   entries, with the remote one stored under a content-hashed
-        //   suffix key so it doesn't collide with the local one. The
-        //   serialised file will show both as separate `<!-- ts -->` blocks
-        //   sharing the same timestamp (effectively "append the conflicting
-        //   block to the end" once sorted). Hashing the content makes the
-        //   suffix deterministic — re-merging the same pair never produces
-        //   a third copy, so the file can't grow on each sync round.
-        var merged: [String: MemoryEntry] = [:]
-        for e in localEntries { merged[e.timestamp] = e }
-        for e in remoteEntries {
-            if let existing = merged[e.timestamp] {
-                if existing.content != e.content {
-                    // Conflict: deterministic suffix from content hash.
-                    let hashSuffix = String(abs(e.content.hashValue) % 100_000_000)
-                    let conflictKey = "\(e.timestamp)#\(hashSuffix)"
-                    if merged[conflictKey] == nil {
-                        merged[conflictKey] = e
-                        logger.warning("[SyncCore] mergeMemoryDaily: same-timestamp conflict at \(e.timestamp), kept both as separate entries")
-                    }
-                    // else: this exact remote variant already merged in
-                    // — idempotent, no-op (prevents file growth on re-sync)
-                }
-                // else: identical content, idempotent — no-op
-            } else {
-                merged[e.timestamp] = e   // new entry from remote
-            }
-        }
-
-        let newCount = merged.count - localEntries.count
-        // [T-icloud-local-edit-clobber] Union added nothing → don't rewrite.
-        // The rewrite would bump the file mtime, the dirty scanner would
-        // re-push the (unchanged) day, and every peer's apply would do the
-        // same — a perpetual cross-device echo of identical content. The
-        // union can only grow, so equal counts means no new entries.
-        if newCount == 0, fm.fileExists(atPath: url.path) {
-            return
-        }
-        let allEntries = Array(merged.values)
-        let newText = serialiseMemoryEntries(allEntries)
-
-        try? fm.createDirectory(at: url.deletingLastPathComponent(),
-                                 withIntermediateDirectories: true)
+        // Use the same serialized read/merge/replace as local extraction.
+        // Timestamp alone is not an identity; preserve same-second entries and
+        // hand-written preambles, and avoid rewriting a cloud echo.
         do {
-            try newText.write(to: url, atomically: true, encoding: .utf8)
-            logger.info("[SyncCore] applied MemoryDailyV2 dateKey=\(dateKey) totalEntries=\(allEntries.count) newFromRemote=\(newCount)")
+            guard try MemoryRepository.shared.mergeDaily(at: url, dateKey: dateKey, incoming: remoteEntries) else { return }
             NotificationCenter.default.post(name: .memoryFilesDidChange, object: nil)
         } catch {
             logger.error("[SyncCore] mergeMemoryDaily write failed: \(error)")

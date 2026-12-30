@@ -1150,6 +1150,9 @@ final class ProviderConfigStore: ObservableObject {
             if hasManualToken || instance.providerType.oauthSupportsModelDiscovery {
                 Task { await refreshModels(for: instance) }
             }
+        } else if Self.hasElevenLabsCatalog(instance) {
+            // The account catalog, not the static template, owns this list.
+            Task { await refreshModels(for: instance) }
         } else if !VoiceProviderTemplate.mockEntries(for: instance).isEmpty {
             let mock = VoiceProviderTemplate.mockEntries(for: instance)
             config.modelEntries.append(contentsOf: mock)
@@ -1174,6 +1177,8 @@ final class ProviderConfigStore: ObservableObject {
         var changed = false
         for instance in config.instances {
             guard let tpl = VoiceProviderTemplate.template(forBaseURL: instance.effectiveCustomBaseURL) else { continue }
+            // Never remove fetched account voices or reinsert sample voices at launch.
+            if Self.hasElevenLabsCatalog(instance) { continue }
             let templateById = Dictionary(tpl.mockModels.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             let templateIds = Set(templateById.keys)
             let existingIds = Set(config.modelEntries
@@ -2156,7 +2161,9 @@ final class ProviderConfigStore: ObservableObject {
         // absent from the refreshed list, (b) audio-modality, and (c) a member of
         // this instance's voice template mockModels — so we only protect genuine
         // template seeds, not stray audio entries.
-        if let tpl = VoiceProviderTemplate.template(forBaseURL: config.instances.first(where: { $0.id == instanceId })?.effectiveCustomBaseURL) {
+        if let instance = config.instances.first(where: { $0.id == instanceId }),
+           !Self.hasElevenLabsCatalog(instance),
+           let tpl = VoiceProviderTemplate.template(forBaseURL: instance.effectiveCustomBaseURL) {
             let templateVoiceIds = Set(tpl.mockModels
                 .filter { ($0.modalityOverride ?? []).contains(.audioInput) || ($0.modalityOverride ?? []).contains(.audioOutput) }
                 .map { $0.id })
@@ -3571,7 +3578,63 @@ final class ProviderConfigStore: ObservableObject {
         }
     }
 
+    private static func hasElevenLabsCatalog(_ instance: ProviderInstance) -> Bool {
+        guard instance.providerType == .openAI, instance.credentialType == .apiKey,
+              let raw = instance.effectiveCustomBaseURL, let url = URL(string: raw),
+              url.scheme?.lowercased() == "https", url.host?.lowercased() == "api.elevenlabs.io",
+              url.port == nil || url.port == 443, url.user == nil, url.password == nil else { return false }
+        return ["", "/", "/v1", "/v1/", "/v2", "/v2/"].contains(url.path)
+    }
+
+    private struct AccountVoicesPage: Decodable {
+        struct Voice: Decodable { let voice_id: String; let name: String }
+        let voices: [Voice]
+        let has_more: Bool
+        let next_page_token: String?
+    }
+
+    // A partial catalog must never mark the remaining voices absent. Do not
+    // forward credentials or account-specific voice names to a fallback API.
+    private nonisolated static func accountVoices(key: String) async throws -> [LLMModel] {
+        var token: String?
+        var seenTokens = Set<String>()
+        var ids = Set<String>()
+        var result = [LLMModel]()
+        let session = NetworkSessionFactory.plain()
+        for _ in 0..<100 {
+            try Task.checkCancellation()
+            var parts = URLComponents()
+            parts.scheme = "https"
+            parts.host = "api.elevenlabs.io"
+            parts.path = "/v2/voices"
+            var query = [URLQueryItem(name: "page_size", value: "100")]
+            if let token { query.append(URLQueryItem(name: "next_page_token", value: token)) }
+            parts.queryItems = query
+            guard let url = parts.url else { throw URLError(.badURL) }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+            request.setValue(key, forHTTPHeaderField: "xi-api-key")
+            request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+            let (bytes, response) = try await session.compat14Data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  bytes.count <= 16 * 1_024 * 1_024 else { throw URLError(.badServerResponse) }
+            let page = try JSONDecoder().decode(AccountVoicesPage.self, from: bytes)
+            for voice in page.voices where !voice.voice_id.isEmpty && ids.insert(voice.voice_id).inserted {
+                result.append(LLMModel(id: voice.voice_id, displayName: voice.name, provider: "elevenlabs", modalityOverride: .audioOutput))
+            }
+            if !page.has_more { return result }
+            guard let next = page.next_page_token, !next.isEmpty, seenTokens.insert(next).inserted else {
+                throw URLError(.cannotParseResponse)
+            }
+            token = next
+        }
+        throw URLError(.dataLengthExceedsMaximum)
+    }
+
     private static func fetchModelsForInstanceUnrouted(_ instance: ProviderInstance, forceRefresh: Bool) async throws -> [LLMModel] {
+        if hasElevenLabsCatalog(instance) {
+            guard let key = modelFetchAPIKey(for: instance), !key.isEmpty else { throw ModelRefreshError.noCredential }
+            return try await accountVoices(key: key)
+        }
         let customBase = instance.effectiveCustomBaseURL
         let appendV1 = instance.appendV1Suffix
         // Custom UA only for custom-base OpenAI/Anthropic-compat instances (proxy/relay);
@@ -3801,6 +3864,11 @@ final class ProviderConfigStore: ObservableObject {
     /// Fetch models from the provider API, falling back to models.dev when the API
     /// returns an empty list or fails (e.g. custom base URL without /v1/models support).
     static func fetchModelsWithFallback(_ instance: ProviderInstance, forceRefresh: Bool = false) async throws -> ModelFetchResult {
+        if hasElevenLabsCatalog(instance) {
+            let voices = try await fetchModelsForInstance(instance, forceRefresh: forceRefresh)
+            guard !voices.isEmpty else { throw URLError(.zeroByteResource) }
+            return ModelFetchResult(models: voices, source: "api", warnings: [])
+        }
         var warnings: [String] = []
         let isThirdParty = isThirdPartyOpenAICompat(instance)
         // [T-ios-model-refresh-visible] Why the provider's own list is not

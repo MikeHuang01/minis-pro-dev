@@ -2,6 +2,26 @@ import SwiftUI
 
 private let pickerLog = AppLogger(category: "ModelPicker")
 
+@MainActor
+extension ProviderConfigStore {
+    /// Only the two chat pickers use this projection. A shared primary/sub
+    /// group remains selectable; never infer a group's role from its name.
+    var conversationModelGroups: [ModelGroup] {
+        let search = WebSearchSettings.source
+        let vision = visionGroupId
+        let primary = defaultPrimaryGroupId, sub = defaultSubGroupId
+        return modelGroups.filter { group in
+            if group.id == primary || group.id == sub { return true }
+            if group.id == vision || (search != "follow" && group.id == search) { return false }
+            // Pro has no separate image-output slot. Exclude only a dedicated
+            // image group; a mixed group keeps its text-capable candidates.
+            return group.memberEntryIds.isEmpty || !group.memberEntryIds.allSatisfy {
+                entry(for: $0)?.model.modalityOverride?.contains(.imageOutput) == true
+            }
+        }
+    }
+}
+
 /// In-session model picker — thin wrapper around `UnifiedModelPicker` that adds
 /// session binding logic and the non-text-output confirmation alert.
 struct SessionModelPicker: View {
@@ -50,6 +70,7 @@ struct SessionModelPicker: View {
             title: "Choose Model",
             mode: .single,
             groupScope: .all,
+            conversationGroupsOnly: true,
             dismissOnSelect: false,
             showsCurrentModelLocator: true,
             currentEntryId: { [self] in currentEntryId },
@@ -395,6 +416,7 @@ struct ComposerModelSheet: View {
     }
 
     var body: some View {
+        let chatGroups = store.conversationModelGroups
         CompatNavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
@@ -403,14 +425,14 @@ struct ComposerModelSheet: View {
                             row(title: entry.model.displayName,
                                 subtitle: store.instance(for: entry.providerInstanceId)?.label ?? "",
                                 checked: true) { }
-                            if !store.modelGroups.isEmpty { Divider().padding(.leading, 20) }
+                            if !chatGroups.isEmpty { Divider().padding(.leading, 20) }
                         }
-                        ForEach(Array(store.modelGroups.enumerated()), id: \.element.id) { index, group in
+                        ForEach(Array(chatGroups.enumerated()), id: \.element.id) { index, group in
                             row(title: group.name, subtitle: detail(for: group),
                                 checked: directEntry == nil && group.id == currentGroupId) {
                                 select(group)
                             }
-                            if index < store.modelGroups.count - 1 { Divider().padding(.leading, 20) }
+                            if index < chatGroups.count - 1 { Divider().padding(.leading, 20) }
                         }
                     }
                     if !availableLevels.isEmpty {

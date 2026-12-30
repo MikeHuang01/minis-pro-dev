@@ -144,9 +144,6 @@ extension AIChatViewModel {
         // waits cancels that question (dismissed, superseded_by_user_message)
         // and the message becomes the next turn. Job / programmatic prompts
         // (silent or deferred) are not the user answering and leave it alone.
-        if !silent && !deferUntilIdle {
-            supersedePendingUserAsk()
-        }
         let pendingAttachments = attachments
         // [T-paste-live-bubble-card] Same birth-time card plan as send(): the
         // queued bubble keeps the [Pasted#N] literal in its text and is born
@@ -156,6 +153,10 @@ extension AIChatViewModel {
         var prompt = QueuedPrompt(text: text, attachments: pendingAttachments,
                                   pastePlan: pastePlanned.plan)
         prompt.deferUntilIdle = deferUntilIdle
+        if usingComposer && !silent && !deferUntilIdle {
+            guard commitComposerPrompt(&prompt) else { return }
+            supersedePendingUserAsk()
+        }
         promptQueue.append(prompt)
         // Show in chat immediately with queued styling
         let chatMsg = ChatMessage(role: .user, content: text, isQueued: true)
@@ -170,15 +171,14 @@ extension AIChatViewModel {
         if usingComposer { inputText = "" }
         attachments = []
         logger.info("Enqueued prompt (\(text.count)ch, \(pendingAttachments.count) attachments), queue size=\(self.promptQueue.count)")
-        // [T-ios-queued-candidate-not-onscreen] Log the queued candidate text
-        // (prefix 100) + a queue/messages snapshot so we can later correlate a
-        // queued send against whether it ever rendered.
-        logger.info("📋[QueueDiag] ENQUEUE candidate id=\(prompt.id.uuidString.prefix(8)) text(prefix100)=\"\(text.prefix(100))\"")
-        dumpQueueSnapshot("after-enqueue")
     }
 
     /// Remove a queued prompt by ID and its corresponding chat message.
     func removeQueuedPrompt(id: UUID) {
+        guard ComposerOutbox.discard(promptQueue.filter { $0.id == id }) else {
+            r20PolicyNotice = "未能撤回排队消息，请重试。"
+            return
+        }
         promptQueue.removeAll { $0.id == id }
         messages.removeAll { $0.queuedPromptId == id }
     }
@@ -187,8 +187,7 @@ extension AIChatViewModel {
     func withdrawQueuedMessage(_ messageId: UUID) {
         guard let msg = messages.first(where: { $0.id == messageId }), msg.isQueued,
               let promptId = msg.queuedPromptId else { return }
-        promptQueue.removeAll { $0.id == promptId }
-        messages.removeAll { $0.id == messageId }
+        removeQueuedPrompt(id: promptId)
         logger.info("Withdrew queued message, queue size=\(self.promptQueue.count)")
     }
 

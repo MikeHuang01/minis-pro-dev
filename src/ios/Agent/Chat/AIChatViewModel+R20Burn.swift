@@ -123,9 +123,10 @@ extension AIChatViewModel {
                 var record = BurnSessionRecord(
                     rootID: draftID, handle: handle, state: .draft, durationSeconds: r20BurnDurationSeconds,
                     lastActivityAt: Date(), idleSince: nil, expiresAt: nil,
-                    reminderEnabled: preferences.remindDayBefore, suppressMemory: preferences.suppressMemory,
+                    reminderEnabled: preferences.remindDayBefore, suppressMemory: r20BurnRecord?.suppressMemory ?? preferences.suppressMemory,
                     rawMemoryPreference: sessionMemoryEnabled, policyRevision: r20PolicyRevision
                 )
+                record.readOnlyRecallOverride = r20BurnRecord?.readOnlyRecallOverride
                 guard record.acceptSend(at: Date()), let deadline = record.expiresAt else { return false }
                 r20PendingSend = R20PendingSend(
                     handle: handle, previousRecord: nil, previousDeadline: nil,
@@ -149,6 +150,7 @@ extension AIChatViewModel {
                                         enteredAt: updated.lastActivityAt)
         r20BurnRecord = updated
         r20BurnDeadline = updated.expiresAt
+        r20ScheduleBurnReminder(record: nil)
         r20IsSending = true
         return true
     }
@@ -202,6 +204,7 @@ extension AIChatViewModel {
                             self.r20BurnRecord?.expiresAt = deadline
                             self.r20BurnRecord?.state = .idle
                             self.r20BurnRecord?.idleSince = Date()
+                            self.r20ScheduleBurnReminder(record: self.r20BurnRecord)
                         }
                     } catch {
                         // Expiry or a failed authorization stays closed; the
@@ -268,9 +271,13 @@ extension AIChatViewModel {
     /// the validated ephemeral root. A failed removal stays fenced and pending.
     @discardableResult
     func r20BurnNow() async -> Bool {
-        guard r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
+        guard !r21PurgeInProgress, r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
         let handle = r20SessionHandle
         guard handle.isEphemeral else { return false }
+        r21PurgeInProgress = true
+        defer { r21PurgeInProgress = false }
+        let animate = UIApplication.shared.applicationState == .active && !UIAccessibility.isReduceMotionEnabled
+        let started = ProcessInfo.processInfo.systemUptime
         r20DeadlineWatcher?.cancel()
         r20DeadlineWatcher = nil
         if r20BurnRecord?.handle == handle { r20BurnRecord?.state = .closing }
@@ -293,8 +300,17 @@ extension AIChatViewModel {
         r20EphemeralRunGeneration = 0
         r20InvalidateFrozenPromptForPolicy()
         r20ScheduleBurnReminder(record: nil)
+        AgentJobRegistry.shared.cancelAll(parent: handle.id, reason: "expired")
+        AgentJobRegistry.shared.cancelAll(session: handle.id, reason: "expired")
         do {
             _ = try await store.requestDeletion(handle, reason: .deleted)
+            // The data is fenced and purged first. Never animate a cached transcript.
+            let remaining = 0.62 - (ProcessInfo.processInfo.systemUptime - started)
+            if animate && remaining > 0 {
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { c.resume() }
+                }
+            }
             guard self.sessionId == handle.id || self.sessionId == nil else { return false }
             r20BurnEnabled = false
             r20BurnRecord = nil
@@ -315,38 +331,36 @@ extension AIChatViewModel {
         }
     }
 
-    /// Monotonic deadline enforcement for a live private VM. The loop observes
-    /// the wall clock on every wake, tolerates suspension/clock jumps, and
-    /// revokes local presentation through the same fenced r20BurnNow path used
-    /// by the explicit Burn button. It is cancelled when the conversation is
-    /// aborted or purged.
+    /// One cancellable wait per changed deadline; no periodic polling or retained VM.
     func r20EnsureDeadlineWatcher() {
-        guard r20Domain == .ephemeral, r20BurnDeadline != nil else { return }
-        guard r20DeadlineWatcher == nil else { return }
+        r20DeadlineWatcher?.cancel()
+        r20DeadlineWatcher = nil
+        guard r20Domain == .ephemeral, let deadline = r20BurnDeadline else { return }
+        let handle = r20SessionHandle
         r20DeadlineWatcher = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let now = Date()
-                guard let deadline = self.r20BurnDeadline else {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    continue
-                }
-                if now >= deadline {
-                    _ = await self.r20BurnNow()
-                    return
-                }
-                let seconds = min(1.0, max(0.05, deadline.timeIntervalSince(now)))
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            let delay = max(0, min(31536000, deadline.timeIntervalSinceNow))
+            do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.r20SessionHandle == handle,
+                  self.r20BurnDeadline == deadline else { return }
+            self.r20DeadlineWatcher = nil
+            if Date() < deadline {
+                self.r20EnsureDeadlineWatcher()
+            } else {
+                _ = await self.r20BurnNow()
             }
         }
     }
 
-    /// One absolute local notification for the nearest private deadline. Never
+    /// One anonymous local notification per private root. Never
     /// uses the notification as a deletion executor and never writes a title,
     /// model name or message body into its content.
     func r20ScheduleBurnReminder(record: BurnSessionRecord?) {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [r20BurnNotificationIdentifier])
+        let identifier = "r21.burn." + (record?.rootID ?? r20BurnRecord?.rootID ?? r20DraftIdentity)
+        let removing = [identifier, "r20.burn.deadline"]
+        center.removePendingNotificationRequests(withIdentifiers: removing)
+        center.removeDeliveredNotifications(withIdentifiers: removing)
         guard let record, record.reminderEnabled, let expires = record.expiresAt,
               let fire = BurnDeadlinePolicy.reminderDate(expiresAt: expires, now: Date()) else { return }
         let seconds = fire.timeIntervalSinceNow
@@ -354,19 +368,19 @@ extension AIChatViewModel {
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
             guard allowed else { return }
             Task { @MainActor in
-                guard self?.r20BurnDeadline == expires else { return }
+                guard let self, self.r20BurnRecord?.handle == record.handle,
+                      self.r20BurnDeadline == expires, self.r20BurnRecord?.state == .idle,
+                      fire.timeIntervalSinceNow > 1 else { return }
                 let content = UNMutableNotificationContent()
                 content.title = AppLocalized("A private conversation is about to expire")
                 content.body = AppLocalized("Open Minis to review it before it is deleted from this device.")
                 content.userInfo = ["r20ExpiresAt": expires.timeIntervalSince1970]
-                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, seconds), repeats: false)
-                center.add(UNNotificationRequest(identifier: self?.r20BurnNotificationIdentifier ?? "r20.burn.deadline",
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, fire.timeIntervalSinceNow), repeats: false)
+                center.add(UNNotificationRequest(identifier: identifier,
                                                 content: content, trigger: trigger))
             }
         }
     }
-
-    private var r20BurnNotificationIdentifier: String { "r20.burn.deadline" }
 
     /// Update only the lifecycle-owned expiry for a running session. Reading,
     /// typing, scrolling and model progress never call this method.

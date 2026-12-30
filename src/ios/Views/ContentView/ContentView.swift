@@ -67,6 +67,47 @@
 
 import SwiftUI
 
+private struct ConfirmedCrashNotice: View {
+    let eligible: Bool
+    @State private var prompt = false
+    @State private var preview = false
+    @State private var sharing = false
+    @State private var summary = ""
+
+    var body: some View {
+        Color.clear.compatTask(id: eligible) { @MainActor in
+            guard eligible else { return }
+            do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
+            guard !Task.isCancelled, UIApplication.shared.applicationState == .active,
+                  let count = CrashReporter.claimCrashNotice() else { return }
+            // Construct from an allow-list only. No report, log, path, identifier
+            // or temporary export file is handed to the activity controller.
+            summary = "Minis · iOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)\n过去一小时确认的崩溃次数：\(count)"
+            prompt = true
+        }
+        .alert(isPresented: $prompt) {
+            Alert(title: Text("过去一小时内多次崩溃"), message: Text("要预览匿名摘要吗？不会自动上传。"),
+                  primaryButton: .default(Text("预览摘要")) { preview = true },
+                  secondaryButton: .cancel(Text("暂不分享")))
+        }
+        .sheet(isPresented: $preview) {
+            VStack(spacing: 24) {
+                Text(summary)
+                Button("系统分享") { sharing = true }
+                Button("取消") { preview = false }
+            }.padding().sheet(isPresented: $sharing) { CrashSummaryActivity(summary: summary) }
+        }
+    }
+}
+
+private struct CrashSummaryActivity: UIViewControllerRepresentable {
+    let summary: String
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        MinisSharePolicy.controller(items: [summary])
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
 extension Notification.Name {
     static let rootfsMaintenanceExited = Notification.Name("rootfsMaintenanceExited")
 }
@@ -862,6 +903,7 @@ struct ContentView: View {
             consumedQuickActionTrigger = newValue
             handleNewChatRequest()
         }
+        .background(ConfirmedCrashNotice(eligible: scenePhase == .active && activeToolSheet == nil && !rootfsMaintenance.isActive))
         .onReceive(QuickActionWorkflow.shared.$state) { newState in
             guard !rootfsMaintenance.isActive else { return }
             // Workflow advanced to pendingDispatch (either same-runloop

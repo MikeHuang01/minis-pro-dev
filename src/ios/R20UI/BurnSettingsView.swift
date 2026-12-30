@@ -46,6 +46,7 @@ struct BurnSettingsView: View {
 struct BurnDurationPicker: View {
     let value: TimeInterval
     var title = R20UIStrings.text("默认时长", "Default duration")
+    var valueColor: Color = .secondary
     let onSelect: (TimeInterval) -> Void
     @State private var editing = false
     @State private var minutes = ""
@@ -76,8 +77,8 @@ struct BurnDurationPicker: View {
             HStack {
                 Text(title).foregroundColor(.primary)
                 Spacer(minLength: 8)
-                Text(R20UIStrings.duration(value)).foregroundColor(.secondary)
-                Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundColor(.secondary)
+                Text(R20UIStrings.duration(value)).foregroundColor(valueColor)
+                Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundColor(valueColor)
             }
             .frame(minHeight: 44)
             .contentShape(Rectangle())

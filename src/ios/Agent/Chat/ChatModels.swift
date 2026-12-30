@@ -311,6 +311,7 @@ final class ChatMessage: Identifiable, ObservableObject {
 /// A user prompt queued while the agent is processing.
 struct QueuedPrompt: Identifiable {
     let id = UUID()
+    var outboxHandle: SessionHandle? = nil
     let text: String
     let attachments: [InputAttachment]
     let timestamp = Date()

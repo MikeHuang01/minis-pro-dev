@@ -187,7 +187,7 @@ check("the reason text is where the signature is mentioned",
 // The switch is a shortcut, never a second source of truth or a second sheet.
 let regionMeter = between(section, "struct RuntimeJITRegionUsageView: View {", "struct RuntimeJITProbeSnapshot")
 let regionMeterCode = code(regionMeter)
-let runtimeControl = between(section, "struct RuntimeJITToggle: View {", "struct LinuxRowAccessory: View {")
+let runtimeControl = between(section, "struct RuntimeJITToggle: View {", "struct LinuxActionStyle: ButtonStyle {")
 check("only Tools owns the runtime controls; AOJIT remains under RootFS",
       rootfsPage.contains("AOJITSettingsSection()") && !rootfsPage.contains("RuntimeJIT")
       && !rootfsPage.contains("LinuxAcceleration") && !rootfsPage.contains("agent.linux.acceleration.mode")
@@ -403,8 +403,10 @@ check("JIT support reads run away from UI and obsolete mode results cannot reque
 // uses the all-animations-off transaction. The chevron rotates one glyph.
 let disclosureAnimation = between(disclosure, "private func setExpanded(", "var body: some View {")
 let easedBranch = between(disclosure, "} else {", "var body: some View {")
-check("the final Form cell never swaps its corner mask or selects its entire expanded surface",
-      disclosure.contains("VStack(alignment: .leading, spacing: 0)")
+check("the disclosure keeps its header separate from the resizing Form detail row",
+      disclosure.contains("Group {\n            Button {")
+      && !disclosure.contains("VStack(alignment: .leading, spacing: 0)")
+      && disclosure.contains(".clipped()") && disclosure.contains(".transition(.opacity)")
       && disclosure.contains(".buttonStyle(LinuxActionStyle())")
       && disclosure.contains(".listRowInsets(LinuxActionStyle.insets)")
       && !disclosure.contains(".buttonStyle(.automatic)")
@@ -436,24 +438,25 @@ check("the disclosure's own state changes through one guarded entry point",
       && disclosure.contains("setExpanded(!showDeviceCapabilities)")
       && !disclosure.contains("showDeviceCapabilities.toggle()")
       && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 2)
-// [T-capabilities-feedback] Device capabilities rows that land asynchronously
-// fade/resize with the same ease and respect Reduce Motion.
+// [T-capabilities-feedback] Defer structural changes until the probe publishes
+// its first complete sample, and keep the previous sample during a refresh.
 let permissionsMotion = between(source("Views/Settings/OffloadPermissionSettingsView.swift"),
                                "struct LinuxDeviceCapabilities: View {", "private func entitlementLine")
-let deviceEase = ".animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device."
-check("device capability rows animate probe-driven changes with one ease and honour Reduce Motion",
+let deviceEase = ".animation(reduceMotion ? nil : .easeInOut(duration: 0.24),"
+check("device details reveal one complete probe result and honour Reduce Motion",
       permissionsMotion.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion")
-      && permissionsMotion.contains(deviceEase + "isProbing)")
-      && permissionsMotion.contains(deviceEase + "isJailbroken)")
-      && permissionsMotion.contains(deviceEase + "rootExecution)")
+      && permissionsMotion.components(separatedBy: deviceEase).count == 2
+      && permissionsMotion.contains("value: device.isJailbroken && !awaitingFirstSample)")
+      && permissionsMotion.contains("device.isProbing && device.rootExecution == nil")
       && permissionsMotion.contains("VStack(alignment: .leading, spacing: 0) {")
-      && permissionsMotion.contains("if device.isProbing && !device.isJailbroken {")
-      && permissionsMotion.contains("if device.isJailbroken {")
+      && permissionsMotion.contains("if awaitingFirstSample {")
+      && permissionsMotion.contains("if device.isJailbroken && !awaitingFirstSample {")
       && permissionsMotion.contains("if device.rootExecution == true {"))
 check("both mode selectors retain the native inline picker and checkmark",
       ["$accelMode", "$runEnvironment"].allSatisfy { selection in
-          let picker = between(settingsTools, "Picker(selection: " + selection + ")", ".labelsHidden()")
-          return picker.contains(".pickerStyle(.inline)") && !picker.contains("checkmark") && !picker.contains(".tint(")
+          let picker = between(settingsTools, "Picker(selection: " + selection + ")", ".tint(Color.accentColor)")
+          return picker.contains(".pickerStyle(.inline)") && picker.contains(".labelsHidden()")
+              && !picker.contains("checkmark") && !picker.contains(".tint(")
       })
 // [T-refresh-feedback] The disclosure chevron rotates one glyph inside the
 // same 24pt column; the JIT runtime row and AOJIT's awaiting-translation row
@@ -474,16 +477,19 @@ check("disclosure and refresh actions share the accessory column, with checking 
       && section.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.16)")
       && section.contains(".onDisappear { wasPressed = false }")
       && section.contains("angle += 360")
-      && section.contains(".animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: seenToken)")
-      && section.contains(".animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: pulsing)")
-      && section.contains("if reduced { pulsing = false; pulseGeneration &+= 1 }")
-      && permissions.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\", busy: device.isProbing)")
+      && section.contains("withAnimation(.easeInOut(duration: 0.45)) { angle += 360 }")
+      && section.contains("guard !reduceMotion else { return }")
+      && section.contains(".rotationEffect(.degrees(reduceMotion ? 0 : angle))")
+      && !section.contains("DispatchQueue.main.asyncAfter")
+      && permissions.contains("LinuxRefreshGlyph(token: refreshToken)")
+      && permissions.contains("guard !device.isProbing else { return }")
+      && permissions.contains("refreshToken &+= 1")
       && permissions.contains("Text(device.isProbing ? AppLocalized(\"Checking…\") : AppLocalized(\"Probe Again\"))")
       && permissions.contains(".buttonStyle(LinuxActionStyle())")
-      && permissions.contains("device.isProbing && !device.isJailbroken")
+      && permissionsMotion.contains("ProgressView().controlSize(.small)")
       && permissions.contains(".disabled(device.isProbing)")
       && permissions.contains("device.probe()") && permissions.contains("refreshSupport()")
-      && between(permissions, "Button {\n                    device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(LinuxActionStyle())"))
+      && between(permissions, "Button {\n                    guard !device.isProbing", ".disabled(device.isProbing)").contains(".buttonStyle(LinuxActionStyle())"))
 let aojitSource = source("Views/Rootfs/AOJITSettingsView.swift")
 let aojitModel = between(aojitSource, "final class AOJITSettingsModel: ObservableObject {", "func setEnabled(_ on: Bool)")
 let aojitRefresh = between(aojitSource, "func refreshRuntime() {", "/// Install the build the image was recorded from")

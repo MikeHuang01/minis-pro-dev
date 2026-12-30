@@ -39,8 +39,8 @@ typedef NS_ENUM(NSInteger, ISHShellExecutorError) {
 
 @end
 
-/// Line callback block: called for each line of output
-/// @param line The output line (without newline)
+/// Bounded, coalesced main-queue preview. Use the completion for the transcript.
+/// @param line Most recent output fragment (may contain line separators)
 /// @param isStdErr YES if from stderr, NO if from stdout
 typedef void (^ISHShellLineCallback)(NSString *line, BOOL isStdErr);
 
@@ -67,7 +67,27 @@ static const NSTimeInterval ISHShellPartialDispatchInterval = 1.0 / 12.0;
 /// @param result Execution result containing exit code and outputs
 typedef void (^ISHShellCompletionCallback)(ISHShellExecutionResult *result);
 
+/// One launch only. Cancellation before attachment is remembered; later
+/// cancellation is addressed to the original context, never a recycled PID.
+@interface ISHShellJobToken : NSObject
+- (NSString *)snapshot;
+- (void)stop;
+@end
+
 @interface ISHShellExecutor : NSObject
+
+/// Kernel hook only; task is an identity, never dereferenced asynchronously.
++ (void)observeExitOfTask:(const void *)task pid:(int)pid rawStatus:(int)rawStatus;
+
++ (int)executeExecutable:(NSString *)executable
+               arguments:(nullable NSArray<NSString *> *)arguments
+             environment:(nullable NSDictionary<NSString *, NSString *> *)environment
+               stdinData:(nullable NSData *)stdinData
+               fsContext:(uint64_t)fsContext
+                jobToken:(ISHShellJobToken *)jobToken
+            lineCallback:(nullable ISHShellLineCallback)lineCallback
+         partialCallback:(nullable ISHShellPartialCallback)partialCallback
+              completion:(nullable ISHShellCompletionCallback)completion;
 
 /// Execute a shell command with line-by-line output callback
 /// @param command Shell command to execute (will be passed to /bin/sh -c)

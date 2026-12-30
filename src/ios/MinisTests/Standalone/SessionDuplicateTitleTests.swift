@@ -159,12 +159,16 @@ check("title chosen from existing + reserved titles, localized word, all languag
       && dup.contains("untitledTitle: AppLocalized(\"Untitled\"))"))
 let pick = dup.range(of: "let dupTitle = SessionDuplicateTitle.make(")
 let reserve = dup.range(of: "reservedDuplicateTitles.insert(dupTitle)")
-let create = dup.range(of: "await store.createSession(modelId: session.modelId, title: dupTitle)")
-check("reserved before the next suspension point (createSession), released after it",
-      pick != nil && reserve != nil && create != nil && pick!.upperBound < reserve!.lowerBound
-      && reserve!.upperBound < create!.lowerBound
-      && !String(dup[reserve!.upperBound..<create!.lowerBound]).contains("await store.createSession(modelId: session.modelId, title: dupTitle)\n        let")
-      && dup.contains("reservedDuplicateTitles.remove(dupTitle)"))
+let snapshotLoad = dup.range(of: "await store.loadMessages(sessionId: sessionId)")
+let create = dup.range(of: "await store.createSessionChecked(modelId: session.modelId, title: dupTitle,")
+check("reserve before snapshot and checked creation; release even on failure",
+      pick != nil && reserve != nil && snapshotLoad != nil && create != nil && pick!.upperBound < reserve!.lowerBound
+      && reserve!.upperBound < snapshotLoad!.lowerBound && snapshotLoad!.upperBound < create!.lowerBound
+      && dup.contains("defer { reservedDuplicateTitles.remove(dupTitle) }"))
+check("copy starts hidden, inherits raw memory and publishes only after marker copy",
+      dup.contains("parentSessionId: sessionId, memoryEnabled: memory")
+      && (fork.range(of: "await store.insertCompactMarker(copy)")?.upperBound ?? fork.endIndex)
+        < (fork.range(of: "try await store.publishDuplicate(newSession.id, source: sessionId)")?.lowerBound ?? fork.startIndex))
 check("no await between choosing and reserving",
       pick != nil && reserve != nil && !String(dup[pick!.upperBound..<reserve!.lowerBound]).contains("await"))
 check("category still written with the final title",

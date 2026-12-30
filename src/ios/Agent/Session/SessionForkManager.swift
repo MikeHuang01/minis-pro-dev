@@ -1,7 +1,71 @@
 import Foundation
+import SQLite3
 import os.log
 
 private let logger = AppLogger(category: "SessionFork")
+
+private extension ChatStore {
+    // A staging child is absent from the home list. Publish it only after all
+    // media, replay metadata, marker anchors and session preferences are ready.
+    func publishDuplicate(_ id: String, source: String) throws {
+        guard let db, !isEphemeralStore else { throw R20StorageError.databaseClosed }
+        let stmt = try R20SQLite.prepare(db,
+            "UPDATE sessions SET parent_session_id = NULL WHERE id = ? AND parent_session_id = ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)",
+            operation: "publish duplicate")
+        guard r20BindText(stmt, 1, id) == SQLITE_OK, r20BindText(stmt, 2, source) == SQLITE_OK,
+              r20BindText(stmt, 3, source) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            throw R20StorageError.database("duplicate bind")
+        }
+        try R20SQLite.stepDone(stmt, db, operation: "publish duplicate")
+        guard sqlite3_changes(db) == 1 else { throw R20StorageError.sessionClosed }
+        invalidateSessionListCache()
+        _ = markDirty(recordType: "Session", recordId: id)
+        _ = scanAndMarkSessionFiles(sessionId: id)
+    }
+
+    func duplicateParts(_ parts: [ContentPart], from source: String, to target: String) throws -> [ContentPart] {
+        func copy(_ ref: MediaRef) throws -> MediaRef {
+            let path = try R20StoragePaths.safeRelativeComponents(ref.relativePath)
+            guard path.count >= 3, path.first == source,
+                  ["browser", "attachments", "images", PastePlaceholder.mediaSubdir].contains(path[1]) else {
+                throw R20StorageError.unsafePath("foreign media")
+            }
+            let relative = ([target] + path.dropFirst()).joined(separator: "/")
+            let input = try scopedMediaURL(relativePath: ref.relativePath)
+            let output = try scopedMediaURL(relativePath: relative)
+            var component = minisBaseURL
+            for leaf in path {
+                component.appendPathComponent(leaf)
+                if R20StoragePaths.isSymbolicLink(component) { throw R20StorageError.unsafePath("linked media") }
+            }
+            guard try input.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw R20StorageError.unsafePath("invalid media")
+            }
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: output.path) {
+                try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: input, to: output)
+            }
+            return MediaRef(id: ref.id, relativePath: relative, mimeType: ref.mimeType,
+                            originalFileName: ref.originalFileName,
+                            linuxPath: ref.linuxPath?.replacingOccurrences(of: "/\(source)/", with: "/\(target)/"))
+        }
+        return try parts.map { part in
+            switch part {
+            case .mediaRef(let ref): return .mediaRef(try copy(ref))
+            case .toolResult(let result):
+                let snapshot = try result.snapshot.map {
+                    ToolSnapshot(type: $0.type, text: $0.text, mediaRef: try $0.mediaRef.map(copy), duration: $0.duration)
+                }
+                return .toolResult(ToolResult(toolUseId: result.toolUseId, output: result.output,
+                    success: result.success, mediaRef: try result.mediaRef.map(copy), snapshot: snapshot,
+                    pageURL: result.pageURL, status: result.status))
+            default: return part
+            }
+        }
+    }
+}
 
 /// Handles forking remote sessions (deep copy) and copying remote skills/memories to local device.
 @MainActor
@@ -71,8 +135,8 @@ final class SessionForkManager {
     // MARK: - Duplicate Local Session
 
     /// Copy local replay metadata verbatim, never adopt the current provider.
-    static func localCopy(of msg: RawMessage, id: String, sessionId: String) -> RawMessage {
-        RawMessage(id: id, sessionId: sessionId, role: msg.role, parts: msg.parts,
+    static func localCopy(of msg: RawMessage, id: String, sessionId: String, parts: [ContentPart]? = nil) -> RawMessage {
+        RawMessage(id: id, sessionId: sessionId, role: msg.role, parts: parts ?? msg.parts,
                    createdAt: msg.createdAt, tokenUsage: msg.tokenUsage,
                    reasoningContent: msg.reasoningContent, streamInterruptCount: msg.streamInterruptCount,
                    modelId: msg.modelId, modelDisplayName: msg.modelDisplayName,
@@ -84,7 +148,9 @@ final class SessionForkManager {
     func duplicateSession(sessionId: String) async -> ChatSession? {
         let store = ChatStore.shared
 
-        guard let session = await store.getSession(sessionId) else {
+        guard !R20PrivateRootLocator.hasRoot(id: sessionId), !SessionLockStore.shared.isLocked(sessionId),
+              let session = await store.getSession(sessionId), !session.isRemote, !session.isChild,
+              let memory = try? await store.getSessionMemoryPreferenceChecked(id: sessionId) else {
             logger.error("[Fork] Local session not found: \(sessionId)")
             return nil
         }
@@ -101,7 +167,19 @@ final class SessionForkManager {
             knownSuffixWords: Self.allCopySuffixWords,
             untitledTitle: AppLocalized("Untitled"))
         reservedDuplicateTitles.insert(dupTitle)
-        let newSession = await store.createSession(modelId: session.modelId, title: dupTitle)
+        defer { reservedDuplicateTitles.remove(dupTitle) }
+        let messages = await store.loadMessages(sessionId: sessionId)
+        let markers = await store.compactMarkers(sessionId: sessionId)
+        guard await store.messageCount(sessionId: sessionId) == messages.count else { return nil }
+        let provider = ProviderConfigStore.shared
+        let binding = provider.binding(for: sessionId)
+        let inference = provider.inferenceConfig(for: sessionId)
+        let exclusionKey = MemoryInjectionPolicy.disabledFilesDefaultsKey + ".session."
+        let exclusions = UserDefaults.standard.stringArray(forKey: exclusionKey + sessionId)
+        let skills = SkillStore.shared.skills.map { ($0.id, SkillStore.shared.isEnabledForSession($0.id, sessionId: sessionId)) }
+        let servers = MCPStore.shared.servers.map { ($0.id, MCPStore.shared.isEnabledForSession($0.id, sessionId: sessionId)) }
+        guard var newSession = try? await store.createSessionChecked(modelId: session.modelId, title: dupTitle,
+                                                                     parentSessionId: sessionId, memoryEnabled: memory) else { return nil }
         // [T-opt-freeze] A duplicate is a byte copy of the transcript; keep the
         // same optimisation mode so its prompt prefix stays identical too.
         ModelOptimizationSettings.copyFreeze(from: sessionId, to: newSession.id)
@@ -111,34 +189,32 @@ final class SessionForkManager {
         // under a different global setting — a confusing "same chat, different
         // tools" surprise.
         ToolLoadingSettings.copyFreeze(from: sessionId, to: newSession.id)
-        // createSession invalidates the session-list cache, so the title is
-        // visible to the next duplicate from here on.
-        reservedDuplicateTitles.remove(dupTitle)
 
         if let category = session.category {
             await store.updateSessionTitle(newSession.id, title: dupTitle, category: category)
         }
 
-        let messages = await store.loadMessages(sessionId: sessionId)
         // [T-session-duplicate-compact-marker-ios] Track old→new message id so
         // copied compact markers (which reference DB message ids) can be
         // remapped onto the freshly-minted duplicate messages. Without this the
         // markers dangle and the compact divider/shadow is lost on the copy.
         var oldToNewMessageId: [String: String] = [:]
         var copiedMessageCount = 0
-        var messageAppendFailed = false
+        var rows: [RawMessage] = []
         for msg in messages {
             let newId = UUID().uuidString
-            let newMsg = Self.localCopy(of: msg, id: newId, sessionId: newSession.id)
-            if await store.appendMessage(newMsg) {
-                oldToNewMessageId[msg.id] = newId
-                copiedMessageCount += 1
-            } else {
-                messageAppendFailed = true
-                logger.error("[Fork] appendMessage FAILED during duplicate newMid=\(newId.prefix(8)) sid=\(newSession.id.prefix(8)) — stopping message copy")
-                break
+            guard let parts = try? await store.duplicateParts(msg.parts, from: sessionId, to: newSession.id) else {
+                await store.deleteSession(newSession.id)
+                return nil
             }
+            rows.append(Self.localCopy(of: msg, id: newId, sessionId: newSession.id, parts: parts))
+            oldToNewMessageId[msg.id] = newId
         }
+        if !rows.isEmpty, case .failure = await store.appendMessagesResult(rows) {
+            await store.deleteSession(newSession.id)
+            return nil
+        }
+        copiedMessageCount = rows.count
 
         // [T-session-duplicate-compact-marker-ios] Copy compact markers AFTER
         // all messages are appended (so the new messages' sort_orders exist).
@@ -146,7 +222,6 @@ final class SessionForkManager {
         // untouched. Each marker is remapped independently so multi-compact
         // sessions copy all dividers, in createdAt order (compactMarkers ORDERs
         // by created_at ASC; insertCompactMarker preserves each createdAt).
-        let markers = await store.compactMarkers(sessionId: sessionId)
         if !markers.isEmpty {
             // Authoritative new sort_orders, keyed by the new message id.
             let newMessages = await store.loadMessages(sessionId: newSession.id)
@@ -177,8 +252,8 @@ final class SessionForkManager {
                 if (marker.firstKeptMessageId != nil && firstKeptNew == nil)
                     || (marker.lastCompactedMessageId != nil && lastCompactedNew == nil)
                     || (marker.boundaryMessageId != nil && boundaryNew == nil) {
-                    logger.error("[Fork] Skipping compact marker \(marker.id): a referenced message id is not in the copy map (dangling source marker)")
-                    continue
+                    await store.deleteSession(newSession.id)
+                    return nil
                 }
                 let copy = CompactMarker(
                     id: UUID().uuidString,
@@ -207,10 +282,28 @@ final class SessionForkManager {
             logger.info("[Fork] Copied \(copied)/\(markers.count) compact marker(s) to \(newSession.id)")
         }
 
-        logger.info("[Fork] Duplicated session \(sessionId) → \(newSession.id) (\(copiedMessageCount)/\(messages.count) messages)")
-        if messageAppendFailed {
-            logger.error("[Fork] Duplicated session \(newSession.id.prefix(8)) is INCOMPLETE — message append failed after \(copiedMessageCount)/\(messages.count) rows; caller still receives the session")
+        guard await store.compactMarkers(sessionId: newSession.id).count == markers.count,
+              await store.getSession(sessionId)?.updatedAt == session.updatedAt,
+              !SessionLockStore.shared.isLocked(sessionId), !Task.isCancelled else {
+            await store.deleteSession(newSession.id)
+            return nil
         }
+        if let binding { provider.setBinding(binding, for: newSession.id) }
+        if let inference { provider.setInferenceConfig(inference, for: newSession.id) }
+        if let exclusions { UserDefaults.standard.set(exclusions, forKey: exclusionKey + newSession.id) }
+        for (id, enabled) in skills { SkillStore.shared.setSessionOverride(skillId: id, sessionId: newSession.id, enabled: enabled) }
+        for (id, enabled) in servers { MCPStore.shared.setSessionOverride(serverId: id, sessionId: newSession.id, enabled: enabled) }
+        do {
+            try await store.publishDuplicate(newSession.id, source: sessionId)
+            newSession.parentSessionId = nil
+        } catch {
+            provider.removeBinding(for: newSession.id)
+            provider.removeInferenceConfig(for: newSession.id)
+            MemoryInjectionPolicy.resetSessionOverrides(sessionId: newSession.id)
+            await store.deleteSession(newSession.id)
+            return nil
+        }
+        logger.info("[Fork] Duplicated \(copiedMessageCount) messages")
         NotificationCenter.default.post(name: .sessionDidCreate, object: newSession.id)
 
         return newSession

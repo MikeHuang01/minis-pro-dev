@@ -930,6 +930,7 @@ struct AIChatView: View {
             }
         }, alignment: .top)
         .animation(.spring(response: 0.3), value: forcePullToast)
+        .modifier(R21PrivateExit(vm: vm))
         // [T-browser-download-ux-v2] Downloads panel opened from the floating
         // download button (mounted next to the scroll buttons, see
         // downloadFloatingButton). Completed rows jump to the file browser
@@ -1368,6 +1369,7 @@ struct AIChatView: View {
                 }
             )
         }
+        .background(ComposerOutboxRecovery(vm: vm))
         .background(composerThinkingSheetHost)
         .background(composerModelSheetHost)
         .compatPhotoPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItems,
@@ -1880,5 +1882,60 @@ struct AIChatView: View {
         // descendants (e.g. ToolCapsuleView's long-press menu) can react to
         // `vm.isProcessing` without threading the vm through every level.
         .environmentObject(vm)
+    }
+}
+
+// This cover never snapshots message content. Lifecycle deletion is independent
+// of drawing, motion settings and whether this view is currently in the stack.
+private struct R21PrivateExit: ViewModifier {
+    let vm: AIChatViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
+    @State private var exitingID: String?
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(vm.r21PurgeInProgress)
+            .overlay {
+                if vm.r21PurgeInProgress {
+                    ZStack {
+                        Color(uiColor: .systemBackground).ignoresSafeArea()
+                        if !reduceMotion { R21Embers() }
+                        Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
+                    }.accessibilityLabel(Text(AppLocalized("This conversation is being deleted from this device.")))
+                }
+            }
+            .onChange(of: vm.r21PurgeInProgress) { purging in
+                if purging { exitingID = vm.r20BurnRecord?.rootID }
+                else { exitingID = nil }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge)) { event in
+                guard let id = event.object as? String, id == exitingID, vm.sessionId == nil else { return }
+                exitingID = nil
+                dismiss()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                if vm.r20BurnEnabled { vm.r20EnsureDeadlineWatcher() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                if vm.r20BurnEnabled { vm.r20EnsureDeadlineWatcher() }
+            }
+    }
+}
+
+private struct R21Embers: View {
+    @State private var dispersed = false
+    var body: some View {
+        ZStack {
+            ForEach(0..<28, id: \.self) { i in
+                Circle().fill(i.isMultiple(of: 3) ? Color.secondary : Color.orange)
+                    .frame(width: CGFloat(2 + i % 4), height: CGFloat(2 + i % 4))
+                    .offset(x: dispersed ? CGFloat((i * 53) % 187 - 93) : 0,
+                            y: dispersed ? -CGFloat(30 + i * 19 % 151) : 0)
+                    .opacity(dispersed ? 0 : 1)
+            }
+        }
+        .onAppear { withAnimation(.easeOut(duration: 0.56)) { dispersed = true } }
+        .accessibilityHidden(true)
     }
 }

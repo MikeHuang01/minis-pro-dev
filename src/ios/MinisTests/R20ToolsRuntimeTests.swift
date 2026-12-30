@@ -2,6 +2,27 @@ import XCTest
 @testable import Minis
 
 final class R20ToolsRuntimeTests: XCTestCase {
+    func testHistoryMixedArtifactsAreAllOrNothingAndPrivateNeverPersists() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let source = R20OffloadStore.Source(owner: SessionGenerationStore.shared.current(domain: .persistent, id: UUID().uuidString),
+                                            batch: nil, messageID: "same", slot: 1)
+        let image = Data([1, 2, 3])
+        XCTAssertThrowsError(try R20OffloadStore.storeResult(source: source, directory: root, content: "ok", image: image,
+                                                             mime: "image/png", write: { bytes, url in
+            try bytes.write(to: url)
+            if url.pathExtension == "png" { throw POSIXError(.ENOSPC) }
+        }))
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: root.path).isEmpty)
+        let stored = try R20OffloadStore.storeResult(source: source, directory: root, content: "ok", image: image, mime: "image/png")
+        XCTAssertEqual(try stored.map { try Data(contentsOf: $0.url) }, [Data("ok".utf8), image])
+        let denied = R20OffloadStore.Source(owner: SessionHandle(domain: .ephemeral, id: UUID().uuidString, generation: 1),
+                                            batch: nil, messageID: "same", slot: 1)
+        XCTAssertThrowsError(try R20OffloadStore.storeResult(source: denied, directory: root, content: "never", image: nil, mime: nil))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path).count, 2)
+    }
+
     func testShellTimingUsesMissingDefaultsAndRejectsExplicitInvalidArguments() throws {
         let args = try XCTUnwrap(JSONSerialization.jsonObject(with: Data("{\"delay\":0.25,\"timeout\":1}".utf8)) as? [String: Any])
         let valid = try R20ShellTiming(arguments: args, defaultTimeout: 900)

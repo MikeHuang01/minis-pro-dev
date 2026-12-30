@@ -7,6 +7,30 @@ import os
 private let logger = AppLogger(category: "CrashReporter")
 
 final class CrashReporter: NSObject, MXMetricManagerSubscriber {
+    private static let confirmedKey = "crash.confirmedExitTimes.v1"
+    // One signal may write both files. Collapse them into one report, keyed by
+    // the latest evidence timestamp. Never count the launch marker or a hang.
+    private static func captureConfirmedExit() {
+        let now = Date().timeIntervalSince1970
+        let files = [crashStackURL, URL(fileURLWithPath: CrashSignalHandler.previousCrashContextPath())]
+        let evidence = files.compactMap { url -> Double? in
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  (values.fileSize ?? 0) > 0 else { return nil }
+            return values.contentModificationDate?.timeIntervalSince1970
+        }.max()
+        var times = Set(UserDefaults.standard.array(forKey: confirmedKey) as? [Double] ?? [])
+        if let evidence { times.insert(evidence) }
+        UserDefaults.standard.set(times.filter { $0 <= now && $0 > now - 3600 }.sorted(), forKey: confirmedKey)
+    }
+
+    @MainActor static func claimCrashNotice() -> Int? {
+        let now = Date().timeIntervalSince1970
+        let defaults = UserDefaults.standard
+        let times = (defaults.array(forKey: confirmedKey) as? [Double] ?? []).filter { $0 <= now && $0 > now - 3600 }
+        guard times.count >= 2, now - defaults.double(forKey: "crash.noticeAt") >= 3600 else { return nil }
+        defaults.set(now, forKey: "crash.noticeAt")
+        return times.count
+    }
     static let shared = CrashReporter()
 
     private let maxReports = 20
@@ -314,6 +338,7 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
         guard !launched else { return }
         launched = true
         CrashSignalHandler.install()
+        Self.captureConfirmedExit()
         // [T-ios-session-crash-loop] Classifies the previous run and updates the
         // crash-loop counter. May already have run if the launch path read
         // `shouldBypassSessionRestore` first — it is idempotent either way.

@@ -36,36 +36,47 @@ let vm = source("Agent/Chat/AIChatViewModel+BackgroundTask.swift")
 let fake = (try? String(contentsOf: iosRoot.appendingPathComponent("../../deps/ish/fs/fake.c"), encoding: .utf8)) ?? ""
 
 print("▶️  1. Stop abandons a command that does not exit")
-check("every running command registers an abandon handle; completion and timeout unregister it",
-       coord.contains("Self.registerAbandon(myId, sessionId: sessionId, ownerId: ownerId, jobId: jobId, abandon)")
-      && coord.contains("guard claimResume() else { return }\n                timeoutWork?.cancel()\n                Self.unregisterAbandon(myId)")
-      && coord.components(separatedBy: "Self.unregisterAbandon(myId)").count - 1 == 3)
-check("abandon resumes exactly once (claimResume), with the partial output and why it stopped",
-      coord.contains("func abandon() {\n                guard claimResume() else { return }")
-      && coord.contains("[Stopped by user. The command did not exit within")
-      && coord.contains("let output = outputEndingWith(notice, emptyNotice: notice)"))
-check("abandon releases the reader context instead of leaking it",
-      coord.contains("Self.killQueue.async { ISHShellExecutor.finalizeTimedOutPid(pid) }"))
-check("Stop arms the abandon after the grace period, off killQueue, scoped like the kill",
-      coord.contains("static let stopAbandonGrace: TimeInterval = 3")
-      && coord.contains("let pending = abandonEntries(sessionId: sessionId, ownerId: ownerId)")
-      && coord.contains("DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + stopAbandonGrace) {\n                for entry in pending { entry.abandon() }"))
+let executor = source("iSH/ISHShellExecutor.m")
+let device = source("Agent/Chat/AIChatViewModel+ISHCommand.swift")
+let body = flat(coord)
+check("register before launch, even if spawn is blocked",
+      body.range(of: "Self.registerAbandon(myId") != nil && body.components(separatedBy: "Self.registerAbandon(myId").last!.contains("ISHShellExecutor.executeExecutable("))
+check("stop, completion and launch failure share one locked claim and unregister",
+      body.contains("guard gate.claim() else { return false } Self.unregisterAbandon(myId)")
+      && body.components(separatedBy: "guard claimResume() else { return }").count == 4
+      && body.contains("finished = true lock.unlock() timer.cancel()"))
+check("stopped result includes the ring, reason and termination",
+      body.contains("let partial = gate.token.snapshot()") && body.contains("[Stopped by user;")
+      && body.contains("termination: timedOut ? .timedOut : .abandonedAfterStop"))
+check("task cancellation addresses exactly one UUID, even during launch",
+      body.contains("onCancel: { Self.cancelExecution(myId)") && body.contains("let entry = abandonHandlers[id]")
+      && body.contains("if Task.isCancelled { finishStopped(false); return }")
+      && executor.contains("if ([jobToken isStopped]) return ISHShellExecutorErrorCancelled;"))
+check("the original context owns reader shutdown, independent of blocked signals",
+      executor.contains("ctx.isCompleted = YES;") && executor.contains("dispatch_async(signals, ^{ [self signalContext:ctx]; });")
+      && executor.contains("[self finalizeContext:ctx exitCode:-1 error:ISHShellExecutorErrorTimeout];")
+      && executor.contains("if (_activeExecutions[@(ctx.guestPid)] == ctx)"))
+check("session stop snapshots scoped handlers, single-job timers capture generation before delay",
+      body.contains("let pending = abandonEntries(sessionId: sessionId, ownerId: ownerId) for entry in pending { entry.abandon() }")
+      && body.contains("let entries = abandonHandlers.values.filter { $0.jobId == jobId } abandonLock.unlock() guard !entries.isEmpty else { return } DispatchQueue.global"))
 check("abandon scoping follows the kill's owner rule (an entry without an owner belongs to its key)",
       coord.contains("(ownerId == nil || (e.ownerId ?? e.sessionId) == ownerId)"))
 
 print("\n▶️  2. The timeout cannot be held back by a blocked kill")
-check("timeout is scheduled off killQueue",
-      coord.contains("DispatchQueue.global(qos: .utility).asyncAfter(\n                deadline: .now() + effectiveTimeout,\n                execute: work")
-      && !coord.contains("Self.killQueue.asyncAfter"))
-let timeoutBody = coord.components(separatedBy: "// Timeout safety net").last ?? ""
-if let resume = timeoutBody.range(of: "continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1, termination: .timedOut))"),
-   let kill = timeoutBody.range(of: "ISHShellExecutor.killProcessGroup(pid)") {
-    check("timeout hands back its result BEFORE the (possibly blocking) kill", resume.lowerBound < kill.lowerBound)
-    check("…and the kill + finalize run on killQueue afterwards",
-          flat(timeoutBody).contains("Self.killQueue.async { // [T-ish-thread-leak]"))
-} else {
-    check("timeout body found", false)
-}
+check("timeout is scheduled off killQueue", body.contains("DispatchSource.makeTimerSource(queue: .global(qos: .utility))")
+      && body.contains("gate.timer.schedule(deadline: .now() + effectiveTimeout)") && !body.contains("Self.killQueue.asyncAfter"))
+if let resume = body.range(of: "continuation.resume(returning: ISHCommandResult(output: output, exitCode: -1"),
+   let kill = body.range(of: "gate.token.stop()") {
+    check("timeout hands back its result before kill", resume.lowerBound < kill.lowerBound)
+} else { check("timeout body found", false) }
+check("guest task and group identities checked on TERM and escalation",
+      executor.contains("rootTask != ctx.guestTask") && executor.contains("still->group != ctx.guestGroup"))
+check("both EOFs and exit converge; the last reader can cancel the drain timer",
+      executor.contains("if (!ctx.exitSeen || !ctx.stdoutEOF || !ctx.stderrEOF) return;")
+      && executor.contains("dispatch_source_cancel(ctx.drainTimer)"))
+check("host EOF is not exit; deferred signals require positive ownership",
+      device.contains("if eof { usleep(20_000); continue }") && device.contains("guard result == 0 else { return }")
+      && device.contains("Self.reapLater(pid, phase: .terminate)") && !device.contains("kill(-target, SIGKILL)"))
 
 print("\n▶️  3. The stop button asks the coordinator, not just the pid slot")
 check("a second tap still stops: guard includes the coordinator's running commands",

@@ -833,15 +833,33 @@ struct MinisLinkPreviewView: View {
     let url: URL
     let browserPool: BrowserTabPool?
     var onExpand: ((WebViewHolder) -> Void)? = nil
+
+    @ViewBuilder var body: some View {
+        // This holder uses the ordinary store. Reject before constructing its
+        // StateObject, rather than attaching a private URL and hiding the UI.
+        if let browserPool {
+            if browserPool.browserPrivacyMode.isOrdinary && browserPool.allowsBrowserAction(.navigate) {
+                OrdinaryLinkPreview(url: url, onExpand: onExpand).id(browserPool.poolID)
+            } else {
+                Text("Link preview is unavailable for this session.")
+            }
+        } else {
+            OrdinaryLinkPreview(url: url, onExpand: onExpand)
+        }
+    }
+}
+
+private struct OrdinaryLinkPreview: View {
+    let url: URL
+    let onExpand: ((WebViewHolder) -> Void)?
     @Environment(\.presentationMode) private var presentationMode
     @AppStorage("appearanceMode") private var appearanceMode: Int = 0
     @StateObject private var holder: WebViewHolder
     @State private var showShareSheet = false
     @State private var desktopMode: Bool = false
 
-    init(url: URL, browserPool: BrowserTabPool?, onExpand: ((WebViewHolder) -> Void)? = nil) {
+    init(url: URL, onExpand: ((WebViewHolder) -> Void)?) {
         self.url = url
-        self.browserPool = browserPool
         self.onExpand = onExpand
         _holder = StateObject(wrappedValue: WebViewHolder(url: url, localFile: false))
     }

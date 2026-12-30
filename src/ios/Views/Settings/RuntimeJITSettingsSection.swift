@@ -32,43 +32,6 @@ struct RuntimeJITToggle: View {
     }
 }
 
-/// The inset-grouped Form uses a 20pt content margin and a 24pt accessory
-/// slot at the default text size. Size the slot, not the individual glyph.
-///
-/// [T-refresh-feedback] The slot cross-fades between the symbol and the
-/// spinner instead of swapping view identity, so starting or finishing a
-/// refresh reads as one control changing state rather than a blink.
-struct LinuxRowAccessory: View {
-    let symbol: String
-    var busy = false
-    @ScaledMetric(relativeTo: .body) private var slot: CGFloat = 24
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    init(symbol: String, busy: Bool = false) {
-        self.symbol = symbol
-        self.busy = busy
-    }
-
-    var body: some View {
-        ZStack {
-            Image(systemName: symbol)
-                .font(.body)
-                .foregroundStyle(.tint)
-                .opacity(busy ? 0 : 1)
-            // Only install the spinner while it is actually needed: an idle
-            // hidden UIActivityIndicator would keep animating behind opacity 0.
-            if busy {
-                ProgressView()
-                    .controlSize(.small)
-                    .transition(.opacity)
-            }
-        }
-        .frame(width: max(24, slot))
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: busy)
-        .accessibilityHidden(true)
-    }
-}
-
 /// A Form's automatic button style selects the whole UIKit cell, including
 /// its old square highlight during a resize. Keep feedback on the label.
 ///
@@ -113,12 +76,11 @@ struct LinuxActionStyle: ButtonStyle {
     }
 }
 
-/// Clockwise refresh glyph for the in-place refresh controls (JIT runtime row
-/// and the AOJIT "awaiting first translation" row).
+/// Shared by runtime status, AOJIT and the device capabilities refresh.
 ///
 /// [T-refresh-feedback] The glyph stays on screen and answers every accepted
 /// refresh (`token` increments once per accepted start, not per tap) with a
-/// single clockwise, eased full turn and a short scale pulse. Because the
+/// single clockwise, eased full turn. Because the
 /// turn is driven by the token rather than by the busy flag, a status read
 /// that lands within a frame still visibly answers the tap, and the
 /// animation always settles — it can never spin forever if a result is
@@ -130,43 +92,19 @@ struct LinuxRefreshGlyph: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var slot: CGFloat = 24
     @State private var angle: Double = 0
-    @State private var pulsing = false
-    @State private var pulseGeneration = 0
-    @State private var seenToken: Int?
 
     var body: some View {
         Image(systemName: "arrow.clockwise")
             .font(.body)
-            .foregroundStyle(.tint)
+            .foregroundColor(.accentColor)
             .rotationEffect(.degrees(reduceMotion ? 0 : angle))
-            .scaleEffect(!reduceMotion && pulsing ? 1.12 : 1)
-            // Both animation values below (`seenToken`, `pulsing`) are set
-            // in the same onChange transaction as `angle`, so SwiftUI eases
-            // each turn and pulse. Using the token (not the angle) as the
-            // rotation trigger means adding 360° always reads as one new
-            // clockwise revolution, even after several quick refreshes.
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: seenToken)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: pulsing)
             .frame(width: max(24, slot))
             .accessibilityHidden(true)
-            .onAppear { seenToken = token }
-            .onChange(of: token) { newToken in
-                guard newToken != seenToken else { return }
-                if !reduceMotion { angle += 360 }
-                seenToken = newToken
+            .onChange(of: token) { _ in
                 guard !reduceMotion else { return }
-                pulsing = true
-                pulseGeneration &+= 1
-                let generation = pulseGeneration
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    guard generation == pulseGeneration else { return }
-                    pulsing = false
-                }
-            }
-            .onChange(of: reduceMotion) { reduced in
-                // Switching Reduce Motion on mid-pulse returns the glyph to
-                // its resting scale immediately.
-                if reduced { pulsing = false; pulseGeneration &+= 1 }
+                // A single explicit animation avoids the scale pulse overriding
+                // the rotation transaction during fast status reads.
+                withAnimation(.easeInOut(duration: 0.45)) { angle += 360 }
             }
     }
 }
@@ -191,7 +129,7 @@ struct RuntimeJITRegionUsageView: View {
                     }
                 }
                 // [T-refresh-feedback] Keep the refresh glyph in place and
-                // show progress as motion (spin + a quick pulse) rather than
+                // show progress as motion (one clockwise turn) rather than
                 // swapping it for a spinner, so a fast probe reads as the tap
                 // being answered instead of an icon blinking.
                 LinuxRefreshGlyph(token: refreshToken)

@@ -2,6 +2,15 @@ import Foundation
 
 private let logger = AppLogger(category: "AIChatVM")
 
+private struct RequestBudgetExhausted: LocalizedError {
+    var errorDescription: String? { AppLocalized("Retries exhausted") }
+}
+
+private func reserveSend(_ budget: AttemptBudget, _ kind: AttemptBudget.Outcome) throws {
+    try Task.checkCancellation()
+    guard budget.reserve(kind) == .send else { throw RequestBudgetExhausted() }
+}
+
 // MARK: - Auto-Retry + Group-Level Fallback
 
 extension AIChatViewModel {
@@ -41,6 +50,7 @@ extension AIChatViewModel {
     }
 
     func streamWithAutoRetry(
+        requestBudget: AttemptBudget = LogicalRequestBudgetContext.current ?? AttemptBudget.begin(maxAttempts: AttemptBudget.defaultMaxAttempts),
         provider initialProvider: any AgentProvider,
         messages: [AgentMessage],
         systemPrompt: String?,
@@ -52,9 +62,10 @@ extension AIChatViewModel {
         maxTokens: Int,
         chatMessage: ChatMessage?,
         delays: [Int]? = nil,
+        initialError: Error? = nil,
         entryId: inout String?
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
-        var lastError: Error?
+        var lastError: Error? = initialError
         var currentProvider = initialProvider
         // [T-provider-live-check] The entry `currentProvider` was built for,
         // so each attempt can ask whether its provider instance still exists.
@@ -63,6 +74,9 @@ extension AIChatViewModel {
         var requestTools = tools
         let retryDelays = delays ?? Self.retryDelays
         for attempt in 0...retryDelays.count {
+            if attempt == 0 && initialError != nil { continue }
+            try Task.checkCancellation()
+            guard requestBudget.canAttempt else { break }
             if attempt > 0 {
                 // [T-stop-queued-cancel-error] A stopped turn must not start a
                 // countdown: the failure it would show is most likely the
@@ -137,13 +151,16 @@ extension AIChatViewModel {
                 // [T-cache-warmup-thinking] Remembered for the keep-alive warm-up.
                 self.lastRequestThinkingLevel = thinkLvl
                 self.lastRequestMaxTokens = maxTokens
-                let stream = try await currentProvider.streamAgentMessage(
-                    messages: messages,
-                    systemPrompt: requestPrompt,
-                    tools: requestTools,
-                    maxTokens: maxTokens,
-                    thinkingLevel: thinkLvl
-                )
+                try reserveSend(requestBudget, attempt == 0 ? .direct : .retry)
+                let stream = try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
+                    try await currentProvider.streamAgentMessage(
+                        messages: messages,
+                        systemPrompt: requestPrompt,
+                        tools: requestTools,
+                        maxTokens: maxTokens,
+                        thinkingLevel: thinkLvl
+                    )
+                }
                 if attempt > 0 {
                     RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .succeeded, kind: .autoRetry)
                 }
@@ -163,7 +180,7 @@ extension AIChatViewModel {
         }
         self.autoRetryAttempt = 0
         RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .failed, kind: .autoRetry)
-        throw lastError!
+        throw lastError ?? RequestBudgetExhausted()
     }
 
 
@@ -220,6 +237,7 @@ extension AIChatViewModel {
     /// `streamWithAutoRetry`; if retries are exhausted, also fallback to the next
     /// model in the group.
     func streamWithGroupFallback(
+        requestBudget: AttemptBudget = LogicalRequestBudgetContext.current ?? AttemptBudget.begin(maxAttempts: AttemptBudget.defaultMaxAttempts),
         provider initialProvider: any AgentProvider,
         messages: [AgentMessage],
         baseSystemPrompt: String,
@@ -240,6 +258,16 @@ extension AIChatViewModel {
         var currentTools = tools
         var currentEntryId = activeEntryId
         var triedEntries: Set<String> = []
+        // Once per logical request, before the original request goes out.
+        // Empty-stream recovery has its own visited set and must not jump back.
+        if requestBudget.attempts == 0, !pendingModelSwitch, let groupID = activeGroupId,
+           let current = currentEntryId, let group = ProviderConfigStore.shared.group(for: groupID),
+           let selected = ModelGroupRouter.reconsider(group: group, current: current, store: ProviderConfigStore.shared),
+           let replacement = ProviderConfigStore.shared.entry(for: selected) {
+            currentEntryId = selected
+            currentProvider = await makeAgentProvider(for: replacement)
+            (currentSystemPrompt, currentTools) = reroutedRequest(replacement, base: baseSystemPrompt, tools: tools)
+        }
         if let eid = currentEntryId { triedEntries.insert(eid) }
 
         do {
@@ -337,13 +365,17 @@ extension AIChatViewModel {
                 // [T-cache-warmup-thinking] Remembered for the keep-alive warm-up.
                 self.lastRequestThinkingLevel = thinkLvl
                 self.lastRequestMaxTokens = maxTok
-                let stream = try await currentProvider.streamAgentMessage(
+                try reserveSend(requestBudget, currentEntryId == activeEntryId ? .direct : .routeChange)
+                let stream = try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
+                    try await currentProvider.streamAgentMessage(
                     messages: messages,
                     systemPrompt: currentSystemPrompt,
                     tools: currentTools,
                     maxTokens: maxTok,
                     thinkingLevel: thinkLvl
-                )
+                    )
+                }
+                ModelGroupRouter.succeeded(group: activeGroupId, entry: currentEntryId)
                 // Success — update binding if we fell back to a different entry
                 let prevEntryId = activeEntryId
                 if currentEntryId != activeEntryId, let currentEntryId,
@@ -382,6 +414,7 @@ extension AIChatViewModel {
                 }
                 return stream
             } catch let error as LLMError where error.isFallbackable {
+                try Task.checkCancellation()
                 // Provider-level error (rate limit, invalid key, provider rejection):
                 // immediately try next model in group without retry countdown.
                 logger.error("🔀ROUTE entry=\(currentEntryId ?? "nil") fallbackable error: \(error.localizedDescription)")
@@ -399,8 +432,10 @@ extension AIChatViewModel {
                     throw error
                 }
 
+                ModelGroupRouter.failed(group: group, entry: currentEid)
+                guard requestBudget.canAttempt else { throw error }
                 let nextEntryId = ModelGroupRouter.nextFallback(
-                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
+                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries
                 )
                 logger.info("🔀ROUTE nextFallback returned: \(nextEntryId ?? "nil")")
 
@@ -422,6 +457,7 @@ extension AIChatViewModel {
                 // continue loop — will try next entry immediately
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                if error is RequestBudgetExhausted || !requestBudget.canAttempt { throw error }
                 // Check if group uses "always" fallback strategy — if so, treat all
                 // errors as immediately fallbackable (skip auto-retry on current model).
                 let groupFallbackStrategy = activeGroupId
@@ -442,8 +478,11 @@ extension AIChatViewModel {
                         throw error
                     }
 
+                    if (error as? LLMError)?.isServerCapacityTransient == true {
+                        ModelGroupRouter.failed(group: group, entry: currentEid)
+                    }
                     let nextEntryId = ModelGroupRouter.nextFallback(
-                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
+                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries
                     )
                     logger.info("🔀ROUTE always-strategy nextFallback returned: \(nextEntryId ?? "nil")")
 
@@ -478,7 +517,7 @@ extension AIChatViewModel {
                 let hasFallbackTarget: Bool = {
                     guard let gid = activeGroupId, let eid = currentEntryId,
                           let group = ProviderConfigStore.shared.group(for: gid) else { return false }
-                    return ModelGroupRouter.nextFallback(group: group, currentEntryId: eid, store: ProviderConfigStore.shared) != nil
+                    return ModelGroupRouter.nextFallback(group: group, currentEntryId: eid, store: ProviderConfigStore.shared, excluding: triedEntries) != nil
                 }()
                 if (error as? LLMError)?.isServerCapacityTransient == true, hasFallbackTarget {
                     let code = (error as? LLMError)?.httpStatusCode ?? 0
@@ -487,6 +526,7 @@ extension AIChatViewModel {
                 let retryModel = currentEntryId.flatMap { ProviderConfigStore.shared.entry(for: $0)?.model } ?? model
                 do {
                     let stream = try await streamWithAutoRetry(
+                        requestBudget: requestBudget,
                         provider: currentProvider,
                         messages: messages,
                         systemPrompt: currentSystemPrompt,
@@ -498,9 +538,11 @@ extension AIChatViewModel {
                         maxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens),
                         chatMessage: chatMessage,
                         delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
+                        initialError: error,
                         entryId: &currentEntryId
                     )
                     // Auto-retry succeeded
+                    ModelGroupRouter.succeeded(group: activeGroupId, entry: currentEntryId)
                     let prevEntryId = activeEntryId
                     activeEntryId = currentEntryId
                     if currentEntryId != prevEntryId, let currentEntryId,
@@ -539,8 +581,12 @@ extension AIChatViewModel {
                         throw error
                     }
 
+                    if let failure = error as? LLMError, failure.isServerCapacityTransient || failure.isFallbackable {
+                        ModelGroupRouter.failed(group: group, entry: currentEid)
+                    }
+                    guard requestBudget.canAttempt else { throw error }
                     let nextEntryId = ModelGroupRouter.nextFallback(
-                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
+                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries
                     )
                     logger.info("🔀ROUTE after retry exhaustion, nextFallback returned: \(nextEntryId ?? "nil")")
 
@@ -572,6 +618,7 @@ extension AIChatViewModel {
     /// is silently failing (e.g. Anthropic overloaded returning empty SSE) and the
     /// group should advance to a different provider (e.g. OpenAI).
     func streamWithGroupFallbackUntilContent(
+        requestBudget: AttemptBudget = LogicalRequestBudgetContext.current ?? AttemptBudget.begin(maxAttempts: AttemptBudget.defaultMaxAttempts),
         provider: any AgentProvider,
         messages: [AgentMessage],
         baseSystemPrompt: String,
@@ -600,6 +647,7 @@ extension AIChatViewModel {
         while true {
             let startedOn = activeEntryId
             let fbStream = try await streamWithGroupFallback(
+                requestBudget: requestBudget,
                 provider: attemptProvider,
                 messages: messages,
                 baseSystemPrompt: baseSystemPrompt,
@@ -619,6 +667,7 @@ extension AIChatViewModel {
             let result = try await processStreamEvents(
                 stream: fbStream,
                 msgIdx: msgIdx,
+                expectedMessageID: chatMessage?.id,
                 provider: attemptProvider,
                 firstTokenClock: firstTokenClock
             )
@@ -635,7 +684,7 @@ extension AIChatViewModel {
                 && !hasReasoning && !result.isStreamInterrupted
                 && result.stopReason != .maxTokens
 
-            guard isEmpty else { return result }
+            guard isEmpty, requestBudget.canAttempt else { return result }
 
             // Empty response — record this entry and force-fail so the next
             // streamWithGroupFallback call advances to a different entry.
@@ -666,7 +715,7 @@ extension AIChatViewModel {
             // screen — the old unbounded removeAll wiped them from the UI on a
             // mid-stream fallback even though they were still in the DB.
             await MainActor.run {
-                guard msgIdx < self.messages.count else { return }
+                guard self.messages.indices.contains(msgIdx), self.messages[msgIdx].id == chatMessage?.id else { return }
                 AIChatViewModel.clearUncommittedStreamTail(self.messages[msgIdx], committedBlockCount: self.committedBlockCount)
             }
 
@@ -675,7 +724,7 @@ extension AIChatViewModel {
             if let gid = activeGroupId, let currentEid = activeEntryId,
                let group = ProviderConfigStore.shared.group(for: gid) {
                 let nextEid = ModelGroupRouter.nextFallback(
-                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
+                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: emptyResponseEntries
                 )
                 if let nextEid, !emptyResponseEntries.contains(nextEid) {
                     logger.info("🔀ROUTE-CONTENT manually advancing: \(currentEid) → \(nextEid)")

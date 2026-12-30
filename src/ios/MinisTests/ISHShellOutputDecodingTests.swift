@@ -19,6 +19,47 @@ import XCTest
 
 final class ISHShellOutputDecodingTests: XCTestCase {
 
+    // Exercise the actual guest pipes and completion path, not a source model.
+    // A decoder-only test host may intentionally have no booted guest.
+    private func guest(_ command: String) async throws -> ISHShellExecutionResult {
+        try XCTSkipUnless(ISHKernel.shared.isBooted, "Requires a booted iSH test host")
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: ISHShellExecutor.executeCommandSync(
+                    command, timeout: 30, lineCallback: nil))
+            }
+        }
+    }
+
+    func testGuestPipesPreserveCRLFAndSplitScalar() async throws {
+        let result = try await guest(#"printf 'line\r\n\360\237'; sleep 0.1; printf '\214\212\nend'"#)
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.output, "line\r\n🌊\nend")
+    }
+
+    func testGuestLongLineKeepsBothEndsAndByteCount() async throws {
+        let result = try await guest(#"printf HEAD; head -c 524288 /dev/zero | tr '\000' x; printf TAIL"#)
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertTrue(result.output.hasPrefix("HEAD"))
+        XCTAssertTrue(result.output.hasSuffix("TAIL"))
+        XCTAssertTrue(result.output.contains("262152 bytes omitted; total 524296 bytes"))
+        XCTAssertLessThan(result.output.utf8.count, 256 * 1024 + 256)
+    }
+
+    func testGuestClosedOutputDoesNotFabricateExit() async throws {
+        let result = try await guest("exec 1>&- 2>&-; sleep 0.1; exit 37")
+        XCTAssertEqual(result.exitCode, 37)
+        XCTAssertEqual(result.output, "")
+    }
+
+    func testGuestDualStreamFinalTails() async throws {
+        let result = try await guest("printf OUT_END; printf ERR_END >&2")
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertTrue(result.output.contains("OUT_END"))
+        XCTAssertTrue(result.output.contains("ERR_END"))
+        XCTAssertFalse(result.output.contains("drain deadline"))
+    }
+
     // MARK: - Helpers
 
     private func utf8(_ s: String) -> [UInt8] { Array(s.utf8) }

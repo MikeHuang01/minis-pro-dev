@@ -170,7 +170,8 @@ extension CollectionViewMessageListV3.Coordinator {
             let historyThreshold: CGFloat = approachingHistory ? max(24, min(320, scrollView.bounds.height * 0.4)) : 24
             if scrollView.contentOffset.y <= historyThreshold,
                let vm, displayHistoryPagePlan != nil, !vm.isLoadingSession,
-               !streamingTopScroll.isHolding,
+               scrollMode == .userBrowsing, !streamingTopScroll.isHolding,
+               scrollCorrectionGate.owner == nil, !isFlushing,
                !displayHistoryPageLoadInFlight, !displayHistoryExhausted {
                 // R19.2 P2: load the page ABOVE the rendered window from SQLite.
                 //
@@ -344,13 +345,14 @@ extension CollectionViewMessageListV3.Coordinator {
         }
 
         func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
-            guard let cv = viewController?.collectionView, cv === scrollView else { return }
+            guard let cv = viewController?.collectionView, cv === scrollView,
+                  streamingTopScroll.isHolding else { return }
             streamingTopScroll.didScrollToTop()
             scrollMode = .userBrowsing
             // Status-bar jumps are not drags, so no settle callback clears the
             // defer flag we set when the jump began. Re-enable self-sizing on
             // completion while keeping the browse hold; no bottom pin here.
-            viewController?.messageListLayout?.deferSelfSizing = false
+            settleAfterInteraction(scrollView)
             syncScrollFlags()
         }
 
@@ -360,7 +362,7 @@ extension CollectionViewMessageListV3.Coordinator {
         /// MessageListInfrastructure — the markdown view is nested several
         /// levels inside the UIHostingConfiguration's view tree, so there is no
         /// direct handle on it from the cell.
-        private static func forEachMarkdownTextView(in view: UIView,
+        static func forEachMarkdownTextView(in view: UIView,
                                                     _ body: (SelectableMarkdownTextView) -> Void) {
             if let tv = view as? SelectableMarkdownTextView { body(tv) }
             for sub in view.subviews { forEachMarkdownTextView(in: sub, body) }
@@ -391,7 +393,12 @@ extension CollectionViewMessageListV3.Coordinator {
             // BEFORE any deferred height correction is consumed. This anchor
             // is used once after layout; we never restore a raw numeric offset.
             let needsHeightFlush = layout.deferredHeightCount > 0
-            let r20CapturedAnchor: ScrollViewportAnchorPolicy.Anchor<MessageListItem>? = needsHeightFlush
+            // A pending prepend already has the pre-change anchor. Its single
+            // restore will include these height changes as well.
+            let ownsCorrection = scrollCorrectionGate.owner == nil && (scrollMode == .userBrowsing || streamingTopScroll.isHolding)
+            let correctionEpoch = ownsCorrection ? scrollCorrectionGate.begin(.heightCommit) : nil
+            defer { if let correctionEpoch { scrollCorrectionGate.finish(correctionEpoch) } }
+            let r20CapturedAnchor: ScrollViewportAnchorPolicy.Anchor<MessageListItem>? = needsHeightFlush && ownsCorrection
                 ? captureR20ViewportAnchor(in: cv)
                 : nil
 
@@ -441,7 +448,7 @@ extension CollectionViewMessageListV3.Coordinator {
             isFlushing = false
 
             if needsHeightFlush { cv.layoutIfNeeded() }
-            if needsHeightFlush, scrollMode == .userBrowsing || streamingTopScroll.isHolding {
+            if let correctionEpoch, scrollCorrectionGate.isCurrent(correctionEpoch), needsHeightFlush {
                 applyR20ViewportCorrection(anchor: r20CapturedAnchor, in: cv)
             }
 
@@ -503,8 +510,10 @@ extension CollectionViewMessageListV3.Coordinator {
 
         func applyR20ViewportCorrection(anchor: ScrollViewportAnchorPolicy.Anchor<MessageListItem>?, in cv: UICollectionView) {
             guard let anchor else { return }
-            let positions: [ScrollViewportAnchorPolicy.ItemPosition<MessageListItem>] = cv.indexPathsForVisibleItems.compactMap { ip in
-                guard let item = dataSource?.itemIdentifier(for: ip),
+            // A large height change or prepend can push the whole original
+            // viewport off screen. Resolve by stable ID, not new visible paths.
+            let positions: [ScrollViewportAnchorPolicy.ItemPosition<MessageListItem>] = anchor.sourceOrder.compactMap { item in
+                guard let ip = dataSource?.indexPath(for: item),
                       let attrs = cv.layoutAttributesForItem(at: ip) else { return nil }
                 return .init(item: item, minY: attrs.frame.minY, height: attrs.frame.height)
             }
@@ -543,9 +552,9 @@ extension CollectionViewMessageListV3.Coordinator {
             // Resolve the cursor of the oldest rendered row. Prefer the cursor
             // remembered from the previous page; otherwise derive it from the
             // window's first row's source sort order.
-            var cursor = displayHistoryOldestCursor
+            let cursor = displayHistoryOldestCursor
             if cursor == nil {
-                let first = displayHistoryOlderPages.first ?? snapshotMessages.first
+                let first = displayHistoryOlderPages.last?.first ?? snapshotMessages.first
                 if let first, let firstSort = first.sourceSortOrder, let sid = vm.sessionId {
                     let sourceMessageId = first.sourceMessageId
                     displayHistoryPageLoadInFlight = true
@@ -594,7 +603,13 @@ extension CollectionViewMessageListV3.Coordinator {
                     self.loadEarlierDisplayPageInMemory(scrollView: scrollView, vm: vm)
                     return
                 }
-                guard !loaded.messages.isEmpty else {
+                guard let oldest = loaded.oldestCursor, oldest != cursor else {
+                    self.loadEarlierDisplayPageInMemory(scrollView: scrollView, vm: vm)
+                    return
+                }
+                let page = loaded.messages.filter { !$0.isInternalBridge }
+                guard !page.isEmpty else {
+                    self.displayHistoryOldestCursor = oldest
                     self.displayHistoryExhausted = !loaded.hasEarlier
                     return
                 }
@@ -602,12 +617,19 @@ extension CollectionViewMessageListV3.Coordinator {
                 // Preserve the position at insertion, not the one at request time.
                 let anchor = self.viewportAnchor(scrollView: scrollView)
                 let correctionEpoch = self.scrollCorrectionGate.begin(.pagination)
-                self.displayHistoryOlderPages = loaded.messages + self.displayHistoryOlderPages
-                self.displayHistoryOldestCursor = loaded.oldestCursor
+                self.displayHistoryOlderPages.append(page)
+                self.displayHistoryOldestCursor = oldest
                 self.displayHistoryExhausted = !loaded.hasEarlier
                 self.applySnapshot(messages: vm.messages, caller: "displayHistoryOlderPageDB")
                 self.restoreViewport(anchor: anchor, scrollView: scrollView, expectedEpoch: correctionEpoch)
             }
+        }
+
+        static func historyRowKind(_ message: ChatMessage) -> DisplayHistoryRowKind {
+            if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
+            if message.role == .user { return .userTurn }
+            if message.role == .systemInfo { return .systemInfo }
+            return .assistant
         }
 
         /// In-memory fallback: widen `displayHistoryPagePlan` inside the FULL
@@ -618,65 +640,67 @@ extension CollectionViewMessageListV3.Coordinator {
                 displayHistoryExhausted = true
                 return
             }
-            let rows = vm.messages.filter { !$0.isInternalBridge }.map { message -> DisplayHistoryRowKind in
-                if message.isCompactedHistory || message.role == .compactDivider { return .compactDivider }
-                if message.role == .user { return .userTurn }
-                if message.role == .systemInfo { return .systemInfo }
-                return .assistant
+            let rows = displayHistoryRowKinds
+            guard rows.count == current.totalRowCount else { return }
+            // A failed read after several DB pages is not an instruction to
+            // replace them with the first page again. Extend above the oldest
+            // persisted ID, keeping every mounted row's original identity.
+            var boundary = current.loadedStart
+            var transcript: [ChatMessage] = []
+            if let oldest = displayHistoryOlderPages.last?.first {
+                transcript = vm.messages.filter { !$0.isInternalBridge }
+                guard transcript.count == rows.count,
+                      let index = transcript.firstIndex(where: { row in
+                          row.id == oldest.id || (oldest.sourceMessageId != nil && row.sourceMessageId == oldest.sourceMessageId)
+                      }), index < boundary else { return }
+                boundary = index
             }
-            let next = current.loadingEarlier(rows: rows, pageSize: displayHistoryPageSize)
-            guard next.loadedStart < current.loadedStart else {
+            let base = DisplayHistoryPagePlan(totalRowCount: rows.count, loadedStart: boundary, loadedCount: rows.count - boundary)
+            let next = base.loadingEarlier(rows: rows, pageSize: displayHistoryPageSize)
+            guard next.loadedStart < boundary else {
                 displayHistoryExhausted = true
                 return
             }
             let anchor = viewportAnchor(scrollView: scrollView)
             let correctionEpoch = scrollCorrectionGate.begin(.pagination)
-            displayHistoryPagePlan = next
+            // A cursor for the former boundary must not be reused.
+            displayHistoryPageLoadGeneration = UUID()
+            displayHistoryOldestCursor = nil
+            if displayHistoryOlderPages.isEmpty {
+                displayHistoryPagePlan = next
+            } else {
+                displayHistoryOlderPages.append(Array(transcript[next.loadedStart..<boundary]))
+            }
             applySnapshot(messages: vm.messages, caller: "displayHistoryEarlier")
             restoreViewport(anchor: anchor, scrollView: scrollView, expectedEpoch: correctionEpoch)
         }
 
         /// The first visible item plus its offset from the viewport top. Stable
         /// across a prepend because it names the exact diffable item.
-        func viewportAnchor(scrollView: UIScrollView) -> (MessageListItem, CGFloat)? {
-            let cv = viewController?.collectionView
-            guard let indexPath = cv?.indexPathsForVisibleItems.sorted().first,
-                  indexPath.item < previousSnapshotIds.count,
-                  let cell = cv?.cellForItem(at: indexPath) else { return nil }
-            return (previousSnapshotIds[indexPath.item],
-                    cell.frame.minY - scrollView.contentOffset.y)
+        func viewportAnchor(scrollView: UIScrollView) -> ScrollViewportAnchorPolicy.Anchor<MessageListItem>? {
+            guard let cv = viewController?.collectionView, cv === scrollView else { return nil }
+            return captureR20ViewportAnchor(in: cv)
         }
 
         /// Put `anchor` back at the same viewport offset after rows were inserted
         /// above it. Deferred one runloop so layout has placed the new cells.
-        func restoreViewport(anchor: (MessageListItem, CGFloat)?, scrollView: UIScrollView, expectedEpoch: UInt64? = nil) {
-            guard let anchor else { return }
+        func restoreViewport(anchor: ScrollViewportAnchorPolicy.Anchor<MessageListItem>?, scrollView: UIScrollView, expectedEpoch: UInt64) {
             let generation = displayHistoryPageLoadGeneration
             let layoutGeneration = layoutWorkGeneration
             let bindingGeneration = viewModelBindingGeneration
             let cv = viewController?.collectionView
             DispatchQueue.main.async { [weak self, weak cv] in
-                guard let self, let cv, cv === scrollView, cv === self.viewController?.collectionView,
+                guard let self, self.scrollCorrectionGate.isCurrent(expectedEpoch) else { return }
+                defer { self.scrollCorrectionGate.finish(expectedEpoch) }
+                guard let cv, cv === scrollView, cv === self.viewController?.collectionView,
                       self.displayHistoryPageLoadGeneration == generation,
                       self.layoutWorkGeneration == layoutGeneration,
                       self.viewModelBindingGeneration == bindingGeneration,
                       self.streamingTopScroll.canStreamingFollow,
                       self.scrollMode != .autoScrolling else { return }
-                if let expectedEpoch {
-                    guard self.scrollCorrectionGate.isCurrent(expectedEpoch) else { return }
-                    self.scrollCorrectionGate.finish(expectedEpoch)
-                }
                 cv.layoutIfNeeded()
-                guard let newIndex = self.previousSnapshotIds.firstIndex(of: anchor.0),
-                      newIndex < cv.numberOfItems(inSection: 0),
-                      let attributes = cv.layoutAttributesForItem(at: IndexPath(item: newIndex, section: 0)) else { return }
-                // The original cell may already be offscreen after a large prepend.
-                let target = attributes.frame.minY - anchor.1
-                if target.isFinite, abs(target - scrollView.contentOffset.y) > 0.5 {
-                    let minOff = -scrollView.adjustedContentInset.top
-                    let maxOff = max(minOff, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
-                    scrollView.contentOffset.y = min(max(target, minOff), maxOff)
-                }
+                guard self.scrollCorrectionGate.isCurrent(expectedEpoch) else { return }
+                self.applyR20ViewportCorrection(anchor: anchor, in: cv)
             }
         }
 }

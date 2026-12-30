@@ -537,7 +537,7 @@ final class AgentLiveActivityManager {
             lastPushDate = now
             logger.info("[LiveActivity][start] Started activity id=\(activity.id) sessions=\(sessions.count) audioLoaded=\(state.isAudioLoaded)")
         } catch {
-            logger.error("[LiveActivity][start] Failed to start: \(error.localizedDescription)")
+            logger.error("[LiveActivity][start] Failed to start: [redacted]")
         }
     }
 
@@ -562,7 +562,7 @@ final class AgentLiveActivityManager {
 
         let system = Activity<AgentActivityAttributes>.activities
         guard currentActivity != nil || !system.isEmpty else {
-            logger.info("[LiveActivity][sessionDeleted] sid=\(sessionId.prefix(8)) — no activity on screen, nothing to clean")
+            logger.info("[LiveActivity][sessionDeleted] — no activity on screen, nothing to clean")
             return
         }
 
@@ -580,20 +580,20 @@ final class AgentLiveActivityManager {
             // id) and dedups if the pushed state wouldn't change. Also covers
             // a just-started activity whose initial content isn't recorded in
             // lastPushedState yet.
-            logger.info("[LiveActivity][sessionDeleted] sid=\(sessionId.prefix(8)) — \(remainingActive.count) session(s) still active, updating in place")
+            logger.info("[LiveActivity][sessionDeleted] — \(remainingActive.count) session(s) still active, updating in place")
             BackgroundKeepAliveManager.shared.updateLiveActivityIfNeeded(source: "sessionDeleted")
             return
         }
 
         if remainingShown.isEmpty && completedSessionSnapshots.isEmpty {
-            logger.info("[LiveActivity][sessionDeleted] sid=\(sessionId.prefix(8)) — no sessions remain, ending activity immediately")
+            logger.info("[LiveActivity][sessionDeleted] — no sessions remain, ending activity immediately")
             _endActivity()
             return
         }
 
         guard shown.count != remainingShown.count else {
             // Deleted session isn't displayed; other sessions' activity stays as-is.
-            logger.info("[LiveActivity][sessionDeleted] sid=\(sessionId.prefix(8)) — not displayed in activity, no-op")
+            logger.info("[LiveActivity][sessionDeleted] — not displayed in activity, no-op")
             return
         }
 
@@ -602,7 +602,7 @@ final class AgentLiveActivityManager {
         // keep lingering until foreground dismissal.
         guard let activity = currentActivity as? Activity<AgentActivityAttributes>,
               let prev = lastPushedState as? AgentActivityAttributes.ContentState else { return }
-        logger.info("[LiveActivity][sessionDeleted] sid=\(sessionId.prefix(8)) — trimming soft-finished activity to \(remainingShown.count) session(s)")
+        logger.info("[LiveActivity][sessionDeleted] — trimming soft-finished activity to \(remainingShown.count) session(s)")
         let state = AgentActivityAttributes.ContentState(
             activeSessionCount: remainingShown.count,
             sessions: remainingShown,
@@ -619,7 +619,7 @@ final class AgentLiveActivityManager {
     @available(iOS 16.2, *)
     private func _markSessionCompleted(sessionId: String, lastMessage: String) {
         guard !deletedSessionIds.contains(sessionId) else {
-            logger.info("[LiveActivity][markCompleted] sid=\(sessionId.prefix(8)) — session was deleted, skipping")
+            logger.info("[LiveActivity][markCompleted] — session was deleted, skipping")
             return
         }
         let prev = (lastPushedState as? AgentActivityAttributes.ContentState)?
@@ -636,7 +636,7 @@ final class AgentLiveActivityManager {
         snap.toolStatus = AppLocalized("Completed")
         snap.lastMessage = Self.collapseLastMessage(lastMessage)
         completedSessionSnapshots[sessionId] = snap
-        logger.info("[LiveActivity][markCompleted] sid=\(sessionId.prefix(8)) — other sessions still active, updating in-place")
+        logger.info("[LiveActivity][markCompleted] — other sessions still active, updating in-place")
         BackgroundKeepAliveManager.shared.updateLiveActivityIfNeeded(source: "sessionCompleted")
     }
 
@@ -895,7 +895,7 @@ final class AgentLiveActivityManager {
                 logger.info("[LiveActivity][islandRestart] old id=\(old.id) ended")
             }
         } catch {
-            logger.error("[LiveActivity][islandRestart] (\(reason)) request failed, keeping the old one: \(error.localizedDescription)")
+            logger.error("[LiveActivity][islandRestart] (\(reason)) request failed, keeping the old one: [redacted]")
         }
     }
 
@@ -953,7 +953,7 @@ final class AgentLiveActivityManager {
                 // ~27ms gap). If the restart still fails, stash the state and re-start
                 // on the next foreground return so we recover instead of going dark.
                 self.pendingStartState = state
-                logger.error("[LiveActivity][renew] Failed to restart: \(error.localizedDescription) — pendingStart set for foreground recovery")
+                logger.error("[LiveActivity][renew] Failed to restart: [redacted] — pendingStart set for foreground recovery")
             }
         }
     }
@@ -982,7 +982,7 @@ final class AgentLiveActivityManager {
             pendingStartState = nil
             logger.info("[LiveActivity][renew] pendingStart recovered on foreground — new id=\(activity.id)")
         } catch {
-            logger.error("[LiveActivity][renew] pendingStart recovery still failed: \(error.localizedDescription)")
+            logger.error("[LiveActivity][renew] pendingStart recovery still failed: [redacted]")
         }
     }
 

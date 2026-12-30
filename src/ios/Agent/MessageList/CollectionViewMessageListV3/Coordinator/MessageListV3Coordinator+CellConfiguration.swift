@@ -125,7 +125,7 @@ extension CollectionViewMessageListV3.Coordinator {
                     return
                 }
                 let message = messages[msgIdx]
-                guard let block = message.blocks.first(where: { $0.id == blockId }) else {
+                guard let block = resolvedBlock(blockId, in: message) else {
                     AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell MISS blockId=\(blockId.uuidString.prefix(8)) in msg blocks=\(message.blocks.count) — block ID mismatch (vm.messages mutated since snapshot?)")
                     return
                 }

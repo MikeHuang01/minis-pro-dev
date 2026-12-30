@@ -561,13 +561,33 @@ struct ProviderInstanceDetailView: View {
         let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: modelId)
         // A provider switch is not an adapter capability. Keep the menu usable
         // when automatic discovery fails, and when the user turned search off.
-        let adapterAvailable = WebSearchSettings.isAdapterRoutable(override: override, instance: instance, modelId: modelId)
+        let routable = WebSearchSettings.isAdapterRoutable(override: override, instance: instance, modelId: modelId)
         let automatic = override == "automatic" || override.isEmpty
-        let enabled = WebSearchSettings.isProviderEnabled(providerId: instance.id)
+        // An unknown relay is never opted in by discovery. A tap is explicit
+        // consent to use its selected protocol at that same configured address.
+        let relayAdapter: String? = {
+            guard automatic, !routable, instance.isEnabled, instance.credentialType != .oauth,
+                  let base = instance.effectiveCustomBaseURL, let url = URL(string: base),
+                  url.host != nil, url.scheme?.lowercased() == "https" else { return nil }
+            let choice: String
+            switch instance.providerType {
+            case .openAI: choice = "openaiChat"
+            case .openAIResponses: choice = "openaiResponses"
+            case .anthropic: choice = "anthropic"
+            case .gemini: choice = "gemini"
+            default: return nil
+            }
+            return WebSearchSettings.isAdapterRoutable(override: choice, instance: instance, modelId: modelId) ? choice : nil
+        }()
+        let adapterAvailable = routable || relayAdapter != nil
+        let enabled = routable && WebSearchSettings.isProviderEnabled(providerId: instance.id)
         Section {
             Toggle(AppLocalized("Web Search"), isOn: Binding(
                 get: { enabled && adapterAvailable },
                 set: { value in
+                    if value, let relayAdapter {
+                        WebSearchSettings.setAdapterOverride(relayAdapter, providerId: instance.id)
+                    }
                     WebSearchSettings.setProviderEnabled(value, providerId: instance.id)
                     webSearchRefresh.toggle()
                 }
@@ -583,7 +603,7 @@ struct ProviderInstanceDetailView: View {
                 }
             )) {
                 Text(automatic
-                     ? (adapterAvailable ? AppLocalized("Automatic") : AppLocalized("Automatic (none)"))
+                     ? (routable ? AppLocalized("Automatic") : AppLocalized("Automatic (none)"))
                      : AppLocalized("Automatic")).tag("automatic")
                 Text("OpenRouter (web plugin)").tag("openRouter")
                 Text("xAI (web_search)").tag("xAI")
@@ -606,7 +626,7 @@ struct ProviderInstanceDetailView: View {
         } footer: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(webSearchStatus(instance: instance, adapter: adapter, override: override,
-                                     available: adapterAvailable, enabled: enabled))
+                                     available: routable, enabled: enabled))
                 Text(AppLocalized("The adapter that answers the web_search tool for this provider. Automatic picks it from the provider's protocol, address and sign-in; a custom address is checked separately from the provider label. Choose an adapter explicitly for a compatible relay, or turn it off. The Agent Tools Web Search switch is still the global tool switch."))
             }
         }

@@ -112,7 +112,7 @@ enum AOJITShellStats {
             inFlight = max(0, inFlight - 1)
             return token.othersAtStart + (starts - token.startsAtStart)
         }
-        guard token.diagnosticSampled else { return }
+        guard token.diagnosticSampled, diagnosticsEnabled() else { return }
         // Opt-in diagnostic path: detailed counters are built in a detached
         // task, never on the caller's hot path.
         let start = token.start
@@ -123,7 +123,7 @@ enum AOJITShellStats {
                           seconds: Date().timeIntervalSince(start), exitCode: exitCode,
                           overlap: overlap, commandByteLength: max(0, commandByteLength))
         }.value
-        logger.info(line)
+        if diagnosticsEnabled() { logger.info(line) }
     }
 
     /// Compatibility overload for old callers: drops the command text and
@@ -147,28 +147,27 @@ enum AOJITShellStats {
     }
 
     /// The detailed diagnostic line. Pure, so the format is tested directly.
-    /// Never contains command text; only its byte length. Per-module rows are
+    /// Never contains command text; only its byte length. Aggregate counters are
     /// built only by explicit diagnostics.
     static func format(before: Snapshot, after: Snapshot, seconds: Double, exitCode: Int,
                        overlap: Int, commandByteLength: Int) -> String {
         let blocks = max(0, after.blocks - before.blocks)
         let installs = max(0, after.installs - before.installs)
         let moved = max(0, after.moved - before.moved)
-        var perModule: [(name: String, blocks: Int, hits: Int)] = []
+        // Module names may be user-selected filenames. Never emit them.
+        var moduleCount = 0
+        var inModules = 0
         for (path, now) in after.modules {
-            let was = before.modules[path] ?? AOJITRuntimeStatus.Coverage()
-            let b = now.blocks - was.blocks, h = now.hits - was.hits
-            guard b > 0 else { continue }
-            perModule.append(((path as NSString).lastPathComponent, b, max(0, h)))
+            let delta = now.blocks - (before.modules[path]?.blocks ?? 0)
+            if delta > 0 {
+                moduleCount += 1
+                inModules += delta
+            }
         }
-        perModule.sort { $0.blocks != $1.blocks ? $0.blocks > $1.blocks : $0.name < $1.name }
-        let inModules = perModule.reduce(0) { $0 + $1.blocks }
-        let modules = perModule.map { "\($0.name) \($0.hits)/\($0.blocks) (\(percent($0.hits, of: $0.blocks)))" }
-            .joined(separator: " ")
         // The logger's category already prefixes "[AOJIT]".
         return "exec aot=\(after.aotOn ? "on" : "off") dur=\(String(format: "%.2f", seconds))s exit=\(exitCode) "
             + "overlap=\(overlap) blocks=+\(blocks) aot=+\(installs) (\(percent(installs, of: blocks))) moved=+\(moved)"
-            + " | \(modules.isEmpty ? "-" : modules) other=+\(max(0, blocks - inModules))"
+            + " | modules=\(moduleCount) other=+\(max(0, blocks - inModules))"
             + " | cmdBytes=\(max(0, commandByteLength))"
     }
 

@@ -180,34 +180,22 @@ guard let coord = read("../../Agent/ISH/ISHExecutionCoordinator.swift") else {
 // The regression itself: the bare sentinel must be gone from the resume.
 ck("the output-discarding resume is gone",
    !coord.contains("ISHCommandResult(output: \"(command timed out after \\(Int(effectiveTimeout))s)\""))
-ck("the timeout resumes with the assembled output",
-   coord.contains("continuation.resume(returning: ISHCommandResult(output: timedOutput, exitCode: -1, termination: .timedOut))"))
-
-// The mirror must be fed from the line callback, or it is always empty.
-ck("the line callback feeds the mirror", coord.contains("recordPartial(line)"))
-ck("and still forwards the line to the caller",
-   coord.range(of: "recordPartial(line)\n                lineCallback(line)") != nil)
-
-// Locked, because main queue and killQueue race.
-ck("the accumulator is lock-guarded", coord.contains("let partialLock = NSLock()"))
-ck("the cap exists", coord.contains("static let kMaxPartialOutputChars"))
-
-// Ordering: the notice must be appended to the output, not prepended.
-ck("notice is appended after the output",
-   coord.contains("return kept + \"\\n\\n\" + notice"))
-
-// The pre-start failure branch has no output to preserve and must stay as-is.
+let executor = read("../../iSH/ISHShellExecutor.m") ?? ""
+ck("the timeout resumes with the assembled output", coord.contains("continuation.resume(returning: ISHCommandResult(output: output, exitCode: -1")
+   && coord.contains("termination: timedOut ? .timedOut : .abandonedAfterStop"))
+ck("the reader feeds the ring even if the UI callback never runs",
+   executor.contains("[ctx.outputRing appendBytes:pending.bytes length:take]")
+   && coord.contains("let partial = gate.token.snapshot()") && !coord.contains("recordPartial(line)"))
+ck("the preview still forwards output to the caller", coord.contains("if gate.active { lineCallback(line) }"))
+ck("snapshot and append use the same ring lock", executor.contains("[_lock lock];\n    _total += length;")
+   && executor.contains("[_lock lock];\n    NSMutableData *headCopy"))
+ck("head and tail have hard byte caps", executor.contains("initWithHeadBytes:64 * 1024") && executor.contains("tailBytes:192 * 1024"))
+ck("notice follows retained output", coord.contains("partial + \"\\n\\n\" + notice"))
 ck("the pid<0 branch is untouched", coord.contains("errorMsg = \"Command timed out\""))
-
-// The kill must still happen before finalize, or the pipes close before the
-// last writes are readable — the comment this fix depends on.
-let killIdx = coord.range(of: "ISHShellExecutor.killProcessGroup(pid)")?.lowerBound
-let finalIdx = coord.range(of: "ISHShellExecutor.finalizeTimedOutPid(pid)")?.lowerBound
-if let killIdx, let finalIdx {
-    ck("kill still precedes finalize", killIdx < finalIdx)
-} else {
-    ck("found both kill and finalize", false)
-}
+if let snapshot = coord.range(of: "let partial = gate.token.snapshot()"), let stop = coord.range(of: "gate.token.stop()") {
+    ck("snapshot precedes teardown, independent of the signal queue", snapshot.lowerBound < stop.lowerBound)
+} else { ck("found snapshot and stop", false) }
+ck("finalization never waits on a blocked kill", executor.contains("dispatch_async(signals, ^{ [self signalContext:ctx]; });\n    [self finalizeContext:ctx"))
 
 print("\n" + String(repeating: "─", count: 60))
 if failures == 0 {

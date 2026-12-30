@@ -54,6 +54,13 @@ extension CollectionViewMessageListV3.Coordinator {
             layoutWorkGeneration &+= 1
             streamingTopScroll.invalidate()
             scrollCorrectionGate.invalidate()
+            displayHistoryPageLoadGeneration = UUID()
+            displayHistoryPageLoadInFlight = false
+            displayHistoryPagePlan = nil
+            displayHistoryOlderPages.removeAll()
+            displayHistoryRowKinds.removeAll()
+            displayHistoryOldestCursor = nil
+            viewController?.messageListLayout?.deferSelfSizing = false
             oldVM?.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
             newVM.streamingDisplayCoordinator.setScrollFollowSuppressed(false)
             lastStreamingLayoutTime = .distantPast
@@ -406,7 +413,20 @@ extension CollectionViewMessageListV3.Coordinator {
                 .sink { [weak self] _ in
                     guard let self else { return }
                     self.vm?.invalidateAttributedStringCaches()
+                    // DB pages are separate display objects, not vm.messages.
+                    for page in self.displayHistoryOlderPages {
+                        for message in page {
+                            for block in message.blocks where block.cachedAttributedString != nil {
+                                block.cachedAttributedString = nil
+                            }
+                        }
+                    }
+                    self.invalidateFooterHeightCaches()
+                    self.viewController?.collectionView?.visibleCells.forEach {
+                        ($0 as? SelfSizingCell)?.clearCachedHeight()
+                    }
                     self.reconfigureAllCells()
+                    self.viewController?.messageListLayout?.invalidateLayout()
                 }
                 .store(in: &subscriptions)
 

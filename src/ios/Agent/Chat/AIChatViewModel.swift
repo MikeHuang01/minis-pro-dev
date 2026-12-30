@@ -1446,13 +1446,20 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var memorySaveTask: Task<Void, Never>?
     // R20: ephemeral state is an overlay on this VM. The raw memory choice
     // above is still the only writable per-session memory preference.
-    @Published var r20Domain: SessionDomain = .persistent
+    @Published var r20Domain: SessionDomain = .persistent {
+        didSet { if oldValue != r20Domain { invalidateBrowserBinding() } }
+    }
     var r20DraftIdentity: String = UUID().uuidString.lowercased()
     var r20EphemeralStore: R20EphemeralStore?
     var r20LeasedEphemeralStore: ChatStore?
-    @Published var r20BurnEnabled = false
+    @Published var r20BurnEnabled = false {
+        didSet { if oldValue != r20BurnEnabled { invalidateBrowserBinding() } }
+    }
     @Published var r20BurnDurationSeconds: TimeInterval = BurnPreferences.defaultDurationSeconds
-    @Published var r20BurnDeadline: Date?
+    @Published var r20BurnDeadline: Date? {
+        didSet { if oldValue != r20BurnDeadline { r20EnsureDeadlineWatcher() } }
+    }
+    @Published var r21PurgeInProgress = false
     @Published var r20PolicyRevision: UInt64 = 0
     @Published var r20PolicyNotice: String?
     var r20BurnRecord: BurnSessionRecord?
@@ -1485,6 +1492,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.soulFileName, sessionId: memoryScopeID)
     }
     func setSessionMemoryEnabled(_ enabled: Bool) {
+        guard !r20WillUsePrivateStorage else { return }
         guard MemoryAccessPolicy.globalEnabled, memoryPreferenceReady, sessionMemoryEnabled != enabled else { return }
         memoryPreferenceRevision &+= 1
         sessionMemoryEnabled = enabled
@@ -1655,7 +1663,44 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// `var`, not `let`: a helper (child) vm adopts its PARENT's pool so both
     /// agents browse in one tab set (T-p2-shared-workspace). Per-agent default
     /// tabs keep them from stepping on each other — see BrowserTabPool.owner.
-    var browserTabPool = BrowserTabPool()
+    private var boundBrowserPool: BrowserTabPool?
+    private var borrowsBrowserPool = false
+
+    private func invalidateBrowserBinding() {
+        let previous = boundBrowserPool
+        let owned = !borrowsBrowserPool
+        boundBrowserPool = nil
+        borrowsBrowserPool = false
+        if owned { previous?.teardownAllTabs() }
+    }
+
+    var browserTabPool: BrowserTabPool {
+        get {
+            if let pool = boundBrowserPool {
+                if borrowsBrowserPool || pool.browserPrivacyMode == .denied { return pool }
+                if let handle = pool.browserPrivacyMode.handle, SessionGenerationStore.shared.isCurrent(handle) { return pool }
+                invalidateBrowserBinding()
+            }
+            let handle = r20SessionHandle
+            // Keep the existing private-tool embargo, including pre-send Burn
+            // drafts and roots not yet leased. Never fall back to a normal tab.
+            let allowed = !handle.isEphemeral && !r20BurnEnabled && r20CanUseGenericTools && r20CanCommit(handle)
+            let pool = BrowserTabPool(privacy: allowed ? .ordinary(handle) : .denied) { [weak self] in
+                guard let self else { return false }
+                return !self.r20BurnEnabled && self.r20CanCommit(handle)
+            }
+            boundBrowserPool = pool
+            if allowed { pool.sessionId = sessionId }
+            return pool
+        }
+        set {
+            guard boundBrowserPool !== newValue else { return }
+            invalidateBrowserBinding()
+            guard !r20BurnEnabled, r20CanUseGenericTools, newValue.browserPrivacyMode.isOrdinary else { return }
+            boundBrowserPool = newValue
+            borrowsBrowserPool = true
+        }
+    }
     /// Per-session explicit thumbnail state for the floating tool bar.
     let toolPreviewVisibility = ToolPreviewVisibility()
     /// When true, the agent loop pauses at the next checkpoint to let the user operate the browser.
@@ -1722,7 +1767,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             if sessionId != oldValue { idleSummaryTask?.cancel() }
             // A helper shares its parent's pool; never restamp it with the
             // child's id (that would move tab persistence to the child).
-            if helperConfig == nil { browserTabPool.sessionId = sessionId }
+            if sessionId != oldValue { invalidateBrowserBinding() }
             // [T-opencode-dedicated-channel] Keep the off-MainActor mirror in
             // step. This `didSet` is the single choke point every promotion
             // path flows through (ensureSessionReturningId, loadSession, the

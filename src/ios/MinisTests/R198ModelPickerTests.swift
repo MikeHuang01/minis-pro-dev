@@ -5,6 +5,22 @@ import XCTest
 /// without a configured account, network access, or writes to the user's store.
 @MainActor
 final class R198ModelPickerTests: XCTestCase {
+    func testGroupCoolingIsScopedAndRecoversWithoutTimer() {
+        var health = GroupRouteHealth()
+        health.failed("a", "m", now: 10)
+        XCTAssertFalse(health.cooling("a", "m", now: 11))
+        health.failed("a", "m", now: 20)
+        XCTAssertTrue(health.cooling("a", "m", now: 79))
+        XCTAssertFalse(health.cooling("b", "m", now: 79))
+        XCTAssertFalse(health.cooling("a", "m", now: 80))
+        XCTAssertTrue(health.recovered("a", "m", now: 80))
+        health.succeeded("a", "m")
+        XCTAssertFalse(health.recovered("a", "m", now: 81))
+        health.failed("a", "m", now: 82)
+        health.failed("a", "m", now: 400)
+        XCTAssertFalse(health.cooling("a", "m", now: 401))
+    }
+
     private func entry(_ provider: String) -> ModelEntry {
         ModelEntry(providerInstanceId: provider, model: .claudeHaiku45)
     }

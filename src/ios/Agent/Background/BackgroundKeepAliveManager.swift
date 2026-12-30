@@ -848,11 +848,8 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        if let loc = locations.last {
-            let lat = Self.maskCoordinate(loc.coordinate.latitude)
-            let lon = Self.maskCoordinate(loc.coordinate.longitude)
+        if !locations.isEmpty {
             Task { @MainActor in
-                logger.info("[BackgroundKeepAlive] Location update: (\(lat), \(lon)) accuracy=\(loc.horizontalAccuracy)m")
                 // Piggyback Live Activity update on location callback —
                 // Timer may be suspended in background, but location callbacks keep firing.
                 self.updateLiveActivityIfNeeded(source: "location")
@@ -860,17 +857,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         }
     }
 
-    /// Mask a coordinate for privacy: keep first 2 and last 1 digits, replace middle with "..."
-    /// e.g. 39.9042 → "39...2", 116.4074 → "11...4"
-    nonisolated private static func maskCoordinate(_ value: Double) -> String {
-        let s = String(format: "%.4f", value)
-        guard s.count > 3 else { return s }
-        return "\(s.prefix(2))...\(s.suffix(1))"
-    }
-
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
-            logger.warning("[BackgroundKeepAlive] Location error: \(error.localizedDescription)")
+            logger.warning("[BackgroundKeepAlive] Location error: [redacted]")
         }
     }
 
@@ -907,13 +896,12 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         }
 
         let shouldBeActive = !sessions.isEmpty && enabled
-        let sessionList = sessions.prefix(5).joined(separator: ",")
         // [T-ios-log-noise-reduction] INFO→DEBUG: reevaluate runs on every
         // session-set / toggle change and was ~482 lines/day even when nothing
         // transitioned. The actual state CHANGES (Activating / Deactivating
         // below) keep their INFO level, so production logs still show the
         // transitions without the per-call no-op chatter.
-        logger.debug("[BackgroundKeepAlive] Reevaluate: sessions=\(sessions.count) enabled=\(enabled) isActive=\(self.isActive) shouldBeActive=\(shouldBeActive) ids=[\(sessionList)]")
+        logger.debug("[BackgroundKeepAlive] Reevaluate: sessions=\(sessions.count) enabled=\(enabled) isActive=\(self.isActive) shouldBeActive=\(shouldBeActive)")
 
         if shouldBeActive && !isActive {
             logger.info("[BackgroundKeepAlive] Activating keep-alive (sessions=\(sessions.count))")
@@ -976,7 +964,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                                    unseenNotifications: unseenBadgeCount)
         UNUserNotificationCenter.current().setBadgeCount(total) { err in
             if let err {
-                logger.error("[Badge] setBadgeCount failed: \(err.localizedDescription)")
+                logger.error("[Badge] setBadgeCount failed: [redacted]")
             }
         }
     }
@@ -1144,7 +1132,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         content.userInfo = ["sessionId": sessionId]
         // [T-sched-notif-in-place] A scheduled task's runs share one notification.
         let identifier = BackgroundTaskNotificationID.make(sessionId: sessionId, scheduledJobId: scheduledJobId, now: Date())
-        logger.info("[BackgroundNotification] posting notification title=\(content.title.debugDescription) bodyLength=\(content.body.count) sessionId=\(sessionId) id=\(identifier)")
+        logger.info("[BackgroundNotification] posting notification")
 
         guard scheduledJobId != nil else {
             deliverBackgroundTaskNotification(content, identifier: identifier, isNewEntry: true, center: center)
@@ -1165,7 +1153,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             // [T-mac-dock-badge] Through the badge ledger, not "icon + 1".
             content.badge = NSNumber(value: noteUnseenNotification())
         } else {
-            logger.info("[BackgroundNotification] updating the delivered notification in place id=\(identifier)")
+            logger.info("[BackgroundNotification] updating the delivered notification in place")
         }
 
         let request = UNNotificationRequest(
@@ -1175,7 +1163,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         )
         center.add(request) { error in
             if let error {
-                logger.error("[BackgroundNotification] Failed to post: \(error.localizedDescription)")
+                logger.error("[BackgroundNotification] Failed to post: [redacted]")
             }
         }
     }
@@ -1329,27 +1317,23 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             // and stopBackgroundActivitySession() then invalidates it a second
             // time. Two invalidates in quick succession race inside CoreLocation
             // and crash on its queue (objc_msgSend from
-            // _dispatch_call_block_and_release). The same status flags arrive
-            // with every live update and are logged by updateFlags(_:).
+            // _dispatch_call_block_and_release). Do not log location updates.
 
             liveUpdatesTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
                     let updates = CLLocationUpdate.liveUpdates(.otherNavigation)
-                    for try await update in updates {
+                    for try await _ in updates {
                         guard !Task.isCancelled else { break }
                         let now = Date()
                         let elapsed = now.timeIntervalSince(self.lastLocationLAUpdate)
                         guard elapsed >= Self.locationLAMinInterval else { continue }
                         self.lastLocationLAUpdate = now
-                        let lat = update.location.map { Self.maskCoordinate($0.coordinate.latitude) } ?? "?"
-                        let lon = update.location.map { Self.maskCoordinate($0.coordinate.longitude) } ?? "?"
-                        logger.info("[BKA][LocationLA] tick (\(lat),\(lon)) \(Self.updateFlags(update)) sinceBg=\(Self.ago(self.backgroundEnteredAt))s — pushing LA update")
                         self.updateLiveActivityIfNeeded(source: "locationLA")
                     }
                 } catch {
                     if !Task.isCancelled {
-                        logger.error("[BKA][LocationLA] liveUpdates stream error: \(error.localizedDescription)")
+                        logger.error("[BKA][LocationLA] liveUpdates stream error: [redacted]")
                     }
                 }
                 logger.info("[BKA][LocationLA] stream ended")
@@ -1365,24 +1349,6 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     private static func ago(_ date: Date?) -> String {
         guard let date else { return "-" }
         return String(format: "%.1f", Date().timeIntervalSince(date))
-    }
-
-    /// The status flags an update carries (iOS 18+), for the tick log.
-    @available(iOS 17.0, *)
-    private static func updateFlags(_ u: CLLocationUpdate) -> String {
-        var f = ["hasLocation=\(u.location != nil)"]
-        if #available(iOS 18.0, *) {
-            if u.insufficientlyInUse { f.append("insufficientlyInUse") }
-            if u.locationUnavailable { f.append("locationUnavailable") }
-            if u.accuracyLimited { f.append("accuracyLimited") }
-            if u.stationary { f.append("stationary") }
-            if u.authorizationDenied { f.append("authorizationDenied") }
-            if u.authorizationDeniedGlobally { f.append("authorizationDeniedGlobally") }
-            if u.authorizationRestricted { f.append("authorizationRestricted") }
-            if u.serviceSessionRequired { f.append("serviceSessionRequired") }
-            if u.authorizationRequestInProgress { f.append("authorizationRequestInProgress") }
-        }
-        return f.joined(separator: " ")
     }
 
     /// One-line location/lifecycle state for the Live Activity push log, so a
@@ -1786,7 +1752,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             startAudioUpdateTimer()
             logger.info("[BKA][Start] engine running — silent audio keep-alive ACTIVE")
         } catch {
-            logger.error("[BKA][Start] engine.start() FAILED: \(error.localizedDescription)")
+            logger.error("[BKA][Start] engine.start() FAILED: [redacted]")
         }
     }
 
@@ -1857,7 +1823,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             logger.info("[ShortcutDiag] eagerKeepAlive caller=\(caller) decision=SKIPPED reason=\(reason)")
             return (false, reason)
         }
-        logger.info("[ShortcutDiag] eagerKeepAlive caller=\(caller) decision=STARTED session=\(sessionId.prefix(8))")
+        logger.info("[ShortcutDiag] eagerKeepAlive caller=\(caller) decision=STARTED")
         SessionActivityTracker.shared.setActive(sessionId, source: "\(caller).eager")
         evaluateSilentAudio(caller: "\(caller).eager")
         return (true, nil)
@@ -1920,7 +1886,6 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         }
         let sessions = SessionActivityTracker.shared.liveActivitySessions
         let count = sessions.count
-        let idList = sessions.map { $0.prefix(8) }.joined(separator: ",")
         let appState: String = {
             switch UIApplication.shared.applicationState {
             case .active: return "fg"
@@ -1932,7 +1897,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         let silentAudio = silentAudioIsPlaying
         let bgRemaining = UIApplication.shared.backgroundTimeRemaining
         let remainStr = bgRemaining > 99999 ? "unlimited" : String(format: "%.0fs", bgRemaining)
-        logger.info("[LiveActivity][update] src=\(source) sessions=\(count) ids=[\(idList)] appState=\(appState) silentAudio=\(silentAudio) bgRemaining=\(remainStr)")
+        logger.info("[LiveActivity][update] src=\(source) sessions=\(count) appState=\(appState) silentAudio=\(silentAudio) bgRemaining=\(remainStr)")
         AgentLiveActivityManager.shared.updateActivity(sessions: buildSessionSnapshots())
     }
 
@@ -1961,7 +1926,6 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             } else {
                 statusText = "\(displayName) · \(toolStatus)"
             }
-            logger.info("[LiveActivity][snapshot] sid=\(sid.prefix(8)) toolName=\(toolName) icon=\(icon) status=\(statusText) title=\(title.prefix(20))")
             return LiveSessionSnapshot(
                 sessionId: sid,
                 title: title.isEmpty ? AppLocalized("Agent Task") : title,
@@ -1975,9 +1939,6 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         let waiting = ScheduledBannerModel.liveActivityWaitCards(
             for: tracker.scheduledSessions.subtracting(tracker.activeSessions).sorted(),
             titles: tracker.knownTitles)
-        for card in waiting {
-            logger.info("[LiveActivity][snapshot] sid=\(card.sessionId.prefix(8)) scheduled status=\(card.toolStatus) next=\(card.nextRunAt.map { String(Int($0.timeIntervalSinceNow)) } ?? "-")s")
-        }
         return running + waiting
     }
 
@@ -2629,7 +2590,7 @@ extension BackgroundKeepAliveManager {
             logger.info("[BKA][Continued] submitted id=\(id) caller=\(caller) mode=\(Self.continuedMode.rawValue)")
         } catch {
             let ns = error as NSError
-            logger.warning("[BKA][Continued] submit FAILED id=\(id): \(ns.domain) \(ns.code) \(ns.localizedDescription) - legacy keep-alive covers this run")
+            logger.warning("[BKA][Continued] submit FAILED id=\(id): \(ns.domain) \(ns.code) [redacted] - legacy keep-alive covers this run")
             continuedUnavailableThisRun = true
         }
     }

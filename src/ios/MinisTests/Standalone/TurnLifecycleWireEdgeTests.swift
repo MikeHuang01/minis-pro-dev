@@ -161,11 +161,12 @@ check("regression guard: interleaved thinking with a real call is NOT empty",
 
 print("\n▶️  3. timed-out shell output keeps the TAIL (3092a9c4b)")
 let kMax = 256_000
-check("source: mirror evicts the OLDEST lines once over the cap",
-      coordSrc.contains("while partialChars > Self.kMaxPartialOutputChars,\n                      partialLines.count - partialHead > 1 {"))
-check("source: snapshot reads from the head index",
-      coordSrc.contains("partialLines[partialHead...].joined(separator:"))
-/// Port of recordPartial / partialSnapshot.
+let executorSrc = src("iSH/ISHShellExecutor.m")
+check("source: ring overwrites the oldest tail bytes once over the cap",
+      executorSrc.contains("_tailStart = (_tailStart + length) % _tailLimit;"))
+check("source: snapshot reads newest bytes even without a UI callback",
+      coordSrc.contains("let partial = gate.token.snapshot()") && executorSrc.contains("_tail.length - _tailStart"))
+/// Historical line-mirror regression model; byte-ring edge cases below.
 final class Mirror {
     var store: [String] = []; var head = 0; var chars = 0; var truncated = false
     var lines: [String] { Array(store[head...]) }
@@ -203,8 +204,11 @@ do {
     for i in 0..<10 { m.record("l\(i)") }
     check("small output is kept whole and not flagged", m.lines.count == 10 && !m.truncated)
 }
-check("notice says the EARLIER output was dropped and sits above the kept text",
-      coordSrc.contains("? \"[Earlier output beyond the last \\(Self.kMaxPartialOutputChars) chars was dropped]\\n\\n\" + snapshot.text"))
+check("the omission marker is between the head and the newest output",
+      executorSrc.contains("output truncated: %llu bytes omitted; total %llu bytes")
+      && executorSrc.contains("head, marker, tail"))
+check("an oversized write is capped even if it is one line",
+      executorSrc.contains("src + length - _tailLimit, _tailLimit"))
 
 // MARK: - [4] Responses pairing sanitize — known gaps
 

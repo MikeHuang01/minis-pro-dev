@@ -14,6 +14,37 @@
 import Foundation
 import UIKit
 
+/// Only one UI timer across all sessions. No polling while the app is inactive.
+@MainActor private final class ToolProgressClock: NSObject {
+    static let shared = ToolProgressClock()
+    private var subscribers: [UUID: (Date) -> Void] = [:]
+    private var timer: Timer?
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(start), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(stop), name: UIApplication.willResignActiveNotification, object: nil)
+    }
+    func add(_ id: UUID, tick: @escaping (Date) -> Void) {
+        subscribers[id] = tick
+        if UIApplication.shared.applicationState == .active { start() }
+    }
+    func remove(_ id: UUID) {
+        subscribers[id] = nil
+        if subscribers.isEmpty { stop() }
+    }
+    @objc private func start() {
+        guard timer == nil, !subscribers.isEmpty else { return }
+        tick()
+        timer = Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        timer?.tolerance = 0.3
+    }
+    @objc private func stop() { timer?.invalidate(); timer = nil }
+    @objc private func tick() {
+        let now = Date()
+        for update in subscribers.values { update(now) }
+    }
+}
+
 private let ctLogger = AppLogger(category: "AIChatVM")
 
 // MARK: - [T-tool-title-reminder] Gentle one-time nudge for a missing tool_title
@@ -124,16 +155,10 @@ extension AIChatViewModel {
     @discardableResult
     nonisolated static func stopShellJob(_ jobId: String) -> Int {
         let targets = CommandTaskRegistry.shared.requestStop(jobId: jobId)
-        for target in targets where target.source == .ish {
-            ISHExecutionCoordinator.killQueue.async {
-                ISHShellExecutor.killProcessGroup(target.pid)
-            }
-        }
-        // R19 E4: single-tool stop now gets the same 3s grace as the batch
-        // stop. If the killed iSH command stays blocked in host I/O, the
-        // coordinator abandons exactly this job and returns its result.
-        // Device/builtin handles are cancelled by the registry handler.
-        ISHExecutionCoordinator.armAbandon(jobId: jobId, after: ISHExecutionCoordinator.stopAbandonGrace)
+        // The coordinator captures this job's generation before dispatching.
+        // A stale numeric PID must never target a later process. Device/builtin
+        // handles are stopped by the registry cancellation handler above.
+        ISHExecutionCoordinator.armAbandon(jobId: jobId, after: 0)
         return targets.count
     }
 
@@ -189,10 +214,9 @@ extension AIChatViewModel {
     ) async -> ToolExecOutcome {
         let blockIdx = tu.blockIdx
         let owner = call.batch.turn.handle
-        let blockID = messages.indices.contains(msgIdx) && messages[msgIdx].id == messageID
-            && messages[msgIdx].blocks.indices.contains(blockIdx) ? messages[msgIdx].blocks[blockIdx].id : nil
+        let blockID = tu.blockID
         func isLiveBlock() -> Bool {
-            guard let blockID, owner == r20SessionHandle, r20CanCommit(owner), messages.indices.contains(msgIdx),
+            guard owner == r20SessionHandle, r20CanCommit(owner), messages.indices.contains(msgIdx),
                   messages[msgIdx].id == messageID, messages[msgIdx].blocks.indices.contains(blockIdx) else { return false }
             return messages[msgIdx].blocks[blockIdx].id == blockID
         }
@@ -281,7 +305,7 @@ extension AIChatViewModel {
         if loopPreCheck.level == .critical, let blockedMsg = loopPreCheck.message {
             toolOutput = blockedMsg
             toolSuccess = false
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = blockedMsg
                 messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: "loop blocked")
             }
@@ -322,13 +346,13 @@ extension AIChatViewModel {
         // Non-nil ⇒ the args are not what the model actually emitted.
         var truncationRepairTag: String? = nil
         if needsRepair {
-            let rawJoined = tu.inputChunkRing.joined()
+            // Partial UI previews are never executable tool arguments.
             let repairOutcome = Self.repairToolArgs(
-                name: tu.name, args: tu.args, rawTail: rawJoined, tools: tools
+                name: tu.name, args: tu.args, rawTail: nil, tools: tools
             )
             if !repairOutcome.repairs.isEmpty {
                 AppLogger(category: "ToolPreflight").warning(
-                    "[ToolRepair] REPAIRED tool=\(tu.name) id=\(tu.id) strategies=[\(repairOutcome.repairs.joined(separator: ", "))] beforeKeys=[\(tu.args.keys.sorted().joined(separator: ","))] afterKeys=[\(repairOutcome.args.keys.sorted().joined(separator: ","))] rawChars=\(rawJoined.count)"
+                    "[ToolRepair] REPAIRED tool=\(tu.name) id=\(tu.id) repairs=\(repairOutcome.repairs.count) beforeKeys=\(tu.args.count) afterKeys=\(repairOutcome.args.count)"
                 )
                 toolArgs = repairOutcome.args
                 // Only the truncation strategy means "the value itself was cut
@@ -372,7 +396,7 @@ extension AIChatViewModel {
             Re-issue this write in smaller pieces: write the first part, then append the rest \
             with follow-up calls, rather than repeating the same oversized call.
             """
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = uiMessage
                 messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: uiMessage)
             }
@@ -438,7 +462,7 @@ extension AIChatViewModel {
                 Use file_read on the path named inside the placeholder to recover the real \
                 content, then re-issue this write with it. Do not resend the placeholder.
                 """
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = uiMessage
                     messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: uiMessage)
                 }
@@ -468,9 +492,9 @@ extension AIChatViewModel {
             ? Self.preflightValidateToolCall(name: tu.name, args: toolArgs, tools: tools)
             : "Unknown tool: this tool was not offered in this turn."
         if let preflightError = validation {
-            let chunkRing = tu.inputChunkRing
+            let chunkRing = tu.inputByteCounts
             AppLogger(category: "ToolPreflight").warning(
-                "[ToolPreflight] BLOCKED tool=\(tu.name) id=\(tu.id) reason=\"\(preflightError)\" argsKeys=[\(tu.args.keys.sorted().joined(separator: ","))] chunkCount=\(chunkRing.count) lastChunkChars=\(chunkRing.last?.count ?? 0)"
+                "[ToolPreflight] BLOCKED tool=\(tu.name) id=\(tu.id) reason=\"\(preflightError)\" argsKeys=[\(tu.args.keys.sorted().joined(separator: ","))] chunkCount=\(chunkRing.count) lastChunkBytes=\(chunkRing.last ?? 0)"
             )
             // The helper card interprets a plain string as a still-running job.
             let rejectedHelper = !declared && tu.name == SubAgentDefinition.toolName
@@ -486,7 +510,7 @@ extension AIChatViewModel {
             } else {
                 modelMessage = "Error: \(preflightError) Nothing was executed. Use only the tools offered for this turn."
             }
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = uiMessage
                 messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: uiMessage)
             }
@@ -544,7 +568,7 @@ extension AIChatViewModel {
                 ? AppLocalized("Blocked by permission settings")
                 : permission.decision.uiMessage
             ctLogger.info("[PermissionV2] DENIED tool=\(tu.name) risk=\(permission.decision.risk.rawValue) category=\(permission.decision.category?.rawValue ?? "-")")
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = uiMessage
                 messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: uiMessage)
             }
@@ -587,7 +611,7 @@ extension AIChatViewModel {
                                                        sessionId: sessionId)
             toolOutput = result.output
             toolSuccess = result.success
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = result.output
             }
 
@@ -610,7 +634,7 @@ extension AIChatViewModel {
                 ctLogger.warning(argsLog)
                 toolOutput = "Error: Missing required 'command' parameter. Please call shell_execute again with a non-empty `command` field."
                 toolSuccess = false
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = toolOutput
                 }
                 break
@@ -629,7 +653,7 @@ extension AIChatViewModel {
                 toolDelayWaitCount += 1
                 defer { toolDelayWaitCount -= 1 }
                 guard !commandCancelledByUser, isLiveBlock() else { throw CancellationError() }
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     let seconds = Double(timing.delayNanoseconds) / 1_000_000_000
                     messages[msgIdx].blocks[blockIdx].content = "⏳ Waiting \(seconds)s before executing..."
                     scrollToBottomSignal.send()
@@ -647,25 +671,19 @@ extension AIChatViewModel {
             // executor, and this timer, which keeps the elapsed clock moving
             // even when the tool prints nothing at all.
             let progressStart = Date()
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].progress = ToolProgressState(startedAt: progressStart)
             }
-            let progressHeartbeat = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard !Task.isCancelled, let self else { return }
-                    guard isLiveBlock() else { return }
-                    guard msgIdx < self.messages.count,
-                          blockIdx < self.messages[msgIdx].blocks.count,
-                          var p = self.messages[msgIdx].blocks[blockIdx].progress else { return }
-                    p.elapsed = Date().timeIntervalSince(progressStart)
-                    p.isStalled = Date().timeIntervalSince(p.updatedAt) > 10
-                    self.messages[msgIdx].blocks[blockIdx].progress = p
-                }
+            ToolProgressClock.shared.add(blockID) { [weak self] now in
+                guard let self, !self.streamingUIUpdatesSuspended, !self.transitionSuspended,
+                      isLiveBlock(), var p = self.messages[msgIdx].blocks[blockIdx].progress else { return }
+                p.elapsed = now.timeIntervalSince(progressStart)
+                p.isStalled = now.timeIntervalSince(p.updatedAt) > 10
+                self.messages[msgIdx].blocks[blockIdx].progress = p
             }
             defer {
-                progressHeartbeat.cancel()
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                ToolProgressClock.shared.remove(blockID)
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].progress = nil
                 }
             }
@@ -739,7 +757,7 @@ extension AIChatViewModel {
                 // records the PID/completion under that job in
                 // `CommandTaskRegistry`, so concurrent siblings in one session
                 // no longer overwrite or clear each other's state.
-                result = try await ShellToolTaskContext.$jobId.withValue(tu.id) {
+                result = try await ShellToolTaskContext.$jobId.withValue(tu.jobID) {
                 try await executeCommand(command, timeout: timeout, lineCallback: { [weak self] line in
                     guard let self else { return }
                     let (cleanedLine, capturedURLs) = MinisURLMarker.extract(from: line)
@@ -786,7 +804,7 @@ extension AIChatViewModel {
                 "[ToolExec] FINISHED shell_execute id=\(tu.id.prefix(20)) exit=\(result.exitCode)"
             )
             #endif
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 let existingContent = messages[msgIdx].blocks[blockIdx].content
                 let hasStreamedContent = !existingContent.isEmpty
                     && !existingContent.hasSuffix("Executing...") && !existingContent.hasPrefix("⏳ Waiting ")
@@ -851,7 +869,7 @@ extension AIChatViewModel {
             } catch {
                 fileResult = FileToolResult(output: "Error: \(error.localizedDescription)", success: false)
             }
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = fileResult.output
             }
             toolOutput = fileResult.output
@@ -871,7 +889,7 @@ extension AIChatViewModel {
             } catch {
                 fileResult = FileToolResult(output: "Error: \(error.localizedDescription)", success: false)
             }
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = fileResult.output
             }
             toolOutput = fileResult.output
@@ -892,7 +910,7 @@ extension AIChatViewModel {
             } catch {
                 fileResult = FileToolResult(output: "Error: \(error.localizedDescription)", success: false)
             }
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = fileResult.output
             }
             toolOutput = fileResult.output
@@ -938,7 +956,7 @@ extension AIChatViewModel {
                     )
                 }
             }
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = browserResult.text
                 messages[msgIdx].blocks[blockIdx].imageFilePath = browserResult.imageFilePath
                 if let pageURL = browserResult.pageURL {
@@ -1107,11 +1125,10 @@ extension AIChatViewModel {
                             imageData: inferenceData,
                             mimeType: "image/jpeg",
                             customPrompt: visionPrompt,
-                            seed: abs(tu.id.hashValue),
+                            seed: tu.id.hashValue & Int.max,
                             onAttempt: { [weak self] attempt in
                                 guard let self,
-                                      msgIdx < self.messages.count,
-                                      blockIdx < self.messages[msgIdx].blocks.count else { return }
+                                      isLiveBlock() else { return }
                                 let via = groupLabel.map { " (\($0))" } ?? ""
                                 let retry = attempt.index > 1
                                     ? " — attempt \(attempt.index)/\(attempt.total)" : ""
@@ -1146,7 +1163,7 @@ extension AIChatViewModel {
                 // The on-screen tool block shows the image itself in BOTH
                 // branches — the user can always see what was read, regardless
                 // of what the model received.
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].imageFilePath = fileURL.path
                     messages[msgIdx].blocks[blockIdx].content = toolOutput
                 }
@@ -1172,7 +1189,7 @@ extension AIChatViewModel {
                 // The live card and the detail sheet render the block's
                 // `content`, which still held the "Reading image <path>…"
                 // progress line - so a failure showed no reason at all.
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = toolOutput
                 }
             }
@@ -1183,7 +1200,7 @@ extension AIChatViewModel {
                 break
             }
             let memResult = await executeMemoryWrite(from: argsJson)
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = memResult.output
             }
             toolOutput = memResult.output
@@ -1192,7 +1209,7 @@ extension AIChatViewModel {
         case FileSearch.toolName:
             // [T-search-files]
             let searchResult = await executeSearchFiles(from: argsJson)
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = searchResult.output
             }
             toolOutput = searchResult.output
@@ -1202,7 +1219,7 @@ extension AIChatViewModel {
             // [T-todo-plan] The block shows the rendered checklist; the model
             // gets a one-line acknowledgement plus the list it just wrote.
             let plan = TodoPlan.parse(argsJson)
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = plan.rendered
             }
             toolOutput = plan.acknowledgement
@@ -1218,7 +1235,7 @@ extension AIChatViewModel {
             guard memoryPolicySnapshot == policy, r20SessionHandle == call.batch.turn.handle else {
                 throw CancellationError()
             }
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = memResult.output
             }
             toolOutput = memResult.output
@@ -1232,7 +1249,7 @@ extension AIChatViewModel {
             guard userAskExposed else {
                 toolOutput = "Error: user_ask is not available in this run."
                 toolSuccess = false
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = toolOutput
                 }
                 break
@@ -1256,7 +1273,7 @@ extension AIChatViewModel {
                 // reload. Without this write the row stayed on the "starting"
                 // spinner for the rest of the turn and only read "Rejected"
                 // after reopening the session. Same as HelperRunner.reject.
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = toolOutput
                 }
                 break
@@ -1268,14 +1285,14 @@ extension AIChatViewModel {
             switch (toolArgs["action"] as? String)?.lowercased() ?? "delegate" {
             case "resume":
                 let r = await executeResumeAgents(args: toolArgs)
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = r.output
                 }
                 toolOutput = r.output
                 toolSuccess = r.success
             case "status", "steer", "cancel":
                 let statusResult = executeAgentStatus(args: toolArgs)
-                if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                if isLiveBlock() {
                     messages[msgIdx].blocks[blockIdx].content = statusResult.output
                 }
                 toolOutput = statusResult.output
@@ -1313,12 +1330,12 @@ extension AIChatViewModel {
         }
         } catch is CancellationError {
             let cancelContent = "<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
-            let existing = (msgIdx < messages.count && blockIdx < messages[msgIdx].blocks.count)
+            let existing = isLiveBlock()
                 ? messages[msgIdx].blocks[blockIdx].content : ""
             toolOutput = existing.isEmpty ? cancelContent : existing + "\n" + cancelContent
             toolSuccess = false
             cancelledHere = true
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
             }
         } catch {
@@ -1338,14 +1355,14 @@ extension AIChatViewModel {
         if !cancelledHere && Task.isCancelled && self.userDidCancel {
             cancelledHere = true
             toolOutput += "\n<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+            if isLiveBlock() {
                 messages[msgIdx].blocks[blockIdx].content = toolOutput
                 messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
             }
         }
 
         let toolDuration: TimeInterval? = {
-            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count,
+            if isLiveBlock(),
                let start = messages[msgIdx].blocks[blockIdx].toolStartTime {
                 return Date().timeIntervalSince(start)
             }
@@ -1360,7 +1377,7 @@ extension AIChatViewModel {
             // the snapshot stores THAT image (the gate's output): a restart
             // resends the snapshot, and it must be the bytes the live turn sent.
             // The original screenshot stays in browser/ (minis_url) for viewing.
-            if let imagePath = (msgIdx < messages.count && blockIdx < messages[msgIdx].blocks.count)
+            if let imagePath = isLiveBlock()
                 ? messages[msgIdx].blocks[blockIdx].imageFilePath : nil,
                let imageData = toolImageData ?? (try? Data(contentsOf: URL(fileURLWithPath: imagePath))),
                let sid = sessionId {
@@ -1378,7 +1395,7 @@ extension AIChatViewModel {
             // [T-image-gate #412] Same as browser_use: the model image when one
             // was sent (a text-only model's vision-group path sends none, and
             // then the snapshot keeps the file read, for display only).
-            if let imagePath = (msgIdx < messages.count && blockIdx < messages[msgIdx].blocks.count)
+            if let imagePath = isLiveBlock()
                 ? messages[msgIdx].blocks[blockIdx].imageFilePath : nil,
                let imageData = toolImageData ?? (try? Data(contentsOf: URL(fileURLWithPath: imagePath))),
                let sid = sessionId {
@@ -1845,11 +1862,14 @@ extension AIChatViewModel {
     func moveToolToBackground(_ task: Task<ToolExecOutcome, Never>,
                               tu: StreamResult.ToolEntry,
                               call: CallKey,
-                              afterSeconds: Double) -> ToolExecOutcome {
-        let taskId = "bg-" + String(tu.id.suffix(8))
+                              handoff: RaceGate,
+                              afterSeconds: Double) -> ToolExecOutcome? {
+        guard !Task.isCancelled, !task.isCancelled, r20SessionHandle == call.batch.turn.handle,
+              r20CanCommit(call.batch.turn.handle), handoff.claim() else { return nil }
+        let taskId = "bg-" + tu.jobID
         let startedAt = Date().addingTimeInterval(-afterSeconds)
         ctLogger.info("[BackgroundTool] \(tu.name) \(tu.id.prefix(20)) still running after \(Int(afterSeconds))s, moved to background as \(taskId)")
-        BackgroundToolRegistry.insert(tu.id, title: (tu.args["tool_title"] as? String) ?? (tu.args["command"] as? String) ?? tu.name,
+        BackgroundToolRegistry.insert(tu.jobID, title: (tu.args["tool_title"] as? String) ?? (tu.args["command"] as? String) ?? tu.name,
                                       sessionId: sessionId, task: task)
         // [T-background-task-callback] Like Claude Code: the model is told it
         // will be notified, and must not set timers / sleep / poll to check.
@@ -1862,8 +1882,9 @@ extension AIChatViewModel {
             """
         Task { @MainActor [weak self] in
             let outcome = await task.value
-            BackgroundToolRegistry.remove(tu.id)
-            guard let self, self.r20CanCommit(call.batch.turn.handle) else { return }
+            BackgroundToolRegistry.remove(tu.jobID)
+            guard let self, self.r20SessionHandle == call.batch.turn.handle,
+                  self.r20CanCommit(call.batch.turn.handle), outcome.toolId == tu.id else { return }
             var body = ""
             var failed = false
             if case .toolResult(_, _, let content, let isError, _, _, _, _, _) = outcome.resultPart {

@@ -163,7 +163,15 @@ enum R20DailyMemory {
         var merged = local // Never reserialize or collapse local entries.
         for entry in additions {
             if !merged.isEmpty, merged.utf8.last != 10 { merged += "\n" }
-            var raw = entry.raw ?? entry.content
+            // A remote free-form preamble is not a header. When appended to
+            // another document it needs framing, or it becomes part of the
+            // preceding dated body and every subsequent sync appends it again.
+            let raw = entry.raw ?? entry.content
+            if !merged.isEmpty, entry.timestamp.isEmpty,
+               !raw.hasPrefix(unheadedBoundary + "\n"),
+               !raw.hasPrefix(unheadedBoundary + "\r\n"), raw != unheadedBoundary {
+                merged += unheadedBoundary + "\n"
+            }
             merged += raw
         }
         return merged

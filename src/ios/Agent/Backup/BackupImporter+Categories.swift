@@ -485,8 +485,8 @@ extension BackupImporter {
         // while the restore confirmation promised "Nothing is deleted".
         // mergeProviderConfigForRestore is the sync engine's union-by-id
         // merger, which keeps local-only items and leaves the per-device
-        // pointer fields (voice/vision groups, session bindings, defaults)
-        // untouched.
+        // pointer fields untouched. Restore only the two validated chat
+        // defaults below, after both merge paths have resolved the groups.
         // CloudSyncEngine is @available(iOS 17+) (it is CloudKit-backed), while
         // the app targets iOS 16. On 16 the merge is done inline below with the
         // same union-by-id rules — restoring must never fall back to the
@@ -509,7 +509,28 @@ extension BackupImporter {
         } else {
             await MainActor.run { Self.mergeProviderConfigFallback(merged) }
         }
-        let after = await MainActor.run { ProviderConfigStore.shared.config.instances.count }
+        let (after, defaultsUpdated) = await MainActor.run {
+            let store = ProviderConfigStore.shared
+            var local = store.config
+            let restored = Set(merged.modelGroups.map(\.id))
+                .intersection(local.modelGroups.map(\.id))
+            var changes = 0
+            // Old backups can omit either field. Never clear a valid local
+            // choice on an absent or dangling reference, or match by name.
+            if let id = merged.defaultPrimaryGroupId, restored.contains(id),
+               local.defaultPrimaryGroupId != id {
+                local.defaultPrimaryGroupId = id
+                changes += 1
+            }
+            if let id = merged.defaultSubGroupId, restored.contains(id),
+               local.defaultSubGroupId != id {
+                local.defaultSubGroupId = id
+                changes += 1
+            }
+            if changes > 0 { store.applyConfig(local, orderReason: "restore-chat-defaults") }
+            return (local.instances.count, changes)
+        }
+        report.updated += defaultsUpdated
         // [T-backup-restore-tombstone] Groups the restore brought back (a
         // deleted group, or one this device never had). Counted separately
         // because the instance arithmetic below cannot see them: restoring a

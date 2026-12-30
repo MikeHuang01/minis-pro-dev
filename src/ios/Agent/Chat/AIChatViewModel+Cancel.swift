@@ -225,6 +225,11 @@ extension AIChatViewModel {
             // its text, and drop the queue — destroying a message the user is
             // still waiting on.
             if origin == .beforeSend {
+                guard ComposerOutbox.discard(promptQueue) else {
+                    r20PolicyNotice = "未能取消排队消息，请重试。"
+                    endBackgroundProcessing()
+                    return
+                }
                 // Restore all queued compact-and-send messages back to input
                 // (use the last one for inputText since it's the most recent)
                 for queued in promptQueue {

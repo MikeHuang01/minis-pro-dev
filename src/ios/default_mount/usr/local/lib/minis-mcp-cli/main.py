@@ -36,7 +36,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from transport.http import MCPError  # noqa: E402
+from transport.http import MCPError, _ENV_RE  # noqa: E402
 from utils import config  # noqa: E402
 
 LOG_PATH = "/var/minis/mcp-servers/mcp-cli.log"
@@ -254,14 +254,43 @@ def send_to_daemon(request, timeout=CONN_TIMEOUT):
             pass
 
 
+def _needs_invocation_env(server):
+    """Only fields already handled by the transports may reference variables."""
+    if not server:
+        return False
+    fields = [server.get("url")]
+    for key in ("env", "headers"):
+        mapping = server.get(key)
+        if isinstance(mapping, dict):
+            fields.extend(mapping.values())
+    return any(isinstance(v, str) and _ENV_RE.search(v) for v in fields)
+
+
+def _run_in_current_env(request):
+    # A pooled daemon inherits the FIRST caller's environment. Never put
+    # resolved values on its loopback socket, in argv, or in the config. Reuse
+    # the dispatch/transport code in this invocation instead, without binding
+    # a socket. In particular, tear down any STDIO child before returning.
+    from daemon import DaemonServer
+    local = DaemonServer(None, None)
+    try:
+        return local.handle_request(request)
+    finally:
+        local.pool.shutdown()
+
+
 def call_daemon(request, pretty):
     """Ensure the daemon is up, send the request, unwrap into _emit/_fail. One
     retry if the daemon wasn't ready yet right after a fresh fork."""
-    maybe_start_daemon()
-    resp = send_to_daemon(request)
-    if not resp.get("ok") and resp.get("code") == "NO_DAEMON":
-        time.sleep(0.5)
+    name = request.get("server")
+    if name and _needs_invocation_env(config.get_server(name)):
+        resp = _run_in_current_env(request)
+    else:
+        maybe_start_daemon()
         resp = send_to_daemon(request)
+        if not resp.get("ok") and resp.get("code") == "NO_DAEMON":
+            time.sleep(0.5)
+            resp = send_to_daemon(request)
     if not resp.get("ok"):
         _fail(resp.get("error", "daemon error"), resp.get("code", "MCP_ERROR"),
               request.get("server"), pretty)

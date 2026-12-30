@@ -213,7 +213,7 @@ actor ISHExecutionCoordinator {
         // and the deferred external-mount snapshot apply.
         let booted = ISHKernel.shared.isBooted
         let snapCount = Self.getExternalMountSnapshot().count
-        logger.info("MOUNT-DIAG mountForSession-entry sid=\(sessionId) booted=\(booted) externalSnapshotCount=\(snapCount) staticInit=\(self.staticMountsInitialized.count)")
+        logger.info("MOUNT-DIAG mountForSession-entry booted=\(booted) externalSnapshotCount=\(snapCount) staticInit=\(self.staticMountsInitialized.count)")
         guard booted else {
             logger.warning("MOUNT mountForSession(\(sessionId)) skipped — kernel not booted")
             mountedSessionId = nil
@@ -236,13 +236,11 @@ actor ISHExecutionCoordinator {
     }
 
     private func ensureStaticMountsInitialized(for sessionId: String) {
-        // Static mounts are session-independent, but performMount needs a sid
-        // to log against; once the first session has initialized them, all
+        // Static mounts are session-independent. Once a session has initialized them, all
         // others are no-ops. The per-session buckets are NOT touched here —
         // they're hooked by MinisFsRouter.
         if !staticMountsInitialized.isEmpty { return }
-        performMount(sessionId)
-        staticMountsInitialized.insert(sessionId)
+        if performMount() { staticMountsInitialized.insert(sessionId) }
     }
 
     #if DEBUG
@@ -455,12 +453,44 @@ actor ISHExecutionCoordinator {
 
     // MARK: - Mount Logic
 
+    /// Merge old, real directories without overwriting an existing host item.
+    /// Move each missing subtree once. A failed move leaves the remaining
+    /// source in place for retry; never recursively delete after a partial copy.
+    /// Existing files win conflicts; keep the other version outside iOS Files.
+    private func migrateLegacyMount(from source: URL, into target: URL, depth: Int = 0) throws {
+        let fm = FileManager.default
+        var src = stat(), dst = stat()
+        guard depth < 128, lstat(source.path, &src) == 0, lstat(target.path, &dst) == 0,
+              (src.st_mode & S_IFMT) == S_IFDIR, (dst.st_mode & S_IFMT) == S_IFDIR,
+              src.st_dev != dst.st_dev || src.st_ino != dst.st_ino else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        for child in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+            let dest = target.appendingPathComponent(child.lastPathComponent, isDirectory: false)
+            var existing = stat(), legacy = stat()
+            if lstat(dest.path, &existing) != 0 {
+                guard errno == ENOENT else { throw CocoaError(.fileReadUnknown) }
+                try fm.moveItem(at: child, to: dest)
+            } else if (existing.st_mode & S_IFMT) == S_IFDIR,
+                      lstat(child.path, &legacy) == 0, (legacy.st_mode & S_IFMT) == S_IFDIR {
+                try migrateLegacyMount(from: child, into: dest, depth: depth + 1)
+            }
+        }
+        // rmdir refuses non-empty directories (including newly arrived files).
+        if rmdir(source.path) == 0 { return }
+        guard errno == ENOTEMPTY else { throw CocoaError(.fileWriteUnknown) }
+        if depth > 0 { return } // Keep all conflicts together under their original relative paths.
+        let recovery = AIChatViewModel.minisConfigRoot
+            .appendingPathComponent("RecoveredMount-\(source.lastPathComponent)-\(UUID().uuidString)", isDirectory: true)
+        try fm.moveItem(at: source, to: recovery)
+        logger.warning("MOUNT retained conflicting legacy files in MinisConfig/RecoveredMount")
+    }
+
     /// Bind-mount a session's minis directories into iSH-visible /var/minis/.
-    private func performMount(_ sid: String) {
+    private func performMount() -> Bool {
         let mountStart = CFAbsoluteTimeGetCurrent()
         let fm = FileManager.default
-
-        logger.info("MOUNT START for session \(sid)")
+        var complete = true
 
         // [MOUNT-DIAG] Capture external-snapshot state as performMount sees it.
         // If this prints 0 entries on a cold launch where the user has mounts
@@ -470,7 +500,7 @@ actor ISHExecutionCoordinator {
         // pushExternalMountSnapshot once resolve finishes) should fix it up.
         let extSnap = Self.getExternalMountSnapshot()
         let booted = ISHKernel.shared.isBooted
-        logger.info("MOUNT-DIAG performMount-entry sid=\(sid) booted=\(booted) snapshotCount=\(extSnap.count) staticInit=\(self.staticMountsInitialized.count)")
+        logger.info("MOUNT-DIAG performMount-entry booted=\(booted) snapshotCount=\(extSnap.count) staticInit=\(self.staticMountsInitialized.count)")
 
         // Ensure parent dirs exist in meta.db
         ensureParentDirsInMetaDB(for: "\(AIChatViewModel.minisLinuxBaseDir)/placeholder")
@@ -489,25 +519,44 @@ actor ISHExecutionCoordinator {
         ]
 
         for (idx, (persistDir, linuxDir)) in subdirs.enumerated() {
-            logger.info("MOUNT [\(idx)] === Mounting subdir ===")
-            logger.info("MOUNT [\(idx)] linuxDir        = \"\(linuxDir)\"")
-            logger.info("MOUNT [\(idx)] linuxDir.count  = \(linuxDir.count)")
-            logger.info("MOUNT [\(idx)] linuxDir bytes  = \(Array(linuxDir.utf8).map { String(format: "%02x", $0) }.joined(separator: " "))")
-            logger.info("MOUNT [\(idx)] persistDir      = \"\(persistDir.path)\"")
-            logger.info("MOUNT [\(idx)] persistDir.count= \(persistDir.path.count)")
-
-            // Ensure persistent directory exists on host
-            try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
+            // A retry after a failed migration need not re-index successful mounts.
+            if mountedPaths[linuxDir] == persistDir { continue }
+            do {
+                try fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
+            } catch {
+                complete = false
+                logger.error("MOUNT [\(idx)] persistent directory unavailable")
+                continue
+            }
 
             // Remove old data directory or stale symlink so fakefs_bind_mount can succeed.
             // We must clear the path at data/<linuxDir> so that the C layer can create
             // a symlink there pointing to persistDir.
             if let hostDir = resolveHostPath(linuxDir) {
-                logger.info("MOUNT [\(idx)] resolved hostDir = \"\(hostDir.path)\"")
+                let dataRoot = RootfsManager.shared.dataPath
+                let varDir = dataRoot.appendingPathComponent("var", isDirectory: true)
+                let expectedParent = varDir.appendingPathComponent("minis", isDirectory: true)
+                // Either can be missing on first boot. Do not follow a redirected
+                // parent when moving old files or clearing a stale symlink.
+                guard hostDir.deletingLastPathComponent().path == expectedParent.path,
+                      [varDir, expectedParent].allSatisfy({ url in
+                          var info = stat()
+                          if lstat(url.path, &info) == 0 { return (info.st_mode & S_IFMT) == S_IFDIR }
+                          return errno == ENOENT
+                      }) else {
+                    complete = false
+                    logger.error("MOUNT [\(idx)] unexpected mount parent")
+                    continue
+                }
                 // Use lstat (not stat) so we can distinguish symlinks from directories.
                 // FileManager.attributesOfItem follows symlinks, which breaks detection.
                 var lstatBuf = stat()
                 let lstatOk = lstat(hostDir.path, &lstatBuf) == 0
+                if !lstatOk && errno != ENOENT {
+                    complete = false
+                    logger.error("MOUNT [\(idx)] cannot inspect legacy path")
+                    continue
+                }
 
                 if lstatOk && (lstatBuf.st_mode & S_IFMT) == S_IFLNK {
                     // It's a symlink — check if it resolves to the right place.
@@ -515,72 +564,28 @@ actor ISHExecutionCoordinator {
                     // (e.g. GroupContainersAlias vs "Group Containers" on iOS).
                     let resolvedDest = hostDir.resolvingSymlinksInPath().standardized.path
                     let expectedDest = persistDir.resolvingSymlinksInPath().standardized.path
-                    if resolvedDest != expectedDest {
-                        logger.info("MOUNT [\(idx)] removing stale symlink (resolved to \(resolvedDest), expected \(expectedDest))")
-                        unlink(hostDir.path)
-                    } else {
-                        logger.info("MOUNT [\(idx)] symlink already correct, skipping removal")
+                    if resolvedDest != expectedDest && unlink(hostDir.path) != 0 {
+                        complete = false
+                        logger.error("MOUNT [\(idx)] stale link unavailable")
+                        continue
                     }
                 } else if lstatOk {
-                    // Real file or directory — migrate contents to persistent storage, then remove
-                    let isDir = (lstatBuf.st_mode & S_IFMT) == S_IFDIR
-                    if isDir {
-                        logger.info("MOUNT [\(idx)] migrating real dir to persistDir")
-                        if let enumerator = fm.enumerator(at: hostDir, includingPropertiesForKeys: nil, options: []) {
-                            while let srcURL = enumerator.nextObject() as? URL {
-                                let rel = srcURL.path.replacingOccurrences(of: hostDir.path, with: "")
-                                let dstURL = persistDir.appendingPathComponent(rel)
-                                if !fm.fileExists(atPath: dstURL.path) {
-                                    try? fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                                    try? fm.copyItem(at: srcURL, to: dstURL)
-                                }
-                            }
-                        }
-                    }
-                    // Force-remove whatever is at hostDir (file, dir, or non-empty dir)
-                    // Safety: only remove paths under data/var/minis/ to avoid accidentally
-                    // deleting other fakefs directories (e.g. data/dev/) due to path bugs.
-                    let dataVarMinis = RootfsManager.shared.dataPath.appendingPathComponent("var/minis").path
-                    guard hostDir.path.hasPrefix(dataVarMinis) else {
-                        logger.error("MOUNT [\(idx)] SAFETY: refusing removeItem outside var/minis: \(hostDir.path)")
-                        break
-                    }
-                    let kind = isDir ? "dir" : "file"
-                    logger.info("MOUNT [\(idx)] removing real \(kind) at \(hostDir.path)")
                     do {
-                        try fm.removeItem(at: hostDir)
+                        try migrateLegacyMount(from: hostDir, into: persistDir)
                     } catch {
-                        logger.error("MOUNT [\(idx)] removeItem failed: \(error.localizedDescription)")
+                        complete = false
+                        logger.error("MOUNT [\(idx)] legacy migration incomplete; skipping bind")
+                        continue
                     }
                 }
             }
 
-            // Bind mount: creates symlink in data/ pointing to persistDir
-            // Log files in the persistent directory before bind mount
-            let persistContents = (try? fm.contentsOfDirectory(atPath: persistDir.path)) ?? []
-            logger.info("MOUNT [\(idx)] persistDir has \(persistContents.count) items: \(persistContents.joined(separator: ", "))")
-
-            logger.info("MOUNT [\(idx)] calling bindMountPath(\"\(linuxDir)\", toHostPath: \"\(persistDir.path)\")")
             let err = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
             if err < 0 {
-                logger.error("MOUNT [\(idx)] bind mount FAILED: \(linuxDir) -> \(persistDir.path) err=\(err)")
+                complete = false
+                logger.error("MOUNT [\(idx)] bind mount FAILED err=\(err)")
             } else {
-                logger.info("MOUNT [\(idx)] bind mount OK: \(linuxDir) -> \(persistDir.path)")
                 mountedPaths[linuxDir] = persistDir
-
-                // Verify: list files visible via the host symlink path after mount
-                if let hostDir = resolveHostPath(linuxDir) {
-                    // Check what the symlink points to
-                    var lstatBuf2 = stat()
-                    if lstat(hostDir.path, &lstatBuf2) == 0 && (lstatBuf2.st_mode & S_IFMT) == S_IFLNK {
-                        let symlinkTarget = try? fm.destinationOfSymbolicLink(atPath: hostDir.path)
-                        logger.info("MOUNT [\(idx)] symlink at \(hostDir.path) -> \(symlinkTarget ?? "nil")")
-                    } else {
-                        logger.info("MOUNT [\(idx)] hostDir \(hostDir.path) is NOT a symlink (or doesn't exist)")
-                    }
-                    let hostContents = (try? fm.contentsOfDirectory(atPath: hostDir.path)) ?? []
-                    logger.info("MOUNT [\(idx)] hostDir after mount has \(hostContents.count) items: \(hostContents.joined(separator: ", "))")
-                }
 
                 // Register existing files in meta.db so iSH fakefs can see them (recursive)
                 let metaStart = CFAbsoluteTimeGetCurrent()
@@ -596,7 +601,8 @@ actor ISHExecutionCoordinator {
         mountExternalFoldersLocked()
 
         let elapsed = (CFAbsoluteTimeGetCurrent() - mountStart) * 1000
-        logger.info("MOUNT bind-mounted \(subdirs.count) dirs for session \(sid) in \(String(format: "%.1f", elapsed))ms")
+        logger.info("MOUNT static complete=\(complete) in \(String(format: "%.1f", elapsed))ms")
+        return complete
     }
 
     /// One entry in an external-folder mount snapshot.
@@ -796,10 +802,7 @@ actor ISHExecutionCoordinator {
         // here (vs the push falling on deaf ears at cold start).
         let snapshot = Self.getExternalMountSnapshot()
         let booted = ISHKernel.shared.isBooted
-        logger.info("MOUNT-DIAG apply-entry snapshotCount=\(snapshot.count) booted=\(booted) staticInit=\(self.staticMountsInitialized.count) currentLinuxPaths=\(self.externalMountLinuxPaths.sorted())")
-        for (i, e) in snapshot.enumerated() {
-            logger.info("MOUNT-DIAG apply-entry [\(i)] \(e.linuxDir) -> \(e.hostPath) (ro=\(e.readOnly))")
-        }
+        logger.info("MOUNT-DIAG apply-entry snapshotCount=\(snapshot.count) booted=\(booted) staticInit=\(self.staticMountsInitialized.count)")
         guard booted else {
             logger.info("MOUNT external: kernel not booted, will apply snapshot on next performMount")
             return
@@ -836,7 +839,7 @@ actor ISHExecutionCoordinator {
         ensureFakefsMetadata(for: AIChatViewModel.minisMountsLinuxDir, isDirectory: true)
 
         for (idx, entry) in snapshot.enumerated() {
-            logger.info("MOUNT external [\(idx)] \(entry.linuxDir) -> \(entry.hostPath) (ro=\(entry.readOnly))")
+            logger.info("MOUNT external [\(idx)] ro=\(entry.readOnly)")
 
             // [MOUNT-DIAG] Verify the host path is reachable from this process
             // BEFORE asking the kernel to bind it. Reports stat result + iCloud
@@ -874,16 +877,6 @@ actor ISHExecutionCoordinator {
             // can be huge, and fakefs auto-creates inodes on demand via
             // bind_mount_ensure_inode() when the shell actually touches a path.
             ensureFakefsMetadata(for: entry.linuxDir, isDirectory: true)
-
-            // [MOUNT-DIAG] Post-bind verification: try to list one host-path
-            // entry. If this comes back empty/fails after a successful stat
-            // above, the security scope likely lapsed between resolve and bind.
-            if let urls = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: entry.hostPath), includingPropertiesForKeys: nil) {
-                let names = urls.prefix(3).map { $0.lastPathComponent }
-                logger.info("MOUNT-DIAG host-post-check [\(idx)] readable, \(urls.count) entries — sample: \(names)")
-            } else {
-                logger.error("MOUNT-DIAG host-post-check [\(idx)] contentsOfDirectory FAILED — host scope likely not held; iSH `ls` will return empty")
-            }
         }
 
         logger.info("MOUNT external: bind-mounted \(snapshot.count) external folder(s)")

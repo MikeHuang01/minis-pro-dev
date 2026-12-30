@@ -199,6 +199,7 @@ extension AIChatViewModel {
                 logger.info("[Context] Near capacity — prompting user to compact before send")
                 return
             case .exhausted:
+                r20AbortSendPreparation()
                 if sessionSource == "shortcut" {
                     // Shortcut sessions can't show UI — set inline error
                     logger.info("[Context] Exhausted — shortcut session cannot continue")
@@ -233,6 +234,7 @@ extension AIChatViewModel {
         // claim alive. Consume it only at the last point before submission.
         if reviewedAskRetryDraft {
             guard markUserAskRetryDraftSent(leadToolUseId: askRetryDraftOwner) else {
+                r20AbortSendPreparation()
                 logger.warning("[UserAsk] retry draft claim expired before send; refusing turn")
                 return
             }
@@ -330,6 +332,7 @@ extension AIChatViewModel {
         ensureKernelBooted()
         beginBackgroundProcessing()
 
+        let privateSend = r20PendingSend
         currentTask = Task { [weak self] in
             guard let self else { return }
             // Until the authorized user row is admitted at the marker below,
@@ -342,6 +345,15 @@ extension AIChatViewModel {
                     Task { @MainActor [weak self] in
                         await self?.r20SettleEphemeralAfterTurn(at: Date())
                     }
+                } else if let privateSend {
+                    if self.r20PendingSend == privateSend {
+                        self.r20AbortSendPreparation()
+                        self.messages.removeAll { $0.id == userMsg.id && $0.awaitingHistoryEntry }
+                        if usingComposer, self.inputText.isEmpty { self.inputText = text }
+                        self.isProcessing = false
+                        self.currentTask = nil
+                        self.endBackgroundProcessing()
+                    }
                 } else {
                     self.r20AbortSendPreparation()
                 }
@@ -351,25 +363,23 @@ extension AIChatViewModel {
             // persisting anything. Never fall back to the ordinary database.
             let r20Opening = self.r20IsSending
             do {
-                if r20Opening {
-                    if self.r20PendingSend?.handle.domain == .ephemeral || self.r20BurnEnabled {
-                        if self.r20IsSending {
-                            guard try await self.r20OpenPreparedSession() else {
-                                self.r20AbortSendPreparation()
-                                return
-                            }
-                        } else { return }
-                    } else {
-                        guard await self.r20EnsureOrdinarySession() else {
-                            self.r20AbortSendPreparation()
-                            return
-                        }
+                if let privateSend {
+                    guard self.r20PendingSend == privateSend, !Task.isCancelled,
+                          try await self.r20OpenPreparedSession(pendingBubbleID: userMsg.id) else { return }
+                } else if r20Opening {
+                    guard await self.r20EnsureOrdinarySession() else {
+                        self.r20AbortSendPreparation()
+                        return
                     }
                 } else if !(await self.r20EnsureOrdinarySession()) { return }
             } catch {
-                self.r20AbortSendPreparation()
-                self.r20PolicyNotice = AppLocalized("Could not open this private conversation. No message was saved.")
+                if self.r20PendingSend == privateSend, !Task.isCancelled {
+                    self.r20PolicyNotice = AppLocalized("Could not open this private conversation. No message was saved.")
+                }
                 return
+            }
+            if let privateSend {
+                guard !Task.isCancelled, self.r20PendingSend == privateSend else { return }
             }
 
             // Defensive: ensure tracker reflects the real session ID after draft→real migration.
@@ -381,8 +391,8 @@ extension AIChatViewModel {
             let fm = FileManager.default
             let sid = self.sessionId ?? "unknown"
             let uploadsDir: URL
-            if self.r20Domain == .ephemeral, !pendingAttachments.isEmpty {
-                guard let mediaBase = await self.r20LeasedEphemeralStore?.minisBaseURL else {
+            if self.r20Domain == .ephemeral {
+                guard let mediaBase = self.r20LeasedEphemeralStore?.minisBaseURL else {
                     self.r20PolicyNotice = AppLocalized("The private attachment directory is unavailable.")
                     return
                 }
@@ -390,7 +400,9 @@ extension AIChatViewModel {
             } else {
                 uploadsDir = Self.minisUploadsDir(for: sid)
             }
-            try? fm.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+            if !pendingAttachments.isEmpty || self.r20Domain != .ephemeral {
+                try? fm.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+            }
 
             let isoFormatter = ISO8601DateFormatter()
             isoFormatter.formatOptions = [.withInternetDateTime]
@@ -613,6 +625,10 @@ extension AIChatViewModel {
                 logger.info("[BubbleSpan] send: bubble removed before its history entry landed — dropping the stale turn")
                 return
             }
+            if let privateSend {
+                guard !Task.isCancelled, self.r20PendingSend == privateSend,
+                      self.r20CanCommit(privateSend.handle) else { return }
+            }
             let userMessage = AgentMessage(role: .user, parts: userParts)
             self.agentHistory.append(userMessage)
             let userHistoryIndex = self.agentHistory.count - 1
@@ -630,9 +646,25 @@ extension AIChatViewModel {
             // [T-bubble-span] Write back by anchor, not by index: a Stop + edit
             // or delete during this await can cut the entry, and the index
             // would then stamp the id onto whatever took its place.
-            if let persistedId = await self.persistAgentMessage(userMessage, historyIndex: userHistoryIndex, pastedParts: pastedStoredParts),
+            let persistedId = await self.persistAgentMessage(userMessage, historyIndex: userHistoryIndex, pastedParts: pastedStoredParts)
+            if let persistedId,
                let i = self.agentHistory.firstIndex(where: { $0.anchorId == userMessage.anchorId }) {
                 self.agentHistory[i].dbMessageId = persistedId
+            }
+            if r20CommittedEphemeralRun, persistedId == nil, !Task.isCancelled, self.sessionId == sid {
+                self.errorMessage = AppLocalized("Could not save this temporary message. It was not sent to the model.")
+                // This row was neither saved nor sent. Restore the composer,
+                // rather than letting a second send include it in model history.
+                self.pendingMessageSaveFailures.removeAll { $0.historyIndex == userHistoryIndex && $0.sessionId == sid }
+                self.agentHistory.removeAll { $0.anchorId == userMessage.anchorId }
+                self.messages.removeAll { $0.id == userMsg.id }
+                if usingComposer, self.inputText.isEmpty { self.inputText = text }
+                self.isProcessing = false
+                self.endBackgroundProcessing()
+                return
+            }
+            if r20CommittedEphemeralRun {
+                guard !Task.isCancelled, self.sessionId == sid, self.r20CanCommit(self.r20SessionHandle) else { return }
             }
 
             // Wait for kernel to finish booting
@@ -711,7 +743,7 @@ extension AIChatViewModel {
             // Refresh lastKnownDbSortOrder from the actual DB so iCloud sync
             // doesn't mistake our own persisted messages for remote ones.
             // The in-memory += 1 tracking can drift if messages are batched or retried.
-            if let sid = self.sessionId {
+            if self.r20Domain == .persistent, let sid = self.sessionId {
                 let dbMessages = await ChatStore.shared.loadMessages(sessionId: sid)
                 self.lastKnownDbSortOrder = dbMessages.last?.sortOrder ?? self.lastKnownDbSortOrder
                 self.lastKnownDbCount = dbMessages.count

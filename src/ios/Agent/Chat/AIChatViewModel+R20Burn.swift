@@ -112,7 +112,7 @@ extension AIChatViewModel {
     /// Atomically reserve the single transition after input validation. Lease
     /// creation is performed by r20OpenPreparedSession inside the new task;
     /// if it fails, r20AbortSendPreparation restores the draft and deadline.
-    func r20ReservePreparedSend() -> Bool {
+    func r20ReservePreparedSend(privateStore: R20EphemeralStore = .shared) -> Bool {
         guard r20PrepareForSend() else { return false }
         if r20Domain == .persistent {
             if r20BurnEnabled {
@@ -130,11 +130,11 @@ extension AIChatViewModel {
                 guard record.acceptSend(at: Date()), let deadline = record.expiresAt else { return false }
                 r20PendingSend = R20PendingSend(
                     handle: handle, previousRecord: nil, previousDeadline: nil,
-                    originalRootID: draftID, enteredAt: record.lastActivityAt
+                    draftRecord: r20BurnRecord
                 )
                 r20BurnRecord = record
                 r20BurnDeadline = deadline
-                r20EphemeralStore = .shared
+                r20EphemeralStore = privateStore
                 r20IsSending = true
                 r20LeasedEphemeralStore = nil
                 r20Domain = .ephemeral
@@ -146,8 +146,7 @@ extension AIChatViewModel {
         updated.handle = r20SessionHandle
         guard updated.acceptSend(at: Date()) else { return false }
         r20PendingSend = R20PendingSend(handle: updated.handle, previousRecord: previous,
-                                        previousDeadline: r20BurnDeadline, originalRootID: updated.rootID,
-                                        enteredAt: updated.lastActivityAt)
+                                        previousDeadline: r20BurnDeadline, draftRecord: nil)
         r20BurnRecord = updated
         r20BurnDeadline = updated.expiresAt
         r20ScheduleBurnReminder(record: nil)
@@ -172,23 +171,35 @@ extension AIChatViewModel {
             r20BurnRecord = pending.previousRecord
             r20BurnDeadline = pending.previousDeadline
             if pending.previousRecord == nil {
+                let ownsEmptyRoot = r20LeasedEphemeralStore != nil
                 r20EphemeralStore = nil
                 r20LeasedEphemeralStore = nil
                 r20EphemeralRunGeneration = 0
-                r20BurnEnabled = false
+                r20BurnEnabled = true
                 r20Domain = .persistent
-                r20DraftIdentity = pending.originalRootID
+                if ownsEmptyRoot { r20DraftIdentity = UUID().uuidString.lowercased() }
                 if sessionId == handle.id { sessionId = nil }
                 r20DeadlineWatcher?.cancel()
                 r20DeadlineWatcher = nil
+                if let draft = pending.draftRecord {
+                    let draftHandle = SessionGenerationStore.shared.current(domain: .ephemeral, id: r20DraftIdentity)
+                    var restored = BurnSessionRecord(
+                        rootID: r20DraftIdentity, handle: draftHandle, state: .draft,
+                        durationSeconds: draft.durationSeconds, lastActivityAt: Date(), idleSince: nil, expiresAt: nil,
+                        reminderEnabled: draft.reminderEnabled, suppressMemory: draft.suppressMemory,
+                        rawMemoryPreference: draft.rawMemoryPreference, policyRevision: draft.policyRevision)
+                    restored.readOnlyRecallOverride = draft.readOnlyRecallOverride
+                    r20BurnRecord = restored
+                }
                 // A root may already have been leased even though its first
                 // turn never committed. Fence it and let the service delete it
                 // through the normal journal; no ordinary database fallback.
-                if let service {
+                if ownsEmptyRoot, let service {
                     Task { @MainActor in
                         try? await service.requestDeletion(handle, reason: .deleted, at: Date())
                     }
                 }
+                r20InvalidateFrozenPromptForPolicy()
             } else if let service, runGeneration > 0 {
                 // An existing private conversation that failed before its user
                 // row committed returns to idle without granting a fresh TTL
@@ -413,8 +424,8 @@ struct R20PendingSend: Equatable, Sendable {
     let handle: SessionHandle
     let previousRecord: BurnSessionRecord?
     let previousDeadline: Date?
-    let originalRootID: String
-    let enteredAt: Date
+    let draftRecord: BurnSessionRecord?
+    private let attemptID = UUID()
 }
 
 struct R20ResumeSnapshot: Equatable, Sendable {

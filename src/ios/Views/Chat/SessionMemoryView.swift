@@ -15,6 +15,8 @@ struct SessionMemoryView: View {
     /// (here, in another view, or from a settings reset) so the background scan
     /// re-reads the persisted policy and files.
     @State private var refreshToken = 0
+    @State private var failedPreferenceOwner: SessionHandle?
+    @State private var preferenceRetry = 0
 
     private struct FileRequest: Equatable, Sendable {
         let scope: String
@@ -64,6 +66,7 @@ struct SessionMemoryView: View {
 
     private var ordinaryMemorySettings: some View {
         let request = fileRequest
+        let owner = vm.r20SessionHandle
         let activity = toolMemories
         // Keep the same rows mounted across file-only refreshes. Never show
         // another session's snapshot or a row hidden by a gate change.
@@ -74,9 +77,14 @@ struct SessionMemoryView: View {
                 Section {
                     Toggle(AppLocalized("memory_session_enabled"), isOn: Binding(
                         get: { masterEnabled && vm.memoryEnabled },
-                        set: { vm.setSessionMemoryEnabled($0) }
+                        set: { if owner == vm.r20SessionHandle { vm.setSessionMemoryEnabled($0) } }
                     ))
                     .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)
+                    if !vm.isHelper && !vm.memoryPreferenceReady && failedPreferenceOwner == owner {
+                        Button(R20UIStrings.text("重新读取记忆设置", "Retry loading memory settings")) {
+                            preferenceRetry &+= 1
+                        }
+                    }
                 } footer: {
                     Text(sessionStatusText)
                 }
@@ -133,6 +141,13 @@ struct SessionMemoryView: View {
             .navigationTitle(LKey("Memories in Session"))
             .navigationBarTitleDisplayMode(.inline)
             // File IO and the 30-day walk never run in body or on a streaming redraw.
+            .task(id: PreferenceRequest(owner: owner, retry: preferenceRetry)) {
+                guard !vm.isHelper, !vm.memoryPreferenceReady else { return }
+                failedPreferenceOwner = nil
+                await vm.loadOrdinaryMemoryPreference(for: owner)
+                guard !Task.isCancelled, vm.r20SessionHandle == owner, !vm.memoryPreferenceReady else { return }
+                failedPreferenceOwner = owner
+            }
             .task(id: request) {
                 let scan = Task.detached(priority: .utility) { Self.loadRows(request) }
                 let loadedRows = await withTaskCancellationHandler {
@@ -178,6 +193,11 @@ struct SessionMemoryView: View {
 
     // MARK: - Status and reset
 
+    private struct PreferenceRequest: Equatable {
+        let owner: SessionHandle
+        let retry: Int
+    }
+
     /// Report the effective state without losing the saved preference when the
     /// master switch masks it, and without blaming the user for a helper or a
     /// session whose preference has not finished loading.
@@ -186,6 +206,9 @@ struct SessionMemoryView: View {
             return AppLocalized("memory_session_helper_unavailable")
         }
         if !vm.memoryPreferenceReady {
+            if failedPreferenceOwner == vm.r20SessionHandle {
+                return R20UIStrings.text("暂时无法读取记忆设置，未启用记忆。", "Memory settings are unavailable. Memory remains off.")
+            }
             return AppLocalized("Loading…")
         }
         if !masterEnabled {

@@ -427,6 +427,74 @@ final class R20StorageTests: XCTestCase {
         await service.shutdownForTests()
     }
 
+    @MainActor
+    func testPrivateVMFirstSendPersistsAndCanSendAgain() async throws {
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vm-vault", isDirectory: true))
+        let vm = AIChatViewModel()
+        vm.r20ApplyBurnDraftDefaults(BurnDefaults(durationSeconds: 1800, enabled: true,
+                                                 remindDayBefore: false, suppressMemory: true))
+        let id = vm.r20DraftIdentity
+        defer { vm.r20DeadlineWatcher?.cancel() }
+        for turn in 1...2 {
+            XCTAssertTrue(vm.r20ReservePreparedSend(privateStore: service))
+            XCTAssertEqual(vm.r20PendingSend?.previousRecord == nil, turn == 1)
+            let text = "private user turn \(turn)"
+            let bubble = ChatMessage(role: .user, content: text)
+            bubble.awaitingHistoryEntry = true
+            vm.messages.append(bubble)
+            let opened = try await vm.r20OpenPreparedSession(pendingBubbleID: bubble.id)
+            XCTAssertTrue(opened)
+            XCTAssertEqual(vm.sessionId, id)
+            XCTAssertTrue(vm.isModelHistoryLoaded)
+            let handle = vm.r20SessionHandle
+            let lease = try await service.authorize(handle)
+            XCTAssertTrue(lease.store === vm.r20LeasedEphemeralStore)
+            XCTAssertEqual(vm.r20EphemeralRunGeneration, UInt64(turn))
+            let user = AgentMessage(role: .user, parts: [.text(text)])
+            vm.agentHistory.append(user)
+            bubble.awaitingHistoryEntry = false
+            vm.r20FinishSendPreparation()
+            let persisted = await vm.persistAgentMessage(user, historyIndex: turn - 1)
+            let rowID = try XCTUnwrap(persisted)
+            vm.agentHistory[turn - 1].dbMessageId = rowID
+            let page = try await service.loadMessages(for: handle, page: .init(limit: 10, direction: .forward))
+            XCTAssertEqual(page.messages.count, turn)
+            XCTAssertEqual(page.messages.last?.id, rowID)
+            await vm.r20SettleEphemeralAfterTurn()
+            let metadata = await service.activeSessionMetadata()
+            XCTAssertEqual(metadata.first(where: { $0.rootID == id })?.state, .idle)
+        }
+        let ordinaryRows = await ChatStore.shared.loadMessages(sessionId: id)
+        XCTAssertTrue(ordinaryRows.isEmpty)
+        await service.shutdownForTests()
+    }
+
+    @MainActor
+    func testPrivateVMOpeningFailureRestoresComposerAndStopsProcessing() async {
+        let vm = AIChatViewModel()
+        // Do not boot iSH or contact a provider in this failure-path test.
+        vm.kernelStatus = .booted
+        vm.skipCompactCheck = true
+        vm.r20DraftIdentity = "invalid-private-root-id"
+        vm.r20ApplyBurnDraftDefaults(BurnDefaults(durationSeconds: 1800, enabled: true,
+                                                 remindDayBefore: false, suppressMemory: true))
+        vm.inputText = "retain this draft"
+        vm.send()
+        XCTAssertTrue(vm.isProcessing)
+        let task = vm.currentTask
+        XCTAssertNotNil(task)
+        await task?.value
+        XCTAssertFalse(vm.isProcessing)
+        XCTAssertFalse(vm.r20IsSending)
+        XCTAssertTrue(vm.r20BurnEnabled)
+        XCTAssertNil(vm.r20LeasedEphemeralStore)
+        XCTAssertNil(vm.sessionId)
+        XCTAssertTrue(vm.messages.isEmpty)
+        XCTAssertTrue(vm.agentHistory.isEmpty)
+        XCTAssertEqual(vm.inputText, "retain this draft")
+        XCTAssertNotNil(vm.r20PolicyNotice)
+    }
+
     func testSingleFlightCreationAndIdempotentDeletion() async throws {
         let fixedNow = now
         let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { fixedNow })
@@ -469,8 +537,17 @@ final class R20StorageTests: XCTestCase {
         // returns the already-idle record without extending grace again.
         let repeated = try await service.settleTurn(for: lease.handle, runGeneration: 2, at: terminal.addingTimeInterval(1))
         XCTAssertEqual(repeated, settled)
+        let mirror = await lease.store.privateDeadlineEpoch
+        XCTAssertEqual(mirror, settled.expiresAt?.timeIntervalSince1970)
         // A different run generation cannot settle the current idle root.
         do { _ = try await service.settleTurn(for: lease.handle, runGeneration: 1, at: terminal.addingTimeInterval(1)); XCTFail("stale terminal must reject") } catch {}
+        let afterOriginalExpiry = now.addingTimeInterval(65)
+        clock.date = afterOriginalExpiry
+        let thirdTurn = try await service.beginTurn(for: lease.handle, at: afterOriginalExpiry)
+        let afterExtension = try await service.append(
+            message("extended", session: lease.handle.id, order: 2, text: "new grace", time: afterOriginalExpiry),
+            for: lease.handle, runGeneration: thirdTurn.runGeneration, at: afterOriginalExpiry)
+        XCTAssertTrue(afterExtension, "SQLite must accept a write after the original deadline but inside the extended grace")
         await service.shutdownForTests()
     }
 

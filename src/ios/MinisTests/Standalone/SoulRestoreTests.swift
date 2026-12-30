@@ -37,9 +37,17 @@ let loop = try source("Agent/Chat/AIChatViewModel+AgentLoop.swift")
 let keepAlive = try source("Agent/Background/CacheKeepAliveManager.swift")
 let persistence = try source("Agent/Chat/AIChatViewModel+Persistence.swift")
 let firstRequest = section(loop, "if !memoryPreferenceReady, let sid = sessionId, !isHelper", "var tools = makeAgentTools(searchEntryId: activeEntryId)")
-precondition(firstRequest.contains("await memorySaveTask?.value") &&
-             firstRequest.contains("await ChatStore.shared.getMemoryEnabled(sessionId: sid)") &&
-             firstRequest.contains("if revision == memoryPreferenceRevision { memoryEnabled = preference }"))
+let privacy = try source("Agent/Chat/AIChatViewModel+R20Privacy.swift")
+let hydration = section(privacy, "func loadOrdinaryMemoryPreference(for owner: SessionHandle) async {", "var r20IsPolicyLoaded:")
+let sheet = try source("Views/Chat/SessionMemoryView.swift")
+precondition(firstRequest.contains("await loadOrdinaryMemoryPreference(for: preferenceOwner)") &&
+             firstRequest.contains("r20CanCommit(preferenceOwner) else { throw CancellationError() }") &&
+             persistence.contains("await loadOrdinaryMemoryPreference(for: memoryOwner)") &&
+             sheet.contains("await vm.loadOrdinaryMemoryPreference(for: owner)") &&
+             hydration.contains("await memorySaveTask?.value") &&
+             hydration.contains("try? await ChatStore.shared.getSessionMemoryPreferenceChecked(id: owner.id)") &&
+             hydration.components(separatedBy: "revision == memoryPreferenceRevision").count == 3 &&
+             !hydration.contains("memoryEnabled =") && !hydration.contains("r20PolicyDidChange()"))
 precondition(loop.contains("var promptMemoryKey = systemPromptFreezeKey"))
 precondition(loop.contains("var webSearchKey = webSearchAvailabilityKey(currentEntryId: activeEntryId)"))
 precondition(loop.contains("? webSearchAvailabilityKey(currentEntryId: activeEntryId)"))
@@ -142,8 +150,55 @@ enum SoulStore {
     + "\nextension Notification.Name {\n    static let soulMdChanged = Notification.Name(\"MinisSoulMdChanged\")\n}\n"
     + library + "\n" + prompt
     + "\nenum BackupRestoreJournal {\n" + atomicReplace + "\n}\n" + #"""
+struct SessionHandle: Equatable {
+    var id = "ordinary"
+    var isEphemeral = false
+    var generation = 1
+}
+@MainActor final class ChatStore {
+    static let shared = ChatStore()
+    var fetch: () -> Bool? = { false }
+    func getSessionMemoryPreferenceChecked(id: String) async throws -> Bool? { fetch() }
+}
+@MainActor final class MemoryFixture {
+    var handle = SessionHandle()
+    var sessionId: String? { handle.id }
+    var isHelper = false
+    var r20WillUsePrivateStorage = false
+    var memoryPreferenceRevision: UInt = 0
+    var memorySaveTask: Task<Void, Never>?
+    var memoryPreferenceOwner: String?
+    var memoryPreferenceReady: Bool { sessionId == memoryPreferenceOwner }
+    var sessionMemoryEnabled = true
+    func r20CanCommit(_ owner: SessionHandle) -> Bool { owner == handle }
+    func resetFrozenDynamicPrompt() {}
+    \#(hydration)
+}
 @main struct Exercise {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
+        let vm = MemoryFixture()
+        let db = ChatStore.shared
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        precondition(vm.memoryPreferenceReady && !vm.sessionMemoryEnabled)
+        vm.handle.id = "other"
+        db.fetch = { nil }
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        precondition(!vm.memoryPreferenceReady)
+        db.fetch = { vm.handle.generation += 1; return true }
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        precondition(!vm.memoryPreferenceReady && !vm.sessionMemoryEnabled)
+        db.fetch = { vm.memoryPreferenceRevision &+= 1; return true }
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        precondition(!vm.memoryPreferenceReady && !vm.sessionMemoryEnabled)
+        db.fetch = { vm.r20WillUsePrivateStorage = true; return true }
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        precondition(!vm.memoryPreferenceReady && !vm.sessionMemoryEnabled)
+        db.fetch = { fatalError("No private session read permitted") }
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        vm.r20WillUsePrivateStorage = false
+        db.fetch = { true }
+        await vm.loadOrdinaryMemoryPreference(for: vm.handle)
+        precondition(vm.memoryPreferenceReady && vm.sessionMemoryEnabled)
         let temp = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         typealias L = SoulPersonalityLibrary
         typealias D = L.Document

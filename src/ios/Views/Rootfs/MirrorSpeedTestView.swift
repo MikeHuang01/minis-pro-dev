@@ -480,16 +480,19 @@ struct MirrorsSectionView: View {
             Button {
                 vm.runAllTests()
             } label: {
-                Label {
-                    Text(AppLocalized("Detect Fast Mirrors"))
-                } icon: {
+                HStack(spacing: 10) {
                     Image(systemName: CompatSymbol.resolve("bolt.fill"))
                         .font(.system(size: 9))
                         .foregroundColor(.white)
                         .frame(width: 25, height: 25)
                         .compatBackground(.orange, in: Circle())
+                        .accessibilityHidden(true)
+                    Text(AppLocalized("Detect Fast Mirrors"))
+                    Spacer(minLength: 0)
                 }
+                .contentShape(Rectangle())
             }
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 35 }
             .disabled(vm.isTesting)
 
             if vm.isTesting {
@@ -520,6 +523,7 @@ struct MirrorsSectionView: View {
                         }
                     }
                 }
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 35 }
             }
         }
     }

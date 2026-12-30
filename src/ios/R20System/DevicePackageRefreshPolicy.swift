@@ -44,7 +44,7 @@ enum DevicePackageRefreshPolicy {
     minis_suites=
     minis_components=
     minis_enabled=
-    minis_stanzas=0
+    minis_seen=' '
     while IFS= read -r minis_line || [ -n "$minis_line" ]; do
       minis_line=${minis_line%"$(printf '\\r')"}
       minis_trim=${minis_line#"${minis_line%%[![:space:]]*}"}
@@ -52,22 +52,30 @@ enum DevicePackageRefreshPolicy {
       case "$minis_trim" in
         '#'*) continue ;;
         '') continue ;;
-        [Tt][Yy][Pp][Ee][Ss]:*|[Uu][Rr][Ii][Ss]:*|[Ss][Uu][Ii][Tt][Ee][Ss]:*|[Cc][Oo][Mm][Pp][Oo][Nn][Ee][Nn][Tt][Ss]:*|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]:*) ;;
+        [Tt][Yy][Pp][Ee][Ss]:*) minis_field=types ;;
+        [Uu][Rr][Ii][Ss]:*) minis_field=uris ;;
+        [Ss][Uu][Ii][Tt][Ee][Ss]:*) minis_field=suites ;;
+        [Cc][Oo][Mm][Pp][Oo][Nn][Ee][Nn][Tt][Ss]:*) minis_field=components ;;
+        [Ee][Nn][Aa][Bb][Ll][Ee][Dd]:*) minis_field=enabled ;;
         *) echo 'Minis: the Procursus source has an unexpected format; no repositories were refreshed.' >&2; exit 1 ;;
       esac
-      minis_key=${minis_trim%%:*}
+      case "$minis_seen" in
+        *" $minis_field "*) echo 'Minis: duplicate or multiple Procursus source entries; no repositories were refreshed.' >&2; exit 1 ;;
+      esac
+      minis_seen="$minis_seen$minis_field "
       minis_val=${minis_trim#*:}
       minis_val=${minis_val#"${minis_val%%[![:space:]]*}"}
       minis_val=${minis_val%"${minis_val##*[![:space:]]}"}
-      case "$minis_key" in
-        [Tt][Yy][Pp][Ee][Ss]) minis_types=$minis_val ;;
-        [Uu][Rr][Ii][Ss]) minis_uris=$minis_val ;;
-        [Ss][Uu][Ii][Tt][Ee][Ss]) minis_suites=$minis_val ;;
-        [Cc][Oo][Mm][Pp][Oo][Nn][Ee][Nn][Tt][Ss]) minis_components=$minis_val ;;
-        [Ee][Nn][Aa][Bb][Ll][Ee][Dd]) minis_enabled=$minis_val ;;
+      case "$minis_field" in
+        types) minis_types=$minis_val ;;
+        uris) minis_uris=$minis_val ;;
+        suites) minis_suites=$minis_val ;;
+        components) minis_components=$minis_val ;;
+        enabled) minis_enabled=$minis_val ;;
       esac
     done < "$minis_bootstrap"
-    if [ "$minis_types" != deb ] || [ "$minis_uris" != "https://apt.procurs.us/" ] || [ "$minis_components" != main ] || [ "$minis_enabled" = no ]; then
+    case "$minis_enabled" in ''|[Yy][Ee][Ss]) ;; *) echo 'Minis: the official source is disabled or unsupported.' >&2; exit 1 ;; esac
+    if [ "$minis_types" != deb ] || [ "${minis_uris%/}" != "https://apt.procurs.us" ] || [ "$minis_components" != main ]; then
       echo 'Minis: no supported official Procursus source was found; no other repositories were refreshed.' >&2
       exit 1
     fi
@@ -77,7 +85,7 @@ enum DevicePackageRefreshPolicy {
     esac
     printf '%s\\n' 'Dir::Etc::parts "'"$minis_work"'/empty/";' 'Dir::Etc::main "'"$minis_work"'/empty/apt.conf";' 'Dir::Etc::sourceparts "'"$minis_work"'/empty/";' 'Dir::Etc::sourcelist "'"$minis_work"'/minis-procursus.sources";' 'Dir::Etc::preferences "'"$minis_work"'/empty/preferences";' 'Dir::Etc::preferencesparts "'"$minis_work"'/empty/";' 'APT::Get::List-Cleanup "0";' 'Acquire::Languages "none";' 'Acquire::Retries "1";' 'Acquire::AllowInsecureRepositories "false";' 'Acquire::AllowWeakRepositories "false";' 'Acquire::AllowDowngradeToInsecureRepositories "false";' > "$minis_work/apt.conf" || exit 1
     printf '%s\\n' 'Types: deb' "URIs: $minis_uris" "Suites: $minis_suites" 'Components: main' > "$minis_work/minis-procursus.sources" || exit 1
-    APT_CONFIG="$minis_work/apt.conf" apt-get update
+    LC_ALL=C APT_CONFIG="$minis_work/apt.conf" apt-get update
     """
 
     /// apt-get may exit zero after a warning or an empty/partial fetch on older
@@ -86,11 +94,29 @@ enum DevicePackageRefreshPolicy {
     /// labelled successful. A genuine error from the official repo is still a
     /// failure; this never suppresses or misreports it.
     static func success(exitCode: Int, timedOut: Bool, output: String) -> Bool {
-        guard exitCode == 0, !timedOut else { return false }
-        let lines = output.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-        if lines.contains(where: { isDiagnostic($0) }) { return false }
-        return lines.contains { ($0.hasPrefix("Get:") || $0.hasPrefix("Hit:")) && $0.contains("https://apt.procurs.us/") }
-            && lines.contains { $0.hasPrefix("Reading package lists") }
+        guard exitCode == 0, !timedOut, !output.contains("[device-shell]") else { return false }
+        var fetched = false
+        var readLists = false
+        for raw in output.split(whereSeparator: { $0.isNewline }) {
+            let line = String(raw).trimmingCharacters(in: .whitespaces)
+            if isDiagnostic(line) { return false }
+            if line.hasPrefix("Get:") || line.hasPrefix("Hit:") {
+                // apt displays the base URI without its trailing slash on iOS.
+                // Compare the complete URI field, never a substring or host prefix.
+                let fields = line.split(maxSplits: 2, whereSeparator: { $0.isWhitespace })
+                guard fields.count == 3,
+                      fields[1] == "https://apt.procurs.us" || fields[1] == "https://apt.procurs.us/" else { return false }
+                fetched = true
+            } else if fetched && line.hasPrefix("Reading package lists") {
+                readLists = true
+            }
+        }
+        return readLists
+    }
+
+    static func signatureFailure(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        return ["is not signed", "no_pubkey", "gpg error", "badsig", "expkeysig", "invalid signatures", "signature verification failed"].contains { lower.contains($0) }
     }
 
     private static func isDiagnostic(_ line: String) -> Bool {
@@ -98,7 +124,6 @@ enum DevicePackageRefreshPolicy {
         return line.hasPrefix("W:") || line.hasPrefix("E:") || line.hasPrefix("N:")
             || line.hasPrefix("WARNING") || line.hasPrefix("Notice:") || line.hasPrefix("Err:")
             || line.hasPrefix("Minis:") || lower.contains("failed to fetch")
-            || lower.contains("some index files failed") || lower.contains("is not signed")
-            || lower.contains("no_pubkey")
+            || lower.contains("some index files failed") || signatureFailure(line)
     }
 }

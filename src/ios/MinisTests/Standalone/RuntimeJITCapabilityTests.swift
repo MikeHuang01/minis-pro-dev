@@ -403,10 +403,12 @@ check("JIT support reads run away from UI and obsolete mode results cannot reque
 // uses the all-animations-off transaction. The chevron rotates one glyph.
 let disclosureAnimation = between(disclosure, "private func setExpanded(", "var body: some View {")
 let easedBranch = between(disclosure, "} else {", "var body: some View {")
-check("the disclosure keeps its header separate from the resizing Form detail row",
-      disclosure.contains("Group {\n            Button {")
-      && !disclosure.contains("VStack(alignment: .leading, spacing: 0)")
-      && disclosure.contains(".clipped()") && disclosure.contains(".transition(.opacity)")
+check("one stable rounded cell pins its header above the natural-height reveal without fading through the footer",
+      disclosure.contains("VStack(alignment: .leading, spacing: 0) {\n            Button {")
+      && !disclosure.contains("Group {\n            Button {")
+      && disclosure.contains(".fixedSize(horizontal: false, vertical: true)\n        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)")
+      && disclosure.contains(".padding(.horizontal, 8)\n        .clipped()\n        .padding(.horizontal, -8)")
+      && disclosure.contains("Divider().transition(.identity)") && !disclosure.contains(".transition(.opacity)")
       && disclosure.contains(".buttonStyle(LinuxActionStyle())")
       && disclosure.contains(".listRowInsets(LinuxActionStyle.insets)")
       && !disclosure.contains(".buttonStyle(.automatic)")
@@ -438,20 +440,29 @@ check("the disclosure's own state changes through one guarded entry point",
       && disclosure.contains("setExpanded(!showDeviceCapabilities)")
       && !disclosure.contains("showDeviceCapabilities.toggle()")
       && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 2)
-// [T-capabilities-feedback] Defer structural changes until the probe publishes
-// its first complete sample, and keep the previous sample during a refresh.
+// [T-capabilities-feedback] Reserve inert placeholders on supported devices;
+// do not consult the signing cache on main while it is still warming.
 let permissionsMotion = between(source("Views/Settings/OffloadPermissionSettingsView.swift"),
                                "struct LinuxDeviceCapabilities: View {", "private func entitlementLine")
 let deviceEase = ".animation(reduceMotion ? nil : .easeInOut(duration: 0.24),"
-check("device details reveal one complete probe result and honour Reduce Motion",
+check("device details reserve first-sample space without granting capabilities and honour Reduce Motion",
       permissionsMotion.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion")
       && permissionsMotion.components(separatedBy: deviceEase).count == 2
-      && permissionsMotion.contains("value: device.isJailbroken && !awaitingFirstSample)")
+      && permissionsMotion.contains("value: showsDeviceRows)")
+      && permissionsMotion.contains("device.isJailbroken || (awaitingFirstSample && DeviceEnvironmentInfo.current.supportsDeviceShell)")
+      && !permissionsMotion.contains("DeviceEnvironmentInfo.shared")
+      && permissionsMotion.components(separatedBy: "awaitingFirstSample ? nil : SigningEntitlements.").count == 4
       && permissionsMotion.contains("device.isProbing && device.rootExecution == nil")
       && permissionsMotion.contains("VStack(alignment: .leading, spacing: 0) {")
       && permissionsMotion.contains("if awaitingFirstSample {")
-      && permissionsMotion.contains("if device.isJailbroken && !awaitingFirstSample {")
-      && permissionsMotion.contains("if device.rootExecution == true {"))
+      && permissionsMotion.contains("if showsDeviceRows {")
+      && between(permissionsMotion, "if device.rootExecution == true {", "} else if awaitingFirstSample").contains("isOn: $runAsRoot")
+      && permissionsMotion.contains(".accessibilityHidden(true)\n                        .allowsHitTesting(false)"))
+let mirrorRows = between(source("Views/Rootfs/MirrorSpeedTestView.swift"), "struct MirrorsSectionView: View {", "private func latencyBadge")
+check("mirror detection and category rows share the same icon slot, text gap and separator",
+      mirrorRows.components(separatedBy: "HStack(spacing: 10)").count == 3
+      && mirrorRows.components(separatedBy: ".frame(width: 25, height: 25)").count == 3
+      && mirrorRows.components(separatedBy: ".alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 35 }").count == 3)
 check("both mode selectors retain the native inline picker and checkmark",
       ["$accelMode", "$runEnvironment"].allSatisfy { selection in
           let picker = between(settingsTools, "Picker(selection: " + selection + ")", ".tint(Color.accentColor)")
@@ -510,7 +521,9 @@ check("AOJIT's awaiting-first-translation refresh uses the same in-place tactile
       && aojitSource.contains(".disabled(model.refreshingRuntime || model.fixing != nil)")
       && !aojitRefreshButton.contains("onTapGesture"))
 check("device details are lazy and retain the original root gate, not an inferred JIT state",
-      disclosure.contains("if showDeviceCapabilities {\n                LinuxDeviceCapabilities(jitSupport:")
+      disclosure.contains("if showDeviceCapabilities {\n                Divider().transition(.identity)\n                LinuxDeviceCapabilities(jitSupport:")
+      && disclosure.components(separatedBy: "LinuxDeviceCapabilities(jitSupport:").count == 2
+      && !disclosure.contains("PermissionDeviceCapabilities.shared")
       && !permissions.contains("deviceCapabilitiesSection") && !permissions.contains("device.jitEnabled")
       && permissions.contains("if device.rootExecution == true {") && permissions.contains("DeviceRootExecution.enabledKey"))
 check("the meter owns the only live state; pending is not an allocation failure",

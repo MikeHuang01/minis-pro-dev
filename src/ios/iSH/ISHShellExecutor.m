@@ -181,7 +181,7 @@ static const NSTimeInterval ISHShellExecutorStaleContextAge = 7200.0; // 2h
 @property (nonatomic, strong) dispatch_source_t drainTimer;
 @property (nonatomic, assign) struct task *guestTask;
 @property (nonatomic, assign) void *guestGroup;
-@property (nonatomic, copy) NSString *pendingPreview;
+@property (nonatomic, strong) NSMutableData *pendingPreview;
 @property (nonatomic) BOOL previewScheduled;
 @property (nonatomic) BOOL previewIsStdErr;
 @property (nonatomic) dispatch_semaphore_t waitSemaphore;
@@ -1073,6 +1073,7 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
         if (ctx.didFinalize) return;
         ctx.didFinalize = YES;
         ctx.isCompleted = YES;
+        ctx.pendingPreview = nil;
         if (ctx.drainTimer) dispatch_source_cancel(ctx.drainTimer);
         ctx.drainTimer = nil;
         if (!ctx.exitSeen) ctx.result.duration = NSProcessInfo.processInfo.systemUptime - ctx.startedAt;
@@ -1389,8 +1390,7 @@ static NSString *ISHDecodeUTF8Chunk(const uint8_t *b, NSUInteger len) {
             if (!take) continue;
             [ctx.outputRing appendBytes:pending.bytes length:take];
             if (ctx.lineCallback || ctx.partialCallback) {
-                NSString *text = ISHDecodeUTF8Chunk(pending.bytes, take);
-                [self enqueuePreview:text context:ctx isStdErr:isStdErr];
+                [self enqueuePreview:pending.bytes length:take context:ctx isStdErr:isStdErr];
             }
             [pending replaceBytesInRange:NSMakeRange(0, take) withBytes:NULL length:0];
         }
@@ -1409,29 +1409,50 @@ static NSString *ISHDecodeUTF8Chunk(const uint8_t *b, NSUInteger len) {
 
 // The preview is lossy by design. The authoritative result above keeps
 // original bytes including line boundaries and CR, independently of UI lag.
-+ (void)enqueuePreview:(NSString *)text context:(ISHShellExecutionContext *)ctx isStdErr:(BOOL)isStdErr {
++ (void)enqueuePreview:(const void *)bytes length:(NSUInteger)length context:(ISHShellExecutionContext *)ctx isStdErr:(BOOL)isStdErr {
     @synchronized(ctx) {
         if (ctx.didFinalize) return;
-        ctx.pendingPreview = text;
+        // Reuse one read-sized slot. The reader mutates `pending` immediately
+        // after this call, so never retain a borrowed pointer into that data.
+        if (!ctx.pendingPreview) ctx.pendingPreview = [NSMutableData dataWithCapacity:length];
+        [ctx.pendingPreview replaceBytesInRange:NSMakeRange(0, ctx.pendingPreview.length)
+                                     withBytes:bytes length:length];
         ctx.previewIsStdErr = isStdErr;
         if (ctx.previewScheduled) return;
         ctx.previewScheduled = YES;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        NSString *preview;
+    [self schedulePreviewDrain:ctx];
+}
+
+// Decode at most one winning chunk per interval, off the UI thread. Keep the
+// scheduled bit set until delivery so a stalled main queue cannot accumulate
+// decoded strings. Data arriving during that window gets another turn.
++ (void)schedulePreviewDrain:(ISHShellExecutionContext *)ctx {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSData *chunk;
         BOOL stderrStream;
         @synchronized(ctx) {
-            ctx.previewScheduled = NO;
             if (ctx.didFinalize) return;
-            preview = ctx.pendingPreview;
+            chunk = ctx.pendingPreview;
             ctx.pendingPreview = nil;
             stderrStream = ctx.previewIsStdErr;
         }
-        if (ctx.partialCallback && [preview containsString:@"\r"] && ![preview containsString:@"\n"]) {
-            ctx.partialCallback(preview, stderrStream);
-        } else if (ctx.lineCallback) {
-            ctx.lineCallback(preview, stderrStream);
-        }
+        NSString *preview = ISHDecodeUTF8Chunk(chunk.bytes, chunk.length);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL again;
+            @synchronized(ctx) {
+                if (ctx.didFinalize) return;
+                again = ctx.pendingPreview != nil;
+                ctx.previewScheduled = again;
+            }
+            if (again) [self schedulePreviewDrain:ctx];
+            if (ctx.partialCallback && [preview containsString:@"\r"] && ![preview containsString:@"\n"]) {
+                ctx.partialCallback(preview, stderrStream);
+            } else if (ctx.lineCallback) {
+                ctx.lineCallback(preview, stderrStream);
+            }
+        });
     });
 }
 @end

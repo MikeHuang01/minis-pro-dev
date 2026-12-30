@@ -259,14 +259,9 @@ extension AIChatViewModel {
         logger.info("[UserAsk] exposure=\(userAskDecision.exposed) deferred=\(userAskDecision.deferred) reason=\(userAskDecision.reason)")
         if !memoryPreferenceReady, let sid = sessionId, !isHelper, !r20SessionHandle.isEphemeral {
             let preferenceOwner = r20SessionHandle
-            let revision = memoryPreferenceRevision
-            await memorySaveTask?.value
+            await loadOrdinaryMemoryPreference(for: preferenceOwner)
             guard !Task.isCancelled, sessionId == sid, preferenceOwner == r20SessionHandle,
                   r20CanCommit(preferenceOwner) else { throw CancellationError() }
-            let preference = await ChatStore.shared.getMemoryEnabled(sessionId: sid)
-            guard !Task.isCancelled, sessionId == sid, preferenceOwner == r20SessionHandle,
-                  r20CanCommit(preferenceOwner) else { throw CancellationError() }
-            if revision == memoryPreferenceRevision { memoryEnabled = preference }
         }
         var tools = makeAgentTools(searchEntryId: activeEntryId)
         var helperWrapUpInjected = false

@@ -35,13 +35,21 @@ check("the session footer contains only status, with no standalone reset button"
       && !firstSection.contains("Button {"))
 check("the session toggle keeps its effective getter, scoped setter and guards",
       firstSection.contains("get: { masterEnabled && vm.memoryEnabled }")
-      && firstSection.contains("set: { vm.setSessionMemoryEnabled($0) }")
+      && firstSection.contains("set: { if owner == vm.r20SessionHandle { vm.setSessionMemoryEnabled($0) } }")
       && firstSection.contains(".disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)"))
 
 let status = section(view, "private var sessionStatusText: String {", "private var hasSessionFileOverrides: Bool {")
 check("helper and loading states do not masquerade as a saved off preference",
       status.contains("if vm.isHelper {\n            return AppLocalized(\"memory_session_helper_unavailable\")")
-      && status.contains("if !vm.memoryPreferenceReady {\n            return AppLocalized(\"Loading…\")"))
+      && status.contains("if !vm.memoryPreferenceReady {\n            if failedPreferenceOwner == vm.r20SessionHandle {")
+      && status.contains("return AppLocalized(\"Loading…\")")
+      && firstSection.contains("!vm.isHelper && !vm.memoryPreferenceReady && failedPreferenceOwner == owner")
+      && firstSection.contains("preferenceRetry &+= 1"))
+let settings = source("Views/Settings/MemoryManagementView.swift")
+check("file label occupies two stable lines with aligned switch slots and an adaptive fallback",
+      settings.contains("ViewThatFits(in: .horizontal)") && settings.contains("Text(verbatim: file.fileSize).layoutPriority(1)")
+      && settings.contains(".labelsHidden().fixedSize().hidden()") && settings.contains(".allowsHitTesting(false).accessibilityHidden(true)")
+      && settings.contains("if file.name != MemoryInjectionPolicy.soulFileName"))
 check("the master switch masks the toggle but still reports its saved preference",
       status.contains("if !masterEnabled {\n            return AppLocalized(\"memory_global_off\")"))
 check("session-only off state has its own status",

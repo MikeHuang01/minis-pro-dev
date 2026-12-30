@@ -2864,6 +2864,7 @@ static _Atomic uint64_t st_memo_hits, st_search_n, st_search_ticks;
 // the one made from this build wins wherever it has the block; then other
 // versions, through the memo.
 static const struct aot_trans *aot_lookup(int mod, const struct fiber_block *b, const struct jit_units *U,
+                                          bool hashed, uint64_t h, uint64_t h2,
                                           const uint32_t *key, unsigned nkey, struct aot_place *place, uint64_t off,
                                           const struct aot_module **found, uint64_t *dbase, bool *fixed) {
     *dbase = b->addr - off;
@@ -2871,7 +2872,10 @@ static const struct aot_trans *aot_lookup(int mod, const struct fiber_block *b, 
     const struct aot_trans *t = aot_find_same(mod, b, U, key, nkey, found);
     if (t || !mod_family[mod])
         return t;
-    uint64_t h2, h = reg_hash(key, nkey, &h2);
+    // Runtime translation already walked the immutable key before reg_lock.
+    // Keep image-only lookup lazy: exact matches still need no memo hash.
+    if (!hashed)
+        h = reg_hash(key, nkey, &h2);
     if (!aot_memo)
         aot_memo = calloc((size_t) 1 << AOT_MEMO_BITS, sizeof(*aot_memo));
     struct aot_memo *mo = NULL;
@@ -2929,16 +2933,17 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
     if (!aot_only && !(ctx = ctx_get(a, mod, base, NULL)))
         return;
     unsigned nkey = reg_key(b, U, mod, off, key);
-    // for the registry (images are found by offset; aot_lookup() hashes for its memo)
-    uint64_t h2 = 0, h = aot_only ? 0 : reg_hash(key, nkey, &h2);
+    const bool hashed = !aot_only;
+    uint64_t h2 = 0, h = hashed ? reg_hash(key, nkey, &h2) : 0;
     pthread_mutex_lock(&reg_lock);
     const struct aot_module *img = mod_image(mod);
     struct aot_place place = {a, mod, base, NULL, NULL};
     uint64_t dbase = base;
     bool fixed = false;
     uint64_t t0 = jit_ticks();
-    const struct aot_trans *at = img && !aot_off ? aot_lookup(mod, b, U, key, nkey, &place, off, &img, &dbase, &fixed)
-                                                 : NULL;
+    const struct aot_trans *at = img && !aot_off
+        ? aot_lookup(mod, b, U, hashed, h, h2, key, nkey, &place, off, &img, &dbase, &fixed)
+        : NULL;
     if (img)
         atomic_fetch_add_explicit(&st_find_ticks, jit_ticks() - t0, memory_order_relaxed);
     if ((unsigned) mod < mod_next_cap)

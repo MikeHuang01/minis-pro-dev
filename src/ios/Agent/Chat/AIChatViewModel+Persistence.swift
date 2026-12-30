@@ -471,11 +471,9 @@ extension AIChatViewModel {
         // Loop detector state is per-runtime; reload of a session clears it.
         toolLoopDetector.reset()
 
-        let preferenceRevision = memoryPreferenceRevision
-        await memorySaveTask?.value
-        let storedMemory = await ChatStore.shared.getMemoryEnabled(sessionId: sessionId)
-        guard self.sessionId == sessionId else { return }
-        if preferenceRevision == memoryPreferenceRevision { memoryEnabled = storedMemory }
+        let memoryOwner = r20SessionHandle
+        await loadOrdinaryMemoryPreference(for: memoryOwner)
+        guard self.sessionId == sessionId, memoryOwner == r20SessionHandle else { return }
 
         // Clear stale compact/pending state from previous lifecycle
         skipCompactCheck = false

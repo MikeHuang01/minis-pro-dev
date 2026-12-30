@@ -28,6 +28,28 @@ extension AIChatViewModel {
 
     var memorySessionHandle: SessionHandle { r20SessionHandle }
 
+    /// Hydration is not a toggle. The public setter requires a ready owner and
+    /// can cancel the very first turn. Keep the device gate separate from the
+    /// stored choice; missing rows/errors must not grant access or write defaults.
+    func loadOrdinaryMemoryPreference(for owner: SessionHandle) async {
+        guard !owner.isEphemeral, !isHelper, !r20WillUsePrivateStorage,
+              sessionId == owner.id, r20CanCommit(owner) else { return }
+        let revision = memoryPreferenceRevision
+        await memorySaveTask?.value
+        guard !Task.isCancelled, revision == memoryPreferenceRevision,
+              sessionId == owner.id, !isHelper, !r20WillUsePrivateStorage,
+              r20CanCommit(owner) else { return }
+        guard let stored = try? await ChatStore.shared.getSessionMemoryPreferenceChecked(id: owner.id),
+              !Task.isCancelled, revision == memoryPreferenceRevision,
+              sessionId == owner.id, !isHelper, !r20WillUsePrivateStorage,
+              r20CanCommit(owner) else { return }
+        guard !memoryPreferenceReady || sessionMemoryEnabled != stored else { return }
+        memoryPreferenceRevision &+= 1
+        memoryPreferenceOwner = owner.id
+        sessionMemoryEnabled = stored
+        resetFrozenDynamicPrompt()
+    }
+
     var r20IsPolicyLoaded: Bool {
         if r20Domain == .ephemeral { return r20EphemeralStore != nil && r20BurnRecord != nil }
         if r20HasUnleasedPrivateRoot { return false }

@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ def extract_script(path: Path) -> str:
     match = re.search(r'static let updateScript = """\n(.*?)\n    """', text, re.S)
     assert match, "updateScript literal missing"
     script = match.group(1)
-    return textwrap.dedent(script).replace('printf \'%s\\\\n\'', 'printf \'%s\\n\'')
+    return textwrap.dedent(script).replace('\\\\', '\\')
 
 
 class PolicyContractTests(unittest.TestCase):
@@ -38,6 +39,8 @@ class PolicyContractTests(unittest.TestCase):
         self.assertIn("return DevicePackageRefreshPolicy.updateScript", body)
         self.assertNotRegex(body, r'return\s+"apt-get update"')
         self.assertIn("DevicePackageRefreshPolicy.success(exitCode:", view)
+        self.assertIn("timedOut: result.timedOut, output: result.output", view)
+        self.assertIn("DevicePackageRefreshPolicy.signatureFailure(result.output)", view)
         self.assertIn("Official package lists refreshed.", view)
         self.assertIn("Refresh not confirmed. Check the log.", view)
 
@@ -156,6 +159,15 @@ exit $(cat '{fixture_prefix}/apt-exit' 2>/dev/null || echo 0)
         self.assertEqual(list(self.work.iterdir()), [])
         self.assertIn("Suites: iphoneos-arm64/1800", (self.root / "apt-source-copied").read_text())
 
+    def test_no_slash_and_duplicate_or_disabled_entries(self):
+        source = "Types: deb\nURIs: https://apt.procurs.us\nSuites: 1900\nComponents: main\n"
+        for suffix in ("Enabled: No\n", "uris: https://apt.procurs.us/\n", "\n" + source):
+            self._fixture(line=source + suffix)
+            self.assertNotEqual(self._run().returncode, 0)
+            self.assertFalse((self.root / "apt-config-path").exists())
+        self._fixture(line=source.replace("\n", "\r\n"))
+        self.assertEqual(self._run().returncode, 0)
+
     def test_tls_failure_fixture_propagates_nonzero(self):
         self._fixture()
         result = self._run(exit_code=100, apt_out="Err:1 https://apt.procurs.us/ InRelease\nE: Failed to fetch https://apt.procurs.us/dists/1800/InRelease\nE: Some index files failed to download.\n")
@@ -176,14 +188,54 @@ class StatusClassifierTests(unittest.TestCase):
                 or "is not signed" in lower or "no_pubkey" in lower)
 
     def _success(self, code: int, timed_out: bool, out: str) -> bool:
-        if code != 0 or timed_out:
+        if code != 0 or timed_out or "[device-shell]" in out:
             return False
-        lines = [line.strip() for line in out.split("\n")]
+        lines = [line.strip() for line in out.splitlines()]
         if any(self._is_diagnostic(line) for line in lines):
             return False
-        return (any((line.startswith("Get:") or line.startswith("Hit:"))
-                    and "https://apt.procurs.us/" in line for line in lines)
-                and any(line.startswith("Reading package lists") for line in lines))
+        fetched = read_lists = False
+        for line in lines:
+            if line.startswith(("Get:", "Hit:")):
+                fields = line.split(maxsplit=2)
+                if len(fields) != 3 or fields[1] not in ("https://apt.procurs.us", "https://apt.procurs.us/"):
+                    return False
+                fetched = True
+            elif fetched and line.startswith("Reading package lists"):
+                read_lists = True
+        return read_lists
+
+    def test_ios_1900_status_and_non_official_hosts(self):
+        actual = "Get:1 https://apt.procurs.us 1900 InRelease [8310 B]\nFetched 8310 B in 4s (2275 B/s)\nReading package lists..."
+        self.assertTrue(self._success(0, False, actual))
+        self.assertFalse(self._success(0, False, actual.replace(".us ", ".us.invalid ")))
+        self.assertFalse(self._success(0, False, actual + "\nHit:2 https://example.org ./ InRelease"))
+        self.assertFalse(self._success(0, False, actual + "\n[device-shell] Output exceeded limit"))
+
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift toolchain unavailable")
+    def test_production_classifier(self):
+        with tempfile.TemporaryDirectory() as folder:
+            main = Path(folder) / "main.swift"
+            binary = Path(folder) / "package-refresh-tests"
+            main.write_text(r'''
+let actual = "Get:1 https://apt.procurs.us 1900 InRelease [8310 B]\nFetched 8310 B in 4s (2275 B/s)\nReading package lists..."
+func accepts(_ log: String, _ code: Int = 0, _ timeout: Bool = false) -> Bool {
+    DevicePackageRefreshPolicy.success(exitCode: code, timedOut: timeout, output: log)
+}
+precondition(accepts(actual))
+precondition(accepts("Hit:1 https://apt.procurs.us/ 1800 InRelease\r\nReading package lists..."))
+precondition(!accepts(actual, 100) && !accepts(actual, 0, true))
+precondition(!accepts("Hit:1 https://apt.procurs.us.invalid 1900 InRelease\nReading package lists..."))
+precondition(!accepts("Hit:1 https://apt.procurs.us/ 1900 InRelease"))
+precondition(!accepts("Reading package lists..."))
+for line in ["Hit:2 https://example.org ./ InRelease", "NO_PUBKEY abc", "[device-shell] Output exceeded limit", "W: warning", "E: not signed", "Err:1 failed", "Failed to fetch"] {
+    precondition(!accepts(actual + "\r" + line))
+}
+precondition(DevicePackageRefreshPolicy.signatureFailure("NO_PUBKEY ABC"))
+precondition(DevicePackageRefreshPolicy.signatureFailure("E: The repository is not signed."))
+precondition(!DevicePackageRefreshPolicy.signatureFailure(actual))
+''', encoding="utf-8")
+            subprocess.run(["swiftc", str(POLICY), str(main), "-o", str(binary)], check=True, timeout=120)
+            subprocess.run([str(binary)], check=True, timeout=15)
 
     def test_only_clean_official_refresh_is_success(self):
         self.assertTrue(self._success(0, False, "Hit:1 https://apt.procurs.us/ ./ InRelease\nReading package lists..."))
@@ -201,8 +253,8 @@ if __name__ == "__main__":
         # The WSL lane needs POSIX paths and runs the same test file under its
         # standard-library Python; no network, root, or repository data leaves
         # the temp directory.
-        inner_path = subprocess.check_output(["wsl.exe", "-d", "Ubuntu", "--", "wslpath", "-a", str(Path(__file__).resolve())], text=True).strip()
-        inner_root = subprocess.check_output(["wsl.exe", "-d", "Ubuntu", "--", "wslpath", "-a", str(ROOT)], text=True).strip()
+        inner_path = subprocess.check_output(["wsl.exe", "-d", "Ubuntu", "--", "wslpath", "-a", str(Path(__file__).resolve())], encoding="utf-8").strip()
+        inner_root = subprocess.check_output(["wsl.exe", "-d", "Ubuntu", "--", "wslpath", "-a", str(ROOT)], encoding="utf-8").strip()
         cmd = ["wsl.exe", "-d", "Ubuntu", "--", "env", f"MINIS_REPO_WSL={inner_root}", "python3", "-u", inner_path, "--delegate-wsl"]
         raise SystemExit(subprocess.call(cmd))
     if "--delegate-wsl" in sys.argv:

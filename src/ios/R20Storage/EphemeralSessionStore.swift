@@ -579,9 +579,18 @@ actor R20EphemeralStore {
             return current.record
         }
         let updated = try await authority.settleTurn(lifecycle, runGeneration: runGeneration, at: time)
+        guard let live = active[handle.id], live.writeHandle == handle, !live.closing,
+              live.committedRunGeneration == runGeneration, let deadline = updated.expiresAt else {
+            throw R20StorageError.generationStale
+        }
+        // An acknowledged idle deadline must also be the one SQLite checks
+        // in the next append. Otherwise the next turn loses the new grace.
+        try await live.lease.store.setPrivateDeadline(deadline, for: handle)
         guard var after = active[handle.id], after.writeHandle == handle, !after.closing,
               after.committedRunGeneration == runGeneration else { throw R20StorageError.generationStale }
         after.record = updated
+        after.lease = R20EphemeralLease(handle: handle, rootURL: live.lease.rootURL, store: live.lease.store,
+                                       createdAt: live.lease.createdAt, expiresAt: deadline)
         active[handle.id] = after
         return updated
     }

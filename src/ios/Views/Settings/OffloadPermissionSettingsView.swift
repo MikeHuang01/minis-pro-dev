@@ -319,10 +319,12 @@ struct LinuxDeviceCapabilities: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var refreshToken = 0
 
-    // The visibility flag publishes before the first probe completes. Do
-    // not insert entitlement rows and then resize again for the root toggle.
-    // Subsequent probes keep the last complete reading visible.
+    // Use the nonblocking environment cache only to reserve layout, never
+    // to grant access. The actual probe is still lazy and authoritative.
     private var awaitingFirstSample: Bool { device.isProbing && device.rootExecution == nil }
+    private var showsDeviceRows: Bool {
+        device.isJailbroken || (awaitingFirstSample && DeviceEnvironmentInfo.current.supportsDeviceShell)
+    }
 
     @ViewBuilder private func detailRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Divider()
@@ -344,16 +346,16 @@ struct LinuxDeviceCapabilities: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            if device.isJailbroken && !awaitingFirstSample {
+            if showsDeviceRows {
                 detailRow { LabeledContent(AppLocalized("System File Access"), value: fileAccessText) }
                 detailRow { LabeledContent(AppLocalized("Root Execution"), value: rootText) }
                 // [T-signing-entitlements] What the installer actually kept.
                 detailRow {
                     LabeledContent(AppLocalized("Signature Entitlements")) {
                         VStack(alignment: .trailing, spacing: 2) {
-                            entitlementLine("no-sandbox", SigningEntitlements.noSandbox)
-                            entitlementLine("platform-application", SigningEntitlements.platformApplication)
-                            entitlementLine("persona-mgmt", SigningEntitlements.personaManagement)
+                            entitlementLine("no-sandbox", awaitingFirstSample ? nil : SigningEntitlements.noSandbox)
+                            entitlementLine("platform-application", awaitingFirstSample ? nil : SigningEntitlements.platformApplication)
+                            entitlementLine("persona-mgmt", awaitingFirstSample ? nil : SigningEntitlements.personaManagement)
                         }
                     }
                 }
@@ -363,6 +365,17 @@ struct LinuxDeviceCapabilities: View {
                         Toggle(AppLocalized("Run Device Commands as Root"), isOn: $runAsRoot)
                             .toggleStyle(.switch)
                             .disabled(device.isProbing)
+                    }
+                } else if awaitingFirstSample && DeviceEnvironmentInfo.current.supportsDeviceShell {
+                    detailRow {
+                        HStack {
+                            Text(AppLocalized("Run Device Commands as Root"))
+                            Spacer(minLength: 8)
+                            Capsule().fill(Color.secondary.opacity(0.12)).frame(width: 51, height: 31)
+                        }
+                        .redacted(reason: .placeholder)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
                     }
                 }
                 Divider()
@@ -397,13 +410,13 @@ struct LinuxDeviceCapabilities: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.24),
-                   value: device.isJailbroken && !awaitingFirstSample)
+                   value: showsDeviceRows)
     }
 
-    private func entitlementLine(_ name: String, _ present: Bool) -> some View {
-        Text((present ? "✓ " : "✗ ") + name)
+    private func entitlementLine(_ name: String, _ present: Bool?) -> some View {
+        Text((present.map { $0 ? "✓ " : "✗ " } ?? "… ") + name)
             .font(.system(.caption, design: .monospaced))
-            .foregroundColor(present ? .green : .red)
+            .foregroundColor(present.map { $0 ? Color.green : Color.red } ?? Color.secondary)
     }
 
     private var fileAccessText: String {

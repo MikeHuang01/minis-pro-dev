@@ -436,6 +436,8 @@ final class DevicePackageOperation: ObservableObject {
     var onComplete: (() -> Void)?
 
     static let maxLogLines = 5000
+    private var refreshConfirmed = false
+    private(set) var refreshSignatureFailure = false
 
     private var handle: DeviceShellProcessHandle?
 
@@ -446,7 +448,7 @@ final class DevicePackageOperation: ObservableObject {
     var succeeded: Bool {
         guard stage == .finished else { return false }
         if case .updateSources? = action {
-            return DevicePackageRefreshPolicy.success(exitCode: exitCode, timedOut: timedOut, output: fullLog)
+            return refreshConfirmed
         }
         return exitCode == 0 && !timedOut
     }
@@ -469,6 +471,8 @@ final class DevicePackageOperation: ObservableObject {
     func confirmFirst() {
         guard let action = pendingAction, !isBusy, !showSheet else { return }
         self.action = action
+        refreshConfirmed = false
+        refreshSignatureFailure = false
         changes = []
         warnings = []
         simulationOutput = ""
@@ -530,11 +534,18 @@ final class DevicePackageOperation: ObservableObject {
             timeout: action.timeout,
             handle: handle,
             onLine: { [weak self] line in
-                self?.appendLog(line)
+                guard let self = self, self.handle === handle else { return }
+                self.appendLog(line)
             },
             completion: { [weak self] result in
-                if let self = self {
-                    if self.handle === handle { self.handle = nil }
+                if let self = self, self.handle === handle {
+                    self.handle = nil
+                    if case .updateSources = action {
+                        // Use the command result, not the 5,000-line display window
+                        // which drops earlier diagnostics and progress redraws.
+                        self.refreshConfirmed = DevicePackageRefreshPolicy.success(exitCode: result.exitCode, timedOut: result.timedOut, output: result.output)
+                        self.refreshSignatureFailure = DevicePackageRefreshPolicy.signatureFailure(result.output)
+                    }
                     self.exitCode = result.exitCode
                     self.timedOut = result.timedOut
                     self.stage = .finished
@@ -920,6 +931,10 @@ private struct DevicePackageOperationSheet: View {
                 return AppLocalized("Official package lists refreshed.")
             }
             return AppLocalized("Finished successfully.")
+        }
+        if case .updateSources? = operation.action, operation.refreshSignatureFailure {
+            let reason = R20UIStrings.text("软件源签名验证失败，请在包管理器中核对源与公钥。", "Repository signature verification failed. Check the source and its key in your package manager.")
+            return operation.exitCode == 0 ? reason : reason + " " + AppLocalized("Failed with exit code \(operation.exitCode).")
         }
         if case .updateSources? = operation.action, operation.exitCode == 0 {
             return AppLocalized("Refresh not confirmed. Check the log.")

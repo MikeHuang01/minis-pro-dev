@@ -424,17 +424,16 @@ struct ContextManagementView: View {
             LabeledContent(AppLocalized("Model"), value: model?.name ?? "—")
             LabeledContent(AppLocalized("Context Window"), value: AutoCompactSetting.tokenLabel(window))
                 .accessibilityValue(Text(verbatim: window > 0 ? window.formatted() : "—"))
-            LabeledContent(AppLocalized("Compaction Trigger"), value: requestAndEffective(
-                fixed ? AutoCompactSetting.tokenLabel(fixedTokens) : requestPercent(AutoCompactOffer.wait.normalized(percent), automatic: 85),
-                effective: triggerDescription(threshold, window)))
+            thresholdRow(AppLocalized("Compaction Trigger"),
+                         request: fixed ? AutoCompactSetting.tokenLabel(fixedTokens) : requestPercent(AutoCompactOffer.wait.normalized(percent), automatic: 85),
+                         effective: triggerDescription(threshold, window))
             if selected == .seamless {
-                LabeledContent(AppLocalized("Background Start Point"),
-                                value: requestAndEffective(
-                                    idleFixed ? AutoCompactSetting.tokenLabel(idleCount) : requestPercent(
-                                        AutoCompactOffer.idle.normalized(idlePercent),
-                                        automatic: AutoCompactSetting.IdleSummaryTrigger.automaticPercent(window: window)),
-                                    effective: idleStart.map { triggerDescription($0, window) }
-                                        ?? (window > 0 ? AppLocalized("Automatic background summaries are unavailable for this context window or wait line.") : "—")))
+                thresholdRow(AppLocalized("Background Start Point"),
+                             request: idleFixed ? AutoCompactSetting.tokenLabel(idleCount) : requestPercent(
+                                 AutoCompactOffer.idle.normalized(idlePercent),
+                                 automatic: AutoCompactSetting.IdleSummaryTrigger.automaticPercent(window: window)),
+                             effective: idleStart.map { triggerDescription($0, window) }
+                                 ?? (window > 0 ? AppLocalized("Automatic background summaries are unavailable for this context window or wait line.") : "—"))
             }
         } header: { Text(AppLocalized("Default Model")) } footer: {
             if resolved && model == nil {
@@ -462,14 +461,39 @@ struct ContextManagementView: View {
         value == 0 ? String(format: AppLocalized("Automatic (%lld%%)"), Int64(automatic)) : "\(value)%"
     }
 
-    private func requestAndEffective(_ request: String, effective: String) -> String {
-        R20UIStrings.text("请求 \(request) → 生效 \(effective)", "Requested \(request) → Effective \(effective)")
+    private func thresholdRow(_ title: String, request: String, effective: String) -> some View {
+        let values = VStack(alignment: .trailing, spacing: 2) {
+            Text(verbatim: effective).font(.subheadline)
+            Text(verbatim: R20UIStrings.text("设置：\(request)", "Setting: \(request)"))
+                .font(.caption)
+        }
+        .foregroundColor(.secondary)
+        .monospacedDigit()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                Text(verbatim: title).fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                values.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title)
+                Text(verbatim: R20UIStrings.text("生效：\(effective)", "Effective: \(effective)"))
+                    .font(.subheadline).foregroundColor(.secondary)
+                Text(verbatim: R20UIStrings.text("设置：\(request)", "Setting: \(request)"))
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(Text(verbatim: R20UIStrings.text("设置：\(request)，生效：\(effective)", "Setting: \(request), effective: \(effective)")))
     }
 }
 
-/// Keep the disclosure button in its own stable Form row. In a single
-/// self-sizing cell UIKit centres the header between old and new bounds
-/// while SwiftUI is still laying out the asynchronous probe results.
+/// Keep the last Form cell's identity (and its rounded bottom corners) stable.
+/// The natural-height stack is pinned to the top of the animated cell bounds;
+/// the header never shares out spare height with the details.
 private struct LinuxCapabilitiesDisclosure: View {
     let jitSupport: String
     let refreshSupport: () -> Void
@@ -498,7 +522,7 @@ private struct LinuxCapabilitiesDisclosure: View {
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
                 setExpanded(!showDeviceCapabilities)
             } label: {
@@ -522,14 +546,18 @@ private struct LinuxCapabilitiesDisclosure: View {
                     Text(AppLocalized("Device Capabilities"))
                 }
             }
-            // One sibling below the stable header, never an insertion per
-            // entitlement. The Form supplies the first separator itself.
             if showDeviceCapabilities {
+                Divider().transition(.identity)
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
-                    .clipped()
-                    .transition(.opacity)
+                    .transition(.identity)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // Clip only the reveal, not the switch thumb/shadow at the trailing edge.
+        .padding(.horizontal, 8)
+        .clipped()
+        .padding(.horizontal, -8)
         .listRowInsets(LinuxActionStyle.insets)
     }
 }

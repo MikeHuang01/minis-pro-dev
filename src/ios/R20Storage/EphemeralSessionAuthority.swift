@@ -630,12 +630,15 @@ actor EphemeralSessionAuthority {
         try ensureLayout()
         let time = suppliedNow ?? now()
         var out: [R20EphemeralRecord] = []
-        for entry in try pendingCleanup() { _ = entry }
+        // A malformed journal must hide its own row, not every healthy chat.
+        // Enumerate pending names once; do not decode a second time per row.
+        let pending = Set(try fm.contentsOfDirectory(atPath: pendingURL.path))
         let files = try fm.contentsOfDirectory(at: recordsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
         for url in files where url.pathExtension == "json" {
             let id = url.deletingPathExtension().lastPathComponent
-            guard R20StoragePaths.canonicalID(id) != nil, let record = try readRecord(id) else { continue }
-            guard record.phase == .active, try readPending(id) == nil, record.expiresAt.map({ time < $0 }) ?? true else { continue }
+            guard R20StoragePaths.canonicalID(id) != nil, !pending.contains(url.lastPathComponent),
+                  let record = try? readRecord(id), record.phase == .active,
+                  let deadline = record.expiresAt, time < deadline else { continue }
             out.append(record)
         }
         return out.sorted { ($0.updatedAt, $0.rootID) > ($1.updatedAt, $1.rootID) }

@@ -85,21 +85,24 @@ extension AIChatViewModel {
     /// Complete the one-shot send transition and lease the private root. This
     /// is called inside the already registered task, before any attachment or
     /// message bytes can be written. All errors retain the draft for retry.
-    func r20OpenPreparedSession() async throws -> Bool {
+    func r20OpenPreparedSession(pendingBubbleID: UUID) async throws -> Bool {
         guard r20IsSending, r20Domain == .ephemeral,
+              let pending = r20PendingSend,
               let service = r20EphemeralStore, var record = r20BurnRecord else { return false }
         let lease = try await service.ensureSession(requestedID: record.rootID,
                                                     durationSeconds: record.durationSeconds)
         guard lease.handle.domain == .ephemeral, lease.handle.id == record.rootID,
               SessionGenerationStore.shared.isCurrent(lease.handle) else { throw R20StorageError.generationStale }
-        if messages.isEmpty {
-            let existing = try await lease.store.loadMessages(sessionId: record.rootID)
-            guard existing.isEmpty, agentHistory.isEmpty else {
+        if pending.previousRecord == nil {
+            let existing = try await service.loadMessages(for: lease.handle, page: .init(limit: 1))
+            // Ignore only this send's optimistic bubble, not durable history.
+            guard existing.messages.isEmpty, agentHistory.isEmpty, messages.count == 1,
+                  messages.first?.id == pendingBubbleID,
+                  messages.first?.awaitingHistoryEntry == true else {
                 throw R20StorageError.database("private draft was already materialized")
             }
-        } else if agentHistory.isEmpty {
-            throw R20StorageError.database("private draft was already materialized")
         }
+        guard !Task.isCancelled, r20IsSending, r20PendingSend == pending else { return false }
         r20LeasedEphemeralStore = lease.store
         r20DraftIdentity = record.rootID
         record.handle = lease.handle
@@ -109,7 +112,8 @@ extension AIChatViewModel {
         r20BurnEnabled = true
         r20BurnDeadline = lease.expiresAt
         let begun = try await service.beginTurn(for: lease.handle)
-        guard SessionGenerationStore.shared.isCurrent(lease.handle),
+        guard r20IsSending, r20PendingSend == pending,
+              SessionGenerationStore.shared.isCurrent(lease.handle),
               r20BurnRecord?.handle == lease.handle else { throw R20StorageError.generationStale }
         record.handle = lease.handle
         record.state = .running
@@ -122,6 +126,8 @@ extension AIChatViewModel {
         r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
         r20InvalidateFrozenPromptForPolicy()
         r20EnsureDeadlineWatcher()
+        r20MarkPrivateModelHistoryLoaded()
+        r20PolicyNotice = nil
         return true
     }
 

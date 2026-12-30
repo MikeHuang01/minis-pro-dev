@@ -1889,25 +1889,21 @@ struct AIChatView: View {
 // of drawing, motion settings and whether this view is currently in the stack.
 private struct R21PrivateExit: ViewModifier {
     let vm: AIChatViewModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @State private var exitingID: String?
 
     func body(content: Content) -> some View {
         content
-            .disabled(vm.r21PurgeInProgress)
-            .overlay {
-                if vm.r21PurgeInProgress {
-                    ZStack {
-                        Color(uiColor: .systemBackground).ignoresSafeArea()
-                        if !reduceMotion { R21Embers() }
-                        Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
-                    }.accessibilityLabel(Text(AppLocalized("This conversation is being deleted from this device.")))
-                }
+            .disabled(exitingID != nil)
+            .overlay { if exitingID != nil { R22BurnCover() } }
+            // Capture ownership synchronously, before a fast purge clears the
+            // record. Waiting for SwiftUI's next layout can miss both changes.
+            .onReceive(vm.$r21PurgeInProgress) { purging in
+                exitingID = purging ? (vm.r20BurnRecord?.rootID ?? vm.sessionId) : nil
             }
-            .onChange(of: vm.r21PurgeInProgress) { purging in
-                if purging { exitingID = vm.r20BurnRecord?.rootID }
-                else { exitingID = nil }
+            .onReceive(vm.$r20PolicyNotice.dropFirst()) { notice in
+                guard let notice, !vm.r21PurgeInProgress, vm.r20BurnEnabled else { return }
+                MinisToast.show(notice)
             }
             .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge)) { event in
                 guard let id = event.object as? String, id == exitingID, vm.sessionId == nil else { return }
@@ -1923,6 +1919,18 @@ private struct R21PrivateExit: ViewModifier {
     }
 }
 
+struct R22BurnCover: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        ZStack {
+            Color(uiColor: .systemBackground).ignoresSafeArea()
+            if !reduceMotion { R21Embers() }
+            Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
+        }.accessibilityElement(children: .ignore)
+         .accessibilityLabel(Text(AppLocalized("This conversation is being deleted from this device.")))
+    }
+}
+
 private struct R21Embers: View {
     @State private var dispersed = false
     var body: some View {
@@ -1931,7 +1939,7 @@ private struct R21Embers: View {
                 Circle().fill(i.isMultiple(of: 3) ? Color.secondary : Color.orange)
                     .frame(width: CGFloat(2 + i % 4), height: CGFloat(2 + i % 4))
                     .offset(x: dispersed ? CGFloat((i * 53) % 187 - 93) : 0,
-                            y: dispersed ? -CGFloat(30 + i * 19 % 151) : 0)
+                            y: dispersed ? CGFloat(i.isMultiple(of: 3) ? 28 + i * 11 % 85 : -(30 + i * 19 % 151)) : 0)
                     .opacity(dispersed ? 0 : 1)
             }
         }

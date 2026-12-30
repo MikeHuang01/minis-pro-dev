@@ -230,6 +230,11 @@ private struct R20BurnOptionsView: View {
                 }
             }
         }
+        .overlay { if vm.r21PurgeInProgress { R22BurnCover() } }
+        .interactiveDismissDisabled(isDeleting || vm.r21PurgeInProgress)
+        .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge)) { event in
+            if !isDeleting, (event.object as? String) == owner.id { dismiss() }
+        }
         .alert(R20UIStrings.text("立即焚毁此对话？", "Burn this chat now?"), isPresented: $confirmBurn) {
             Button(AppLocalized("Cancel"), role: .cancel) {}
             Button(R20UIStrings.text("立即焚毁", "Burn Now"), role: .destructive) {

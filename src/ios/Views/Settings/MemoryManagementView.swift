@@ -31,28 +31,9 @@ struct MemoryManagementView: View {
                     NavigationLink {
                         MemoryFileEditView(fileName: file.name, isGlobal: file.isGlobal)
                     } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(file.name)
-                                .font(.body)
-                            if !file.fileSize.isEmpty {
-                                Text(file.fileSize)
-                                    .font(.caption2)
-                                    .foregroundColor(Color(UIColor.tertiaryLabel))
-                            }
-                            Spacer()
-                            Text(file.modifiedDate)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        if !file.preview.isEmpty {
-                            Text(file.preview)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                        }
+                        fileLabel(file)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if file.name != MemoryInjectionPolicy.soulFileName {
                         Toggle(AppLocalized("Inject into system prompt"), isOn: Binding(
                             get: { !excludedFiles.contains(file.name) },
@@ -63,6 +44,12 @@ struct MemoryManagementView: View {
                             .labelsHidden().fixedSize()
                             .disabled(!memoryGlobalEnabled)
                             .accessibilityLabel(Text(file.name))
+                    } else {
+                        // SOUL is controlled by personality settings. Reserve the
+                        // native switch width without adding another control.
+                        Toggle("", isOn: .constant(false))
+                            .labelsHidden().fixedSize().hidden()
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
                 .deleteDisabled(file.isGlobal || deleting.contains(file.name))
@@ -146,6 +133,33 @@ struct MemoryManagementView: View {
         } message: {
             Text(deletionError ?? "")
         }
+    }
+
+    /// Leave the second line in place while the asynchronous preview loads.
+    /// Move dates to their own line rather than wrapping the filename on
+    /// narrower screens or at larger Dynamic Type sizes.
+    private func fileLabel(_ file: MemoryFileItem) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: file.name).font(.body).fixedSize()
+                    Spacer(minLength: 0)
+                    Text(verbatim: file.modifiedDate).font(.caption2).foregroundColor(.secondary).fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: file.name).font(.body).lineLimit(2).truncationMode(.middle)
+                    Text(verbatim: file.modifiedDate).font(.caption2).foregroundColor(.secondary)
+                }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: file.fileSize).layoutPriority(1)
+                if !file.preview.isEmpty {
+                    Text(verbatim: file.preview).lineLimit(1)
+                }
+            }
+            .font(.caption).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Force sync needs iOS 17 (`forceSyncMemory`); on iOS 16 the menu stays hidden.

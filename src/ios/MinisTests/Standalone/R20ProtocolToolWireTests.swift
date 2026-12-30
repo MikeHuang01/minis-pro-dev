@@ -13,7 +13,7 @@ import Foundation
         var failure = false
         for (label, passed) in checks { print("\(passed ? "PASS" : "FAIL") \(label)"); failure = failure || !passed }
         let iosRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let stream = try! String(contentsOf: iosRoot.appendingPathComponent("Agent/Chat/AIChatViewModel+SSEStream.swift"), encoding: .utf8)
         let provider = try! String(contentsOf: iosRoot.appendingPathComponent("Providers/AgentProvider.swift"), encoding: .utf8)
         let stableIdentity = provider.contains("case toolInputDelta(id: String?, name: String, accumulated: String, slot: String? = nil)")

@@ -29,12 +29,12 @@ enum R20BurnCardPalette {
     static let warmFlame = adaptive(light: 0xB53813, dark: 0xFF9A6C)
     static let warmSubtitle = adaptive(light: 0x6F5B52, dark: 0xD6BCAD)
     static let warmDivider = adaptive(light: 0xDBB4A3, dark: 0x795243)
-    static let warmAccent = adaptive(light: 0x93401B, dark: 0xFFBE87)
+    static let warmAccent = adaptive(light: 0x93401B, dark: 0xF09A52)
     static let warmToggle = adaptive(light: 0xEA5523, dark: 0xF26A34)
 
     // MARK: Neutral cards (tools group and burn-off deck)
 
-    static let neutralSurface = adaptive(light: 0xECECEC, dark: 0x252527)
+    static let neutralSurface = adaptive(light: 0xECECEC, dark: 0x2C2C2E)
     static let neutralTitle = adaptive(light: 0x1F1C1B, dark: 0xF5F2EF)
     static let neutralSecondary = adaptive(light: 0x676462, dark: 0xB6AEAC)
     static let neutralDivider = adaptive(light: 0xD8D3D0, dark: 0x3E3C3C)

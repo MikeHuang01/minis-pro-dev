@@ -123,18 +123,22 @@ check("helper guard and global personality gate still control SOUL.md",
       && allows.contains("case .soul: return SoulPersonalityLibrary.primaryEnabledForPrompt()"))
 let binding = section(view, "private func injectionBinding(for item: AutoItem) -> Binding<Bool> {", "nonisolated private static func loadRows(")
 check("file switch writes remain scoped to the captured session and refresh the prompt",
-      binding.contains("guard vm.memoryScopeID == scopeID, deviceAllows(item) else { return }")
-      && binding.contains("MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName, sessionId: scopeID)")
+      binding.contains("let policySessionID = vm.r20MemoryScopeForOverrides")
+      && binding.contains("guard vm.memoryScopeID == scopeID, !vm.r20WillUsePrivateStorage,")
+      && binding.contains("vm.r20MemoryPolicy.mode == .recallAndWrite, deviceAllows(item) else { return }")
+      && binding.contains("MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName,")
+      && binding.contains("sessionId: policySessionID)")
       && binding.contains("vm.resetFrozenDynamicPrompt()"))
 let soul = section(view, "// SOUL.md — listed first", "// GLOBAL.md")
 check("SOUL displayed state includes the helper and global personality gates",
-      soul.contains("let soulEnabled = request.soul") && view.contains("soul: !vm.isHelper && vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()"))
+      soul.contains("let soulEnabled = request.soul")
+      && view.contains("soul: !vm.isHelper && !vm.r20WillUsePrivateStorage && vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()"))
 let memoryRows = section(view, "// GLOBAL.md", "// [T-memory-per-file-injection] Every daily log")
 check("memory files still yield to master or session off without erasing choices",
       view.contains("memory: masterEnabled && vm.memoryEnabled") && memoryRows.contains("guard request.memory, !Task.isCancelled else { return items }")
-      && memoryRows.contains("MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: request.scope)"))
+      && memoryRows.contains("MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: request.policySessionID)"))
 check("daily candidates remain scoped to this session",
-      view.contains("MemoryInjectionPolicy.dailyLogCandidates(sessionId: request.scope)"))
+      view.contains("MemoryInjectionPolicy.dailyLogCandidates(sessionId: request.policySessionID)"))
 
 check("stale or cancelled scans cannot replace the current session",
       view.contains("Task.detached(priority: .utility) { Self.loadRows(request) }")

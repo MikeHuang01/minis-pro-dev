@@ -433,21 +433,23 @@ check("the disclosure's own state changes through one guarded entry point",
       disclosure.contains("guard expanded != showDeviceCapabilities else { return }")
       && disclosure.contains("setExpanded(!showDeviceCapabilities)")
       && !disclosure.contains("showDeviceCapabilities.toggle()")
-      && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 2)
-// [T-capabilities-feedback] Probe-driven details preserve the existing rows and
-// Reduce Motion handling; refresh feedback uses the shared fixed-size glyph.
+      && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 1)
+// [T-capabilities-feedback] Probe-driven details preserve the existing rows;
+// Form row-height animation is deliberately absent so UIKit cannot bounce or
+// ghost the label. Manual refresh feedback uses the shared fixed-size glyph.
 let permissionsMotion = between(source("Views/Settings/OffloadPermissionSettingsView.swift"),
                                "struct LinuxDeviceCapabilities: View {", "private func entitlementLine")
-let deviceEase = ".animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device."
-check("device capability rows animate probe-driven changes with one ease and honour Reduce Motion",
-      permissionsMotion.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion")
-      && permissionsMotion.contains(deviceEase + "isProbing)")
-      && permissionsMotion.contains(deviceEase + "isJailbroken)")
-      && permissionsMotion.contains(deviceEase + "rootExecution)")
+check("device capability rows avoid implicit Form bounce and use the shared refresh glyph",
+      permissionsMotion.contains("@State private var refreshToken = 0")
+      && !permissionsMotion.contains(".animation(")
+      && !permissionsMotion.contains(".transition(")
       && permissionsMotion.contains("VStack(alignment: .leading, spacing: 0) {")
       && permissionsMotion.contains("if device.isProbing && !device.isJailbroken {")
       && permissionsMotion.contains("if device.isJailbroken {")
-      && permissionsMotion.contains("if device.rootExecution == true {"))
+      && permissionsMotion.contains("if device.rootExecution == true {")
+      && permissionsMotion.contains("LinuxRefreshGlyph(token: refreshToken)")
+      && permissionsMotion.contains("guard !device.isProbing else { return }")
+      && permissionsMotion.contains("refreshToken &+= 1"))
 check("both mode selectors retain the native inline picker and checkmark",
       ["$accelMode", "$runEnvironment"].allSatisfy { selection in
           let picker = between(settingsTools, "Picker(selection: " + selection + ")", ".labelsHidden()")

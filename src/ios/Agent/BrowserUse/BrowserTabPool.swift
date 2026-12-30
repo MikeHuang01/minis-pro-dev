@@ -174,7 +174,11 @@ final class BrowserTabPool: ObservableObject {
     private var tabGenerations: [Int: UInt64] = [:]
     private var transferTokens: [ObjectIdentifier: BrowserLeaseToken] = [:]
     private let registry: BrowserTabPoolRegistry
-    private var policy: BrowserLeasePolicy { registry.policy }
+    /// Same registry-owned policy instance. The immutable reference is kept
+    /// nonisolated so `deinit` can unregister without touching a MainActor
+    /// computed property; every normal operation still runs on MainActor.
+    nonisolated(unsafe) private let leasePolicy: BrowserLeasePolicy
+    private var policy: BrowserLeasePolicy { leasePolicy }
     private var leaseNow: Date { registry.clock.now() }
     private var notificationObservers: [NSObjectProtocol] = []
     private var lifecycleObservation: AnyCancellable?
@@ -400,7 +404,9 @@ final class BrowserTabPool: ObservableObject {
     init(privacy: BrowserPrivacyMode = .ordinary(SessionHandle(id: "legacy-browser")),
          validatePrivacy: @escaping () -> Bool = { true },
          registry: BrowserTabPoolRegistry? = nil) {
-        self.registry = registry ?? .shared
+        let resolvedRegistry = registry ?? .shared
+        self.registry = resolvedRegistry
+        self.leasePolicy = resolvedRegistry.policy
         self.poolID = BrowserTabPoolRegistry.allocatePoolID()
         self.browserPrivacyMode = privacy
         self.privacyIsValid = validatePrivacy
@@ -432,7 +438,7 @@ final class BrowserTabPool: ObservableObject {
     }
 
     deinit {
-        policy.removePool(poolID)
+        leasePolicy.removePool(poolID)
         notificationObservers.forEach(NotificationCenter.default.removeObserver)
     }
 

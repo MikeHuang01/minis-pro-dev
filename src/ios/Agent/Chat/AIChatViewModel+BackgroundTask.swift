@@ -147,7 +147,7 @@ extension AIChatViewModel {
 
     func beginBackgroundProcessing() {
         guard backgroundTaskSlot.current == nil else { return }
-        if let sid = sessionId, !sid.isEmpty {
+        if !r20WillUsePrivateStorage, let sid = sessionId, !sid.isEmpty {
             TaskCheckpointStore.put(taskID: sid, phase: .running, idempotent: true)
             BackgroundLeaseLedger.shared.acquire(owner: "agent-loop:\(sid)")
         }
@@ -228,7 +228,7 @@ extension AIChatViewModel {
                 logger.warning("[Background] Task expiring (no keep-alive) — suspending agent loop")
             }
             self.backgroundSuspended = true
-            if let sid = self.sessionId, !sid.isEmpty {
+            if !self.r20WillUsePrivateStorage, let sid = self.sessionId, !sid.isEmpty {
                 TaskCheckpointStore.put(taskID: sid, phase: .suspended, idempotent: true)
             }
             if !keepAlive.enhancedBackgroundEffective || audioLost {
@@ -299,6 +299,16 @@ extension AIChatViewModel {
     ///   the background-task expiration handler, which ends the grant while
     ///   the loop is still suspended mid-run.
     func endBackgroundProcessing(backgroundTimeExpired: Bool = false) {
+        // Temporary turns use the finite OS grant, but not persistent badges,
+        // checkpoints, transcript previews, or completion notifications.
+        if r20WillUsePrivateStorage || r21PurgeInProgress {
+            suppressGeneralCompletionNotification = false
+            guard let grant = backgroundTaskSlot.current,
+                  backgroundTaskSlot.releaseIfCurrent(grant) else { return }
+            stopBackgroundStatusTimer()
+            grant.end()
+            return
+        }
         // [T-ios-session-unread-badge / T-ios-unread-dot-reappears] Mark unread
         // when this session finished off-screen and produced NEW content. The
         // red dot means "this session finished and you haven't opened it yet".
@@ -478,7 +488,7 @@ extension AIChatViewModel {
                 logger.info("[BackgroundNotification] source=fallback")
                 return AppLocalized("Task completed.")
             }()
-            logger.info("[BackgroundNotification] responseSummary ready length=\(responseSummary.count) first20=\(String(responseSummary.prefix(20)).debugDescription) wasBackground=\(wasBackground)")
+            logger.info("[BackgroundNotification] responseSummary ready length=\(responseSummary.count) wasBackground=\(wasBackground)")
             let fallbackTitle = messages.first(where: { $0.role == .user })?.content.prefix(60).description ?? "Agent task"
             // [T-shortcut-duplicate-completion-notification] Read AND clear here,
             // synchronously, before the Task below: a Shortcuts intent already

@@ -95,11 +95,7 @@ extension AIChatViewModel {
         // cannot turn an ordinary message into an implicit re-ask.
         let askRetryDraftOwner = usingComposer ? sessionId.flatMap { UserAskRetryStore.shared.draftToolUseId(inSession: $0) } : nil
         let reviewedAskRetryDraft = usingComposer && isAskRetryDraft && askRetryDraftOwner != nil && consumeUserAskRetryDraft()
-        #if DEBUG
-        logger.info("🔑DRAFT [vm=\(self.vmInstanceId)] send() text=\(text.count)ch attachments=\(pendingAttachments.count) isProcessing=\(self.isProcessing) sessionId=\(self.sessionId ?? "nil") draftId=\(self.draftId ?? "nil") inputText='\(String(self.inputText.prefix(30)))'")
-        #else
         logger.info("🔑DRAFT [vm=\(self.vmInstanceId)] send() text=\(text.count)ch attachments=\(pendingAttachments.count) isProcessing=\(self.isProcessing) sessionId=\(self.sessionId ?? "nil") draftId=\(self.draftId ?? "nil")")
-        #endif
         guard !text.isEmpty || !pendingAttachments.isEmpty, !isProcessing else {
             logger.warning("🔑DRAFT [vm=\(self.vmInstanceId)] send() GUARD FAILED — text.isEmpty=\(text.isEmpty) attachments.isEmpty=\(pendingAttachments.isEmpty) isProcessing=\(self.isProcessing)")
             return
@@ -342,8 +338,16 @@ extension AIChatViewModel {
             var r20CommittedEphemeralRun = false
             defer {
                 if r20CommittedEphemeralRun {
+                    let handle = self.r20SessionHandle
+                    let generation = self.r20EphemeralRunGeneration
                     Task { @MainActor [weak self] in
-                        await self?.r20SettleEphemeralAfterTurn(at: Date())
+                        guard let self, self.r20SessionHandle == handle,
+                              self.r20EphemeralRunGeneration == generation, generation > 0 else { return }
+                        await self.r20SettleEphemeralAfterTurn()
+                        guard self.r20SessionHandle == handle, self.r20EphemeralRunGeneration == 0,
+                              self.isProcessing, !self.r20IsSending else { return }
+                        self.isProcessing = false
+                        self.endBackgroundProcessing()
                     }
                 } else if let privateSend {
                     if self.r20PendingSend == privateSend {
@@ -659,6 +663,8 @@ extension AIChatViewModel {
                 self.agentHistory.removeAll { $0.anchorId == userMessage.anchorId }
                 self.messages.removeAll { $0.id == userMsg.id }
                 if usingComposer, self.inputText.isEmpty { self.inputText = text }
+                await self.r20SettleEphemeralAfterTurn()
+                r20CommittedEphemeralRun = false
                 self.isProcessing = false
                 self.endBackgroundProcessing()
                 return
@@ -693,10 +699,7 @@ extension AIChatViewModel {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
-                logger.error("Agent loop error: \(rawDesc)")
-                if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
-                }
+                logger.error("Agent loop failed: type=\(String(describing: type(of: error)))")
                 if self.turnWasStopped {   // [T-stop-queued-cancel-error]
                     self.finishStoppedTurn()
                 } else {
@@ -717,7 +720,9 @@ extension AIChatViewModel {
                             if case .streaming = block.toolStatus { block.toolStatus = .cancelled }
                             else if case .running = block.toolStatus { block.toolStatus = .cancelled }
                         }
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
+                        if privateSend == nil {
+                            Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
+                        }
                     } else {
                         self.reportTurnFailure(displayDesc)   // [T-ios-error-banner-lost]
                     }
@@ -738,7 +743,14 @@ extension AIChatViewModel {
                 return
             }
 
-            await self.drainQueuedPrompts()
+            if r20CommittedEphemeralRun {
+                // Publish idle only after the durable turn can accept another send.
+                await self.r20SettleEphemeralAfterTurn()
+                r20CommittedEphemeralRun = false
+                guard !Task.isCancelled, self.sessionId == sid else { return }
+            } else {
+                await self.drainQueuedPrompts()
+            }
 
             // Refresh lastKnownDbSortOrder from the actual DB so iCloud sync
             // doesn't mistake our own persisted messages for remote ones.
@@ -759,7 +771,7 @@ extension AIChatViewModel {
             self.playCompletionHaptic()
             self.isProcessing = false
             self.endBackgroundProcessing()
-            if replyCompleted && overrideText == nil && !Task.isCancelled && self.sessionId == sid {
+            if replyCompleted && overrideText == nil && !Task.isCancelled && self.sessionId == sid && privateSend == nil {
                 self.scheduleIdleSummary()
             }
         }

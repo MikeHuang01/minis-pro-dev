@@ -91,7 +91,7 @@ extension AIChatViewModel {
               let service = r20EphemeralStore, var record = r20BurnRecord else { return false }
         let lease = try await service.ensureSession(requestedID: record.rootID,
                                                     durationSeconds: record.durationSeconds)
-        guard lease.handle.domain == .ephemeral, lease.handle.id == record.rootID,
+        guard lease.handle == pending.handle, lease.handle.domain == .ephemeral, lease.handle.id == record.rootID,
               SessionGenerationStore.shared.isCurrent(lease.handle) else { throw R20StorageError.generationStale }
         if pending.previousRecord == nil {
             let existing = try await service.loadMessages(for: lease.handle, page: .init(limit: 1))
@@ -126,7 +126,7 @@ extension AIChatViewModel {
         r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
         r20InvalidateFrozenPromptForPolicy()
         r20EnsureDeadlineWatcher()
-        r20MarkPrivateModelHistoryLoaded()
+        if pending.previousRecord == nil { r20MarkPrivateModelHistoryLoaded() }
         r20PolicyNotice = nil
         return true
     }

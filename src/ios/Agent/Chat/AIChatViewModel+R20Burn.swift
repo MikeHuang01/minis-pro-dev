@@ -300,6 +300,9 @@ extension AIChatViewModel {
         compactTask?.cancel()
         memorySaveTask?.cancel()
         currentTask?.cancel()
+        currentTask = nil
+        isProcessing = false
+        endBackgroundProcessing()
         pendingR20ToolBatch = nil
         r20PendingSend = nil
         r20IsSending = false
@@ -425,7 +428,7 @@ struct R20PendingSend: Equatable, Sendable {
     let previousRecord: BurnSessionRecord?
     let previousDeadline: Date?
     let draftRecord: BurnSessionRecord?
-    private let attemptID = UUID()
+    let attemptID = UUID()
 }
 
 struct R20ResumeSnapshot: Equatable, Sendable {

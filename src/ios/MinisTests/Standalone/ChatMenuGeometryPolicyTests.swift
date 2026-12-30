@@ -42,7 +42,12 @@ let source = (try? String(contentsOf: ios.appendingPathComponent("Views/Chat/AIC
 check("policy source charges group separators", source.contains("previousGroup") && source.contains("separator"))
 check("policy source clamps to complete rows", source.contains("guard next <= budget +"))
 let host = (try? String(contentsOf: ios.appendingPathComponent("Views/Chat/AIChatView/Toolbar/ChatToolbarHost.swift"), encoding: .utf8)) ?? ""
-func order(_ token: String) -> Int { host.range(of: token)?.lowerBound.utf16Offset(in: host) ?? Int.max }
+// The file also mentions several action names in comments and older fallback
+// paths. The actual buildMenu body is the last set of action declarations, so
+// resolve each token's final occurrence rather than an earlier comment.
+func order(_ token: String) -> Int {
+    host.range(of: token, options: .backwards)?.lowerBound.utf16Offset(in: host) ?? Int.max
+}
 check("native menu preserves original group order", order("New Chat") < order("Search in Chat") && order("Search in Chat") < order("Compact Messages") && order("Compact Messages") < order("Clear Chat") && order("Clear Chat") < order("Open Terminal"))
 check("Token Usage remains the final tail action", order("Token Usage") > order("Fast Mode") && order("Token Usage") > order("Keep Screen Awake"))
 let overlay = (try? String(contentsOf: ios.appendingPathComponent("Views/Chat/AIChatView/Toolbar/ChatMenuOverlay.swift"), encoding: .utf8)) ?? ""

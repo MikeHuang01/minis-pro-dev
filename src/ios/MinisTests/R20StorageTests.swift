@@ -35,6 +35,20 @@ final class R20StorageTests: XCTestCase {
         }
     }
 
+    func testScalarReleasesStatementAfterMissHitAndBindingError() throws {
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &connection), SQLITE_OK)
+        let db = try XCTUnwrap(connection)
+        defer { XCTAssertEqual(sqlite3_close(db), SQLITE_OK) }
+        for _ in 0..<64 {
+            XCTAssertEqual(try scalar(db, "SELECT 7 WHERE 0"), 0)
+        }
+        XCTAssertNil(sqlite3_next_stmt(db, nil))
+        XCTAssertEqual(try scalar(db, "SELECT 7"), 7)
+        XCTAssertThrowsError(try scalar(db, "SELECT 7", bind: "extra"))
+        XCTAssertNil(sqlite3_next_stmt(db, nil))
+    }
+
     func testPrivateRecallConsentStaysInLiveChatAndNeverAllowsWrites() throws {
         let handle = SessionHandle(domain: .ephemeral, id: UUID().uuidString, generation: 1)
         for original in [false, true] {

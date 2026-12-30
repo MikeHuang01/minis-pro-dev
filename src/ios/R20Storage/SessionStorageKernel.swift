@@ -129,19 +129,12 @@ enum R20SQLite {
 
     static func scalarInt64(_ db: OpaquePointer?, _ sql: String, operation: String, bind: ((OpaquePointer) throws -> Void)? = nil) throws -> Int64 {
         let stmt = try prepare(db, sql, operation: operation)
-        do {
-            if let bind { try bind(stmt) }
-            let rc = sqlite3_step(stmt)
-            guard rc == SQLITE_ROW else {
-                if rc == SQLITE_DONE { return 0 }
-                throw error(db, operation)
-            }
-            let value = sqlite3_column_int64(stmt, 0)
-            sqlite3_finalize(stmt)
-            return value
-        } catch {
-            sqlite3_finalize(stmt)
-            throw error
+        defer { sqlite3_finalize(stmt) }
+        if let bind { try bind(stmt) }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return sqlite3_column_int64(stmt, 0)
+        case SQLITE_DONE: return 0
+        default: throw error(db, operation)
         }
     }
 

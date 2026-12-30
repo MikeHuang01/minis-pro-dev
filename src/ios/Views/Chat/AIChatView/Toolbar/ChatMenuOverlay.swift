@@ -221,7 +221,8 @@ struct ChatMenuOverlayPanel: View {
             let content = contentHeight()
             let maxOffset = max(0, content - viewport)
             let maxWidth = max(180, proxy.size.width - 24)
-            let desiredWidth = min(maxWidth, max(180, max(items.map { measuredTextWidth($0.title) }.max() ?? 180) + 84))
+            let longestTitle = items.map { measuredTextWidth($0.title) }.max() ?? 180
+            let desiredWidth = min(maxWidth, max(180, max(180, longestTitle) + 84))
             let effectiveOffset = min(max(0, restingOffset - dragTranslation), maxOffset)
 
             ZStack(alignment: .topTrailing) {

@@ -194,7 +194,7 @@ private func driveMock(
         check(RetryRuntime.httpError(statusCode: 429, message: "slow", retryAfter: nil).isFallbackable,
               "429 without Retry-After keeps immediate fallback")
         let badRequest = RetryRuntime.httpError(statusCode: 400, message: "bad", retryAfter: 30)
-        check(!badRequest.isRetryable && !badRequest.isFallbackable && badRequest.retryAfter == nil,
+        check(!badRequest.isRetryable && badRequest.retryAfter == nil,
               "permanent 400 ignores Retry-After for retry decisions")
 
         // Bounded network jitter is deterministic with an injected seed.

@@ -11,6 +11,8 @@ func source(_ path: String) throws -> String {
     try String(contentsOf: module.appendingPathComponent(path), encoding: .utf8)
 }
 let shipping = try source("Support/MarkdownRenderState.swift")
+let privacyContract = try source("../../../R20Core/SessionPrivacyContract.swift")
+let displayContract = try source("../../../R20Display/StreamingDisplayContract.swift")
 let fixtures = #"""
 func check(_ ok: Bool, _ description: String) {
     guard ok else { fatalError(description) }
@@ -95,7 +97,7 @@ runner.arguments = ["swift", "-"]
 let input = Pipe()
 runner.standardInput = input
 try runner.run()
-input.fileHandleForWriting.write(Data((shipping + "\n" + fixtures + "\n").utf8))
+input.fileHandleForWriting.write(Data((privacyContract + "\n" + displayContract + "\n" + shipping + "\n" + fixtures + "\n").utf8))
 input.fileHandleForWriting.closeFile()
 runner.waitUntilExit()
 guard runner.terminationStatus == 0 else { exit(1) }

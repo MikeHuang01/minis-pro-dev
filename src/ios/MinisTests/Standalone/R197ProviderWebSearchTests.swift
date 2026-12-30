@@ -270,11 +270,29 @@ check("agent loop fallback switch refreshes cached status/key and rebuilds tools
 let batch = readIOS("Agent/Chat/AIChatViewModel+ConcurrentTools.swift")
 let schemas = readIOS("Agent/Chat/AIChatViewModel+ToolDefinitions.swift")
 let routes = readIOS("Agent/Chat/AIChatViewModel+Fallback.swift")
+// Foreground and promoted shell commands now share one Task. Verify the
+// argument at each actual send, not the total number of matching substrings.
+func usesServedSnapshot(_ source: String) -> Bool {
+    let calls = source.components(separatedBy: "executeSingleToolUse(").dropFirst()
+    guard calls.count == 2, calls.allSatisfy({ call in
+        call.prefix(while: { $0 != ")" }).contains("searchEntryId: searchEntrySnapshot,")
+    }) else { return false }
+    let shell = sourceSlice(source, from: "let toolTask = await MainActor.run {", to: "return (idx, outcome)")
+    return shell.contains("let task = Task { @MainActor in")
+        && shell.contains("await self.executeSingleToolUse(")
+        && shell.contains("return task")
+        && shell.contains("self.moveToolToBackground(toolTask,")
+        && shell.contains("return await toolTask.value")
+        && source.contains("let outcome = await self.executeSingleToolUse(")
+}
 check("tool schema and every execution path use the served entry snapshot",
       schemas.contains("WebSearchSettings.isAvailable(currentEntryId: searchEntryId)")
       && agentLoop.contains("let searchEntrySnapshot = activeEntryId")
-      && agentLoop.components(separatedBy: "searchEntryId: searchEntrySnapshot").count == 4
+      && usesServedSnapshot(agentLoop)
       && batch.contains("WebSearchService.search(argsJson: argsJson, currentEntryId: searchEntryId,"))
+check("a stale search entry or an independent background task fails the snapshot contract",
+      !usesServedSnapshot(agentLoop.replacingOccurrences(of: "searchEntryId: searchEntrySnapshot,", with: "searchEntryId: activeEntryId,"))
+      && !usesServedSnapshot(agentLoop.replacingOccurrences(of: "self.moveToolToBackground(toolTask,", with: "self.moveToolToBackground(otherTask,")))
 check("empty responses advance the provider and never re-enable an empty tool list",
       routes.contains("attemptProvider = await makeAgentProvider(for: next)")
       && routes.contains("guard !tools.isEmpty else { return (prompt, []) }")

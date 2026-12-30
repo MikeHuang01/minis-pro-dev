@@ -733,9 +733,34 @@ extension AIChatViewModel {
         }
     }
 
+    /// Consume the tap before history trimming, cleanup or continuation injection.
+    /// Even a successful save does not authorize another model request.
+    private func handlePendingToolSaveOnly() -> Bool {
+        guard let pending = pendingR20ToolBatch else { return false }
+        guard !isProcessing, !isRetryingR20ToolBatchSave else { return true }
+        let plan = pending.plan
+        let messageID = pending.messageID
+        Task { @MainActor [weak self] in
+            guard let self, !self.isProcessing, !self.isRetryingR20ToolBatchSave,
+                  self.pendingR20ToolBatch?.plan == plan,
+                  self.r20SessionHandle == plan.key.turn.handle else { return }
+            let saved = await self.retryPendingR20ToolBatchSave()
+            guard self.r20SessionHandle == plan.key.turn.handle, !self.isProcessing else { return }
+            if saved {
+                self.messages.first(where: { $0.id == messageID })?.error = nil
+                self.errorMessage = nil
+                self.canResume = true
+            } else if self.pendingR20ToolBatch?.plan == plan {
+                self.errorMessage = AppLocalized("Tool results were not saved. Some actions may already have run. Do not repeat them without checking.")
+            }
+        }
+        return true
+    }
+
     /// Retry the next agent loop iteration (continue from where the error occurred,
     /// keeping all previously completed tool blocks and conversation history).
     func retry() {
+        if handlePendingToolSaveOnly() { return }
         guard r20CanUseGenericTools else {
             r20PolicyNotice = AppLocalized("Retry is not available in temporary chats yet. Send a new message instead.")
             return
@@ -955,6 +980,7 @@ extension AIChatViewModel {
     /// Resume an interrupted agent loop. Injects a "Continue" user message
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
+        if handlePendingToolSaveOnly() { return }
         guard r20CanUseGenericTools else {
             r20PolicyNotice = AppLocalized("Resume is not available in temporary chats yet. Send a new message instead.")
             return

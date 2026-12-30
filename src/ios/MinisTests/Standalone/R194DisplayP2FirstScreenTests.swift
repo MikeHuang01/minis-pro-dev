@@ -409,8 +409,11 @@ do {
           between(backgroundTask, "func clearChat() {", "messages.removeAll()")
               .contains("resetLazyModelHistoryAfterClear()"))
     check("consumer debug dumps: pairing dump refuses to print a partial transcript",
-          between(debugDumps, "func dumpHistoryPairing(_ tag: String) {", "var tuIds = Set<String>()")
-              .contains("guard isModelHistoryLoaded else {"))
+          between(debugDumps, "func dumpHistoryPairing(_: String) {", "for message in agentHistory {")
+              .contains("guard isModelHistoryLoaded else { return }")
+          && debugDumps.contains("uses.subtracting(results).count")
+          && debugDumps.contains("results.subtracting(uses).count")
+          && !debugDumps.contains("message.content"))
     check("R19.6 consumer debug RPC: waits for idle + complete history; throws instead of partial",
           debugRPC.contains("waitForDebugRPCIdle(")
           && debugRPC.contains("ensureCompleteHistoryForDebugRPC(")

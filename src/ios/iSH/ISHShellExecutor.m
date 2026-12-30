@@ -784,7 +784,31 @@ static int32_t _sweptContexts = 0;
     }
     [self startReaderForPipe:[ctx stdoutPipe][0] context:ctx isStdErr:NO];
     [self startReaderForPipe:[ctx stderrPipe][0] context:ctx isStdErr:YES];
-    task_start(task);
+    int startError = task_start(task);
+    if (startError < 0) {
+        // pthread_create failed. No task thread will ever report an exit.
+        // The negative return is the only completion for a failed launch.
+        @synchronized(ctx) {
+            ctx.didFinalize = YES;
+            ctx.completion = nil;
+        }
+        @synchronized(_activeExecutions) {
+            NSNumber *key = @(ctx.guestPid);
+            if (_activeExecutions[key] == ctx) [_activeExecutions removeObjectForKey:key];
+            if ([_guestGenerations objectForKey:key] == ctx) [_guestGenerations removeObjectForKey:key];
+        }
+        [ctx cleanup]; // Read fds remain owned by the last reader.
+        if (stdinPipe[1] >= 0) close(stdinPipe[1]);
+        // Drop the guest's duplicated pipe ends while current is still the
+        // unstarted child. task_destroy alone is not an init-child rollback:
+        // it zeroes the task without undoing its session/group memberships.
+        (void)sys_close(0);
+        (void)sys_close(1);
+        (void)sys_close(2);
+        current = saved_current;
+        NSLog(@"ISHShellExecutor: task_start failed for pid=%d (error=%d)", ctx.guestPid, startError);
+        return ISHShellExecutorErrorProcessCreationFailed;
+    }
     current = saved_current;
     [jobToken attach:ctx];
 

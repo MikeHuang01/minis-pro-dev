@@ -1544,21 +1544,28 @@ static void ish_count_guest_tasks(struct ish_guest_task_counts *counts) {
 // END ish-guest-task-counts
 
 static void handle_process_exit(struct task *task, int code) {
+    // exit.c calls the hook with the LAST exiting thread under pids_lock.
+    // Its group/leader are still valid here, but not after the hook returns.
+    // Match reap_if_zombie's status and pass no guest pointers to UI work.
+    struct tgroup *group = task->group;
+    struct task *leader = group && group->leader ? group->leader : task;
+    int status = group && group->doing_group_exit ? (int)group->group_exit_code
+               : leader == task ? code : (int)leader->exit_code;
     // Only notify for init (parent == NULL) and direct children of init
     // (parent->parent == NULL). Grandchildren and deeper descendants are
     // ignored to avoid pids_lock contention with sys_wait4/wait_for.
-    if (task->parent != NULL && task->parent->parent != NULL)
+    if (leader->parent != NULL && leader->parent->parent != NULL)
         return;
 
-    pid_t pid = task->pid;
+    pid_t pid = leader->pid;
     // Resolve this generation before the guest releases the PID. The executor
     // only captures identity here; no user callback runs under pids_lock.
-    [ISHShellExecutor observeExitOfTask:task pid:pid rawStatus:code];
+    [ISHShellExecutor observeExitOfTask:leader pid:pid rawStatus:status];
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter]
             postNotificationName:ISHProcessExitedNotification
             object:nil
-            userInfo:@{@"pid": @(pid), @"code": @(code)}];
+            userInfo:@{@"pid": @(pid), @"code": @(status)}];
     });
 }
 

@@ -39,6 +39,9 @@ final class CodeBlockAttachment: NSTextAttachment {
     /// counterpart for code blocks).
     let contentFingerprint: Int
     let replyCard: MinisReplyCard?
+    // UI-local only. Never store interactive state in a view cache by block
+    // index: the same index can belong to a different message after reuse.
+    @MainActor fileprivate var cardState: ReplyInteractionState?
 
     /// Left inset for blockquote nesting (matches text indent).
     var leftInset: CGFloat { CGFloat(quoteDepth) * 13 }
@@ -419,34 +422,61 @@ struct MinisReplyCard: Decodable {
     }
 }
 
+@MainActor fileprivate final class ReplyInteractionState: ObservableObject {
+    @Published var selection = 0
+    @Published var expanded: Set<Int> = []
+    @Published var lhs = ""
+    @Published var rhs = ""
+    @Published var op = "+"
+    @Published var mapVisible = false
+    // Map pans need not re-render the enclosing text view or publish a new
+    // SwiftUI tree. Keep only numeric coordinates, not the MKMapView itself.
+    var mapRegion: MKCoordinateRegion?
+
+    init(card: MinisReplyCard) {
+        if card.type == .calculator {
+            let row = card.rows[0]
+            lhs = row[0]; op = row[1]; rhs = row[2]
+        }
+    }
+}
+
 private struct ReplyCardContent: View {
     let card: MinisReplyCard
     let pointSize: CGFloat
-    @State private var selection = 0
+    @ObservedObject var state: ReplyInteractionState
     var body: some View {
-        ScrollView(.vertical) {
+        // A short reply must never install a second vertical pan recognizer.
+        ViewThatFits(in: .vertical) {
+            contents.fixedSize(horizontal: false, vertical: true)
+            ScrollView(.vertical) { contents }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var contents: some View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(verbatim: card.title).font(.headline).textSelection(.enabled)
                 switch card.type {
-                case .map: ReplyCardMap(row: card.rows[0], title: card.title)
-                case .calculator: ReplyCardCalculator(row: card.rows[0])
+                case .map: ReplyCardMap(row: card.rows[0], title: card.title, state: state)
+                case .calculator: ReplyCardCalculator(state: state)
                 case .chart: chart
                 case .tabs:
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
                             ForEach(card.rows.indices, id: \.self) { i in
-                                Button { selection = i } label: {
+                                Button { state.selection = i } label: {
                                     Text(verbatim: card.rows[i][0]).padding(8)
-                                        .background(Color.accentColor.opacity(selection == i ? 0.16 : 0), in: Capsule())
+                                        .background(Color.accentColor.opacity(state.selection == i ? 0.16 : 0), in: Capsule())
                                 }.buttonStyle(.plain)
                             }
                         }
                     }
-                    Text(verbatim: card.rows[selection][1]).textSelection(.enabled)
+                    Text(verbatim: card.rows[state.selection][1]).textSelection(.enabled)
                 case .steps, .fold:
                     ForEach(card.rows.indices, id: \.self) { i in
                         if card.type == .fold {
-                            DisclosureGroup {
+                            DisclosureGroup(isExpanded: expansion(i)) {
                                 Text(verbatim: card.rows[i][1]).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                             } label: { Text(verbatim: card.rows[i][0]) }
                         } else {
@@ -460,7 +490,12 @@ private struct ReplyCardContent: View {
                 }
             }.font(.system(size: pointSize))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-        }.background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func expansion(_ index: Int) -> Binding<Bool> {
+        Binding(get: { state.expanded.contains(index) }, set: { open in
+            if open { state.expanded.insert(index) } else { state.expanded.remove(index) }
+        })
     }
 
     private var table: some View {
@@ -502,16 +537,11 @@ private struct ReplyCardContent: View {
 }
 
 private struct ReplyCardCalculator: View {
-    @State private var lhs: String
-    @State private var rhs: String
-    @State private var op: String
-    init(row: [String]) {
-        _lhs = State(initialValue: row[0]); _op = State(initialValue: row[1]); _rhs = State(initialValue: row[2])
-    }
+    @ObservedObject var state: ReplyInteractionState
     private var result: String {
-        guard let a = Double(lhs), let b = Double(rhs), a.isFinite, b.isFinite else { return "—" }
+        guard let a = Double(state.lhs), let b = Double(state.rhs), a.isFinite, b.isFinite else { return "—" }
         let value: Double
-        switch op {
+        switch state.op {
         case "+": value = a + b
         case "-": value = a - b
         case "*": value = a * b
@@ -522,10 +552,10 @@ private struct ReplyCardCalculator: View {
     var body: some View {
         VStack(spacing: 10) {
             HStack {
-                TextField("A", text: $lhs).onChange(of: lhs) { v in if v.count > 32 { lhs = String(v.prefix(32)) } }
-                TextField("B", text: $rhs).onChange(of: rhs) { v in if v.count > 32 { rhs = String(v.prefix(32)) } }
+                TextField("A", text: $state.lhs).onChange(of: state.lhs) { v in if v.count > 32 { state.lhs = String(v.prefix(32)) } }
+                TextField("B", text: $state.rhs).onChange(of: state.rhs) { v in if v.count > 32 { state.rhs = String(v.prefix(32)) } }
             }.keyboardType(.numbersAndPunctuation).textFieldStyle(.roundedBorder)
-            Picker("±", selection: $op) {
+            Picker("±", selection: $state.op) {
                 Text("+").tag("+"); Text("−").tag("-"); Text("×").tag("*"); Text("÷").tag("/")
             }.pickerStyle(.segmented)
             Text(verbatim: "= " + result).font(.title3.monospacedDigit()).textSelection(.enabled)
@@ -536,24 +566,37 @@ private struct ReplyCardCalculator: View {
 private struct ReplyCardMap: View {
     let row: [String]
     let title: String
-    @State private var loaded = false
+    @ObservedObject var state: ReplyInteractionState
+    private var shareURL: URL? {
+        var link = URLComponents()
+        link.scheme = "https"
+        link.host = "maps.apple.com"
+        link.path = "/"
+        link.queryItems = [URLQueryItem(name: "ll", value: "\(coordinate.latitude),\(coordinate.longitude)")]
+        return link.url
+    }
     private var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: Double(row[0]) ?? 0, longitude: Double(row[1]) ?? 0)
     }
     var body: some View {
         VStack(spacing: 8) {
             Text(verbatim: row.joined(separator: ", ")).textSelection(.enabled)
-            if loaded { ReplyPinMap(coordinate: coordinate).frame(height: 154).cornerRadius(10) }
+            if state.mapVisible { ReplyPinMap(coordinate: coordinate, state: state).frame(height: 154).cornerRadius(10) }
             HStack {
-                Button { loaded.toggle() } label: {
-                    Image(systemName: loaded ? "eye.slash" : "map").frame(minWidth: 44, minHeight: 44)
-                }.accessibilityLabel(Text(AppLocalized(loaded ? "Hide Map" : "Show Map")))
+                Button { state.mapVisible.toggle() } label: {
+                    Image(systemName: state.mapVisible ? "eye.slash" : "map").frame(minWidth: 44, minHeight: 44)
+                }.accessibilityLabel(Text(state.mapVisible ? AppLocalized("Hide Map") : AppLocalized("Show Map")))
                 Button {
                     let item = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
                     item.name = title
                     item.openInMaps(launchOptions: nil)
                 } label: {
                     Label(AppLocalized("Open in Maps"), systemImage: "arrow.up.right.square").frame(minHeight: 44)
+                }
+                if let shareURL {
+                    ShareLink(item: shareURL) {
+                        Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
+                    }.accessibilityLabel(Text(AppLocalized("Share")))
                 }
             }.buttonStyle(.borderless)
         }
@@ -562,14 +605,28 @@ private struct ReplyCardMap: View {
 
 private struct ReplyPinMap: UIViewRepresentable {
     let coordinate: CLLocationCoordinate2D
+    let state: ReplyInteractionState
+    @MainActor final class Coordinator: NSObject, MKMapViewDelegate {
+        weak var state: ReplyInteractionState?
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            state?.mapRegion = mapView.region
+        }
+    }
+    func makeCoordinator() -> Coordinator {
+        let delegate = Coordinator()
+        delegate.state = state
+        return delegate
+    }
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
         let pin = MKPointAnnotation(); pin.coordinate = coordinate
         map.addAnnotation(pin)
-        map.setRegion(MKCoordinateRegion(center: coordinate, latitudinalMeters: 3000, longitudinalMeters: 3000), animated: false)
+        map.setRegion(state.mapRegion ?? MKCoordinateRegion(center: coordinate, latitudinalMeters: 3000, longitudinalMeters: 3000), animated: false)
+        map.delegate = context.coordinator
         return map
     }
     func updateUIView(_ map: MKMapView, context: Context) {}
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) { map.delegate = nil }
 }
 
 @MainActor final class ReplyCardHost: UIView {
@@ -578,12 +635,26 @@ private struct ReplyPinMap: UIViewRepresentable {
         let inset = attachment.leftInset
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: top + card.height + CodeBlockAttachment.bottomMargin))
         let size = CGFloat(attachment.theme.baseFontSize)
+        let state = attachment.cardState ?? ReplyInteractionState(card: card)
+        attachment.cardState = state
         let hosted = UIHostingConfiguration {
-            ReplyCardContent(card: card, pointSize: size)
+            ReplyCardContent(card: card, pointSize: size, state: state)
         }.margins(.all, 0).makeContentView()
         hosted.frame = CGRect(x: inset, y: top, width: max(0, width - inset), height: card.height)
         hosted.autoresizingMask = [.flexibleWidth]
         addSubview(hosted)
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Keep the enclosing conversation the only status-bar tap target.
+        // Only visit this card's subtree; never change parent pan gestures.
+        suppressScrollToTop(in: self)
+    }
+    private func suppressScrollToTop(in view: UIView) {
+        for child in view.subviews {
+            if let scroll = child as? UIScrollView, scroll.scrollsToTop { scroll.scrollsToTop = false }
+            suppressScrollToTop(in: child)
+        }
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 }

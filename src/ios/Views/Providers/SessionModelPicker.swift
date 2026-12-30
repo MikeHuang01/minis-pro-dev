@@ -15,8 +15,9 @@ extension ProviderConfigStore {
             if group.id == vision || (search != "follow" && group.id == search) { return false }
             // Pro has no separate image-output slot. Exclude only a dedicated
             // image group; a mixed group keeps its text-capable candidates.
-            return group.memberEntryIds.isEmpty || !group.memberEntryIds.allSatisfy {
-                entry(for: $0)?.model.modalityOverride?.contains(.imageOutput) == true
+            return group.memberEntryIds.isEmpty || !group.memberEntryIds.allSatisfy { id in
+                guard let modality = entry(for: id)?.model.modalityOverride else { return false }
+                return modality.contains(.imageOutput) && !modality.contains(.textOutput)
             }
         }
     }

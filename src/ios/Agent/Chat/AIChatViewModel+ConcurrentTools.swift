@@ -352,7 +352,7 @@ extension AIChatViewModel {
             )
             if !repairOutcome.repairs.isEmpty {
                 AppLogger(category: "ToolPreflight").warning(
-                    "[ToolRepair] REPAIRED tool=\(tu.name) id=\(tu.id) repairs=\(repairOutcome.repairs.count) beforeKeys=\(tu.args.count) afterKeys=\(repairOutcome.args.count)"
+                    "[ToolRepair] REPAIRED repairs=\(repairOutcome.repairs.count) beforeKeys=\(tu.args.count) afterKeys=\(repairOutcome.args.count) lastChunkBytes=\(tu.inputByteCounts.last ?? 0)"
                 )
                 toolArgs = repairOutcome.args
                 // Only the truncation strategy means "the value itself was cut
@@ -383,7 +383,7 @@ extension AIChatViewModel {
            tu.name == "file_write" || tu.name == "file_edit" {
             let path = (toolArgs["path"] as? String) ?? (toolArgs["file_path"] as? String) ?? ""
             AppLogger(category: "ToolPreflight").warning(
-                "[ToolRepair] REFUSED truncated write tool=\(tu.name) id=\(tu.id) strategy=\(tag) path=\(path)"
+                "[ToolRepair] REFUSED truncated write pathBytes=\(path.utf8.count)"
             )
             let uiMessage = AppLocalized("Blocked: arguments were truncated in transit")
             let modelMessage = """
@@ -449,7 +449,7 @@ extension AIChatViewModel {
             }) {
                 let path = (toolArgs["path"] as? String) ?? (toolArgs["file_path"] as? String) ?? ""
                 AppLogger(category: "ToolPreflight").warning(
-                    "[ToolRepair] REFUSED offload-placeholder write tool=\(tu.name) id=\(tu.id) field=\(offendingKey) path=\(path)"
+                    "[ToolRepair] REFUSED offload-placeholder write pathBytes=\(path.utf8.count)"
                 )
                 let uiMessage = AppLocalized("Blocked: content was offloaded from context")
                 let modelMessage = """
@@ -494,7 +494,7 @@ extension AIChatViewModel {
         if let preflightError = validation {
             let chunkRing = tu.inputByteCounts
             AppLogger(category: "ToolPreflight").warning(
-                "[ToolPreflight] BLOCKED tool=\(tu.name) id=\(tu.id) reason=\"\(preflightError)\" argsKeys=[\(tu.args.keys.sorted().joined(separator: ","))] chunkCount=\(chunkRing.count) lastChunkBytes=\(chunkRing.last ?? 0)"
+                "[ToolPreflight] BLOCKED keyCount=\(tu.args.count) chunkCount=\(chunkRing.count) lastChunkBytes=\(chunkRing.last ?? 0)"
             )
             // The helper card interprets a plain string as a still-running job.
             let rejectedHelper = !declared && tu.name == SubAgentDefinition.toolName

@@ -208,12 +208,20 @@ check("VM+ConcurrentTools no longer logs raw argsJson/command/path",
 check("VM+ConcurrentTools logs kind/length/callId and gates detail on the window",
       tools.contains("kind=emptyCommand argsChars=") && tools.contains("argsKeys=[\\(keys)]")
       && tools.contains("AppLogger.isDetailEnabled()") && tools.contains("AppLogger.errorKind(error)"))
+// Exact allowlist: even one appended argument, path, model-generated key,
+// repair strategy or raw chunk must fail this check.
+let toolPrivacyLines = tools.components(separatedBy: .newlines)
+    .map { $0.trimmingCharacters(in: .whitespaces) }
+    .filter { $0.contains("[ToolRepair]") || $0.contains("[ToolPreflight]") }
 check("tool repair and preflight warnings retain lengths but never raw chunks",
-      tools.contains("rawChars=\\(rawJoined.count)")
-      && tools.contains("lastChunkChars=\\(chunkRing.last?.count ?? 0)")
-      && !tools.contains("rawJoined=<<<")
-      && !tools.contains("lastChunk=<<<")
-      && tools.contains(#"strategies=[\(repairOutcome.repairs.joined(separator: ", "))]"#))
+      tools.contains("let chunkRing = tu.inputByteCounts")
+      && !tools.contains("rawJoined") && !tools.contains("inputChunkRing")
+      && toolPrivacyLines == [
+          #""[ToolRepair] REPAIRED repairs=\(repairOutcome.repairs.count) beforeKeys=\(tu.args.count) afterKeys=\(repairOutcome.args.count) lastChunkBytes=\(tu.inputByteCounts.last ?? 0)""#,
+          #""[ToolRepair] REFUSED truncated write pathBytes=\(path.utf8.count)""#,
+          #""[ToolRepair] REFUSED offload-placeholder write pathBytes=\(path.utf8.count)""#,
+          #""[ToolPreflight] BLOCKED keyCount=\(tu.args.count) chunkCount=\(chunkRing.count) lastChunkBytes=\(chunkRing.last ?? 0)""#
+      ])
 check("MinisApp onOpenURL and AppDelegate no longer log absoluteString",
       !minisApp.contains("onOpenURL: \\(url.absoluteString)") && !delegate.contains("URL: \\(url.absoluteString)"))
 check("router logs URL shape + source enum, never absoluteString in a log",

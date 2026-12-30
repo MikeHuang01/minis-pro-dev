@@ -22,7 +22,7 @@ import os.log
 private let logger = AppLogger(category: "AIChatVM")
 
 // Ordinary composer only. One protected atomic file per session, outside the
-// sync, backup and shell roots. Only explicit user review can recover a draft.
+// sync, backup and shell roots. Never automatically replay an unknown send.
 enum ComposerOutbox {
     static let launch = UUID()
     private static let lock = NSLock()
@@ -66,7 +66,7 @@ enum ComposerOutbox {
     struct Item: Codable, Identifiable {
         let id: UUID
         let handle: SessionHandle
-        let launchID: UUID
+        var launchID: UUID
         let text: String
         let files: [Attachment]
         var unknown: Bool
@@ -84,19 +84,41 @@ enum ComposerOutbox {
         return directory.appendingPathComponent(id)
     }
 
-    static func clear(_ id: String) {
+    // This handle is a durable delivery fence, not the VM's in-process lease.
+    // Enqueue is synchronous: use a separate read-only connection, never the
+    // actor-owned connection. Missing/locked DB, child and deleted rows fail closed.
+    static func durableHandle(_ id: String) -> SessionHandle? {
+        guard UUID(uuidString: id) != nil, !R20PrivateRootLocator.hasRoot(id: id) else { return nil }
+        var db: OpaquePointer?
+        defer { if let db { sqlite3_close(db) } }
+        guard sqlite3_open_v2(ChatStore.shared.dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        let sql = "SELECT COALESCE(f.generation, 1) FROM sessions s LEFT JOIN r20_session_fences f ON f.session_id = s.id WHERE s.id = ? AND s.parent_session_id IS NULL"
+        guard let value = try? R20SQLite.scalarInt64(db, sql, operation: "composer fence", bind: { stmt in
+            guard r20BindText(stmt, 1, id) == SQLITE_OK else { throw R20StorageError.database("composer bind") }
+        }), value > 0 else { return nil }
+        return SessionHandle(domain: .persistent, id: id, generation: UInt64(value))
+    }
+
+    static func clear(_ id: String, before generation: UInt64) {
         lock.lock(); defer { lock.unlock() }
-        if let file = try? url(id) { try? FileManager.default.removeItem(at: file) }
+        guard let file = try? url(id), let data = try? Data(contentsOf: file),
+              let rows = try? JSONDecoder().decode([Item].self, from: data),
+              rows.allSatisfy({ $0.handle.id == id && $0.handle.generation < generation }) else { return }
+        try? FileManager.default.removeItem(at: file)
     }
 
     static func update(_ handle: SessionHandle, _ change: (inout [Item]) -> Bool) -> Bool {
         guard handle.domain == .persistent else { return false }
         lock.lock(); defer { lock.unlock() }
         do {
+            guard durableHandle(handle.id) == handle else { return false }
             let file = try url(handle.id)
             let existed = FileManager.default.fileExists(atPath: file.path)
             var items = existed ? try JSONDecoder().decode([Item].self, from: Data(contentsOf: file)) : []
-            guard items.allSatisfy({ $0.handle == handle }), change(&items) else { return false }
+            guard items.allSatisfy({ $0.handle.id == handle.id && $0.handle.domain == .persistent && $0.handle.generation <= handle.generation }) else { return false }
+            // A previous process may have died after SQL COMMIT but before file cleanup.
+            items.removeAll { $0.handle.generation < handle.generation }
+            guard change(&items) else { return false }
             if items.isEmpty {
                 if existed { try FileManager.default.removeItem(at: file) }
             } else {
@@ -114,41 +136,112 @@ enum ComposerOutbox {
 }
 
 @MainActor
+final class ComposerRecoveryOrigin {
+    var visibleHandle: SessionHandle?
+    var previousLaunchID: UUID?
+}
+
+@MainActor
 struct ComposerOutboxRecovery: View {
     @ObservedObject var vm: AIChatViewModel
+    @ObservedObject private var locks = SessionLockStore.shared
     @Environment(\.scenePhase) private var phase
+    @State private var visible = false
+    @State private var origin = ComposerRecoveryOrigin()
     @State private var candidate: ComposerOutbox.Item?
     @State private var reviewed = Set<UUID>()
 
+    init(vm: AIChatViewModel) { self.vm = vm }
+
     private var eligible: SessionHandle? {
-        guard phase == .active, !vm.isLoadingSession, !vm.isProcessing, vm.inputText.isEmpty,
-              vm.attachments.isEmpty, vm.canOpenComposerOutbox else { return nil }
+        guard visible, phase == .active, !vm.isLoadingSession, !vm.isProcessing,
+              !vm.isCompacting, !vm.isDrainingQueue, !vm.postCompactDrainPending,
+              vm.promptQueue.isEmpty, vm.inputText.isEmpty, vm.attachments.isEmpty,
+              vm.canOpenComposerOutbox, locks.isCurrentlyUnlocked(vm.r20SessionHandle.id) else { return nil }
         return vm.r20SessionHandle
     }
 
     var body: some View {
-        Color.clear.compatTask(id: eligible) { @MainActor in
+        Color.clear
+        .onAppear { visible = true }
+        .onDisappear { visible = false; candidate = nil; releaseStagedPrompt() }
+        .onChange(of: phase) { if $0 != .active { releaseStagedPrompt() } }
+        .onChange(of: locks.isCurrentlyUnlocked(vm.r20SessionHandle.id)) { if !$0 { releaseStagedPrompt() } }
+        .compatTask(id: eligible) { @MainActor in
             guard let handle = eligible else { candidate = nil; return }
             do { try await Task.sleep(nanoseconds: 700_000_000) } catch { return }
             guard let session = await ChatStore.shared.getSession(handle.id), !session.isChild,
-                  !session.isRemote, !Task.isCancelled, eligible == handle else { return }
-            // Read without rewriting the file. Current-process prompts are still
-            // owned by the live queue, possibly in a different window.
-            _ = ComposerOutbox.update(handle) { rows in
-                candidate = rows.first { $0.launchID != ComposerOutbox.launch && !reviewed.contains($0.id) }
-                return false
+                  !session.isRemote, !Task.isCancelled, eligible == handle,
+                  let fence = ComposerOutbox.durableHandle(handle.id) else { return }
+            var pending: ComposerOutbox.Item?
+            _ = ComposerOutbox.update(fence) { rows in
+                let previous = rows.filter { $0.launchID != ComposerOutbox.launch }
+                pending = previous.first { !$0.unknown } ?? previous.first { !reviewed.contains($0.id) }
+                return false // peek only; claim after loading history
             }
+            guard let item = pending else { return }
+            if item.unknown { candidate = item; return }
+            guard !vm.canResume, vm.r20IsPolicyLoaded,
+                  await vm.ensureModelHistoryLoaded(reason: "composer-recovery"),
+                  !Task.isCancelled, eligible == handle, !vm.canResume, vm.r20CanCommit(handle),
+                  UIApplication.shared.applicationState == .active else { return }
+            let files = item.files.compactMap { $0.resolve() }
+            guard files.count == item.files.count, AgentCallback.parse(item.text) == nil,
+                  !item.text.isEmpty || !files.isEmpty else {
+                vm.r20PolicyNotice = "排队消息暂未发送，原附件或内容需要核对。"
+                candidate = item
+                return
+            }
+            // Only one window can adopt this unclaimed row. A crash before
+            // drain still leaves it queued for the next launch. The ordinary
+            // delivery gates transition queued -> unknown before any I/O.
+            guard ComposerOutbox.update(fence, { rows in
+                guard !rows.contains(where: { $0.launchID == ComposerOutbox.launch }),
+                      let index = rows.firstIndex(where: { !$0.unknown }),
+                      rows[index].id == item.id, rows[index].launchID == item.launchID else { return false }
+                rows[index].launchID = ComposerOutbox.launch
+                return true
+            }) else { return }
+            origin = ComposerRecoveryOrigin()
+            origin.visibleHandle = handle
+            origin.previousLaunchID = item.launchID
+            let prompt = QueuedPrompt(id: item.id, outboxHandle: fence, recoveryOrigin: origin,
+                                      text: item.text, attachments: files, deferUntilIdle: true)
+            let message = ChatMessage(role: .user, content: item.text, isQueued: true)
+            message.queuedPromptId = item.id
+            message.inputAttachments = files
+            vm.promptQueue.append(prompt)
+            vm.messages.append(message)
+            vm.scrollToBottomSignal.send()
+            vm.startDrainIfIdle(reason: "composer-recovery")
         }
         .alert(item: $candidate) { item in
             Alert(title: Text(item.unknown ? "消息可能已经发送" : "有一条未发送的排队消息"),
-                  message: Text(item.unknown ? "请先核对聊天记录。恢复只会放回草稿，不会自动发送。" : "是否放回输入框？不会自动发送。"),
+                  message: Text(item.unknown ? "请先核对聊天记录。恢复只会放回草稿，不会自动发送。记录会保留到你确认丢弃。" : "附件或内容需要核对。是否恢复为草稿？"),
                   primaryButton: .default(Text("恢复为草稿")) { resolve(item, restore: true) },
                   secondaryButton: .destructive(Text("丢弃记录")) { resolve(item, restore: false) })
         }
     }
 
+    private func releaseStagedPrompt() {
+        origin.visibleHandle = nil
+        guard let previous = origin.previousLaunchID,
+              let prompt = vm.promptQueue.first(where: { $0.recoveryOrigin === origin }),
+              let fence = prompt.outboxHandle else { return }
+        // No take has consumed this bubble. Relinquish adoption, not delivery;
+        // even when protected data is unavailable the file stays queued.
+        _ = ComposerOutbox.update(fence) { rows in
+            guard let i = rows.firstIndex(where: { $0.id == prompt.id && !$0.unknown && $0.launchID == ComposerOutbox.launch }) else { return false }
+            rows[i].launchID = previous
+            return true
+        }
+        vm.promptQueue.removeAll { $0.id == prompt.id }
+        vm.messages.removeAll { $0.isQueued && $0.queuedPromptId == prompt.id }
+    }
+
     private func resolve(_ item: ComposerOutbox.Item, restore: Bool) {
-        guard eligible == item.handle else { return }
+        guard let runtime = eligible, runtime.id == item.handle.id, vm.r20CanCommit(runtime),
+              UIApplication.shared.applicationState == .active else { return }
         let attachments = restore ? item.files.compactMap { $0.resolve() } : []
         guard !restore || attachments.count == item.files.count else {
             vm.r20PolicyNotice = "原附件已失效，记录仍保留。请重新选择附件后核对消息。"
@@ -156,7 +249,12 @@ struct ComposerOutboxRecovery: View {
         }
         let claimed = ComposerOutbox.update(item.handle) { rows in
             guard let index = rows.firstIndex(where: { $0.id == item.id && $0.launchID == item.launchID }) else { return false }
-            rows.remove(at: index)
+            if restore {
+                // A draft is volatile. Keep the durable copy until explicit
+                // dismissal, and never let this manual case enter auto replay.
+                rows[index].unknown = true
+                rows[index].launchID = ComposerOutbox.launch
+            } else { rows.remove(at: index) }
             return true
         }
         guard claimed else { return }
@@ -173,15 +271,17 @@ extension AIChatViewModel {
               let last = messages.prefix(index).last(where: { $0.role == .user && !$0.isQueued }),
               let anchor = last.historyAnchorId, last.queuedPromptId != nil else { return }
         let ids = Set(messages.prefix(index).compactMap { $0.historyAnchorId == anchor ? $0.queuedPromptId : nil })
-        _ = ComposerOutbox.update(r20SessionHandle) { rows in
+        guard let fence = ComposerOutbox.durableHandle(r20SessionHandle.id) else { return }
+        _ = ComposerOutbox.update(fence) { rows in
             rows.removeAll { $0.launchID == ComposerOutbox.launch && $0.unknown && ids.contains($0.id) }
             return true
         }
     }
 
     var canOpenComposerOutbox: Bool {
-        guard let id = sessionId, !isHelper, r20CanUseGenericTools, r20SessionHandle.domain == .persistent,
-              !SessionLockStore.shared.isVisuallyLocked(id), UIApplication.shared.isProtectedDataAvailable else { return false }
+        guard let id = sessionId, remoteDeviceId == nil, !isHelper, r20CanUseGenericTools, r20SessionHandle.domain == .persistent,
+              r20CanCommit(r20SessionHandle), SessionLockStore.shared.isCurrentlyUnlocked(id),
+              UIApplication.shared.isProtectedDataAvailable else { return false }
         return true
     }
 
@@ -193,7 +293,10 @@ extension AIChatViewModel {
             r20PolicyNotice = "此消息无法安全排队，请等当前任务结束后发送。"
             return false
         }
-        let handle = r20SessionHandle
+        guard let handle = ComposerOutbox.durableHandle(r20SessionHandle.id) else {
+            r20PolicyNotice = "会话状态无法验证，未加入队列。"
+            return false
+        }
         let item = ComposerOutbox.Item(id: prompt.id, handle: handle, launchID: ComposerOutbox.launch,
                                        text: prompt.text, files: files, unknown: false)
         guard ComposerOutbox.update(handle, { $0.append(item); return true }) else {
@@ -207,11 +310,12 @@ extension AIChatViewModel {
     func claimComposerPrompts(_ prompts: [QueuedPrompt]) -> Bool {
         let saved = prompts.filter { $0.outboxHandle != nil }
         guard !saved.isEmpty else { return true }
-        let handle = r20SessionHandle
+        guard let handle = saved.first?.outboxHandle, handle.id == r20SessionHandle.id,
+              recoveredDeliveryAllowed(saved) else { return false }
         let ids = Set(saved.map(\.id))
         guard canOpenComposerOutbox, saved.allSatisfy({ $0.outboxHandle == handle }),
               ComposerOutbox.update(handle, { rows in
-                  let indices = rows.indices.filter { ids.contains(rows[$0].id) && !rows[$0].unknown }
+                  let indices = rows.indices.filter { ids.contains(rows[$0].id) && !rows[$0].unknown && rows[$0].launchID == ComposerOutbox.launch }
                   guard indices.count == ids.count,
                         indices.allSatisfy({ rows[$0].files.allSatisfy { $0.resolve() != nil } }) else { return false }
                   for index in indices { rows[index].unknown = true }
@@ -219,6 +323,19 @@ extension AIChatViewModel {
               }) else {
             r20PolicyNotice = "排队消息暂未发送，请核对会话状态。"
             return false
+        }
+        return true
+    }
+
+    // A relock, session switch, clear/delete or leaving the original view
+    // during history/attachment persistence invalidates the recovery attempt.
+    private func recoveredDeliveryAllowed(_ prompts: [QueuedPrompt]) -> Bool {
+        for prompt in prompts {
+            guard let origin = prompt.recoveryOrigin else { continue }
+            guard let handle = origin.visibleHandle, handle == r20SessionHandle,
+                  !Task.isCancelled, UIApplication.shared.applicationState == .active,
+                  canOpenComposerOutbox, r20IsPolicyLoaded, r20CanCommit(handle),
+                  let fence = prompt.outboxHandle, ComposerOutbox.durableHandle(handle.id) == fence else { return false }
         }
         return true
     }
@@ -465,6 +582,7 @@ extension AIChatViewModel {
                 }
             }
 
+            guard recoveredDeliveryAllowed(queued) else { return }
             if let drainReminder { combinedParts.append(.text(drainReminder)) }
             let queueAgentMsg = AgentMessage(role: .user, parts: combinedParts)
             let qIdx = self.agentHistory.count
@@ -475,8 +593,11 @@ extension AIChatViewModel {
             }
             if let pid = await self.persistAgentMessage(queueAgentMsg, historyIndex: qIdx, pastedParts: drainPastedParts), qIdx < self.agentHistory.count {
                 self.agentHistory[qIdx].dbMessageId = pid
+            } else if queued.contains(where: { $0.recoveryOrigin != nil }) {
+                return
             }
 
+            guard recoveredDeliveryAllowed(queued) else { return }
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
@@ -569,6 +690,7 @@ extension AIChatViewModel {
         // [T-scheduled-preempt] One delivery = one take (QueueDeliveryPlanner):
         // a scheduled fire is its own turn, never merged with other prompts.
         guard let take = planQueueTake(at: point) else { return .none }
+        guard !promptQueue.contains(where: { $0.recoveryOrigin != nil && take.deliver.contains($0.id) }) else { return .none }
         guard claimComposerPrompts(promptQueue.filter { take.deliver.contains($0.id) }) else { return .none }
         let queued = removeQueueTake(take)
         guard !queued.isEmpty else { return .none }

@@ -448,8 +448,13 @@ extension CollectionViewMessageListV3.Coordinator {
             isFlushing = false
 
             if needsHeightFlush { cv.layoutIfNeeded() }
-            if let correctionEpoch, scrollCorrectionGate.isCurrent(correctionEpoch), needsHeightFlush {
-                applyR20ViewportCorrection(anchor: r20CapturedAnchor, in: cv)
+            // UIKit may resume tail-follow during layout. Recheck the live
+            // mode as well as ownership before moving the viewport.
+            if needsHeightFlush, scrollMode == .userBrowsing || streamingTopScroll.isHolding {
+                if let correctionEpoch, scrollCorrectionGate.isCurrent(correctionEpoch),
+                   scrollCorrectionGate.owner == .heightCommit {
+                    applyR20ViewportCorrection(anchor: r20CapturedAnchor, in: cv)
+                }
             }
 
             #if DEBUG

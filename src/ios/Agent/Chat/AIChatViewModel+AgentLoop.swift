@@ -27,7 +27,11 @@ private let logger = AppLogger(category: "AIChatVM")
 struct R20PendingToolBatch {
     let plan: R20ToolBatchPlan
     let assistant: RawMessage
-    let results: RawMessage
+    // Keep the completed outputs even if encoding fails. After encoding,
+    // retain the exact row for transaction retries (including attachment IDs).
+    var results: RawMessage?
+    let snapshots: [String: (toolName: String, snapshot: ToolSnapshot)]
+    let statuses: [String: String]
     let askIDs: [String]
     let messageID: UUID
     let historyAssistant: AgentMessage
@@ -2403,14 +2407,16 @@ extension AIChatViewModel {
             guard r20SessionHandle == owner, messages.indices.contains(msgIdx), messages[msgIdx].id == ownerMessageID else {
                 throw CancellationError()
             }
-            for outcome in orderedOutcomes {
+            for (slot, outcome) in orderedOutcomes.enumerated() {
                 toolResultParts.append(outcome.resultPart)
                 if let se = outcome.snapshotEntry {
                     pendingSnapshots[outcome.toolId] = se
                 }
                 // [T-stop-single-tool] One command stopped from the sheet is
                 // just a cancelled result; the turn carries on.
-                if outcome.cancelled, !ForegroundToolRegistry.consumeStoppedAlone(outcome.toolId) {
+                // Consume even if completion won a race with single-job stop.
+                let stoppedAlone = ForegroundToolRegistry.consumeStoppedAlone(toolEntries[slot].jobID)
+                if outcome.cancelled, !stoppedAlone {
                     cancelledDuringToolExecution = true
                 }
             }
@@ -2450,15 +2456,12 @@ extension AIChatViewModel {
             // Batch-persist the deferred assistant message + tool results in one transaction
             let uiBlockCountMid = await MainActor.run { msgIdx < messages.count ? messages[msgIdx].blocks.count : -1 }
             logger.info("[BlocksLost] PERSIST mid-loop (tool) sid=\(sessionId?.prefix(8) ?? "nil") agentParts=\(assistantMessage.parts.count) uiBlocks=\(uiBlockCountMid)")
-            guard let toolResultRaw = await buildRawMessage(toolResultMessage, snapshots: pendingSnapshots,
-                                                             toolStatuses: toolStatusStrings, expectedSession: owner,
-                                                             reservedID: batchPlan.resultID) else {
-                if r20SessionHandle != owner { throw CancellationError() }
-                throw R20ToolBatchFailure.unsaved
-            }
-            guard r20SessionHandle == owner else { throw CancellationError() }
+            // Install the replay barrier BEFORE the first result encoding attempt.
+            guard r20SessionHandle == owner, messages.indices.contains(msgIdx),
+                  messages[msgIdx].id == ownerMessageID else { throw CancellationError() }
             pendingR20ToolBatch = R20PendingToolBatch(
-                plan: batchPlan, assistant: assistantRaw, results: toolResultRaw,
+                plan: batchPlan, assistant: assistantRaw, results: nil,
+                snapshots: pendingSnapshots, statuses: toolStatusStrings,
                 askIDs: toolEntries.filter { $0.name == UserAskTool.name }.map(\.id),
                 messageID: ownerMessageID, historyAssistant: assistantMessage, historyResults: toolResultMessage
             )
@@ -2672,13 +2675,27 @@ extension AIChatViewModel {
               r20CanCommit(pending.plan.key.turn.handle) else { return false }
         isRetryingR20ToolBatchSave = true
         defer { isRetryingR20ToolBatchSave = false }
-        guard await commitR20ToolBatch(pending.plan, assistant: pending.assistant, results: pending.results),
+        let owner = pending.plan.key.turn.handle
+        guard r20SessionHandle == owner else { return false }
+        let resultRaw: RawMessage
+        if let cached = pending.results {
+            resultRaw = cached
+        } else {
+            guard let built = await buildRawMessage(pending.historyResults, snapshots: pending.snapshots,
+                                                    toolStatuses: pending.statuses, expectedSession: owner,
+                                                    reservedID: pending.plan.resultID),
+                  r20SessionHandle == owner, r20CanCommit(owner),
+                  pendingR20ToolBatch?.plan == pending.plan else { return false }
+            pendingR20ToolBatch?.results = built
+            resultRaw = built
+        }
+        guard await commitR20ToolBatch(pending.plan, assistant: pending.assistant, results: resultRaw),
               r20SessionHandle == pending.plan.key.turn.handle,
               pendingR20ToolBatch?.plan == pending.plan else { return false }
         var assistant = pending.historyAssistant
         var results = pending.historyResults
         assistant.dbMessageId = pending.assistant.id
-        results.dbMessageId = pending.results.id
+        results.dbMessageId = resultRaw.id
         agentHistory.append(contentsOf: [assistant, results])
         pendingR20ToolBatch = nil
         if !pending.askIDs.isEmpty { UserAskCenter.shared.markDelivered(toolUseIds: pending.askIDs) }

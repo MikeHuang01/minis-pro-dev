@@ -132,6 +132,12 @@ extension ContentView {
                 folderPickerRequest = FolderPickerRequest(
                     sessionIds: [sid], fromMultiSelect: false, anyFiled: filed)
             case .delete(let sid):
+                if let row = sessions.first(where: { $0.id == sid }), row.source == "r20Ephemeral" {
+                    guard !privateDeletions.contains(sid), canDeleteTemporarySession(sid) else { return }
+                    singleDeleteInfo = nil
+                    sessionToDelete = row
+                    return
+                }
                 print("[DELETE] Context menu tapped for session: \(sid)")
                 Task { @MainActor in
                     let info = await Self.computeDeleteInfoExpanded(for: [sid])

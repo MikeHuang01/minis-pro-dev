@@ -14,6 +14,7 @@ extension AIChatViewModel {
               messages.isEmpty, r20EphemeralStore == nil else { return }
         guard let duration = BurnPreferences.validatedDuration(defaults.durationSeconds) else { return }
         let previousEnabled = r20BurnEnabled
+        if previousEnabled && !defaults.enabled { r22ForgetPrivateMemory(r20DraftIdentity) }
         r20BurnEnabled = defaults.enabled
         r20BurnDurationSeconds = duration
         r20BurnDeadline = nil
@@ -44,6 +45,7 @@ extension AIChatViewModel {
 
     @discardableResult
     func r20SetBurnDuration(_ seconds: TimeInterval) -> Bool {
+        guard !r22KeepingChat else { return false }
         guard let valid = BurnPreferences.validatedDuration(seconds) else { return false }
         if sessionId == nil {
             guard !isProcessing, !isHelper, messages.isEmpty else { return false }
@@ -89,6 +91,7 @@ extension AIChatViewModel {
     /// mutate state: the UI uses it to protect a rejected draft. The actual
     /// one-shot lease is opened inside the registered send task.
     func r20PrepareForSend() -> Bool {
+        guard !r22KeepingChat else { return false }
         guard remoteDeviceId == nil, !isHelper, !isProcessing, pendingR20ToolBatch == nil,
               !r20IsSending, r20PendingSend == nil else { return false }
         if let deadline = r20BurnDeadline, Date() >= deadline {
@@ -157,6 +160,7 @@ extension AIChatViewModel {
     /// Idempotent success acknowledgement after the registered task has
     /// accepted the turn. Pending rollback information is cleared only here.
     func r20FinishSendPreparation() {
+        if r20Domain == .ephemeral { r22CommitPrivateMemory() }
         r20IsSending = false
         r20PendingSend = nil
     }
@@ -177,7 +181,10 @@ extension AIChatViewModel {
                 r20EphemeralRunGeneration = 0
                 r20BurnEnabled = true
                 r20Domain = .persistent
-                if ownsEmptyRoot { r20DraftIdentity = UUID().uuidString.lowercased() }
+                if ownsEmptyRoot {
+                    r22ForgetPrivateMemory(handle.id)
+                    r20DraftIdentity = UUID().uuidString.lowercased()
+                }
                 if sessionId == handle.id { sessionId = nil }
                 r20DeadlineWatcher?.cancel()
                 r20DeadlineWatcher = nil
@@ -188,7 +195,7 @@ extension AIChatViewModel {
                         durationSeconds: draft.durationSeconds, lastActivityAt: Date(), idleSince: nil, expiresAt: nil,
                         reminderEnabled: draft.reminderEnabled, suppressMemory: draft.suppressMemory,
                         rawMemoryPreference: draft.rawMemoryPreference, policyRevision: draft.policyRevision)
-                    restored.readOnlyRecallOverride = draft.readOnlyRecallOverride
+                    restored.readOnlyRecallOverride = r22PrivateConsent(for: draftHandle)
                     r20BurnRecord = restored
                 }
                 // A root may already have been leased even though its first
@@ -231,33 +238,30 @@ extension AIChatViewModel {
     /// Reloading/opening an ephemeral root that is already running after a
     /// process restart never resumes an unknown external side effect. Its
     /// last committed activity is the conservative idle anchor.
-    func r20RecoverEphemeralLease(_ lease: R20EphemeralLease, now: Date = Date()) async {
-        guard lease.handle.isEphemeral else { return }
-        let service = R20EphemeralStore.shared
-        var durable: R20EphemeralRecord
+    func r20RecoverEphemeralLease(_ lease: R20EphemeralLease, now: Date = Date(), service: R20EphemeralStore = .shared) async {
+        let generation = sessionGeneration
+        let originalID = sessionId
+        guard lease.handle.isEphemeral, originalID == nil || originalID == lease.handle.id else { return }
+        let durable: R20EphemeralRecord
         do {
-            durable = try await service.lifecycleRecord(for: lease.handle, at: now)
-            if durable.state == .running {
-                // The previous process died while this run owned the root. No
-                // unknown external side effect is resumed: commit its terminal
-                // idle state first so a later send opens a fresh run epoch.
-                durable = try await service.settleTurn(
-                    for: lease.handle, runGeneration: durable.runGeneration, at: now
-                )
-            }
+            // Only the storage actor knows whether the prior process died.
+            // Never settle a live sibling VM's in-flight turn from the UI.
+            durable = try await service.recoverInterruptedTurn(for: lease.handle, at: now)
         } catch {
             return
         }
+        guard !Task.isCancelled, sessionGeneration == generation, sessionId == originalID,
+              SessionGenerationStore.shared.isCurrent(lease.handle) else { return }
         r20DraftIdentity = lease.handle.id
         r20LeasedEphemeralStore = lease.store
-        r20EphemeralStore = .shared
+        r20EphemeralStore = service
         sessionId = lease.handle.id
         r20Domain = .ephemeral
         r20BurnEnabled = true
         r20BurnDeadline = durable.expiresAt ?? lease.expiresAt
         r20EphemeralRunGeneration = 0
         let saved = BurnPreferences.load()
-        let record = BurnSessionRecord(
+        var record = BurnSessionRecord(
             rootID: lease.handle.id, handle: lease.handle, state: durable.state,
             durationSeconds: durable.durationSeconds, lastActivityAt: durable.lastActivityAt ?? now,
             idleSince: durable.idleSince, expiresAt: durable.expiresAt ?? lease.expiresAt,
@@ -265,6 +269,7 @@ extension AIChatViewModel {
             rawMemoryPreference: durable.rawMemoryPreference, policyRevision: durable.policyRevision,
             runID: String(durable.runGeneration)
         )
+        record.readOnlyRecallOverride = r22PrivateConsent(for: lease.handle)
         r20BurnRecord = record
         r20BurnDurationSeconds = record.durationSeconds
         sessionMemoryEnabled = record.rawMemoryPreference
@@ -278,14 +283,71 @@ extension AIChatViewModel {
         _ = await r20BurnNow()
     }
 
+    /// Only reached after a separate, explicit opt-in to ordinary storage.
+    /// The private root remains authoritative until the ordinary commit succeeds.
+    func r22KeepChat(_ owner: SessionHandle) async {
+        guard !r22KeepingChat, !r21PurgeInProgress, owner.isEphemeral,
+              owner == r20SessionHandle, let lease = r20LeasedEphemeralStore,
+              let service = r20EphemeralStore, r20CanCommit(owner),
+              r20BurnRecord?.state == .idle, !isProcessing, !isCompacting,
+              !r20IsSending, !isLoadingSession, pendingR20ToolBatch == nil,
+              pendingMessageSaveFailures.isEmpty, pendingMessagePartsUpdates.isEmpty,
+              attachments.isEmpty, pastedTexts.isEmpty,
+              inputText.isEmpty, promptQueue.isEmpty else {
+            MinisToast.show(R20UIStrings.text("请先处理草稿，等当前任务和保存完成后再关闭阅后即焚。", "Finish this turn and clear any draft or unsaved messages first."))
+            return
+        }
+        r22KeepingChat = true
+        defer {
+            r22KeepingChat = false
+            if r20BurnDeadline != nil { r20EnsureDeadlineWatcher() }
+        }
+        do {
+            let modelID = currentContextModelId() ?? cachedSessionModelId
+            let id = try await service.withStore(for: owner) { store, _ in
+                guard store === lease else { throw CancellationError() }
+                let snapshot = try await store.r22KeepSnapshot(for: owner)
+                guard await MainActor.run(body: {
+                    self.r20CanCommit(owner) && !self.isProcessing && self.r22KeepingChat &&
+                    self.inputText.isEmpty && self.attachments.isEmpty && self.pastedTexts.isEmpty
+                }), !Task.isCancelled else { throw CancellationError() }
+                return try await ChatStore.shared.r22Keep(snapshot: snapshot, modelID: modelID, memoryEnabled: false)
+            }
+            // Do not emit a burn dismissal for a conversion. The list switches
+            // only if this same chat is still the current destination.
+            r20DeadlineWatcher?.cancel()
+            r20ScheduleBurnReminder(record: nil)
+            r22ForgetPrivateMemory(owner.id)
+            r20BurnRecord?.state = .closing
+            r20BurnDeadline = nil
+            _ = SessionGenerationStore.shared.advance(domain: .ephemeral, id: owner.id)
+            r20LeasedEphemeralStore = nil
+            messages.removeAll()
+            agentHistory.removeAll()
+            toolSnapshots.removeAll()
+            NotificationCenter.default.post(name: .r22DidKeepChat, object: owner.id, userInfo: ["newID": id])
+            ViewModelCache.shared.remove(sessionId: owner.id)
+            do {
+                _ = try await service.requestDeletion(owner, reason: .deleted)
+                MinisToast.show(R20UIStrings.text("已保留为普通会话", "Saved as a regular chat"))
+            } catch {
+                MinisToast.show(R20UIStrings.text("普通会话已保存，旧临时副本仍待清理。", "Chat saved. Cleanup of the temporary copy is pending."))
+            }
+            NotificationCenter.default.post(name: .sessionDidCreate, object: id)
+        } catch {
+            MinisToast.show(R20UIStrings.text("未能完整保留，未关闭阅后即焚。请检查剩余时间和存储空间。", "Could not save the full chat. Burn is still on. Check time and storage."))
+        }
+    }
+
     /// Revoke access and all writers first, then close SQLite and reclaim only
     /// the validated ephemeral root. A failed removal stays fenced and pending.
     @discardableResult
     func r20BurnNow() async -> Bool {
-        guard !r21PurgeInProgress, r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
+        guard !r22KeepingChat, !r21PurgeInProgress, r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
         let handle = r20SessionHandle
         guard handle.isEphemeral else { return false }
         r21PurgeInProgress = true
+        r22ForgetPrivateMemory(handle.id)
         defer { r21PurgeInProgress = false }
         let animate = UIApplication.shared.applicationState == .active && !UIAccessibility.isReduceMotionEnabled
         let started = ProcessInfo.processInfo.systemUptime
@@ -319,7 +381,7 @@ extension AIChatViewModel {
         do {
             _ = try await store.requestDeletion(handle, reason: .deleted)
             // The data is fenced and purged first. Never animate a cached transcript.
-            let remaining = 0.62 - (ProcessInfo.processInfo.systemUptime - started)
+            let remaining = 0.94 - (ProcessInfo.processInfo.systemUptime - started)
             if animate && remaining > 0 {
                 await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                     DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { c.resume() }
@@ -420,6 +482,8 @@ extension AIChatViewModel {
 }
 
 extension Notification.Name {
+    static let r22TemporarySessionCreated = Notification.Name("com.openminis.r22.temporaryCreated")
+    static let r22DidKeepChat = Notification.Name("com.openminis.r22.didKeepChat")
     static let r20EphemeralSessionDidPurge = Notification.Name("com.openminis.r20.ephemeralPurged")
 }
 

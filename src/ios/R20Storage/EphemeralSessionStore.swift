@@ -69,6 +69,7 @@ actor R20EphemeralStore {
         var closing = false
         var closeWaiters: [CheckedContinuation<Void, Never>] = []
         var committedRunGeneration: UInt64 = 0
+        var interruptedRun = false
     }
 
     private var active: [String: ActiveRoot] = [:]
@@ -129,8 +130,40 @@ actor R20EphemeralStore {
         return try await task.value
     }
 
+    /// Reopen only an existing indexed root; a stale sidebar UUID cannot
+    /// create an empty replacement or reset its deadline.
+    func reopenSession(id: String, at suppliedNow: Date? = nil) async throws -> R20EphemeralLease {
+        guard R20StoragePaths.canonicalID(id) != nil else { throw R20StorageError.notFound }
+        let time = suppliedNow ?? now()
+        if let task = creating[id] { return try await task.value }
+        if let root = active[id] {
+            guard !root.closing else { throw R20StorageError.sessionClosed }
+            if root.record.state == .running {
+                return R20EphemeralLease(handle: root.writeHandle, rootURL: root.lease.rootURL,
+                                         store: root.lease.store, createdAt: root.lease.createdAt,
+                                         expiresAt: root.lease.expiresAt)
+            }
+            return try await authorize(root.writeHandle, at: time)
+        }
+        guard !closedRootIDs.contains(id), pendingFinalization[id] == nil else { throw R20StorageError.sessionClosed }
+        let task = Task<R20EphemeralLease, Error> {
+            let records = try await authority.activeRecords(at: time)
+            guard let record = records.first(where: { $0.rootID == id }) else { throw R20StorageError.notFound }
+            let handle = SessionHandle(domain: .ephemeral, id: id, generation: record.generation)
+            let root = try await authority.authorize(handle, at: time)
+            return try await installLease(root, id: id, at: time)
+        }
+        creating[id] = task
+        defer { creating[id] = nil }
+        return try await task.value
+    }
+
     private func createAndInstallLease(requestedID id: String, durationSeconds: TimeInterval, at time: Date) async throws -> R20EphemeralLease {
         let rootLease = try await authority.prepareNewSession(requestedID: id, durationSeconds: durationSeconds, at: time)
+        return try await installLease(rootLease, id: id, at: time)
+    }
+
+    private func installLease(_ rootLease: R20EphemeralRootLease, id: String, at time: Date) async throws -> R20EphemeralLease {
         let lifecycleGeneration = rootLease.handle.generation
         let lifecycleHandle = rootLease.handle
         let store = await ChatStore.ephemeral(baseURL: rootLease.rootURL, handle: lifecycleHandle)
@@ -153,7 +186,6 @@ actor R20EphemeralStore {
             guard let record = try? await authority.record(for: lifecycleHandle, at: time),
                   let deadline = record.expiresAt, time < deadline else { throw R20StorageError.expired }
             guard record.writeGeneration > 0 else { throw R20StorageError.generationStale }
-
             // A persisted root reopened after relaunch may carry a higher write
             // epoch than the fresh process registry. Align the fresh registry
             // upward to the durable epoch. If the same process advanced its
@@ -184,11 +216,15 @@ actor R20EphemeralStore {
                 // durable record so the recovery path can settle it exactly
                 // once; a fresh run still replaces it only via beginTurn.
                 reopened.committedRunGeneration = alignedRecord.runGeneration
+                reopened.interruptedRun = !rootLease.isNew
             }
             active[id] = reopened
             return lease
         } catch {
             await store.closeDatabase()
+            // A transient read/open error must not schedule existing history
+            // for deletion. Failed initialization of a new root still does.
+            guard rootLease.isNew else { throw error }
             _ = try? await authority.beginClosing(handle: lifecycleHandle, reason: .creationFailed, at: time)
             if let ticket = (try? await authority.pendingCleanup())?.first(where: { $0.rootID == id && $0.generation == lifecycleGeneration }) {
                 pendingFinalization[id] = ticket
@@ -269,6 +305,37 @@ actor R20EphemeralStore {
             throw R20StorageError.sessionClosed
         }
         return root.record
+    }
+
+    /// Recover only a run loaded from disk, not one owned by another live VM.
+    /// Reuse the original deadline rather than giving a crashed run more time.
+    func recoverInterruptedTurn(for handle: SessionHandle, at time: Date) async throws -> R20EphemeralRecord {
+        let record = try await lifecycleRecord(for: handle, at: time)
+        guard record.state == .running, let root = active[handle.id], root.interruptedRun,
+              let deadline = record.expiresAt else { return record }
+        var recovered = record
+        recovered.state = .idle
+        recovered.idleSince = record.lastActivityAt
+        recovered.expiresAt = deadline
+        recovered.updatedAt = time
+        let lifecycle = SessionHandle(domain: .ephemeral, id: handle.id, generation: root.lifecycleGeneration)
+        let stored = try await authority.persistInterruptedRecovery(recovered, for: lifecycle, at: time)
+        let store = root.lease.store
+        try await store.setPrivateDeadline(deadline, for: handle)
+        guard var current = active[handle.id], current.writeHandle == handle,
+              current.lifecycleGeneration == root.lifecycleGeneration,
+              current.interruptedRun, !current.closing else {
+            throw R20StorageError.sessionClosed
+        }
+        current.record = stored
+        current.interruptedRun = false
+        current.lease = R20EphemeralLease(handle: current.writeHandle, rootURL: current.lease.rootURL,
+                                          store: current.lease.store, createdAt: current.lease.createdAt, expiresAt: deadline)
+        // Re-read after the async SQLite write and mutate only this root's
+        // lifecycle fields. Never write back a pre-await snapshot that could
+        // clear concurrent closing state or lose the active-operation count.
+        active[handle.id] = current
+        return stored
     }
 
     func leasedStore(for handle: SessionHandle, at suppliedNow: Date? = nil) async throws -> ChatStore {
@@ -561,6 +628,7 @@ actor R20EphemeralStore {
         guard var after = active[handle.id], after.writeHandle == handle, !after.closing else { throw R20StorageError.sessionClosed }
         after.record = updated
         after.committedRunGeneration = updated.runGeneration
+        after.interruptedRun = false
         active[handle.id] = after
         return updated
     }
@@ -591,6 +659,7 @@ actor R20EphemeralStore {
         after.record = updated
         after.lease = R20EphemeralLease(handle: handle, rootURL: live.lease.rootURL, store: live.lease.store,
                                        createdAt: live.lease.createdAt, expiresAt: deadline)
+        after.interruptedRun = false
         active[handle.id] = after
         return updated
     }

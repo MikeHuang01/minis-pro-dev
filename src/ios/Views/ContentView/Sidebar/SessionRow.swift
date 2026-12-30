@@ -279,7 +279,7 @@ struct SessionRow: View, Equatable {
                 )
                 .lineLimit(1)
 
-                if let snippet = matchSnippet, !snippet.isEmpty {
+                if session.source != "r20Ephemeral", let snippet = matchSnippet, !snippet.isEmpty {
                     // During active search, prefer the body-match snippet over
                     // the generic lastMessage preview so the user can see WHY
                     // this session matched. Mirrors Android SessionListScreen

@@ -177,7 +177,7 @@ check("runtime JIT never writes the AOJIT key",
 check("runtime JIT does not drive AOJIT's jit_control",
       !code(section).contains("jit_control") && !code(capability).contains("jit_control"))
 check("the old acceleration page keeps its own switch reachable",
-      settingsTools.contains("Text(AppLocalized(\"JIT Kernel\")).tag(LinuxAcceleration.jit)"))
+      settingsTools.contains("modeChoice(AppLocalized(\"JIT Kernel\"), LinuxAcceleration.jit, selection: $accelMode)"))
 check("the resolver never consults the signature",
       !between(capability, "static func resolve(_ facts: Facts)", "// MARK: - Presentation")
         .contains("platformApplication"))
@@ -198,7 +198,7 @@ check("only Tools owns the runtime controls; AOJIT remains under RootFS",
 check("all engine preference controls use one stored mode with no extra writes from the meter",
       settingsTools.components(separatedBy: "\"agent.linux.acceleration.mode\"").count == 2
       && settingsTools.contains("@AppStorage(LinuxAcceleration.modeKey) private var accelMode: String = LinuxAcceleration.optimized")
-      && settingsTools.contains("Picker(selection: $accelMode)")
+      && settingsTools.components(separatedBy: "selection: $accelMode)").count == 4
       && runtimeControl.contains("@Binding var mode: String")
       && runtimeControl.contains("Toggle(isOn: jitEnabledBinding)")
       && runtimeControl.contains("get: { mode == LinuxAcceleration.jit }")
@@ -409,7 +409,7 @@ check("one stable rounded cell pins its header above the natural-height reveal w
       && disclosure.contains(".fixedSize(horizontal: false, vertical: true)\n        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)")
       && disclosure.contains(".padding(.horizontal, 8)\n        .clipped()\n        .padding(.horizontal, -8)")
       && disclosure.contains("Divider().transition(.identity)") && !disclosure.contains(".transition(.opacity)")
-      && disclosure.contains(".buttonStyle(LinuxActionStyle())")
+      && disclosure.contains(".buttonStyle(CapabilityHeaderStyle())")
       && disclosure.contains(".listRowInsets(LinuxActionStyle.insets)")
       && !disclosure.contains(".buttonStyle(.automatic)")
       && disclosure.contains("DisclosureGroup(isExpanded: expansion)")
@@ -424,12 +424,12 @@ check("one stable rounded cell pins its header above the natural-height reveal w
       && disclosure.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
 check("the disclosure's smooth branch is one eased disclosure, not a snap",
       disclosure.contains("withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }")
-      && disclosure.contains("private static let revealAnimation: Animation = .easeInOut(duration: 0.24)")
+      && disclosure.contains("private static let revealAnimation: Animation = .timingCurve(0.25, 0.1, 0.25, 1, duration: 0.40)")
       && !disclosureAnimation.isEmpty
       && easedBranch.contains("withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }")
       && !easedBranch.contains("disablesAnimations")
       && !easedBranch.contains("Transaction(")
-      && disclosure.contains(".buttonStyle(LinuxActionStyle())")
+      && disclosure.contains(".buttonStyle(CapabilityHeaderStyle())")
       && !disclosure.contains(".buttonStyle(.plain)")
       && !disclosure.contains("onTapGesture")
       && !disclosure.contains(".equatable()")
@@ -463,12 +463,29 @@ check("mirror detection and category rows share the same icon slot, text gap and
       mirrorRows.components(separatedBy: "HStack(spacing: 10)").count == 3
       && mirrorRows.components(separatedBy: ".frame(width: 25, height: 25)").count == 3
       && mirrorRows.components(separatedBy: ".alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 35 }").count == 3)
-check("both mode selectors retain the native inline picker and checkmark",
-      ["$accelMode", "$runEnvironment"].allSatisfy { selection in
-          let picker = between(settingsTools, "Picker(selection: " + selection + ")", ".tint(Color.accentColor)")
-          return picker.contains(".pickerStyle(.inline)") && picker.contains(".labelsHidden()")
-              && !picker.contains("checkmark") && !picker.contains(".tint(")
-      })
+let headerStyle = between(settingsTools, "private struct CapabilityHeaderStyle: ButtonStyle {", "private struct CapabilityReveal:")
+check("the title stays opaque while the detail mask reveals from the top; feedback is still tactile",
+      !headerStyle.contains(".opacity(") && !headerStyle.contains(".scaleEffect(")
+      && headerStyle.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred()")
+      && disclosure.contains(".transition(reduceMotion ? .identity : .modifier(")
+      && disclosure.contains("active: CapabilityReveal(fraction: 0), identity: CapabilityReveal(fraction: 1)")
+      && settingsTools.contains("content.clipShape(RevealRect(fraction: fraction))")
+      && settingsTools.contains("visible.size.height = rect.height * min(1, max(0, fraction))"))
+let engineChoice = between(settingsTools, "private func modeChoice(", "private var toolLoadingSection:")
+let loadingChoice = between(settingsTools, "private var toolLoadingSection:", "private var jitReady:")
+let choiceMark = between(settingsTools, "private struct SettingsChoiceMark: View {", "private struct CapabilityHeaderStyle:")
+check("Linux engine and all available runtime choices share Tool Loading's exact symbol, insets and selected trait",
+      [engineChoice, loadingChoice].allSatisfy { choice in
+          choice.contains("SettingsChoiceMark()") && choice.contains(".buttonStyle(SettingsRowButtonStyle())")
+              && choice.contains(".listRowInsets(EdgeInsets())") && choice.contains("? .isSelected : []")
+      }
+      && engineChoice.contains("selection.wrappedValue = value")
+      && settingsTools.contains("ForEach(environmentOptions) { option in")
+      && settingsTools.contains("modeChoice(option.displayName, option.rawValue, selection: $runEnvironment)")
+      && ["source", "jit", "optimized"].allSatisfy { settingsTools.contains("LinuxAcceleration." + $0 + ", selection: $accelMode)") }
+      && choiceMark.contains("CompatSymbol.resolve(\"checkmark\")")
+      && choiceMark.contains(".font(.system(size: 14, weight: .semibold))")
+      && choiceMark.contains(".foregroundColor(Color.accentColor)"))
 // [T-refresh-feedback] The disclosure chevron rotates one glyph inside the
 // same 24pt column; the JIT runtime row and AOJIT's awaiting-translation row
 // keep the clockwise glyph on screen and turn it once per accepted refresh.

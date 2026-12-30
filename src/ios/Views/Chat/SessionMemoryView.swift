@@ -17,6 +17,17 @@ struct SessionMemoryView: View {
     @State private var refreshToken = 0
     @State private var failedPreferenceOwner: SessionHandle?
     @State private var preferenceRetry = 0
+    private struct PrivateFileRequest: Equatable {
+        let owner: SessionHandle
+        let enabled: Bool
+        let revision: Int
+    }
+    private struct PrivateFile: Identifiable, Sendable {
+        let id: String
+        let hasContent: Bool
+        var global: Bool { id == MemoryInjectionPolicy.globalFileName }
+    }
+    @State private var privateListing: (owner: SessionHandle, files: [PrivateFile])?
 
     private struct FileRequest: Equatable, Sendable {
         let scope: String
@@ -42,7 +53,14 @@ struct SessionMemoryView: View {
     // No ordinary file editor, SOUL switch, reset menu, or UserDefaults writes
     // while viewing a private root. All reads share the card's consent gate.
     private var privateMemorySettings: some View {
-        CompatNavigationStack {
+        let owner = vm.r20SessionHandle
+        let enabled = masterEnabled && vm.r20MemoryPolicy.mode == .recallOnly
+        let request = PrivateFileRequest(owner: owner, enabled: enabled, revision: refreshToken)
+        let files = privateListing?.owner == owner ? privateListing?.files ?? [] : []
+        let blocked = vm.memoryScopeExclusions
+        let injected = Set(files.lazy.filter { !$0.global && !blocked.contains($0.id) }
+            .prefix(MemoryInjectionPolicy.maxInjectedDailyLogs).map(\.id))
+        return CompatNavigationStack {
             List {
                 Section {
                     R21SessionMemoryToggle(vm: vm, compact: false)
@@ -53,7 +71,37 @@ struct SessionMemoryView: View {
                         Text(vm.r20MemoryPolicy.r20DisplayDisclosure ?? R20UIStrings.text("本次对话不使用记忆。", "This chat does not use memory."))
                     }
                 }
+                if enabled {
+                    Section {
+                        if privateListing?.owner != owner { ProgressView() }
+                        ForEach(files) { file in
+                            privateFileRow(file, owner: owner, selected: !blocked.contains(file.id),
+                                           injected: file.global || injected.contains(file.id))
+                        }
+                    } header: {
+                        Text(AppLocalized("Auto-injected"))
+                    } footer: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(AppLocalized("memory_session_daily_limit"))
+                            Text(R20UIStrings.text("关闭的文件也不参与记忆检索。仅本次临时会话可读取，不写回记忆；重启应用后需重新授权。", "Excluded files are also omitted from memory search. Read-only for this temporary chat. Allow again after restarting the app."))
+                        }
+                    }
+                }
             }
+            .task(id: request) {
+                guard enabled else { privateListing = nil; return }
+                let work = Task.detached(priority: .utility) { Self.privateFiles() }
+                let result = await withTaskCancellationHandler {
+                    await work.value
+                } onCancel: { work.cancel() }
+                guard !Task.isCancelled, owner == vm.r20SessionHandle, vm.r20WillUsePrivateStorage,
+                      vm.r20MemoryPolicy.mode == .recallOnly else { return }
+                privateListing = (owner, result)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .memoryFilesDidChange)) { _ in refreshToken &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: MemoryInjectionPolicy.didChangeNotification)) { _ in refreshToken &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshToken &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in refreshToken &+= 1 }
             .navigationTitle(LKey("Memories in Session"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -62,6 +110,47 @@ struct SessionMemoryView: View {
                 }
             }
         }
+    }
+
+    private func privateFileRow(_ file: PrivateFile, owner: SessionHandle, selected: Bool, injected: Bool) -> some View {
+        let allowed = MemoryInjectionPolicy.isInjectionEnabled(file.id)
+        let detail: String
+        if !file.hasContent { detail = AppLocalized("Empty") }
+        else if !allowed { detail = R20UIStrings.text("已在设备上停用", "Disabled on this device") }
+        else if !selected { detail = AppLocalized("Off — not injected") }
+        else if !injected { detail = AppLocalized("On — over the 3-log limit, not injected") }
+        else { detail = R20UIStrings.text("下次回答只读参考", "Read-only for the next reply") }
+        return Toggle(isOn: Binding(get: { file.hasContent && allowed && selected }, set: { value in
+            vm.r22SetPrivateFile(file.id, enabled: value, owner: owner)
+        })) {
+            row(name: file.id, detail: detail, icon: file.global ? "star.fill" : "doc.text", dimmed: !selected || !injected)
+        }
+        .disabled(!file.hasContent || !allowed || vm.isProcessing || vm.r20IsSending)
+    }
+
+    // Read only metadata. The private sheet never retains a copy of the user's
+    // memory text, nor does it open the ordinary editor or a write-capable URL.
+    nonisolated private static func privateFiles() -> [PrivateFile] {
+        let root = AIChatViewModel.minisMemoryPersistentDir
+        func present(_ name: String) -> Bool {
+            let url = root.appendingPathComponent(name)
+            guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  info.isRegularFile == true else { return false }
+            return (info.fileSize ?? 0) > 0
+        }
+        let global = MemoryInjectionPolicy.globalFileName
+        var files = [PrivateFile(id: global, hasContent: present(global))]
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy-MM-dd"
+        let calendar = Calendar(identifier: .gregorian)
+        let now = Date()
+        for offset in 0..<MemoryInjectionPolicy.dailyLookbackDays {
+            guard !Task.isCancelled, let day = calendar.date(byAdding: .day, value: -offset, to: now) else { break }
+            let name = format.string(from: day) + ".md"
+            if present(name) { files.append(PrivateFile(id: name, hasContent: true)) }
+        }
+        return files
     }
 
     private var ordinaryMemorySettings: some View {

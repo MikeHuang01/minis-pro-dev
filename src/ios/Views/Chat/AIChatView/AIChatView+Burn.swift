@@ -9,6 +9,16 @@ extension AIChatView {
 
     var r20UsesPrivateUI: Bool { vm.r20BurnEnabled || vm.r20SessionHandle.isEphemeral }
 
+    var r22KeepMessage: Text { Text(r22KeepExplanation) }
+    @ViewBuilder var r22KeepActions: some View {
+        Button(AppLocalized("Cancel"), role: .cancel) { r22KeepOwner = nil }
+        Button(R20UIStrings.text("保留为普通会话", "Keep as regular chat")) {
+            guard let owner = r22KeepOwner, owner == vm.r20SessionHandle else { return }
+            r22KeepOwner = nil
+            Task { await vm.r22KeepChat(owner) }
+        }
+    }
+
     func r20InitializeDraftUI() {
         guard sessionId == nil, r20ShowsBlankCards, !r20InitializedDraft else { return }
         r20InitializedDraft = true
@@ -178,6 +188,10 @@ private struct R20BlankSessionCards: View {
     }
 }
 
+@MainActor private var r22KeepExplanation: String {
+    R20UIStrings.text("保留当前聊天记录并停止自动焚毁。记录将进入普通会话，可被搜索，并可能随你的设置同步和备份。记忆默认关闭。", "Keep this history and stop automatic deletion. The chat will be searchable and may sync or be backed up according to your settings. Memory starts off.")
+}
+
 private struct R20BurnOptionsView: View {
     @ObservedObject var vm: AIChatViewModel
     let owner: SessionHandle
@@ -186,13 +200,18 @@ private struct R20BurnOptionsView: View {
     let onNewChat: (Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var confirmBurn = false
+    @State private var confirmKeep = false
+    @State private var selectingDate = false
+    @State private var selectedDate = Date()
     @State private var isDeleting = false
     @State private var requestedNewMode: Bool?
 
     var body: some View {
         CompatNavigationStack {
             Form {
-                if vm.r20SessionHandle == owner || vm.sessionId == nil && owner.id.hasPrefix("draft:") {
+                if owner.isEphemeral && vm.sessionId == owner.id && vm.r20BurnEnabled {
+                    activeDetails
+                } else if vm.r20SessionHandle == owner || vm.sessionId == nil && owner.id.hasPrefix("draft:") {
                     Section {
                         Toggle(R20UIStrings.burnTitle, isOn: Binding(get: { vm.r20BurnEnabled }, set: { value in
                             setBurn(value)
@@ -213,12 +232,6 @@ private struct R20BurnOptionsView: View {
                     } footer: {
                         if vm.r20BurnEnabled { Text(R20UIStrings.burnDescription(vm.r20BurnDurationSeconds)) }
                     }
-                    if vm.r20BurnEnabled && vm.sessionId != nil {
-                        Section {
-                            Button(R20UIStrings.text("立即焚毁", "Burn Now"), role: .destructive) { confirmBurn = true }
-                                .disabled(isDeleting)
-                        }
-                    }
                 }
                 if let notice = vm.r20PolicyNotice { Text(notice).foregroundColor(.secondary) }
             }
@@ -231,20 +244,28 @@ private struct R20BurnOptionsView: View {
             }
         }
         .overlay { if vm.r21PurgeInProgress { R22BurnCover() } }
-        .interactiveDismissDisabled(isDeleting || vm.r21PurgeInProgress)
+        .interactiveDismissDisabled(isDeleting || vm.r21PurgeInProgress || vm.r22KeepingChat)
         .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge)) { event in
             if !isDeleting, (event.object as? String) == owner.id { dismiss() }
         }
+        .alert(R20UIStrings.text("关闭阅后即焚？", "Turn off Burn After Reading?"), isPresented: $confirmKeep) {
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(R20UIStrings.text("保留为普通会话", "Keep as regular chat")) {
+                guard vm.r20SessionHandle == owner else { return }
+                dismiss()
+                Task { await vm.r22KeepChat(owner) }
+            }
+        } message: { Text(r22KeepExplanation) }
         .alert(R20UIStrings.text("立即焚毁此对话？", "Burn this chat now?"), isPresented: $confirmBurn) {
             Button(AppLocalized("Cancel"), role: .cancel) {}
             Button(R20UIStrings.text("立即焚毁", "Burn Now"), role: .destructive) {
                 guard vm.r20SessionHandle == owner, vm.r20BurnEnabled, !isDeleting else { return }
                 isDeleting = true
+                dismiss()
                 Task {
                     let deleted = await vm.r20BurnNow()
                     isDeleting = false
-                    if deleted { dismiss() }
-                    else { vm.r20PolicyNotice = R20UIStrings.text("未能焚毁。请重试。", "Could not burn this chat. Try again.") }
+                    if !deleted { vm.r20PolicyNotice = R20UIStrings.text("未能焚毁。请重试。", "Could not burn this chat. Try again.") }
                 }
             }
         } message: {
@@ -258,6 +279,54 @@ private struct R20BurnOptionsView: View {
             }
         } message: {
             Text(R20UIStrings.text("已发送的对话不能更改隐私范围。请新建一个相应模式的空白对话；原对话不会迁移或删除。", "A sent chat cannot change privacy domains. Start a new blank chat in the requested mode; the original remains unchanged."))
+        }
+    }
+
+    private var idle: Bool {
+        vm.r20SessionHandle == owner && vm.r20BurnRecord?.state == .idle && !vm.isProcessing && !vm.r22KeepingChat
+    }
+
+    private func extend(to date: Date) {
+        guard idle, let anchor = vm.r20BurnRecord?.idleSince, date > Date() else { return }
+        let duration = ceil(date.timeIntervalSince(anchor) / 60) * 60
+        if !vm.r20SetBurnDuration(duration) {
+            vm.r20PolicyNotice = R20UIStrings.text("请选择一年以内的有效时间。", "Choose a time within one year.")
+        }
+    }
+
+    @ViewBuilder private var activeDetails: some View {
+        Section {
+            if idle, let deadline = vm.r20BurnDeadline, let start = vm.r20BurnRecord?.idleSince {
+                LabeledContent(R20UIStrings.text("焚毁时间", "Burn at"), value: deadline.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent(R20UIStrings.text("开始计时", "Timer started"), value: start.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                Text(R20UIStrings.text("停下后重新计时", "Timer restarts when the turn ends")).foregroundColor(.secondary)
+            }
+            BurnDurationPicker(value: vm.r20BurnDurationSeconds, title: R20UIStrings.text("时长", "Duration"), onSelect: setDuration).disabled(!idle)
+        } footer: { Text(R20UIStrings.burnDescription(vm.r20BurnDurationSeconds)) }
+        if let deadline = vm.r20BurnDeadline, idle {
+            Section {
+                ForEach([1, 7, 30], id: \.self) { days in
+                    Button(R20UIStrings.text("延后 \(days) 天", "Extend by \(days) day(s)")) {
+                        if let later = Calendar.current.date(byAdding: .day, value: days, to: deadline) { extend(to: later) }
+                    }
+                }
+                Button(R20UIStrings.text("选择日期…", "Choose date…")) { selectedDate = deadline; selectingDate.toggle() }
+                if selectingDate {
+                    DatePicker(R20UIStrings.text("焚毁时间", "Burn at"), selection: $selectedDate, in: deadline...)
+                    Button(AppLocalized("Save")) { extend(to: selectedDate); selectingDate = false }
+                }
+            } header: { Text(R20UIStrings.text("延后", "Extend")) }
+        }
+        Section {
+            Label(R20UIStrings.text("本机的临时消息和文件", "Local temporary messages and files"), systemImage: "doc.text")
+            Label(R20UIStrings.text("不会撤回已发给模型的内容、外部副本或已执行的操作。", "Messages sent to a model, external copies and completed actions cannot be recalled."), systemImage: "exclamationmark.triangle")
+                .font(.footnote).foregroundColor(.secondary)
+        } header: { Text(R20UIStrings.text("焚毁范围", "What gets deleted")) }
+        Section {
+            Button(R20UIStrings.text("关闭阅后即焚", "Turn off Burn After Reading")) { confirmKeep = true }.disabled(!idle)
+            Button(R20UIStrings.text("立即焚毁…", "Burn Now…"), role: .destructive) { confirmBurn = true }
+                .disabled(isDeleting || vm.r22KeepingChat)
         }
     }
 }

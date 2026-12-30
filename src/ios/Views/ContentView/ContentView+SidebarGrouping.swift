@@ -660,7 +660,8 @@ extension ContentView {
                     modelId: realSession.modelId,
                     createdAt: realSession.createdAt,
                     updatedAt: realSession.updatedAt,
-                    lastMessage: realSession.lastMessage
+                    lastMessage: realSession.lastMessage,
+                    source: realSession.source == "r20Ephemeral" ? "r20Ephemeral" : nil
                 )
                 // Replace the real session with the proxy so there's no duplicate
                 return [proxy] + base.filter { $0.id != realId }

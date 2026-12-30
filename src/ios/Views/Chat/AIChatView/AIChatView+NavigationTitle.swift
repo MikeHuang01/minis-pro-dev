@@ -22,7 +22,88 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
+/// The ticker belongs to the capsule, not the navigation item or the chat VM.
+/// Its timeline is for display only; expiry is handled by the session authority.
+private struct R22BurnPill: View {
+    let deadline: Date?
+    let duration: TimeInterval
+    let running: Bool
+    let paused: Bool
+    let open: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: open) {
+            if !running, let deadline {
+                if paused || phase != .active {
+                    remainingLabel(deadline.timeIntervalSinceNow)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { tick in
+                        remainingLabel(deadline.timeIntervalSince(tick.date))
+                    }
+                }
+            } else {
+                label(running
+                      ? R20UIStrings.text("停下后重新计时", "Restarts when stopped")
+                      : R20UIStrings.text("读完后开始", "Starts after reading"), fraction: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(Text(R20UIStrings.text("打开阅后即焚设置", "Open Burn After Reading settings")))
+    }
+
+    private func remainingLabel(_ interval: TimeInterval) -> some View {
+        let seconds = interval.isFinite ? max(0, interval) : 0
+        return label(countdown(seconds), fraction: seconds / max(1, duration))
+    }
+
+    private func countdown(_ remaining: TimeInterval) -> String {
+        guard remaining.isFinite, remaining > 0 else { return R20UIStrings.text("正在焚毁", "Burning") }
+        let total = Int(ceil(min(remaining, BurnPreferences.maximumDurationSeconds)))
+        let time = total >= 3600
+            ? String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
+            : String(format: "%02d:%02d", total / 60, total % 60)
+        return R20UIStrings.text("\(time) 后焚毁", "Burns in \(time)")
+    }
+
+    private func label(_ text: String, fraction: Double) -> some View {
+        let ink = scheme == .dark ? Color(red: 1, green: 0.65, blue: 0.38) : Color(red: 0.71, green: 0.21, blue: 0.05)
+        return HStack(spacing: 6) {
+            Image(systemName: "flame.fill").font(.caption.bold()).foregroundColor(.orange)
+                .frame(width: 22, height: 22)
+                .background(Color.orange.opacity(0.16), in: Circle())
+                .overlay(Circle().trim(from: 0, to: CGFloat(min(1, max(0, fraction))))
+                    .stroke(Color.orange.opacity(0.62), lineWidth: 1.2).rotationEffect(.degrees(-90)))
+                .accessibilityHidden(true)
+            Text(text).font(.caption.weight(.semibold)).monospacedDigit().foregroundColor(ink)
+        }
+        .padding(.leading, 4).padding(.trailing, 11).padding(.vertical, 4)
+        .background(Color.orange.opacity(0.11), in: Capsule())
+        .overlay(Capsule().strokeBorder(ink.opacity(0.32), lineWidth: 0.8))
+        .frame(minHeight: 44).contentShape(Rectangle())
+    }
+}
+
 extension AIChatView {
+    @ViewBuilder
+    var r22BurnCountdown: some View {
+        if vm.r20BurnEnabled, vm.r20Domain == .ephemeral, !vm.r21PurgeInProgress,
+           let id = vm.sessionId, let record = vm.r20BurnRecord, record.rootID == id,
+           record.state != .closing, record.state != .purged {
+            let activeTurn = vm.isProcessing || record.state == .running
+            R22BurnPill(deadline: activeTurn ? nil : vm.r20BurnDeadline,
+                        duration: vm.r20BurnDurationSeconds,
+                        running: activeTurn && vm.messages.last?.role == .assistant,
+                        paused: showR20BurnOptions || r22ConfirmKeep) {
+                guard vm.sessionId == id, vm.r20SessionHandle == record.handle,
+                      !vm.r21PurgeInProgress, vm.r20BurnEnabled,
+                      let current = vm.r20BurnRecord, !current.isExpired(at: Date()) else { return }
+                showR20BurnOptions = true
+            }
+        }
+    }
+
     // MARK: - Navigation Title + Model Selector
 
     /// [T-ios-navbar-toolbar-host] Principal toolbar content, extracted from

@@ -509,6 +509,56 @@ final class R20StorageTests: XCTestCase {
         XCTAssertNotNil(vm.r20PolicyNotice)
     }
 
+    @MainActor
+    func testPrivateVMReopenRestoresTranscriptAndRefreshNeverReadsOrdinaryStore() async throws {
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("reopen-vault", isDirectory: true))
+        let first = AIChatViewModel()
+        first.r20ApplyBurnDraftDefaults(BurnDefaults(durationSeconds: 1800, enabled: true,
+                                                    remindDayBefore: false, suppressMemory: true))
+        let id = first.r20DraftIdentity
+        XCTAssertTrue(first.r20ReservePreparedSend(privateStore: service))
+        let bubble = ChatMessage(role: .user, content: "persisted private line")
+        bubble.awaitingHistoryEntry = true
+        first.messages = [bubble]
+        let opened = try await first.r20OpenPreparedSession(pendingBubbleID: bubble.id)
+        XCTAssertTrue(opened)
+        let user = AgentMessage(role: .user, parts: [.text("persisted private line")])
+        first.agentHistory = [user]
+        bubble.awaitingHistoryEntry = false
+        first.r20FinishSendPreparation()
+        let persistedID = await first.persistAgentMessage(user, historyIndex: 0)
+        let rowID = try XCTUnwrap(persistedID)
+        first.agentHistory[0].dbMessageId = rowID
+        await first.r20SettleEphemeralAfterTurn()
+        let pageBeforeRestart = try await service.loadMessages(for: first.r20SessionHandle,
+                                                               page: .init(limit: 10, direction: .forward))
+        XCTAssertEqual(pageBeforeRestart.messages.first?.id, rowID)
+        first.r20DeadlineWatcher?.cancel()
+        await service.shutdownForTests()
+
+        let reopenedService = R20EphemeralStore(baseURL: service.baseURL)
+        let reopened = AIChatViewModel()
+        reopened.sessionId = id
+        XCTAssertFalse(reopened === first, "test must construct a new VM rather than reuse the live cache")
+        await reopened.loadSession(privateStore: reopenedService)
+        XCTAssertEqual(reopened.r20Domain, .ephemeral)
+        XCTAssertEqual(reopened.r20LeasedEphemeralStore?.dbURL, first.r20LeasedEphemeralStore?.dbURL)
+        XCTAssertEqual(reopened.messages.map(\.content), ["persisted private line"])
+        XCTAssertEqual(reopened.agentHistory.count, 1)
+        XCTAssertEqual(reopened.agentHistory.first?.dbMessageId, rowID)
+        XCTAssertTrue(reopened.isModelHistoryLoaded)
+
+        let visibleID = reopened.messages.first?.id
+        await reopened.reloadMessagesFromDB(reason: "test-private-reopen-refresh")
+        XCTAssertEqual(reopened.messages.map(\.content), ["persisted private line"])
+        XCTAssertEqual(reopened.messages.first?.id, visibleID,
+                       "private refresh must not replace a valid private transcript with ordinary empty rows")
+        let ordinaryMessages = await ChatStore.shared.loadMessages(sessionId: id)
+        XCTAssertTrue(ordinaryMessages.isEmpty)
+        reopened.r20DeadlineWatcher?.cancel()
+        await reopenedService.shutdownForTests()
+    }
+
     func testSingleFlightCreationAndIdempotentDeletion() async throws {
         let fixedNow = now
         let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true), now: { fixedNow })
@@ -562,6 +612,50 @@ final class R20StorageTests: XCTestCase {
             message("extended", session: lease.handle.id, order: 2, text: "new grace", time: afterOriginalExpiry),
             for: lease.handle, runGeneration: thirdTurn.runGeneration, at: afterOriginalExpiry)
         XCTAssertTrue(afterExtension, "SQLite must accept a write after the original deadline but inside the extended grace")
+        await service.shutdownForTests()
+    }
+
+    func testColdReopenRecoversOnlyInterruptedRunWithoutExtendingDeadline() async throws {
+        let clock = R20TestClock(now)
+        let base = root.appendingPathComponent("interrupted-vault", isDirectory: true)
+        let firstService = R20EphemeralStore(baseURL: base, now: { clock.date })
+        let first = try await firstService.ensureSession(durationSeconds: 60, at: now)
+        let running = try await firstService.beginTurn(for: first.handle, at: now)
+        var user = message("interrupted-user", session: first.handle.id, order: 0,
+                           text: "recover me", time: now)
+        user.sortOrder = 0
+        let appended = try await firstService.append(user, for: first.handle,
+                                                     runGeneration: running.runGeneration, at: now)
+        XCTAssertTrue(appended)
+        let originalDeadline = try XCTUnwrap(running.expiresAt)
+        await firstService.shutdownForTests()
+
+        clock.date = now.addingTimeInterval(10)
+        let reopenedService = R20EphemeralStore(baseURL: base, now: { clock.date })
+        let reopened = try await reopenedService.reopenSession(id: first.handle.id, at: clock.date)
+        let recovered = try await reopenedService.recoverInterruptedTurn(for: reopened.handle, at: clock.date)
+        XCTAssertEqual(recovered.state, .idle)
+        XCTAssertEqual(recovered.expiresAt, originalDeadline,
+                       "cold recovery must not grant a fresh post-turn expiry")
+        let secondRecovery = try await reopenedService.recoverInterruptedTurn(for: reopened.handle, at: clock.date)
+        XCTAssertEqual(secondRecovery.state, .idle)
+        let page = try await reopenedService.loadMessages(for: reopened.handle,
+                                                          page: .init(limit: 10, direction: .forward))
+        XCTAssertEqual(page.messages.map(\.id), ["interrupted-user"])
+        await reopenedService.shutdownForTests()
+    }
+
+    func testSameProcessSiblingReopenDoesNotSettleLiveTurn() async throws {
+        let clock = R20TestClock(now)
+        let base = root.appendingPathComponent("sibling-vault", isDirectory: true)
+        let service = R20EphemeralStore(baseURL: base, now: { clock.date })
+        let first = try await service.ensureSession(durationSeconds: 60, at: now)
+        _ = try await service.beginTurn(for: first.handle, at: now)
+        let sibling = try await service.reopenSession(id: first.handle.id, at: now)
+        let record = try await service.recoverInterruptedTurn(for: sibling.handle, at: now)
+        XCTAssertEqual(record.state, .running)
+        let liveAgain = try await service.lifecycleRecord(for: first.handle, at: now)
+        XCTAssertEqual(liveAgain.state, .running)
         await service.shutdownForTests()
     }
 

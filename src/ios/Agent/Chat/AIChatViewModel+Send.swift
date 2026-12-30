@@ -32,6 +32,7 @@ extension AIChatViewModel {
     ///   the text here keeps a background turn from reading, overwriting, or
     ///   emptying whatever the user is typing at that moment.
     func send(overrideText: String? = nil) {
+        guard !r22KeepingChat else { return }
         // The prepared text is never a programmatic prompt. It may only leave
         // through the reviewed composer, with the same session and tool claim.
         let isAskRetryDraft = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -671,6 +672,10 @@ extension AIChatViewModel {
             }
             if r20CommittedEphemeralRun {
                 guard !Task.isCancelled, self.sessionId == sid, self.r20CanCommit(self.r20SessionHandle) else { return }
+                if privateSend?.previousRecord == nil {
+                    ViewModelCache.shared.cacheDraft(self, sessionId: sid)
+                    NotificationCenter.default.post(name: .r22TemporarySessionCreated, object: self)
+                }
             }
 
             // Wait for kernel to finish booting

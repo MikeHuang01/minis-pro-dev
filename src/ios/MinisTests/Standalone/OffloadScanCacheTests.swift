@@ -209,7 +209,7 @@ check("freed tokens use the context meter's calibration",
       && off.contains("let candidateTokens = ContextSizeMeter.calibrated(candidate.tokens, ratio: calibrationRatio)"))
 let pers = (try? String(contentsOf: root.appendingPathComponent("Agent/Chat/AIChatViewModel+Persistence.swift"), encoding: .utf8)) ?? ""
 check("cache is emptied when the VM loads a session",
-      pers.contains("func loadSession() async {\n        // [T-offload-scan-cache]") && pers.contains("offloadScanCache.removeAll()"))
+      pers.contains("func loadSession(privateStore: R20EphemeralStore = .shared) async {\n        // [T-offload-scan-cache]") && pers.contains("offloadScanCache.removeAll()"))
 // An unfinished call (no tool_result yet) is neither offloaded nor cached: the
 // answered check comes before ANY cache access in the toolUse branch.
 func toolUseBranch(_ text: String) -> String {

@@ -72,10 +72,28 @@ enum SettingsDestination: Hashable {
 /// Read-only evidence for an explicit tap when the typed path disagrees with
 /// the screen. Never pop, present, install delegates or react to onAppear:
 /// a parent can appear during an interactive swipe that is later cancelled.
-final class SettingsTapSource {
+final class SettingsTapSource: ObservableObject {
     weak var marker: UIView?
     var route: SettingsDestination?
+    // The root owns the ticket for the whole sheet, including Skills pages.
+    // Bookkeeping must not publish or invalidate List during a transition.
+    var tapGeneration: UInt64 = 0
+    var measuredFirstAppearance = false
     enum Repair: Equatable { case ignore, rebind, replace }
+
+    @MainActor private var navigationController: UINavigationController? {
+        var responder: UIResponder? = marker
+        while let current = responder {
+            if let nav = current as? UINavigationController { return nav }
+            responder = current.next
+        }
+        return nil
+    }
+
+    @MainActor var transition: UIViewControllerTransitionCoordinator? {
+        guard let nav = navigationController else { return nil }
+        return nav.transitionCoordinator ?? nav.topViewController?.transitionCoordinator
+    }
 
     @MainActor func repair(for path: [SettingsDestination], current: [SettingsDestination],
                            destination: SettingsDestination, elapsed: TimeInterval, hasPendingRoute: Bool) -> Repair {
@@ -84,22 +102,16 @@ final class SettingsTapSource {
         return current == path + [destination] ? .rebind : .replace
     }
 
-    @MainActor private func confirmsVisiblePage(_ path: [SettingsDestination]) -> Bool {
+    @MainActor func confirmsVisiblePage(_ path: [SettingsDestination]) -> Bool {
         guard route == path.last, let marker, let window = marker.window, !window.isHidden else { return false }
-        var responder: UIResponder? = marker
-        while let current = responder {
-            defer { responder = current.next }
-            guard let nav = current as? UINavigationController else { continue }
-            // UIKit's stack can contain hosting/wrapper controllers that are not
-            // Settings routes. Judge visibility by ancestry, not array count.
-            guard let top = nav.topViewController, top === nav.visibleViewController,
-                  let page = top.viewIfLoaded, marker.isDescendant(of: page),
-                  nav.transitionCoordinator == nil, top.transitionCoordinator == nil,
-                  nav.presentedViewController == nil, top.presentedViewController == nil,
-                  !nav.isBeingDismissed, !top.isMovingFromParent else { return false }
-            return true
-        }
-        return false
+        // Hosting wrappers make controller counts unreliable on iOS 16.
+        guard let nav = navigationController,
+              let top = nav.topViewController, top === nav.visibleViewController,
+              let page = top.viewIfLoaded, marker.isDescendant(of: page),
+              nav.transitionCoordinator == nil, top.transitionCoordinator == nil,
+              nav.presentedViewController == nil, top.presentedViewController == nil,
+              !nav.isBeingDismissed, !top.isMovingFromParent else { return false }
+        return true
     }
 }
 
@@ -190,16 +202,18 @@ struct SettingsSheet: View {
     /// `Compat14PathStack`, each root section, each row, and `settingsDestination`
     /// now hand SwiftUI AnyView so metadata decoding never walks that giant tree.
     @State private var navPath: [SettingsDestination] = []
-    @State private var rootSource = SettingsTapSource()
-    @State private var skillsSource = SettingsTapSource()
-    @State private var detailSource = SettingsTapSource()
+    // StateObject's autoclosure avoids allocating three discarded objects
+    // whenever the presenting view reconstructs this SwiftUI value.
+    @StateObject private var rootSource = SettingsTapSource()
+    @StateObject private var skillsSource = SettingsTapSource()
+    @StateObject private var detailSource = SettingsTapSource()
     @State private var navigationGeneration = 0
     @State private var lastSettingsPush: TimeInterval = -.infinity
     @State private var showFeedbackDialog = false
-    /// [T-ios26-settings-hang] Present-time probe: `init` runs when the sheet
-    /// is created, `onAppear` once its body has been built and laid out, so the
-    /// delta is the cost the watchdog was measuring. Logged only when slow.
-    nonisolated(unsafe) private static var presentStart: CFAbsoluteTime = 0
+    // A View.init can run repeatedly while a child covers the root. Preserve
+    // the first timestamp for this sheet identity, not a process-wide start.
+    @State private var firstInitAt = ProcessInfo.processInfo.systemUptime
+    nonisolated(unsafe) private static weak var visibleOwner: SettingsTapSource?
     /// [T-settings-represent-guard] While true, another "open Settings" request
     /// is dropped while the previous sheet is still present or dismissing.
     /// `endPresentation()` resets it when the presenting sheet actually dismisses;
@@ -209,14 +223,15 @@ struct SettingsSheet: View {
     /// visible sheet (another presentation was already up, so iOS dropped it)
     /// must not wedge Settings shut forever; past this window the flag is
     /// treated as stale and the next open is allowed through.
-    nonisolated(unsafe) private static var presentationArmedAt: CFAbsoluteTime = 0
+    nonisolated(unsafe) private static var presentationArmedAt: TimeInterval = 0
 
     /// Ask for Settings without cycling an already-presented sheet.
     ///
     /// Returns true when the caller should perform the assignment
     /// (`activeToolSheet = .settings`), false when the request was redundant.
     static func beginPresentation() -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = ProcessInfo.processInfo.systemUptime
+        guard visibleOwner == nil else { return false }
         if presentationInFlight {
             // A sheet that is genuinely being presented resolves this within a
             // runloop turn or two; anything older than this window was dropped.
@@ -234,13 +249,13 @@ struct SettingsSheet: View {
     /// and a quick reopen racing the dismissal transition.
     static func endPresentation() {
         presentationInFlight = false
+        visibleOwner?.tapGeneration &+= 1
+        visibleOwner = nil
         presentationArmedAt = 0
-        presentStart = 0
     }
 
     init(showTerminal: Binding<Bool>) {
         self._showTerminal = showTerminal
-        Self.presentStart = CFAbsoluteTimeGetCurrent()
     }
 
     /// Push/pop and tap bookkeeping change the path owner, not the eight
@@ -307,7 +322,7 @@ struct SettingsSheet: View {
     }
 
     var body: some View {
-        let bodyStartedAt = CFAbsoluteTimeGetCurrent()
+        let bodyStartedAt = ProcessInfo.processInfo.systemUptime
         let root = Compat14PathStack(path: $navPath) {
             rootListContent
             .background(SettingsTapMarker(source: rootSource, route: nil))
@@ -319,16 +334,7 @@ struct SettingsSheet: View {
                 }
             }
             .onAppear {
-                if Self.presentStart > 0 {
-                    let now = CFAbsoluteTimeGetCurrent()
-                    let ms = (now - Self.presentStart) * 1000
-                    let bodyToAppearMS = (now - bodyStartedAt) * 1000
-                    Self.presentStart = 0
-                    if ms > 150 {
-                        NSLog("[SettingsSheet] present took %.0f ms (initToAppear=%.0f bodyToAppear=%.0f)",
-                              ms, ms, bodyToAppearMS)
-                    }
-                }
+                recordFirstAppearance(bodyStartedAt: bodyStartedAt)
                 applyPendingDeepLink()
                 // Legacy flags — kept so older call sites keep working.
                 if deepLink.showEnvironmentVariables {
@@ -377,11 +383,30 @@ struct SettingsSheet: View {
         // AnyView here is the outermost small boundary; inner sections already
         // erase every row before their own TupleView is built.
         let decoratedRoot = AnyView(root)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            // A queued completion may run after a rapid foreground return.
+            // Invalidate only the tap; keep the current navigation and edits.
+            rootSource.tapGeneration &+= 1
+        }
         .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
         .appFontScale()
-        let bodyBuildMS = (CFAbsoluteTimeGetCurrent() - bodyStartedAt) * 1000
+        let bodyBuildMS = (ProcessInfo.processInfo.systemUptime - bodyStartedAt) * 1000
         let _ = Self.logBodyBuildIfSlow(bodyBuildMS)
         decoratedRoot
+    }
+
+    private func recordFirstAppearance(bodyStartedAt: TimeInterval) {
+        guard !rootSource.measuredFirstAppearance else { return }
+        rootSource.measuredFirstAppearance = true
+        Self.visibleOwner = rootSource
+        let now = ProcessInfo.processInfo.systemUptime
+        let start = Self.presentationArmedAt
+        let requested = start > 0 && start <= firstInitAt ? start : firstInitAt
+        guard now - requested > 0.15 else { return }
+        // Elapsed latency, not evidence of a continuously blocked main thread.
+        NSLog("[SettingsSheet] first appearance requestToAppear=%.0f initToAppear=%.0f bodyToAppear=%.0f ms",
+              start == requested ? (now - requested) * 1000 : -1,
+              (now - firstInitAt) * 1000, (now - bodyStartedAt) * 1000)
     }
 
     private static func logBodyBuildIfSlow(_ elapsedMS: Double) {
@@ -503,17 +528,56 @@ struct SettingsSheet: View {
 
     private func pushTapped(_ destination: SettingsDestination, from path: [SettingsDestination],
                             source: SettingsTapSource) {
+        let owner = rootSource
+        owner.tapGeneration &+= 1
+        guard !hasPendingSettingsRoute else { return }
+        guard let coordinator = source.transition, let marker = source.marker else {
+            commitTap(destination, from: path, source: source)
+            return
+        }
+
+        // iOS 16 can deliver an incoming page's tap before an interactive pop
+        // has reconciled its binding. Do not mutate the stack mid-transition.
+        // Only the last tap can survive; a cancelled pop never replays it.
+        let ticket = owner.tapGeneration
+        let initialPath = navPath
+        let finish: @MainActor () -> Void = { [weak marker] in
+            guard let marker, marker === source.marker, Self.visibleOwner === owner,
+                  ticket == owner.tapGeneration, !hasPendingSettingsRoute,
+                  navPath == path || navPath == initialPath,
+                  marker.window?.windowScene?.activationState == .foregroundActive,
+                  source.confirmsVisiblePage(path) else { return }
+            owner.tapGeneration &+= 1
+            commitTap(destination, from: path, source: source)
+        }
+        let registered = coordinator.animate(alongsideTransition: nil) { context in
+            guard !context.isCancelled else { return }
+            // UIKit clears transitionCoordinator after the completion returns.
+            DispatchQueue.main.async { finish() }
+        }
+        if !registered && !coordinator.initiallyInteractive && !coordinator.isCancelled {
+            // A completed noninteractive transition may reject registration.
+            // Recheck once; neither poll nor force-pop a covered page.
+            DispatchQueue.main.async { finish() }
+        }
+    }
+
+    private var hasPendingSettingsRoute: Bool {
+        deepLink.pendingSettingsTarget != nil || deepLink.showEnvironmentVariables ||
+            deepLink.showPermissions || UserDefaults.standard.string(forKey: "pendingSettingsReopen") != nil
+    }
+
+    private func commitTap(_ destination: SettingsDestination, from path: [SettingsDestination],
+                           source: SettingsTapSource) {
         if navPath == path {
             appendSettingsDestination(destination, animated: true)
             return
         }
         // A push may already be queued but not visible to UIKit yet. Only a
         // later, verified tap on the actual top page can repair a stale path.
-        let pending = deepLink.pendingSettingsTarget != nil || deepLink.showEnvironmentVariables ||
-            deepLink.showPermissions || UserDefaults.standard.string(forKey: "pendingSettingsReopen") != nil
         let now = ProcessInfo.processInfo.systemUptime
         let repair = source.repair(for: path, current: navPath, destination: destination,
-                                   elapsed: now - lastSettingsPush, hasPendingRoute: pending)
+                                   elapsed: now - lastSettingsPush, hasPendingRoute: hasPendingSettingsRoute)
         guard repair != .ignore else { return }
         NSLog("[SettingsSheet] tapped visible page at depth %d; stale route depth %d", path.count, navPath.count)
         lastSettingsPush = now
@@ -527,6 +591,7 @@ struct SettingsSheet: View {
     }
 
     private func appendSettingsDestination(_ destination: SettingsDestination, animated: Bool = false) {
+        rootSource.tapGeneration &+= 1
         lastSettingsPush = ProcessInfo.processInfo.systemUptime
         var transaction = Transaction(animation: animated ? .default : nil)
         transaction.disablesAnimations = !animated
@@ -536,6 +601,7 @@ struct SettingsSheet: View {
     }
 
     private func resetSettingsPath() {
+        rootSource.tapGeneration &+= 1
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {

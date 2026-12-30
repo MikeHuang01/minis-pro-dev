@@ -314,10 +314,12 @@ struct ContextManagementView: View {
                     Text(subtitle).font(.footnote).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundColor(.accentColor)
-                    .opacity(value == selected ? 1 : 0).accessibilityHidden(true)
+                SettingsChoiceMark().opacity(value == selected ? 1 : 0)
             }.contentShape(Rectangle())
-        }.accessibilityAddTraits(value == selected ? .isSelected : [])
+        }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
+        .accessibilityAddTraits(value == selected ? .isSelected : [])
     }
 
     private var trigger: some View {
@@ -491,6 +493,56 @@ struct ContextManagementView: View {
     }
 }
 
+/// Match Tool Loading, including the inset provided by SettingsRowButtonStyle.
+private struct SettingsChoiceMark: View {
+    var body: some View {
+        Image(systemName: CompatSymbol.resolve("checkmark"))
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundColor(Color.accentColor)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The disclosure already has a moving chevron. Keep the title at full
+/// opacity on touch down and release, unlike a momentary refresh action.
+private struct CapabilityHeaderStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .onChange(of: configuration.isPressed) { pressed in
+                guard pressed, isEnabled else { return }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+    }
+}
+
+/// Animate only the clipping region, never the size or position of a label.
+/// Leave space for the trailing switch shadow without a full-row alpha mask.
+private struct CapabilityReveal: ViewModifier, Animatable {
+    var fraction: CGFloat
+    var animatableData: CGFloat {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    private struct RevealRect: Shape {
+        let fraction: CGFloat
+        func path(in rect: CGRect) -> Path {
+            var visible = rect.insetBy(dx: -8, dy: 0)
+            visible.size.height = rect.height * min(1, max(0, fraction))
+            return Path(visible)
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content.clipShape(RevealRect(fraction: fraction))
+    }
+}
+
 /// Keep the last Form cell's identity (and its rounded bottom corners) stable.
 /// The natural-height stack is pinned to the top of the animated cell bounds;
 /// the header never shares out spare height with the details.
@@ -508,7 +560,7 @@ private struct LinuxCapabilitiesDisclosure: View {
 
     /// One curve for the disclosure's own changes (header, spinner
     /// removals, the row growing). Never a repeating or bouncing animation.
-    private static let revealAnimation: Animation = .easeInOut(duration: 0.24)
+    private static let revealAnimation: Animation = .timingCurve(0.25, 0.1, 0.25, 1, duration: 0.40)
 
     private func setExpanded(_ expanded: Bool) {
         guard expanded != showDeviceCapabilities else { return }
@@ -528,17 +580,18 @@ private struct LinuxCapabilitiesDisclosure: View {
             } label: {
                 HStack(spacing: 8) {
                     Text(AppLocalized("Device Capabilities")).foregroundColor(.primary)
+                        .transaction { $0.animation = nil }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.forward")
                         .font(.body.weight(.semibold))
                         .foregroundColor(.accentColor)
                         .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
+                        .animation(reduceMotion ? nil : Self.revealAnimation, value: showDeviceCapabilities)
                         .frame(width: 24)
                         .accessibilityHidden(true)
                 }
-                .animation(reduceMotion ? nil : Self.revealAnimation, value: showDeviceCapabilities)
             }
-            .buttonStyle(LinuxActionStyle())
+            .buttonStyle(CapabilityHeaderStyle())
             .accessibilityRepresentation {
                 DisclosureGroup(isExpanded: expansion) {
                     EmptyView()
@@ -549,7 +602,11 @@ private struct LinuxCapabilitiesDisclosure: View {
             if showDeviceCapabilities {
                 Divider().transition(.identity)
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
-                    .transition(.identity)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transaction { $0.animation = nil }
+                    .transition(reduceMotion ? .identity : .modifier(
+                        active: CapabilityReveal(fraction: 0), identity: CapabilityReveal(fraction: 1)
+                    ))
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -613,16 +670,9 @@ struct ToolsSettingsView: View {
         Form {
             // Engine preference is independent of model optimization and live JIT state.
             Section {
-                Picker(selection: $accelMode) {
-                    Text(AppLocalized("Source Default")).tag(LinuxAcceleration.source)
-                    Text(AppLocalized("JIT Kernel")).tag(LinuxAcceleration.jit)
-                    Text(AppLocalized("Optimized")).tag(LinuxAcceleration.optimized)
-                } label: {
-                    Text(AppLocalized("Mode"))
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-                .tint(Color.accentColor)
+                modeChoice(AppLocalized("Source Default"), LinuxAcceleration.source, selection: $accelMode)
+                modeChoice(AppLocalized("JIT Kernel"), LinuxAcceleration.jit, selection: $accelMode)
+                modeChoice(AppLocalized("Optimized"), LinuxAcceleration.optimized, selection: $accelMode)
 
                 RuntimeJITToggle(mode: $accelMode, facts: jitFacts) { showJITSetup = true }
                 if accelMode == LinuxAcceleration.jit {
@@ -674,16 +724,9 @@ struct ToolsSettingsView: View {
             // device/hybrid value back to `.app` on read.
             Section {
                 if environmentOptions.count > 1 {
-                    Picker(selection: $runEnvironment) {
-                        ForEach(environmentOptions) { option in
-                            Text(option.displayName).tag(option.rawValue)
-                        }
-                    } label: {
-                        Text(LKey(AppLocalized("Runtime Environment", comment: "Settings picker: where shell commands run")))
+                    ForEach(environmentOptions) { option in
+                        modeChoice(option.displayName, option.rawValue, selection: $runEnvironment)
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                    .tint(Color.accentColor)
                 } else {
                     HStack(spacing: 10) {
                         Image(systemName: CompatSymbol.resolve("iphone"))
@@ -1002,6 +1045,22 @@ struct ToolsSettingsView: View {
         }
     }
 
+    private func modeChoice(_ title: String, _ value: String, selection: Binding<String>) -> some View {
+        let selected = selection.wrappedValue == value
+        return Button {
+            if selection.wrappedValue != value { selection.wrappedValue = value }
+        } label: {
+            HStack(spacing: 10) {
+                Text(title).foregroundColor(.primary)
+                Spacer(minLength: 8)
+                if selected { SettingsChoiceMark() }
+            }
+        }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private var toolLoadingSection: some View {
         // [T-tool-loading-mode] What enters the context, not what is
         // approved. Sits above Browser Use because it changes the shape of
@@ -1022,14 +1081,13 @@ struct ToolsSettingsView: View {
                         }
                         Spacer(minLength: 8)
                         if toolLoadingMode == mode {
-                            Image(systemName: CompatSymbol.resolve("checkmark"))
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(Color.accentColor)
+                            SettingsChoiceMark()
                         }
                     }
                 }
                 .buttonStyle(SettingsRowButtonStyle())
                 .listRowInsets(EdgeInsets())
+                .accessibilityAddTraits(toolLoadingMode == mode ? .isSelected : [])
             }
         } header: {
             Text(AppLocalized("Tool Loading"))

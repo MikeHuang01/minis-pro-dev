@@ -388,6 +388,33 @@ actor EphemeralSessionAuthority {
         return record
     }
 
+    /// Close a run whose owning process disappeared. Preserve its original
+    /// absolute deadline; recovery must not restart the full grace period.
+    func persistInterruptedRecovery(_ recovered: R20EphemeralRecord,
+                                    for handle: SessionHandle,
+                                    at suppliedNow: Date? = nil) throws -> R20EphemeralRecord {
+        let time = suppliedNow ?? now()
+        try ensureLayout()
+        guard handle.domain == .ephemeral,
+              var current = try readRecord(handle.id),
+              current.generation == handle.generation,
+              current.phase == .active, current.state == .running,
+              recovered.rootID == current.rootID,
+              recovered.generation == current.generation,
+              recovered.runGeneration == current.runGeneration,
+              recovered.state == .idle,
+              let deadline = current.expiresAt, time < deadline,
+              recovered.expiresAt == deadline else {
+            throw R20StorageError.sessionClosed
+        }
+        current.state = .idle
+        current.idleSince = current.lastActivityAt
+        current.expiresAt = deadline
+        current.updatedAt = time
+        try writeRecord(current)
+        return current
+    }
+
     /// An idle root may change its duration anchored at the original idleSince.
     /// This is refused while running or after expiry, and never revives a close.
     @discardableResult

@@ -1460,6 +1460,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         didSet { if oldValue != r20BurnDeadline { r20EnsureDeadlineWatcher() } }
     }
     @Published var r21PurgeInProgress = false
+    @Published var r22KeepingChat = false
     @Published var r20PolicyRevision: UInt64 = 0
     @Published var r20PolicyNotice: String?
     var r20BurnRecord: BurnSessionRecord?

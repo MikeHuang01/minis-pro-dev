@@ -250,6 +250,7 @@ extension AIChatViewModel {
     /// The send / queue-drain epilogues do the same inline.
     func refreshDbBaselineFromStore() async {
         guard let sid = sessionId else { return }
+        if r20Domain == .ephemeral { return }
         let dbMessages = await ChatStore.shared.loadMessages(sessionId: sid)
         lastKnownDbSortOrder = dbMessages.last?.sortOrder ?? lastKnownDbSortOrder
         lastKnownDbCount = dbMessages.count
@@ -259,6 +260,12 @@ extension AIChatViewModel {
     func reloadMessagesFromDB(reason: String = "unspecified") async {
         guard let sessionId else {
             logger.info("[ReloadTrace] skip reason=\(reason) sid=nil")
+            return
+        }
+        // Private rows never participate in ordinary iCloud refresh. A cache
+        // hit keeps its live presentation; an incomplete one retries locally.
+        if r20Domain == .ephemeral || r20HasUnleasedPrivateRoot {
+            if !isModelHistoryLoaded || !hasCompletedInitialLoad { await loadSession() }
             return
         }
         // [T-ios-cancel-reload-overwrite] If we skip because the loop is busy,
@@ -301,6 +308,10 @@ extension AIChatViewModel {
            candidate.blocks.count > committedBlockCount {
             pendingSyncReloadOnIdle = true
             logger.info("[ReloadTrace] DEFER reason=\(reason) sid=\(sessionId.prefix(8)) — canResume with unpersisted candidate (blocks=\(candidate.blocks.count) > committed=\(self.committedBlockCount)); not overwriting in-memory interrupted content")
+            return
+        }
+        if r20Domain == .ephemeral {
+            await loadSession()
             return
         }
         let fingerprint = await ChatStore.shared.sessionMessageFingerprint(
@@ -394,18 +405,23 @@ extension AIChatViewModel {
 
     /// For UI, we merge consecutive assistant + tool-result turns into a single ChatMessage,
     /// matching how they appeared during the live session.
-    func loadSession() async {
+    func loadSession(privateStore: R20EphemeralStore = .shared) async {
         // [T-offload-scan-cache] Verdicts belong to the session they were taken
         // from; drop them rather than leave a different chat's entries to age out.
         offloadScanCache.removeAll()
         sessionCompactionCount = 0
         guard let sessionId else { return }
-        if r20HasUnleasedPrivateRoot {
+        if r20Domain == .ephemeral || r20HasUnleasedPrivateRoot ||
+            R20PrivateRootLocator.hasRoot(id: sessionId, baseURL: privateStore.baseURL) {
             // A reopened private UUID is never a normal conversation. Try the
             // lease-backed loader; if it cannot open, stay closed rather than
             // reading ordinary rows for the same UUID.
-            if await r20RecoverAndLoadPrivateSession() { return }
-            r20ResetVolatilePresentation()
+            guard !isLoadingSession, !isProcessing, !r20IsSending else { return }
+            if r20Domain == .ephemeral, isModelHistoryLoaded, !messages.isEmpty { return }
+            let bindingGeneration = sessionGeneration
+            if await r20RecoverAndLoadPrivateSession(privateStore: privateStore) { return }
+            guard !Task.isCancelled, self.sessionId == sessionId, sessionGeneration == bindingGeneration,
+                  !isProcessing, !r20IsSending else { return }
             hasCompletedInitialLoad = true
             r20PolicyNotice = AppLocalized("This private conversation could not be reopened. It may have expired or its private storage is unavailable. Nothing was loaded from ordinary storage.")
             return
@@ -640,6 +656,7 @@ extension AIChatViewModel {
     @discardableResult
     func ensureModelHistoryLoaded(reason: String = "ensure") async -> Bool {
         guard let sessionId else { return true }
+        if r20Domain == .ephemeral { return isModelHistoryLoaded }
         let registry = LazyModelHistoryRegistry.shared
         let currentGeneration = DisplayHistoryLoadTracker.shared.current(for: self)
         if let state = registry.state(for: self), state.sessionId == sessionId,
@@ -682,6 +699,35 @@ extension AIChatViewModel {
             guard let self else { return }
             _ = await self.ensureModelHistoryLoaded(reason: "background")
         }
+    }
+
+    /// Stable structural fingerprint of the leased private transcript.
+    private func r20PrivateFingerprint(_ raws: [RawMessage]) -> SessionMessageFingerprint {
+        var orderSum: Int64 = 0
+        var updatedSum: Int64 = 0
+        var lengthSum: Int64 = 0
+        var weightedLength: Int64 = 0
+        var rowSortProduct: Int64 = 0
+        for (index, raw) in raws.enumerated() {
+            let bytes = (try? JSONEncoder().encode(raw.parts).count) ?? 0
+            let order = Int64(raw.sortOrder + 1)
+            let length = Int64(bytes)
+            orderSum &+= order
+            updatedSum &+= Int64((raw.createdAt.timeIntervalSince1970 * 1000).rounded())
+            lengthSum &+= length
+            weightedLength &+= Int64(index + 1) &* length
+            rowSortProduct &+= Int64(index + 1) &* order
+        }
+        return SessionMessageFingerprint(
+            revision: 0,
+            messageCount: raws.count,
+            maxSortOrder: raws.last?.sortOrder ?? -1,
+            sortOrderSum: orderSum,
+            updatedAtMilliSum: updatedSum,
+            partsLengthSum: lengthSum,
+            partsLengthWeighted: weightedLength,
+            rowSortOrderProduct: rowSortProduct
+        )
     }
 
     /// R19.5 P2: a synchronous model-history consumer (retry / delete / compact

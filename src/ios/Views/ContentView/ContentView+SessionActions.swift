@@ -74,10 +74,7 @@ extension ContentView {
 
     func deleteSession(_ session: ChatSession) {
         if session.source == "r20Ephemeral" {
-            MinisToast.show(R20UIStrings.text(
-                "请打开该临时会话并使用“立即焚毁”来删除。",
-                "Open this temporary chat and use Burn now to delete it."
-            ))
+            deleteTemporarySession(session)
             return
         }
         // "Currently displayed" must use the same matching as the sidebar
@@ -125,12 +122,16 @@ extension ContentView {
     /// drop it immediately and leave the conversation if it is on screen.
     func handleR20PrivatePurged(_ note: Notification) {
         guard let id = note.object as? String else { return }
-        if isSessionHighlighted(id) { selectedSessionId = nil }
-        if !isWideLayout, currentStackSessionId == id {
+        privateListRevision &+= 1
+        if sessionToDelete?.id == id, sessionToDelete?.source == "r20Ephemeral" { sessionToDelete = nil }
+        let watching = isViewingTemporarySession(id)
+        privateDraftRoutes.removeValue(forKey: id)
+        if watching && isWideLayout { selectedSessionId = nil }
+        if watching && !isWideLayout {
             navigationPath = []
             currentStackSessionId = nil
         }
-        sessions.removeAll { $0.id == id }
+        sessions.removeAll { $0.id == id && $0.source == "r20Ephemeral" }
         refreshSessionList()
     }
 

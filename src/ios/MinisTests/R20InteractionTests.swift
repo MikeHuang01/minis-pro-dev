@@ -10,6 +10,100 @@ final class R20InteractionTests: XCTestCase {
     private let t0 = Date(timeIntervalSinceReferenceDate: 100_000)
     private func t(_ seconds: TimeInterval) -> Date { t0.addingTimeInterval(seconds) }
 
+    #if DEBUG && os(iOS)
+    func testKeepPrivateHistoryIsAtomicAndOneShot() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true))
+        let ordinary = ChatStore(baseURL: root.appendingPathComponent("ordinary", isDirectory: true))
+        let lease = try await service.ensureSession(durationSeconds: 1800)
+        let owner = lease.handle
+        let first = RawMessage(id: UUID().uuidString, sessionId: owner.id, role: .user,
+                               parts: [.text("first")], createdAt: Date())
+        let appended = try await service.append(first, for: owner)
+        XCTAssertTrue(appended)
+        let stale = try await lease.store.r22KeepSnapshot(for: owner)
+        var reply = RawMessage(id: UUID().uuidString, sessionId: owner.id, role: .assistant,
+                               parts: [.text("reply")], createdAt: Date(), reasoningContent: "reasoning")
+        reply.modelId = "source-model"
+        reply.errorInfo = "interrupted"
+        let appendedReply = try await service.append(reply, for: owner)
+        XCTAssertTrue(appendedReply)
+        do {
+            _ = try await ordinary.r22Keep(snapshot: stale, modelID: "test", memoryEnabled: false)
+            XCTFail("An intervening source write must invalidate the snapshot")
+        } catch R20StorageError.generationStale {}
+        let before = await ordinary.listSessions()
+        XCTAssertTrue(before.isEmpty)
+        let marker = CompactMarker(id: UUID().uuidString, sessionId: owner.id, summary: "summary",
+                                   firstKeptSortOrder: 1, compactedCount: 1, createdAt: Date(),
+                                   uiBoundarySortOrder: 1, boundaryMessageId: reply.id,
+                                   firstKeptMessageId: reply.id, lastCompactedMessageId: first.id, version: 2)
+        await lease.store.insertCompactMarker(marker)
+        let snapshot = try await lease.store.r22KeepSnapshot(for: owner)
+        let id = try await ordinary.r22Keep(snapshot: snapshot, modelID: "test", memoryEnabled: false)
+        XCTAssertNotEqual(id, owner.id)
+        let kept = await ordinary.loadMessages(sessionId: id)
+        XCTAssertEqual(kept.map(\.parts), [first.parts, reply.parts])
+        XCTAssertEqual(kept.last?.errorInfo, reply.errorInfo)
+        XCTAssertEqual(kept.last?.reasoningContent, reply.reasoningContent)
+        XCTAssertEqual(kept.last?.modelId, reply.modelId)
+        let markers = await ordinary.compactMarkers(sessionId: id)
+        XCTAssertEqual(markers.count, 1)
+        XCTAssertNotEqual(markers.first?.id, marker.id)
+        XCTAssertEqual(markers.first?.firstKeptMessageId, kept.last?.id)
+        XCTAssertEqual(markers.first?.boundaryMessageId, kept.last?.id)
+        XCTAssertEqual(markers.first?.lastCompactedMessageId, kept.first?.id)
+        let enabled = try await ordinary.getSessionMemoryPreferenceChecked(id: id)
+        XCTAssertEqual(enabled, false)
+        do {
+            _ = try await ordinary.r22Keep(snapshot: snapshot, modelID: "test", memoryEnabled: false)
+            XCTFail("A consumed ticket must never insert another copy")
+        } catch R20StorageError.sessionClosed {}
+        let second = try await lease.store.r22KeepSnapshot(for: owner)
+        do {
+            _ = try await ordinary.r22Keep(snapshot: second, modelID: "test", memoryEnabled: false)
+            XCTFail("Even a new ticket for the same root may not republish it")
+        } catch R20StorageError.database(_) {}
+        let after = await ordinary.listSessions()
+        XCTAssertEqual(after.map(\.id), [id])
+        _ = try await service.requestDeletion(owner)
+        let stillThere = await ordinary.loadMessages(sessionId: id)
+        XCTAssertEqual(stillThere.map(\.parts), kept.map(\.parts))
+        await ordinary.closeDatabase()
+        await service.shutdownForTests()
+    }
+
+    func testKeepRefusesPartialToolBatchWithoutPublishingAnyRow() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vault", isDirectory: true))
+        let ordinary = ChatStore(baseURL: root.appendingPathComponent("ordinary", isDirectory: true))
+        let lease = try await service.ensureSession(durationSeconds: 1800)
+        let owner = lease.handle
+        let first = RawMessage(id: UUID().uuidString, sessionId: owner.id, role: .user,
+                               parts: [.text("must remain private")], createdAt: Date())
+        let use = ToolUse(toolUseId: "one", name: "memory_get", input: "{}", description: nil, thoughtSignature: nil)
+        let incomplete = RawMessage(id: UUID().uuidString, sessionId: owner.id, role: .assistant,
+                                    parts: [.toolUse(use)], createdAt: Date())
+        for row in [first, incomplete] {
+            let ok = try await service.append(row, for: owner)
+            XCTAssertTrue(ok)
+        }
+        let snapshot = try await lease.store.r22KeepSnapshot(for: owner)
+        do {
+            _ = try await ordinary.r22Keep(snapshot: snapshot, modelID: "test", memoryEnabled: false)
+            XCTFail("The partial batch must roll back the entire import")
+        } catch R20StorageError.database(_) {}
+        let after = await ordinary.listSessions()
+        XCTAssertTrue(after.isEmpty)
+        let original = try await service.loadMessages(for: owner, page: .init(limit: 5))
+        XCTAssertEqual(Set(original.messages.map(\.id)), Set([first.id, incomplete.id]))
+        await ordinary.closeDatabase()
+        await service.shutdownForTests()
+    }
+    #endif
+
     // MARK: S08 BrowserLeasePolicy
 
     func testDefaultAndNearestDeadline() {

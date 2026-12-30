@@ -46,6 +46,20 @@ check("helper and loading states do not masquerade as a saved off preference",
       && firstSection.contains("!vm.isHelper && !vm.memoryPreferenceReady && failedPreferenceOwner == owner")
       && firstSection.contains("preferenceRetry &+= 1"))
 let settings = source("Views/Settings/MemoryManagementView.swift")
+check("missing GLOBAL has a virtual editor row, not a forged modification date",
+      settings.contains("file.missing ? R20UIStrings.text(\"未创建\"")
+      && settings.contains("attributes?[.modificationDate]") && settings.contains("modifiedDate: modified.map")
+      && settings.contains("try Data(content.utf8).write(to: fileURL, options: .atomic)"))
+let privateSheet = section(view, "private var privateMemorySettings:", "private var ordinaryMemorySettings:")
+let privacy = source("Agent/Chat/AIChatViewModel+R20Privacy.swift")
+let memoryTools = source("Agent/Chat/AIChatViewModel+MemoryTools.swift")
+let prompts = source("Agent/Chat/AIChatViewModel+SystemPrompt.swift")
+check("private files use the same read-only exclusion set for cards, requests and memory search",
+      privateSheet.contains("vm.r20MemoryPolicy.mode == .recallOnly") && privateSheet.contains("vm.r22SetPrivateFile(")
+      && privateSheet.contains("vm.memoryScopeExclusions") && privateSheet.contains("MemoryInjectionPolicy.maxInjectedDailyLogs")
+      && !privateSheet.contains("MemoryInjectionPolicy.setInjectionEnabled(") && !privateSheet.contains("MemoryContentView(")
+      && privacy.contains("global.union(R22PrivateMemorySelections.shared.read(handle, vm: self)?.excluded ?? [])")
+      && prompts.contains("exclusions: memoryScopeExclusions") && memoryTools.contains("exclusions: memoryScopeExclusions"))
 check("file label occupies two stable lines with aligned switch slots and an adaptive fallback",
       settings.contains("ViewThatFits(in: .horizontal)") && settings.contains("Text(verbatim: file.fileSize).layoutPriority(1)")
       && settings.contains(".labelsHidden().fixedSize().hidden()") && settings.contains(".allowsHitTesting(false).accessibilityHidden(true)")

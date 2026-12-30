@@ -8,26 +8,38 @@ extension AIChatViewModel {
     /// through the same off-main display/model conversion as an ordinary load,
     /// but every read, fingerprint and completion marker is private. Any
     /// failure leaves the VM closed; no ordinary-store fallback exists.
-    func r20RecoverAndLoadPrivateSession() async -> Bool {
-        guard let sid = sessionId, r20Domain == .persistent,
-              R20PrivateRootLocator.hasRoot(id: sid), !isProcessing else { return false }
+    func r20RecoverAndLoadPrivateSession(privateStore: R20EphemeralStore = .shared) async -> Bool {
+        guard let sid = sessionId, !isProcessing, !r20IsSending, !isLoadingSession else { return false }
+        let bindingGeneration = sessionGeneration
         isLoadingSession = true
         defer {
             isLoadingSession = false
             hasCompletedInitialLoad = true
         }
         do {
-            let saved = BurnPreferences.load()
-            let lease = try await R20EphemeralStore.shared.ensureSession(
-                requestedID: sid, durationSeconds: saved.lastDurationSeconds
-            )
+            let service = r20EphemeralStore ?? privateStore
+            let lease: R20EphemeralLease
+            if r20Domain == .ephemeral {
+                lease = try await service.authorize(r20SessionHandle)
+            } else {
+                lease = try await service.reopenSession(id: sid)
+                guard !Task.isCancelled, sessionId == sid, sessionGeneration == bindingGeneration else { return false }
+                await r20RecoverEphemeralLease(lease, service: service)
+            }
             guard lease.handle.id == sid, lease.handle.isEphemeral else { return false }
-            await r20RecoverEphemeralLease(lease)
             guard r20Domain == .ephemeral, sessionId == sid,
                   r20LeasedEphemeralStore === lease.store,
-                  r20CanCommit(r20SessionHandle) else { return false }
+                  r20CanCommit(lease.handle) else { return false }
 
-            let rawMessages = await lease.store.loadMessages(sessionId: sid)
+            var rawMessages: [RawMessage] = []
+            var cursor: R20MessageCursor?
+            repeat {
+                try Task.checkCancellation()
+                let page = try await service.loadMessages(for: lease.handle,
+                    page: .init(limit: 200, after: cursor, direction: .forward))
+                rawMessages.append(contentsOf: page.messages)
+                cursor = page.hasMore ? page.nextCursor : nil
+            } while cursor != nil
             let showThinking = ProviderConfigStore.shared
                 .inferenceConfig(for: sid)?.thinkingLevel.isEnabled ?? false
             let mediaBaseURL = lease.store.minisBaseURL
@@ -40,9 +52,10 @@ extension AIChatViewModel {
             )
             // Preparation and the fingerprint yield. Commit only if this is
             // still the same leased private conversation and its run gate.
-            guard self.sessionId == sid, r20Domain == .ephemeral,
+            guard !Task.isCancelled, !isProcessing, !r20IsSending,
+                  self.sessionId == sid, sessionGeneration == bindingGeneration, r20Domain == .ephemeral,
                   r20LeasedEphemeralStore === lease.store,
-                  r20CanCommit(r20SessionHandle) else { return false }
+                  r20CanCommit(lease.handle) else { return false }
             let resolver: (MediaRef) -> URL = { ref in
                 mediaBaseURL.appendingPathComponent(ref.relativePath)
             }
@@ -64,9 +77,7 @@ extension AIChatViewModel {
             r20PolicyNotice = nil
             return true
         } catch {
-            // Expired or unrecoverable roots stay closed. Sweep uses the
-            // private-only cleanup journal and never touches ordinary data.
-            _ = await R20EphemeralStore.shared.sweep()
+            // A failed private read never replaces the last good transcript.
             return false
         }
     }
@@ -163,10 +174,11 @@ extension AIChatViewModel {
     /// Install a freshly validated private lease in a VM opened by ID. No
     /// ordinary row is read or created as fallback. The store is the actor
     /// lease whose files were protected before the first SQLite statement.
-    func r20AdoptEphemeralLease(_ lease: R20EphemeralLease, record: BurnSessionRecord) {
+    func r20AdoptEphemeralLease(_ lease: R20EphemeralLease, record: BurnSessionRecord,
+                                privateStore: R20EphemeralStore = .shared) {
         guard lease.handle.domain == .ephemeral, lease.handle.id == sessionId,
               lease.handle.generation == SessionGenerationStore.shared.current(domain: .ephemeral, id: lease.handle.id).generation else { return }
-        r20EphemeralStore = .shared
+        r20EphemeralStore = privateStore
         r20LeasedEphemeralStore = lease.store
         r20BurnRecord = record
         r20Domain = .ephemeral
@@ -180,7 +192,7 @@ extension AIChatViewModel {
     /// before cancellation; the SQLite intent is committed before UI publishes
     /// an empty transcript. Preferences (memory/model/burn) remain untouched.
     func r20BeginClearConversation() async -> Bool {
-        guard !isProcessing, !isCompacting, pendingR20ToolBatch == nil else {
+        guard !r22KeepingChat, !isProcessing, !isCompacting, pendingR20ToolBatch == nil else {
             r20PolicyNotice = AppLocalized("Wait for the current operation to finish before clearing.")
             return false
         }

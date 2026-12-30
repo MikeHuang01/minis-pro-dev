@@ -208,6 +208,41 @@ check("root navigation is never delayed by a manual asyncAfter push",
       !settings.contains("DispatchQueue.main.asyncAfter")
       && !settings.contains("pendingRouteStartedAt"))
 
+print("\n[2b] iOS 16 interrupted transitions and measurement ownership")
+let tap = section(settings, from: "private func pushTapped(", to: "private var hasPendingSettingsRoute:") ?? ""
+let verify = section(tap, from: "let finish:", to: "let registered =") ?? ""
+check("an idle tap commits immediately; only a live transition defers it",
+      tap.contains("guard let coordinator = source.transition, let marker = source.marker else {\n            commitTap(")
+      && tap.contains("coordinator.animate(alongsideTransition: nil)")
+      && tap.contains("guard !context.isCancelled else { return }")
+      && tap.contains("!registered && !coordinator.initiallyInteractive && !coordinator.isCancelled")
+      && !tap.contains("Task.sleep") && !tap.contains("navigationGeneration &+="))
+check("replay is bound to the same active visible page, ticket, path and presentation",
+      verify.contains("marker === source.marker, Self.visibleOwner === owner")
+      && verify.contains("ticket == owner.tapGeneration, !hasPendingSettingsRoute")
+      && verify.contains("navPath == path || navPath == initialPath")
+      && verify.contains("activationState == .foregroundActive")
+      && verify.contains("source.confirmsVisiblePage(path) else { return }")
+      && verify.contains("owner.tapGeneration &+= 1\n            commitTap(")
+      && !verify.contains("navPath.append("))
+check("new taps, route changes, deep-link reset and dismissal invalidate stale completions",
+      tap.contains("owner.tapGeneration &+= 1")
+      && appendAction.contains("rootSource.tapGeneration &+= 1")
+      && settings.contains("publisher(for: UIApplication.willResignActiveNotification)")
+      && settings.contains("private func resetSettingsPath() {\n        rootSource.tapGeneration &+= 1")
+      && settings.contains("visibleOwner?.tapGeneration &+= 1\n        visibleOwner = nil"))
+check("only an unmounted request can expire; never re-arm over a visible settings sheet",
+      settings.contains("guard visibleOwner == nil else { return false }")
+      && settings.contains("now - presentationArmedAt < 3.0"))
+check("first appearance is measured once per owner, not once per value init or back swipe",
+      !settings.contains("presentStart") && settings.contains("@State private var firstInitAt = ProcessInfo.processInfo.systemUptime")
+      && settings.contains("guard !rootSource.measuredFirstAppearance else { return }")
+      && settings.contains("rootSource.measuredFirstAppearance = true")
+      && settings.contains("requestToAppear=")
+      && ["rootSource", "skillsSource", "detailSource"].allSatisfy {
+          settings.contains("@StateObject private var \($0) = SettingsTapSource()")
+      })
+
 print("\n[3] Normal and deep-link routes still reach the same Skills page")
 let skillRow = section(agentSection,
                        from: "settingsNavigationRow(.skills, id: \"settings.agent.skills\") {",

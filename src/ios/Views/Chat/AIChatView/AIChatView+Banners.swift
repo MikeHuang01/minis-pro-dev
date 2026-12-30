@@ -82,6 +82,7 @@ extension AIChatView {
             if let sid = vm.sessionId {
                 ScheduledTaskBanner(sessionId: sid)
             }
+            r22BurnCountdown
             // [T-in-chat-search] Right under the navigation bar (below the
             // scheduled-task banner when the chat has one).
             if isChatSearchActive {

@@ -1,6 +1,49 @@
 import Foundation
 import Combine
 
+/// Only the current process remembers private choices. No plaintext contents,
+/// file URLs, durable consent or ordinary per-session defaults belong here.
+@MainActor
+private final class R22PrivateMemorySelections {
+    static let shared = R22PrivateMemorySelections()
+    struct Choice {
+        var consent: Bool?
+        var excluded: Set<String> = []
+        weak var draft: AIChatViewModel?
+        var committed = false
+    }
+    private var entries: [SessionHandle: Choice] = [:]
+    private var purge: AnyCancellable?
+
+    private init() {
+        purge = NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge)
+            .compactMap { $0.object as? String }
+            .sink { id in
+                Task { @MainActor in R22PrivateMemorySelections.shared.remove(id) }
+            }
+    }
+
+    func remove(_ id: String) {
+        entries = entries.filter { $0.key.id != id }
+    }
+
+    func read(_ handle: SessionHandle, vm: AIChatViewModel) -> Choice? {
+        guard handle.isEphemeral, let choice = entries[handle],
+              choice.committed || choice.draft === vm,
+              SessionGenerationStore.shared.isCurrent(handle) else { return nil }
+        return choice
+    }
+
+    func save(_ choice: Choice, for handle: SessionHandle, vm: AIChatViewModel) {
+        guard handle.isEphemeral, SessionGenerationStore.shared.isCurrent(handle) else { return }
+        entries = entries.filter { ($0.value.committed || $0.value.draft != nil) && SessionGenerationStore.shared.isCurrent($0.key) }
+        var value = choice
+        value.committed = vm.r20LeasedEphemeralStore != nil && vm.sessionId == handle.id
+        value.draft = value.committed ? nil : vm
+        entries[handle] = value
+    }
+}
+
 // R20 VM bridge. Storage implementations and the visible controls remain
 // separate modules; both resolve through this one policy and domain handle.
 extension AIChatViewModel {
@@ -13,16 +56,19 @@ extension AIChatViewModel {
     var r20SessionHandle: SessionHandle {
         // Private draft IDs are canonical UUIDs from their creation. Only the
         // ordinary in-memory draft uses the "draft:" namespace.
+        // Resolve once per handle. Don't memoize across calls: a root can be
+        // created or revoked while the user is navigating.
+        let domain: SessionDomain = r20HasUnleasedPrivateRoot ? .ephemeral : r20Domain
         let id: String
-        if r20Domain == .ephemeral || r20HasUnleasedPrivateRoot {
+        if domain == .ephemeral {
             id = sessionId ?? r20BurnRecord?.rootID ?? r20DraftIdentity
         } else {
             id = sessionId ?? "draft:" + r20DraftIdentity
         }
         return SessionHandle(
-            domain: r20Domain == .persistent && r20HasUnleasedPrivateRoot ? .ephemeral : r20Domain,
+            domain: domain,
             id: id,
-            generation: SessionGenerationStore.shared.current(domain: r20Domain, id: id).generation
+            generation: SessionGenerationStore.shared.current(domain: domain, id: id).generation
         )
     }
 
@@ -51,7 +97,7 @@ extension AIChatViewModel {
     }
 
     var r20IsPolicyLoaded: Bool {
-        if r20Domain == .ephemeral { return r20EphemeralStore != nil && r20BurnRecord != nil }
+        if r20Domain == .ephemeral { return r20EphemeralStore != nil && r20BurnRecord?.handle == r20SessionHandle }
         if r20HasUnleasedPrivateRoot { return false }
         return memoryPreferenceReady
     }
@@ -60,7 +106,7 @@ extension AIChatViewModel {
         let now = Date()
         let expired = (r20BurnDeadline.map { now >= $0 } ?? false) || r20BurnRecord?.isExpired(at: now) == true
         let isPrivate = r20WillUsePrivateStorage
-        let consent = isPrivate ? r20BurnRecord?.readOnlyRecallOverride : nil
+        let consent = isPrivate ? r20BurnRecord.flatMap { r22PrivateConsent(for: $0.handle) } : nil
         return MemoryPolicySnapshot.resolve(
             policyLoaded: r20IsPolicyLoaded,
             expired: expired,
@@ -69,12 +115,42 @@ extension AIChatViewModel {
             rawSessionMemory: consent ?? sessionMemoryEnabled,
             isEphemeral: isPrivate,
             isBurnEnabled: r20BurnEnabled,
-            suppressMemoryForBurn: consent == nil && (r20BurnRecord?.suppressMemory ?? BurnPreferences.load().suppressMemory),
+            // A stale R20 preference must never grant recall after a process
+            // restart, when the selected-file exclusions no longer exist.
+            suppressMemoryForBurn: isPrivate && consent == nil,
             policyRevision: r20PolicyRevision
         )
     }
 
     var memoryPolicySnapshot: MemoryPolicySnapshot { r20MemoryPolicy }
+
+    func r22PrivateConsent(for handle: SessionHandle) -> Bool? {
+        R22PrivateMemorySelections.shared.read(handle, vm: self)?.consent
+    }
+
+    func r22ForgetPrivateMemory(_ id: String) {
+        R22PrivateMemorySelections.shared.remove(id)
+    }
+
+    func r22CommitPrivateMemory() {
+        guard r20Domain == .ephemeral, let handle = r20BurnRecord?.handle,
+              handle == r20SessionHandle, let choice = R22PrivateMemorySelections.shared.read(handle, vm: self) else { return }
+        R22PrivateMemorySelections.shared.save(choice, for: handle, vm: self)
+    }
+
+    func r22SetPrivateFile(_ name: String, enabled: Bool, owner: SessionHandle) {
+        guard owner == r20SessionHandle, r20WillUsePrivateStorage, r20BurnEnabled,
+              !isProcessing, !r20IsSending, !isHelper, r20MemoryPolicy.mode == .recallOnly,
+              let record = r20BurnRecord, !record.isExpired(at: Date()),
+              record.state == .draft || record.state == .idle,
+              name == MemoryInjectionPolicy.globalFileName || name.range(of: #"^\d{4}-\d{2}-\d{2}\.md$"#, options: .regularExpression) != nil,
+              MemoryInjectionPolicy.isInjectionEnabled(name) else { return }
+        let selections = R22PrivateMemorySelections.shared
+        var choice = selections.read(record.handle, vm: self) ?? .init()
+        if enabled { choice.excluded.remove(name) } else { choice.excluded.insert(name) }
+        selections.save(choice, for: record.handle, vm: self)
+        r20PolicyDidChange()
+    }
 
     func r21SetPrivateRecall(_ enabled: Bool, owner: SessionHandle) {
         guard owner == r20SessionHandle, r20WillUsePrivateStorage, r20BurnEnabled,
@@ -84,6 +160,10 @@ extension AIChatViewModel {
               r20MemoryPolicy.globalMemoryEnabled,
               enabled != r20MemoryPolicy.recallEnabled else { return }
         record.readOnlyRecallOverride = enabled
+        let selections = R22PrivateMemorySelections.shared
+        var choice = selections.read(record.handle, vm: self) ?? .init()
+        choice.consent = enabled
+        selections.save(choice, for: record.handle, vm: self)
         r20BurnRecord = record
         r20PolicyDidChange()
     }
@@ -93,6 +173,9 @@ extension AIChatViewModel {
     var r20MemoryExclusions: Set<String> {
         let global = Set(UserDefaults.standard.stringArray(
             forKey: MemoryInjectionPolicy.disabledFilesDefaultsKey) ?? [])
+        if r20WillUsePrivateStorage, let handle = r20BurnRecord?.handle {
+            return global.union(R22PrivateMemorySelections.shared.read(handle, vm: self)?.excluded ?? [])
+        }
         guard r20Domain == .persistent, let scope = r20MemoryScopeForOverrides else { return global }
         return global.union(MemoryInjectionPolicy.disabledFileNames(sessionId: scope))
     }

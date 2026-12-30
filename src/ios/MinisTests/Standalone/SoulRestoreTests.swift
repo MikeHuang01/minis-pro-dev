@@ -38,6 +38,7 @@ let keepAlive = try source("Agent/Background/CacheKeepAliveManager.swift")
 let persistence = try source("Agent/Chat/AIChatViewModel+Persistence.swift")
 let firstRequest = section(loop, "if !memoryPreferenceReady, let sid = sessionId, !isHelper", "var tools = makeAgentTools(searchEntryId: activeEntryId)")
 let privacy = try source("Agent/Chat/AIChatViewModel+R20Privacy.swift")
+let privateRegistry = section(privacy, "@MainActor\nprivate final class R22PrivateMemorySelections", "// R20 VM bridge.")
 let hydration = section(privacy, "func loadOrdinaryMemoryPreference(for owner: SessionHandle) async {", "var r20IsPolicyLoaded:")
 let sheet = try source("Views/Chat/SessionMemoryView.swift")
 precondition(firstRequest.contains("await loadOrdinaryMemoryPreference(for: preferenceOwner)") &&
@@ -105,14 +106,17 @@ let replaceEnd = journal.range(of: replaceEndMarker, range: replaceStart..<journ
 let atomicReplace = String(journal[replaceStart..<replaceEnd]) + "\n    }"
 let fixture = #"""
 import Foundation
+import Combine
 struct AppLogger {
     let category: String
     func warning(_ text: String) {}
     func info(_ text: String) {}
     func error(_ text: String) {}
 }
-enum AIChatViewModel {
+final class AIChatViewModel {
     static let minisConfigRoot = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    var r20LeasedEphemeralStore: ChatStore?
+    var sessionId: String?
 }
 struct SoulMetadata: Equatable {
     static let `default` = SoulMetadata()
@@ -150,11 +154,20 @@ enum SoulStore {
     + "\nextension Notification.Name {\n    static let soulMdChanged = Notification.Name(\"MinisSoulMdChanged\")\n}\n"
     + library + "\n" + prompt
     + "\nenum BackupRestoreJournal {\n" + atomicReplace + "\n}\n" + #"""
-struct SessionHandle: Equatable {
+struct SessionHandle: Hashable {
     var id = "ordinary"
     var isEphemeral = false
     var generation = 1
 }
+extension Notification.Name {
+    static let r20EphemeralSessionDidPurge = Notification.Name("private-purge")
+}
+final class SessionGenerationStore {
+    static let shared = SessionGenerationStore()
+    var current = 1
+    func isCurrent(_ handle: SessionHandle) -> Bool { handle.generation == current }
+}
+\#(privateRegistry)
 @MainActor final class ChatStore {
     static let shared = ChatStore()
     var fetch: () -> Bool? = { false }
@@ -178,6 +191,26 @@ struct SessionHandle: Equatable {
     @MainActor static func main() async throws {
         let vm = MemoryFixture()
         let db = ChatStore.shared
+        let selections = R22PrivateMemorySelections.shared
+        let draft = AIChatViewModel(), reopened = AIChatViewModel()
+        let owner = SessionHandle(id: "private", isEphemeral: true)
+        var choice = R22PrivateMemorySelections.Choice()
+        choice.consent = true
+        choice.excluded = ["GLOBAL.md", "2026-12-25.md"]
+        selections.save(choice, for: owner, vm: draft)
+        precondition(selections.read(owner, vm: reopened) == nil)
+        draft.sessionId = owner.id
+        draft.r20LeasedEphemeralStore = db
+        selections.save(choice, for: owner, vm: draft)
+        precondition(selections.read(owner, vm: reopened)?.consent == true)
+        precondition(selections.read(owner, vm: reopened)?.excluded == choice.excluded)
+        precondition(selections.read(SessionHandle(id: owner.id), vm: reopened) == nil)
+        precondition(selections.read(SessionHandle(id: "another", isEphemeral: true), vm: reopened) == nil)
+        SessionGenerationStore.shared.current = 2
+        precondition(selections.read(owner, vm: reopened) == nil)
+        SessionGenerationStore.shared.current = 1
+        selections.remove(owner.id)
+        precondition(selections.read(owner, vm: draft) == nil)
         await vm.loadOrdinaryMemoryPreference(for: vm.handle)
         precondition(vm.memoryPreferenceReady && !vm.sessionMemoryEnabled)
         vm.handle.id = "other"

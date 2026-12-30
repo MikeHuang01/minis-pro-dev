@@ -127,7 +127,7 @@ check("sources readable",
 
 // --- loadSession: NO full model-history work before it returns (local path) ---
 do {
-    let load = between(persistence, "func loadSession() async {", "    /// R19.5 P2: light, non-model-history tail of a session load")
+    let load = between(persistence, "func loadSession(privateStore: R20EphemeralStore = .shared) async {", "    /// R19.5 P2: light, non-model-history tail of a session load")
     check("loadSession: body found", !load.isEmpty)
     check("loadSession: never calls loadMessages or prepares the model transcript itself",
           !load.contains("loadMessages(")

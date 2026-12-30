@@ -84,7 +84,16 @@ extension AIChatView {
                     cached.vm.stopSpeech()
                 }
             },
-            onBurn: { showR20BurnOptions = true },
+            onBurn: {
+                if vm.r20SessionHandle.isEphemeral, vm.sessionId != nil {
+                    r22KeepOwner = vm.r20SessionHandle
+                    r22ConfirmKeep = true
+                } else if vm.sessionId == nil {
+                    r20ChangeBurnMode(!vm.r20BurnEnabled)
+                } else {
+                    showR20BurnOptions = true
+                }
+            },
             setEnhancedCache: { newValue in
                 if newValue && !UserDefaults.standard.bool(forKey: "enhancedCacheConfirmed") {
                     showEnhancedCacheAlert = true

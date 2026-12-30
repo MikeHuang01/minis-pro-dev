@@ -278,6 +278,9 @@ struct ContentView: View {
     }
 
     @State var sessions: [ChatSession] = []
+    @State var privateListRevision: UInt64 = 0
+    @State var privateDeletions: Set<String> = []
+    @State var privateDraftRoutes: [String: String] = [:]
     @State var folders: [ChatFolder] = []
     /// Collapsed folder sections. Pure UI view-state: persisted locally, never
     /// synced (like SessionBadgeStore's .unread — cross-device expand state is
@@ -652,14 +655,18 @@ struct ContentView: View {
     // than the iOS 14 type checker can infer, so each body is its own method.
     @ViewBuilder
     private func deleteSessionSheet(_ session: ChatSession) -> some View {
-        DeleteConfirmSheet(info: $singleDeleteInfo, isLoading: false) {
-            print("[DELETE] onDelete called for session: \(session.id)")
-            deleteSession(session)
-            sessionToDelete = nil
-            singleDeleteInfo = nil
+        if session.source == "r20Ephemeral" {
+            temporaryDeleteSheet(session)
+        } else {
+            DeleteConfirmSheet(info: $singleDeleteInfo, isLoading: false) {
+                print("[DELETE] onDelete called for session: \(session.id)")
+                deleteSession(session)
+                sessionToDelete = nil
+                singleDeleteInfo = nil
+            }
+            .onAppear { logDeleteSheetAppearance() }
+            .compatDetents([.medium])
         }
-        .onAppear { logDeleteSheetAppearance() }
-        .compatDetents([.medium])
     }
 
     private func logDeleteSheetAppearance() {
@@ -869,6 +876,8 @@ struct ContentView: View {
             // on iPhone that conversation can be open underneath it.
             .onReceive(NotificationCenter.default.publisher(for: .sessionsDeletedElsewhere), perform: handleSessionsDeletedElsewhere)
             .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge), perform: handleR20PrivatePurged)
+            .onReceive(NotificationCenter.default.publisher(for: .r22TemporarySessionCreated), perform: handleTemporarySessionCreated)
+            .onReceive(NotificationCenter.default.publisher(for: .r22DidKeepChat), perform: handleKeptTemporarySession)
         }
         .onReceive(
             NotificationCenter.default.publisher(for: .sessionDidCreate),

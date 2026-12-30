@@ -139,20 +139,25 @@ struct MemoryManagementView: View {
     /// Move dates to their own line rather than wrapping the filename on
     /// narrower screens or at larger Dynamic Type sizes.
     private func fileLabel(_ file: MemoryFileItem) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let date = file.modifiedDate ?? (file.missing ? R20UIStrings.text("未创建", "Not created") : R20UIStrings.text("时间未知", "Unknown date"))
+        return VStack(alignment: .leading, spacing: 3) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(verbatim: file.name).font(.body).fixedSize()
                     Spacer(minLength: 0)
-                    Text(verbatim: file.modifiedDate).font(.caption2).foregroundColor(.secondary).fixedSize()
+                    Text(verbatim: date).font(.caption2).foregroundColor(.secondary).fixedSize()
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: file.name).font(.body).lineLimit(2).truncationMode(.middle)
-                    Text(verbatim: file.modifiedDate).font(.caption2).foregroundColor(.secondary)
+                    Text(verbatim: date).font(.caption2).foregroundColor(.secondary)
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(verbatim: file.fileSize).layoutPriority(1)
+                if file.missing {
+                    Text(R20UIStrings.text("点按编辑，保存后创建", "Edit and save to create"))
+                } else {
+                    Text(verbatim: file.fileSize).layoutPriority(1)
+                }
                 if !file.preview.isEmpty {
                     Text(verbatim: file.preview).lineLimit(1)
                 }
@@ -184,7 +189,8 @@ struct MemoryManagementView: View {
         let memDir = AIChatViewModel.minisMemoryPersistentDir
         try? fm.createDirectory(at: memDir, withIntermediateDirectories: true)
 
-        // GLOBAL.md always first
+        // GLOBAL.md is a virtual editor row until saved. Do not create an empty
+        // file here: the sync scanner may treat its mtime as an actual edit.
         let globalURL = memDir.appendingPathComponent("GLOBAL.md")
         var items: [MemoryFileItem] = []
 
@@ -192,11 +198,17 @@ struct MemoryManagementView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         func row(_ url: URL, global: Bool) -> MemoryFileItem? {
-            let info = try? url.resourceValues(forKeys: keys)
+            let fresh = URL(fileURLWithPath: url.path)
+            let info = try? fresh.resourceValues(forKeys: keys)
             guard global || info?.isRegularFile == true else { return nil }
+            let attributes = info?.contentModificationDate == nil || info?.fileSize == nil
+                ? try? fm.attributesOfItem(atPath: fresh.path) : nil
+            let modified = info?.contentModificationDate ?? (attributes?[.modificationDate] as? Date)
+            let bytes = info?.fileSize ?? (attributes?[.size] as? NSNumber)?.intValue
             return MemoryFileItem(name: url.lastPathComponent, isGlobal: global,
-                                  modifiedDate: info?.contentModificationDate.map { formatter.string(from: $0) } ?? "—",
-                                  fileSize: formatFileSize(info?.fileSize ?? 0), preview: "")
+                                  missing: global && attributes == nil && info == nil && !fm.fileExists(atPath: fresh.path),
+                                  modifiedDate: modified.map { formatter.string(from: $0) },
+                                  fileSize: bytes.map { formatFileSize($0) } ?? "—", preview: "")
         }
         if let global = row(globalURL, global: true) { items.append(global) }
 
@@ -270,7 +282,8 @@ struct MemoryManagementView: View {
 private struct MemoryFileItem: Identifiable, Equatable, Sendable {
     let name: String
     let isGlobal: Bool
-    let modifiedDate: String
+    let missing: Bool
+    let modifiedDate: String?
     let fileSize: String
     var preview: String
     var id: String { name }
@@ -348,13 +361,8 @@ private struct MemoryFileEditView: View {
             }
         }
         .onAppear {
-            let fm = FileManager.default
-            let exists = fm.fileExists(atPath: fileURL.path)
-            let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
-            let sz = (attrs?[.size] as? Int) ?? -1
             let raw = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
-            AppLogger(category: "MemoryEdit").info("[MemoryEdit] onAppear file=\(fileName) isGlobal=\(isGlobal) exists=\(exists) bytes=\(sz) contentChars=\(raw.count) path=\(fileURL.path)")
-            suppressNextChange = true
+            suppressNextChange = content != raw
             content = raw
             hasChanges = false
         }
@@ -379,7 +387,7 @@ private struct MemoryFileEditView: View {
         let fm = FileManager.default
         try? fm.createDirectory(at: AIChatViewModel.minisMemoryPersistentDir, withIntermediateDirectories: true)
         do {
-            try content.data(using: .utf8)?.write(to: fileURL)
+            try Data(content.utf8).write(to: fileURL, options: .atomic)
             hasChanges = false
             saveError = nil
             // [T-toast-feedback] Confirm the save succeeded — the screen

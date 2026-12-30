@@ -464,6 +464,8 @@ struct AIChatView: View {
     @State var showSessionMCPs = false
     @State var showSessionMemory = false
     @State var showR20BurnOptions = false
+    @State var r22ConfirmKeep = false
+    @State var r22KeepOwner: SessionHandle?
     @State var r20InitializedDraft = false
     @State var showEnhancedCacheAlert = false
     @State var showTokenUsage = false
@@ -1260,6 +1262,9 @@ struct AIChatView: View {
         .sheet(isPresented: $showR20BurnOptions) {
             r20BurnOptions
         }
+        .alert(R20UIStrings.text("关闭阅后即焚？", "Turn off Burn After Reading?"), isPresented: $r22ConfirmKeep) {
+            r22KeepActions
+        } message: { r22KeepMessage }
         .sheet(isPresented: $showMoveToSheet) {
             // [T-ios-moveto-seed] Seed the picker with the last list the
             // sidebar loaded. Read synchronously here because ViewModelCache is
@@ -1891,10 +1896,13 @@ private struct R21PrivateExit: ViewModifier {
     let vm: AIChatViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var exitingID: String?
+    @State private var keeping = false
 
     func body(content: Content) -> some View {
         content
-            .disabled(exitingID != nil)
+            .disabled(exitingID != nil || keeping)
+            .onReceive(vm.$r22KeepingChat.removeDuplicates()) { keeping = $0 }
+            .overlay { if keeping { ProgressView().padding().background(.regularMaterial, in: Capsule()) } }
             .overlay { if exitingID != nil { R22BurnCover() } }
             // Capture ownership synchronously, before a fast purge clears the
             // record. Waiting for SwiftUI's next layout can miss both changes.
@@ -1924,36 +1932,68 @@ struct R22BurnCover: View {
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground).ignoresSafeArea()
-            if !reduceMotion { R21Embers() }
-            Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
+            if reduceMotion {
+                Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
+            } else { R22Embers() }
         }.accessibilityElement(children: .ignore)
          .accessibilityLabel(Text(AppLocalized("This conversation is being deleted from this device.")))
     }
 }
 
-private struct R21Embers: View {
-    @State private var dispersed = false
-    private func particle(_ index: Int) -> some View {
-        let ash = index.isMultiple(of: 3)
-        let color: Color = ash ? .secondary : .orange
-        let diameter = CGFloat(2 + index % 4)
-        let dx = CGFloat((index * 53) % 187 - 93)
-        let rise = CGFloat(30 + (index * 19) % 151)
-        let fall = CGFloat(28 + (index * 11) % 85)
-        let displacement = CGSize(width: dx, height: ash ? fall : -rise)
-        return Circle().fill(color)
-            .frame(width: diameter, height: diameter)
-            .offset(dispersed ? displacement : CGSize.zero)
-            .opacity(dispersed ? 0 : 1)
+private struct R22Embers: View {
+    @State private var progress: CGFloat = 0
+    var body: some View {
+        R22AshFront(progress: progress)
+            .onAppear { withAnimation(.linear(duration: 0.88)) { progress = 1 } }
+            .accessibilityHidden(true)
+    }
+}
+
+/// One short, deterministic draw pass, with no snapshot of the transcript,
+/// no timer or particle views and no callback into deletion or navigation.
+private struct R22AshFront: View, Animatable {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
     }
 
     var body: some View {
-        ZStack {
-            ForEach(0..<28, id: \.self) { i in
-                particle(i)
+        let t = progress
+        return Canvas { context, size in
+            guard t < 1, size.width > 0, size.height > 0 else { return }
+            let y = size.height * (1.06 - 1.26 * t)
+            let fade = Double(min(1, (1 - t) * 5))
+            func edge(_ x: CGFloat) -> CGFloat {
+                let wave = 18 * sin(x * 0.045 + 7 * t) + 8 * cos(x * 0.13 - 10 * t)
+                return y + wave + 4 * sin(x * 0.44 + 21 * t)
             }
+            var front = Path()
+            front.move(to: CGPoint(x: 0, y: edge(0)))
+            for point in 1...200 {
+                let x = size.width * CGFloat(point) / 200
+                front.addLine(to: CGPoint(x: x, y: edge(x)))
+            }
+            context.stroke(front, with: .color(.orange.opacity(0.14 * fade)), lineWidth: 15)
+            context.stroke(front, with: .color(.brown.opacity(0.86 * fade)), lineWidth: 4)
+            context.stroke(front, with: .color(.orange.opacity(fade)), lineWidth: 2)
+            context.stroke(front, with: .color(.yellow.opacity(fade)), lineWidth: 0.8)
+            var sparks = Path(), ash = Path(), flecks = Path()
+            for i in 0..<640 {
+                let u = CGFloat((i * 337) % 641) / 641
+                let distance = CGFloat((i * 173) % 647) / 647
+                let shift = distance * 19 * sin(CGFloat(i) + t * 9)
+                let x = u * size.width + shift
+                let height = edge(x) + size.height * (0.57 * distance * distance - 0.012)
+                let diameter = 0.7 + CGFloat(i % 7) * 0.27
+                let rect = CGRect(x: x, y: height, width: diameter, height: diameter)
+                if i.isMultiple(of: 3) { ash.addRect(rect) }
+                else if i.isMultiple(of: 2) { sparks.addEllipse(in: rect) }
+                else { flecks.addRect(rect) }
+            }
+            context.fill(ash, with: .color(.gray.opacity(0.48 * fade)))
+            context.fill(sparks, with: .color(.orange.opacity(0.86 * fade)))
+            context.fill(flecks, with: .color(.brown.opacity(0.59 * fade)))
         }
-        .onAppear { withAnimation(.easeOut(duration: 0.56)) { dispersed = true } }
-        .accessibilityHidden(true)
     }
 }

@@ -633,7 +633,7 @@ final class ViewModelCache {
         // the TextKit one.
         for message in vm.messages {
             textBytes += message.content.utf8.count
-            images += message.attachments.filter(\.isImage).count
+            for attachment in message.attachments where attachment.isImage { images += 1 }
             for block in message.blocks {
                 let bytes = block.content.utf8.count
                 textBytes += bytes
@@ -734,6 +734,21 @@ final class ViewModelCache {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.evictOnMemoryWarning() }
+        }
+        // One event, not an idle poll. Under a large host footprint release
+        // only rebuildable layout from inactive chats. Yield between sessions
+        // so a rapid foreground return can stop the pass immediately.
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, (SessionCacheCostPolicy.ProcessFootprint.currentBytes() ?? 0) >= 512 * 1024 * 1024 else { return }
+                for id in self.lruOrder {
+                    await Task.yield()
+                    guard UIApplication.shared.applicationState == .background else { break }
+                    guard let vm = self.cache[id], self.isEvictable(id, vm) else { continue }
+                    vm.releaseRenderState()
+                }
+            }
         }
     }
     /// Session IDs whose underlying SQLite rows were mutated by an
@@ -1010,6 +1025,7 @@ final class ViewModelCache {
     /// drop its unsent input draft / scroll state and force a reload mid-view).
     private func isEvictable(_ sessionId: String, _ vm: AIChatViewModel) -> Bool {
         if vm.isProcessing { return false }
+        if vm.hasUnsentDraft { return false }
         if isOnScreen(sessionId) { return false }   // main chat screen or the sub agent sheet
         if SessionActivityTracker.shared.activeSessions.contains(sessionId) { return false }
         // [T-ios-evict-cancels-subagents] A parent whose own loop has ENDED but

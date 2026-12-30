@@ -400,3 +400,76 @@ final class R20MainQueueCoalescer {
         lock.lock(); closed = true; dirty = false; lock.unlock()
     }
 }
+
+
+/// R20 S05: immutable work captured before a shell command leaves the main
+/// actor. The scanner uses this to compare only regular files under a single
+/// already-resolved session root. Unknown/inaccessible roots and budget stops
+/// are incomplete, never reported as "nothing changed".
+struct R20WorkspaceScanSnapshot: Equatable, Sendable {
+    struct Item: Equatable, Sendable {
+        let relativePath: String
+        let size: Int64
+        let modifiedNs: Int64
+        let fileID: String?
+    }
+    let generation: UInt64
+    let items: Dictionary<String, Item>
+    let isComplete: Bool
+    let reason: String?
+    let truncated: Bool
+
+    init(generation: UInt64, items: Dictionary<String, Item> = [:],
+         isComplete: Bool = true, reason: String? = nil, truncated: Bool = false) {
+        self.generation = generation
+        self.items = items
+        self.isComplete = isComplete
+        self.reason = reason
+        self.truncated = truncated
+    }
+}
+
+/// Bounds of the off-main scan. One worker traverses one root at a time; no
+/// full tree is ever enumerated on the MainActor. A capped or unreadable walk
+/// yields an explicit incomplete snapshot for callers to fall back on.
+struct R20WorkspaceScanBudget: Equatable, Sendable {
+    let maxEntries: Int
+    let maxDepth: Int
+    static let `default` = R20WorkspaceScanBudget(maxEntries: 20_000, maxDepth: 24)
+    init(maxEntries: Int, maxDepth: Int) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxDepth = max(0, maxDepth)
+    }
+}
+
+/// Incremental path comparison. Metadata equality uses timestamp in nanoseconds,
+/// byte size and filesystem identity: a same-mtime overwrite with new size or
+/// a replacement inode is detected. Directory entries are intentionally ignored
+/// (as in the previous snapshot). A missing snapshot is not evidence of absence.
+struct R20WorkspaceChangeSet: Equatable, Sendable {
+    let changed: Set<String>
+    let removed: Set<String>
+    let isComplete: Bool
+
+    static func compare(before: R20WorkspaceScanSnapshot,
+                        after: R20WorkspaceScanSnapshot) -> R20WorkspaceChangeSet {
+        guard before.generation == after.generation else {
+            return R20WorkspaceChangeSet(changed: [], removed: [], isComplete: false)
+        }
+        guard before.isComplete, after.isComplete else {
+            return R20WorkspaceChangeSet(changed: [], removed: [], isComplete: false)
+        }
+        var changed = Set<String>()
+        var removed = Set<String>()
+        for (path, old) in before.items {
+            guard let new = after.items[path] else { removed.insert(path); continue }
+            if old.modifiedNs != new.modifiedNs || old.size != new.size || old.fileID != new.fileID {
+                changed.insert(path)
+            }
+        }
+        for path in after.items.keys where before.items[path] == nil {
+            changed.insert(path)
+        }
+        return R20WorkspaceChangeSet(changed: changed, removed: removed, isComplete: true)
+    }
+}

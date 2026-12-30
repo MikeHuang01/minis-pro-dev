@@ -674,7 +674,20 @@ extension AIChatViewModel {
             // log line after it reports what this command compiled and how
             // much of it came from AOT images.
             let aojitToken = await AOJITShellStats.begin()
-            let preSnapshot = snapshotMinisFiles()
+            // R20 S05: capture immutable identity + root, then scan off-main.
+            // No other conversation's directory is ever traversed. An incomplete
+            // or cancelled scan is deliberately not treated as "no changes".
+            // Resolve the immutable owner-scoped root before capture. Never use
+            // a cached host path from a previously selected conversation.
+            let workspaceRoot = await resolveMinisPath(Self.minisLinuxBaseDir).map { $0.resolvingSymlinksInPath() }
+            let workspaceOwnerID = helperConfig?.parentSessionId ?? sessionId ?? ""
+            let workspaceGeneration = SessionGenerationStore.shared.current(
+                domain: .persistent, id: workspaceOwnerID).generation
+            var preSnapshot: R20WorkspaceScanSnapshot? = nil
+            if let root = workspaceRoot {
+                preSnapshot = await Self.scanMinisFiles(root: root, generation: workspaceGeneration,
+                                                        alreadyResolved: true)
+            }
             let result: CommandResult
             do {
                 var lineBuffer: [String] = []
@@ -816,26 +829,42 @@ extension AIChatViewModel {
             }
             toolSuccess = result.exitCode == 0
 
-            // Scan for new/modified files under /var/minis/
-            let postSnapshot = snapshotMinisFiles()
-            let newOrModified = postSnapshot.filter { key, date in
-                preSnapshot[key] == nil || preSnapshot[key]! < date
+            // Compare the bounded off-main metadata snapshots. Missing/partial
+            // metadata is explicit, never mislabelled as an empty change set.
+            var postSnapshot: R20WorkspaceScanSnapshot? = nil
+            if let root = workspaceRoot {
+                postSnapshot = await Self.scanMinisFiles(root: root, generation: workspaceGeneration,
+                                                         alreadyResolved: true)
             }
-            if !newOrModified.isEmpty {
-                for (path, _) in newOrModified {
+            let changeSet: R20WorkspaceChangeSet? = {
+                guard let pre = preSnapshot, let post = postSnapshot else { return nil }
+                return R20WorkspaceChangeSet.compare(before: pre, after: post)
+            }()
+            if let changeSet, changeSet.isComplete, !changeSet.changed.isEmpty {
+                let newOrModified = changeSet.changed
+                for relative in newOrModified {
+                    let path = Self.minisLinuxBaseDir + "/" + relative
+                    guard let hostURL = workspaceRoot?.appendingPathComponent(relative) else { continue }
                     var isDir: ObjCBool = false
-                    if let hostURL = resolveHostPath(path) {
-                        FileManager.default.fileExists(atPath: hostURL.path, isDirectory: &isDir)
+                    if FileManager.default.fileExists(atPath: hostURL.path, isDirectory: &isDir), !isDir.boolValue {
+                        ensureParentDirsInMetaDB(for: path)
+                        ensureFakefsMetadata(for: path, isDirectory: false)
                     }
-                    ensureParentDirsInMetaDB(for: path)
-                    ensureFakefsMetadata(for: path, isDirectory: isDir.boolValue)
                 }
                 toolOutput += "\n\n[minis] New/modified files:"
-                for path in newOrModified.keys.sorted() {
+                for relative in newOrModified.sorted() {
+                    let path = Self.minisLinuxBaseDir + "/" + relative
                     if let url = linuxPathToMinisURL(path) {
                         toolOutput += "\n  \(url)"
                     }
                 }
+            }
+
+            if workspaceRoot == nil || changeSet == nil || changeSet?.isComplete == false {
+                // R20 S05: make a failed/capped/expired metadata walk visible.
+                // Missing metadata must never be presented as "no files changed".
+                ctLogger.warning("[FileScan] incomplete shell file-change snapshot; query metadata skipped")
+                toolOutput += "\n\n[minis] File change scan incomplete; new or modified files may be missing."
             }
 
             let (redactedOut, redactHits) = EnvVarRedactor.redactIfEnabled(toolOutput)

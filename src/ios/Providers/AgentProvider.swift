@@ -319,9 +319,9 @@ enum AgentStreamEvent: @unchecked Sendable {
     case textDelta(String)
     /// Tool input update (for streaming JSON preview).
     /// `accumulated` is the full JSON so far, `name` is the tool name.
-    case toolInputDelta(name: String, accumulated: String)
+    case toolInputDelta(id: String?, name: String, accumulated: String, slot: String? = nil)
     /// Tool call completed with final parsed arguments.
-    case toolCallComplete(id: String, name: String, args: [String: Any], metadata: ToolCallMetadata?)
+    case toolCallComplete(id: String, name: String, args: [String: Any], metadata: ToolCallMetadata?, slot: String? = nil)
     /// [T-stream-request-trace] First event emitted by the common provider
     /// wrapper. It contains an opaque random request ID only (never session
     /// contents, prompt text, tool parameters, or credentials) and is consumed
@@ -353,7 +353,7 @@ enum AgentStreamEvent: @unchecked Sendable {
 
 enum AgentBlockStart: Sendable {
     case text
-    case toolUse(id: String, name: String)
+    case toolUse(id: String, name: String, slot: String? = nil)
 }
 
 enum AgentStopReason: Sendable {

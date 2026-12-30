@@ -36,6 +36,9 @@ struct MicButton: View {
     /// True while inline voice mode is active — the button flips to a "T" glyph
     /// that switches back to text input.
     var isVoiceActive: Bool = false
+    /// Injectable wall clock for deterministic gesture timeout tests. Production
+    /// uses the reference-date clock; tests can advance it without sleeping.
+    var now: () -> TimeInterval = { Date().timeIntervalSinceReferenceDate }
     /// Press feedback for the custom-gesture button.
     @State private var micPressed = false
     @State private var press = VoicePressGesture()
@@ -57,7 +60,7 @@ struct MicButton: View {
     }
 
     private func finishTouch(_ value: DragGesture.Value) {
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = self.now()
         let end = press.ended(VoicePressSample(location: point(value.location),
                                                startedAt: value.time.timeIntervalSinceReferenceDate,
                                                now: now,
@@ -109,7 +112,7 @@ struct MicButton: View {
                         } else {
                             _ = press.changed(VoicePressSample(location: location,
                                                                startedAt: value.time.timeIntervalSinceReferenceDate,
-                                                               now: Date().timeIntervalSinceReferenceDate,
+                                                                now: self.now(),
                                                                origin: origin))
                             micPressed = press.isPressing
                         }

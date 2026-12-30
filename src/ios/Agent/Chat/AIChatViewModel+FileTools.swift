@@ -58,44 +58,118 @@ extension AIChatViewModel {
         )
     }
 
-    /// Snapshot all files under /var/minis/ with their modification dates.
-    func snapshotMinisFiles() -> [String: Date] {
-        let fm = FileManager.default
-        guard let hostBase = resolveHostPath(Self.minisLinuxBaseDir) else { return [:] }
-        guard fm.fileExists(atPath: hostBase.path) else { return [:] }
-        // Resolve symlinks (e.g. /var → /private/var) so path prefix stripping works reliably.
-        let resolvedBase = hostBase.resolvingSymlinksInPath().path
-
-        // Collect file URLs first in an autoreleasepool, then process.
-        // FileManager.enumerator can encounter stale entries when iSH modifies
-        // the filesystem concurrently — guard against nil / invalid URLs.
-        var fileURLs: [URL] = []
-        autoreleasepool {
-            guard let enumerator = fm.enumerator(at: hostBase,
-                                                 includingPropertiesForKeys: [.contentModificationDateKey],
-                                                 options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
-            while let obj = enumerator.nextObject() {
-                guard let fileURL = obj as? URL else { continue }
-                fileURLs.append(fileURL)
+    /// R20 S05: resolve the root once on the actor, then walk that immutable
+    /// root on a utility worker. The old synchronous `FileManager.enumerator`
+    /// ran on MainActor for every shell turn. This bounded scan does not
+    /// follow symbolic links; unreadable, cancelled or capped walks return
+    /// `.isComplete == false`, never an empty "no files changed" answer.
+    nonisolated static func scanMinisFiles(root: URL, generation: UInt64,
+                                           budget: R20WorkspaceScanBudget = .default,
+                                           alreadyResolved: Bool = false) async -> R20WorkspaceScanSnapshot {
+        let worker = Task.detached(priority: .utility) { () -> R20WorkspaceScanSnapshot in
+            if Task.isCancelled {
+                return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                reason: "cancelled")
             }
-        }
-
-        var result: [String: Date] = [:]
-        result.reserveCapacity(fileURLs.count)
-        for fileURL in fileURLs {
-            autoreleasepool {
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir) else { return }
-                if isDir.boolValue { return }
-
-                let resolvedFile = fileURL.resolvingSymlinksInPath().path
-                let relativePath = resolvedFile.replacingOccurrences(of: resolvedBase, with: "")
-                let linuxPath = Self.minisLinuxBaseDir + relativePath
-                let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date.distantPast
-                result[linuxPath] = modDate
+            let fm = FileManager.default
+            let resolvedRoot = alreadyResolved ? root : root.resolvingSymlinksInPath()
+            let rootPath = resolvedRoot.standardizedFileURL.path
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: rootPath, isDirectory: &isDirectory), isDirectory.boolValue else {
+                return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                reason: "root-unavailable")
             }
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey,
+                                          .isSymbolicLinkKey, .contentModificationDateKey,
+                                          .fileSizeKey, .fileResourceIdentifierKey]
+            var traversalFailed = false
+            guard let enumerator = fm.enumerator(at: resolvedRoot,
+                                                  includingPropertiesForKeys: keys,
+                                                  options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                                  errorHandler: { _, _ in
+                traversalFailed = true
+                return false
+            }) else {
+                return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                reason: "enumerator-unavailable")
+            }
+            var items: [String: R20WorkspaceScanSnapshot.Item] = [:]
+            var observed = 0
+            while let any = enumerator.nextObject() {
+                // Foundation's errorHandler stops enumeration on the first
+                // unreadable child. Treat that as incomplete, not a success
+                // with the remaining subtree silently missing.
+                if traversalFailed {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "child-unreadable")
+                }
+                if Task.isCancelled {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "cancelled")
+                }
+                guard let fileURL = any as? URL else {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "unexpected-entry")
+                }
+                observed += 1
+                guard observed <= budget.maxEntries else {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "entry-limit", truncated: true)
+                }
+                if enumerator.level > budget.maxDepth {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "depth-limit", truncated: true)
+                }
+                let values: URLResourceValues
+                do {
+                    values = try fileURL.resourceValues(forKeys: Set(keys))
+                } catch {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "metadata-unreadable")
+                }
+                if values.isSymbolicLink == true { continue }
+                guard values.isDirectory != true else { continue }
+                guard values.isRegularFile == true else {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "kind-unknown")
+                }
+                let path = fileURL.standardizedFileURL.path
+                guard path.hasPrefix(prefix) else {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "escaped-root")
+                }
+                let relative = String(path.dropFirst(prefix.count))
+                guard !relative.isEmpty else {
+                    return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                    reason: "invalid-relative-path")
+                }
+                let mod = values.contentModificationDate ?? Date.distantPast
+                let ns = Int64(mod.timeIntervalSince1970 * 1_000_000_000)
+                let fileID = values.fileResourceIdentifier.map { String(describing: $0) }
+                items[relative] = R20WorkspaceScanSnapshot.Item(
+                    relativePath: relative,
+                    size: Int64(values.fileSize ?? 0),
+                    modifiedNs: ns,
+                    fileID: fileID
+                )
+            }
+            if traversalFailed {
+                return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                reason: "child-unreadable")
+            }
+            if Task.isCancelled {
+                return R20WorkspaceScanSnapshot(generation: generation, isComplete: false,
+                                                reason: "cancelled")
+            }
+            return R20WorkspaceScanSnapshot(generation: generation, items: items,
+                                            isComplete: true, reason: nil, truncated: false)
         }
-        return result
+        return await withTaskCancellationHandler(operation: {
+            await worker.value
+        }, onCancel: {
+            worker.cancel()
+        })
     }
 
     /// Resolve a minis:// URL string to a host filesystem URL.

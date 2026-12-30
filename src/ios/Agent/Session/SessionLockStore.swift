@@ -119,7 +119,8 @@ final class SessionLockStore: ObservableObject {
     // MARK: - Lock state queries
 
     func isLocked(_ sessionId: String) -> Bool {
-        lockedSessionIds.contains(sessionId)
+        guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return false }
+        return lockedSessionIds.contains(sessionId)
     }
 
     /// True when the user has unlocked this session AND the idle timeout
@@ -157,7 +158,7 @@ final class SessionLockStore: ObservableObject {
 
     /// Lock a session. Idempotent.
     func lock(_ sessionId: String) {
-        guard !sessionId.isEmpty else { return }
+        guard !sessionId.isEmpty, !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return }
         if lockedSessionIds.insert(sessionId).inserted {
             unlockedAt.removeValue(forKey: sessionId)
             persistLocked()
@@ -167,6 +168,7 @@ final class SessionLockStore: ObservableObject {
     /// Permanently unlock a session (removes it from the locked set).
     /// The caller must have already cleared the biometric prompt.
     func unlockPermanently(_ sessionId: String) {
+        guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return }
         if lockedSessionIds.remove(sessionId) != nil {
             unlockedAt.removeValue(forKey: sessionId)
             persistLocked()
@@ -176,6 +178,7 @@ final class SessionLockStore: ObservableObject {
     /// Note a successful biometric unlock — keeps the session in the
     /// locked set but starts the idle-reset clock.
     func noteUnlock(_ sessionId: String) {
+        guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return }
         guard isLocked(sessionId) else { return }
         unlockedAt[sessionId] = Date()
         // Must publish so every observer of `isVisuallyLocked(_:)` (list

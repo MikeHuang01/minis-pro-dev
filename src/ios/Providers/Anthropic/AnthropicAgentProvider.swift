@@ -284,6 +284,7 @@ final class AnthropicAgentProvider: AgentProvider {
                 // payloads), turning a 50KB Edit's old_string into ~25MB of
                 // memcpy at the provider layer alone.
                 var currentToolId: String?
+                var currentToolSlot: String?
                 var currentToolName: String?
                 var currentToolJsonChunks: [String] = []
                 var currentToolJsonByteCount: Int = 0
@@ -323,6 +324,7 @@ final class AnthropicAgentProvider: AgentProvider {
                                     // emitting unique ids for parallel calls.
                                     logger.info("[AnthropicStream] contentBlockStart tool_use raw_id=\(block.id ?? "<NIL→\(id)>") name=\(name) index=\(response.index ?? -1)")
                                     currentToolId = id
+                                    currentToolSlot = "anthropic:\(response.index ?? -1)"
                                     currentToolName = name
                                     currentToolJsonChunks.removeAll(keepingCapacity: true)
                                     currentToolJsonByteCount = 0
@@ -330,7 +332,7 @@ final class AnthropicAgentProvider: AgentProvider {
                                     lastToolJoinedAtCount = 0
                                     lastToolYieldAt = .distantPast
                                     isThinkingBlock = false
-                                    continuation.yield(.contentBlockStart(.toolUse(id: id, name: name)))
+                                    continuation.yield(.contentBlockStart(.toolUse(id: id, name: name, slot: currentToolSlot)))
                                 } else if block.type == "thinking" {
                                     isThinkingBlock = true
                                 } else if block.type == "text" {
@@ -359,7 +361,7 @@ final class AnthropicAgentProvider: AgentProvider {
                                         let now = Date()
                                         if now.timeIntervalSince(lastToolYieldAt) >= toolYieldInterval {
                                             lastToolYieldAt = now
-                                            continuation.yield(.toolInputDelta(name: name, accumulated: currentToolJsonJoined()))
+                                            continuation.yield(.toolInputDelta(id: currentToolId, name: name, accumulated: currentToolJsonJoined(), slot: currentToolSlot))
                                         }
                                     }
                                 }
@@ -382,9 +384,10 @@ final class AnthropicAgentProvider: AgentProvider {
                                     AppLogger(category: "ToolArgsProbe").warning("[ToolArgsProbe] EMPTY ARGS source=anthropic.contentBlockStop model=\(self.model.id) tool=\(toolName) id=\(toolId) bytes=\(utf8Bytes) chunks=\(currentToolJsonChunks.count) trimmedEmpty=\(trimmed.isEmpty ? 1 : 0) literalEmptyObj=\(trimmed == "{}" ? 1 : 0) parseOk=\(parseOk ? 1 : 0) hex80=\(hexPreview) raw=<<<\(finalJson)>>>")
                                 }
                                 continuation.yield(.toolCallComplete(
-                                    id: toolId, name: toolName, args: args, metadata: nil
+                                    id: toolId, name: toolName, args: args, metadata: nil, slot: currentToolSlot
                                 ))
                                 currentToolId = nil
+                                currentToolSlot = nil
                                 currentToolName = nil
                                 currentToolJsonChunks.removeAll(keepingCapacity: true)
                                 currentToolJsonByteCount = 0

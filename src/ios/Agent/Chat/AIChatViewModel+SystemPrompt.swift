@@ -445,7 +445,10 @@ extension AIChatViewModel {
     /// still contains (or still lacks) the switched file.
     var systemPromptFreezeKey: String? {
         guard let sid = helperConfig?.parentSessionId ?? sessionId else { return nil }
+        let globalGate = ((UserDefaults.standard.object(forKey: "memory.global.enabled") as? Bool) ?? true) ? "on" : "off"
         let gate = sid + (memoryEnabled ? "|mem-on" : "|mem-off")
+            + "|mem-rev-\(r20UnifiedMemoryRevision)"
+            + "|global-\(globalGate)"
             + "|minisdev-\(MinisDevEnvironmentInstaller.agentCapabilityRevision())"
         // Default (nothing switched off) keeps the exact pre-existing key.
         let selection = MemoryInjectionPolicy.signature(sessionId: memoryScopeID)

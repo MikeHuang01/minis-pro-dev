@@ -195,6 +195,67 @@ class BoundedOutputContract(unittest.TestCase):
         self.assertEqual(b"a\r\nb".replace(b"\r\n", b"\n"), b"a\nb")
 
 
+class SnapshotAndResourceContract(unittest.TestCase):
+    def test_workspace_scan_contract_is_bounded_and_offmain(self):
+        tools = (IOS / "Agent" / "Chat" / "AIChatViewModel+FileTools.swift").read_text(encoding="utf-8")
+        calls = (IOS / "Agent" / "Chat" / "AIChatViewModel+ConcurrentTools.swift").read_text(encoding="utf-8")
+        src = (SYSTEM / "BoundedShellOutput.swift").read_text(encoding="utf-8")
+        self.assertIn("struct R20WorkspaceScanSnapshot", src)
+        self.assertIn("struct R20WorkspaceScanBudget", src)
+        self.assertIn("maxEntries: 20_000, maxDepth: 24", src)
+        self.assertIn("struct R20WorkspaceChangeSet", src)
+        self.assertIn("guard before.isComplete, after.isComplete else", src)
+        self.assertIn("old.fileID != new.fileID", src)
+        self.assertIn("nonisolated static func scanMinisFiles", tools)
+        self.assertNotIn("func snapshotMinisFiles()", tools)
+        scan = tools.split("nonisolated static func scanMinisFiles", 1)[1].split("/// Resolve a minis://", 1)[0]
+        self.assertIn("Task.detached(priority: .utility)", scan)
+        self.assertIn("guard observed <= budget.maxEntries", scan)
+        self.assertIn("if enumerator.level > budget.maxDepth", scan)
+        self.assertIn("errorHandler: { _, _ in", scan)
+        self.assertIn("if traversalFailed {", scan)
+        self.assertIn("reason: \"child-unreadable\"", scan)
+        self.assertIn("await Self.scanMinisFiles", calls)
+        self.assertIn("R20WorkspaceChangeSet.compare(before: pre, after: post)", calls)
+        self.assertIn("if let changeSet, changeSet.isComplete, !changeSet.changed.isEmpty", calls)
+        self.assertIn("File change scan incomplete", calls)
+        self.assertNotIn("preSnapshot = snapshotMinisFiles()", calls)
+        self.assertNotIn("postSnapshot = snapshotMinisFiles()", calls)
+
+    def test_workspace_metadata_change_set_detects_same_mtime_rewrite(self):
+        before = {"a": (100, 5, "inode-a"), "b": (100, 5, "inode-b"), "same": (100, 5, "inode-c")}
+        after = {"a": (100, 7, "inode-a"), "b": (100, 5, "inode-new"), "same": (100, 5, "inode-c"), "new": (100, 1, "inode-n")}
+        changed = {k for k in set(before) | set(after)
+                   if k not in before or k not in after or before[k] != after[k]}
+        self.assertEqual(changed, {"a", "b", "new"})
+        # Missing/unreadable or capped is never an empty change set.
+        def compare(old, new, before_complete=True, after_complete=True, generation=9):
+            if generation != 9 or not before_complete or not after_complete:
+                return (set(), set(), False)
+            changed = {k for k in old if k not in new or old[k] != new[k]}
+            changed |= set(new).difference(old)
+            return (changed, set(old).difference(new), True)
+        self.assertEqual(compare(before, after)[0], {"a", "b", "new"})
+        self.assertEqual(compare(before, after)[1], set())
+        self.assertEqual(compare(before, {}, True, False), (set(), set(), False))
+        self.assertEqual(compare(before, before, False, True), (set(), set(), False))
+        self.assertEqual(compare(before, before, generation=10), (set(), set(), False))
+
+    def test_termination_guards_and_bounded_ring_contract(self):
+        ex = (IOS / "iSH" / "ISHShellExecutor.m").read_text(encoding="utf-8")
+        self.assertIn("int startErr = task_start(task);", ex)
+        self.assertIn("if (startErr != 0) {", ex)
+        self.assertIn("(!isfinite(timeout) || timeout >= (double)INT64_MAX / NSEC_PER_SEC)", ex)
+        # NaN must not bypass the guard through a `timeout > 0` short-circuit;
+        # otherwise it reaches dispatch_time as DISPATCH_TIME_FOREVER.
+        self.assertNotIn("timeout > 0 && (!isfinite(timeout)", ex)
+        self.assertIn("if (ctx.result.duration == 0) ctx.result.duration = observedDuration;", ex)
+        self.assertIn("ctx.stdoutEOF && ctx.stderrEOF", ex)
+        self.assertIn("initWithHeadBytes:64 * 1024", ex)
+        self.assertNotIn("stdoutBuffer", ex)
+        self.assertNotIn("stderrBuffer", ex)
+        self.assertNotIn("stdoutBuffer", ex)
+
 class ObjCExecutorContract(unittest.TestCase):
     def test_executor_bounded_and_no_fixed_200ms_main_timer(self):
         m = (IOS / "iSH" / "ISHShellExecutor.m").read_text(encoding="utf-8")

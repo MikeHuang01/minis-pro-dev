@@ -525,6 +525,10 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     let memoryEnabled: Bool
     let speakEnabled: Bool
     let burnEnabled: Bool
+    /// Whether private-session policy permits the local workspace tools. This
+    /// is separate from `burnEnabled`: a private session may explicitly allow
+    /// ephemeral workspace UI.
+    let workspaceItemsEnabled: Bool
     let showEnhancedCacheToggle: Bool
     let enhancedCacheEnabled: Bool
     /// [T-codex-fast-mode] Shown only when the active model's provider is a
@@ -864,6 +868,12 @@ enum ChatNavMenuBarItem {
         UserDefaults.standard.object(forKey: "chat.navMenu.barItem") as? Bool ?? true
     }
     static var usesNativeSwiftUIFallback: Bool { UserDefaults.standard.bool(forKey: "chat.navMenu.nativeSwiftUI") }
+    /// Enabled by default so the overflow menu uses measured complete rows.
+    /// An explicit false value in UserDefaults preserves the original UIKit
+    /// UIMenu path as a rollback switch.
+    static var usesCustomOverlay: Bool {
+        UserDefaults.standard.object(forKey: "chat.navMenu.customOverlay") as? Bool ?? true
+    }
 }
 
 /// [T-ios-navbar-menu-baritem] Puts the chat page's "..." on the hosting

@@ -456,7 +456,7 @@ enum StreamEvent {
     case contentBlockStart(String)
     case textDelta(String)
     case thinkingDelta(String)
-    case toolInputDelta(name: String, accumulated: String)
+    case toolInputDelta(id: String?, name: String, accumulated: String, slot: String? = nil)
     case reasoningContent(String)
     case streamActivity
     case streamTrace(String)
@@ -467,15 +467,13 @@ enum StreamEvent {
     case done(String)
 }
 
-/// Mirrors AIChatViewModel.isFirstTokenEvent: real output only, payload must
-/// be non-empty; streamActivity itself is evidence of hidden real output.
 func isFirstTokenEvent(_ event: StreamEvent) -> Bool {
     switch event {
     case .textDelta(let text):
         return !text.isEmpty
     case .thinkingDelta(let text):
         return !text.isEmpty
-    case .toolInputDelta(_, let accumulated):
+    case .toolInputDelta(_, _, let accumulated, _):
         return !accumulated.isEmpty
     case .reasoningContent(let content):
         return !content.isEmpty
@@ -492,8 +490,8 @@ check("textDelta whitespace is still a real token", isFirstTokenEvent(.textDelta
 check("empty textDelta does not count", !isFirstTokenEvent(.textDelta("")))
 check("thinkingDelta with reasoning counts", isFirstTokenEvent(.thinkingDelta("Let me")))
 check("empty thinkingDelta does not count", !isFirstTokenEvent(.thinkingDelta("")))
-check("non-empty toolInputDelta counts", isFirstTokenEvent(.toolInputDelta(name: "file_read", accumulated: "{\"path\":")))
-check("empty toolInputDelta does not count", !isFirstTokenEvent(.toolInputDelta(name: "file_read", accumulated: "")))
+check("non-empty toolInputDelta counts", isFirstTokenEvent(.toolInputDelta(id: nil, name: "file_read", accumulated: "{\"path\":", slot: nil)))
+check("empty toolInputDelta does not count", !isFirstTokenEvent(.toolInputDelta(id: nil, name: "file_read", accumulated: "", slot: nil)))
 check("non-empty reasoningContent counts", isFirstTokenEvent(.reasoningContent("thought")))
 check("empty reasoningContent does not count", !isFirstTokenEvent(.reasoningContent("")))
 check("streamActivity counts (hidden real model output)", isFirstTokenEvent(.streamActivity))
@@ -574,7 +572,7 @@ let emptyFirst = FirstTokenClock(startedAt: start)
 let emptyResult = simulateStream(events: [
     (100.05, .textDelta("")),
     (100.06, .thinkingDelta("")),
-    (100.07, .toolInputDelta(name: "x", accumulated: "")),
+    (100.07, .toolInputDelta(id: nil, name: "x", accumulated: "", slot: nil)),
     (100.08, .reasoningContent("")),
     (100.42, .textDelta("x")),
 ], clock: emptyFirst)
@@ -594,8 +592,8 @@ check("thinkingDelta counts as first output", thinkResult != nil && abs(thinkRes
 let toolClock = FirstTokenClock(startedAt: start)
 let toolResult = simulateStream(events: [
     (100.01, .streamTrace("req")),
-    (100.08, .toolInputDelta(name: "shell_execute", accumulated: "")),
-    (100.21, .toolInputDelta(name: "shell_execute", accumulated: "{\"command\":")),
+    (100.08, .toolInputDelta(id: nil, name: "shell_execute", accumulated: "", slot: nil)),
+    (100.21, .toolInputDelta(id: nil, name: "shell_execute", accumulated: "{\"command\":", slot: nil)),
     (100.50, .toolCallComplete("{\"command\":\"ls\"}")),
 ], clock: toolClock)
 check("first non-empty toolInputDelta counts as first output",
@@ -768,7 +766,7 @@ check("source: classification counts textDelta / thinkingDelta only when non-emp
       sse.contains("case .textDelta(let text):\n            return !text.isEmpty")
       && sse.contains("case .thinkingDelta(let text):\n            return !text.isEmpty"))
 check("source: classification counts toolInputDelta / reasoningContent only when non-empty",
-      sse.contains("case .toolInputDelta(_, let accumulated):\n            return !accumulated.isEmpty")
+      sse.contains("case .toolInputDelta(_, _, let accumulated, _):\n            return !accumulated.isEmpty")
       && sse.contains("case .reasoningContent(let content):\n            return !content.isEmpty"))
 check("source: classification counts streamActivity (hidden real output)",
       sse.contains("case .streamActivity:\n            // [T-sse-idle-timeout] 只在服务端确实送来真实模型输出（被隐藏的\n            // 推理）而未产生其他事件时发出；keepalive / 注释 / 空块不会发。\n            return true"))

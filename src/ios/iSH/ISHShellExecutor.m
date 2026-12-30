@@ -9,6 +9,7 @@
 #import "ISHKernel.h"
 
 #include <poll.h>
+#include <math.h>
 #include <libkern/OSAtomic.h>
 #include "ish/kernel/init.h"
 #include "ish/kernel/calls.h"
@@ -703,7 +704,16 @@ static int32_t _sweptContexts = 0;
     // Get guest PID and start task
     ctx.guestPid = task->pid;
     ctx.result.pid = ctx.guestPid;
-    task_start(task);
+    int startErr = task_start(task);
+    if (startErr != 0) {
+        // R20 S04: task_start returns a positive errno, never -1. The parent's
+        // setup ends here; an unstarted task cannot be registered as a live job.
+        // Preserve existing launch settings, and report the documented failure.
+        current = saved_current;
+        [ctx cleanup];
+        NSLog(@"ISHShellExecutor: task_start failed: %d", startErr);
+        return ISHShellExecutorErrorProcessCreationFailed;
+    }
     current = saved_current;
 
     // Register context
@@ -774,7 +784,20 @@ static int32_t _sweptContexts = 0;
         return result;
     }
 
-    // Wait for completion or timeout
+    // R20 S04: reject NaN, infinity and overflowing finite values before
+    // converting seconds to dispatch nanoseconds. Such a wait must not silently
+    // become forever or turn into an invalid deadline that skips cancellation.
+    if (!isfinite(timeout) || timeout >= (double)INT64_MAX / NSEC_PER_SEC) {
+        [self killProcessGroup:pid];
+        [self finalizeTimedOutPid:pid];
+        ISHShellExecutionResult *invalidTimeout = [[ISHShellExecutionResult alloc] init];
+        invalidTimeout.exitCode = -1;
+        invalidTimeout.error = ISHShellExecutorErrorTimeout;
+        invalidTimeout.pid = pid;
+        invalidTimeout.output = @"";
+        invalidTimeout.errorOutput = @"";
+        return invalidTimeout;
+    }
     dispatch_time_t waitTime = timeout > 0
         ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))
         : DISPATCH_TIME_FOREVER;
@@ -1102,13 +1125,18 @@ static int ISHDecodeWaitStatus(int status) {
         // find the context it needed to finalise.
     }
 
-    if (ctx.didFinalize) return;
+    // R20 S04: a late exit notification must not mutate a result already
+    // published by timeout. Publish duration only while finalization is open.
+    double observedDuration = -[ctx.startTime timeIntervalSinceNow];
+    @synchronized(ctx) {
+        if (ctx.didFinalize) return;
+        if (ctx.result.duration == 0) ctx.result.duration = observedDuration;
+    }
 
     // Record duration immediately — the post-exit drain below must not be
     // counted as part of the command's runtime.
-    ctx.result.duration = -[ctx.startTime timeIntervalSinceNow];
     NSLog(@"ISHShellExecutor[exit]: pid=%d exitCode=%d (raw status=%d) duration=%.2fs total=%llu omitted=%llu bytes",
-          pid, exitCode, rawStatus, ctx.result.duration,
+          pid, exitCode, rawStatus, observedDuration,
           ctx.outputRing.bytesTotal, ctx.outputRing.bytesOmitted);
 
     // R20 S04: exit is not EOF. If both readers already drained, finalize

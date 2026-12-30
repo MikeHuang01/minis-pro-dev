@@ -174,7 +174,7 @@ check("old per-item delta-only accumulator is gone", !provider.contains("functio
 check("deltas go through the assembler and still yield toolInputDelta",
       stream.contains("case \"response.function_call_arguments.delta\":")
       && stream.contains("functionCalls.delta(")
-      && stream.contains("continuation.yield(.toolInputDelta(name: progress.name, accumulated: progress.accumulated))"))
+       && stream.contains("continuation.yield(.toolInputDelta(id: progress.id, name: progress.name, accumulated: progress.accumulated, slot: progress.slot))"))
 check("function_call_arguments.done is handled",
       stream.contains("case \"response.function_call_arguments.done\":") && stream.contains("functionCalls.argumentsDone("))
 check("output_item.done passes the item's own arguments",

@@ -73,6 +73,20 @@ extension ChatStore {
                 }
             }
         }
+        var useCount = 0, resultCount = 0
+        for row in rows {
+            for part in row.parts {
+                switch part {
+                case .toolUse: useCount += 1
+                case .toolResult: resultCount += 1
+                default: break
+                }
+            }
+        }
+        // Corrupt or partially restored histories may contain an orphan call or
+        // duplicate use/result IDs. In that case no prefix can be proven to be
+        // a closed replay boundary, so conservatively leave every row intact.
+        guard uses == results, uses.count == useCount, results.count == resultCount else { return 0 }
         var protectedIDs = Set<String>()
         let markerStmt = try? R20SQLite.prepare(db, "SELECT first_kept_message_id, boundary_message_id, last_compacted_message_id FROM compact_markers WHERE session_id = ?", operation: "archive marker anchors")
         if let markerStmt {

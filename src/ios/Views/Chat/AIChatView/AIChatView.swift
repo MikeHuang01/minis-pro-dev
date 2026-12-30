@@ -467,6 +467,10 @@ struct AIChatView: View {
     @State var r20InitializedDraft = false
     @State var showEnhancedCacheAlert = false
     @State var showTokenUsage = false
+    /// [T-chat-menu-overlay] Custom right-top menu fallback state. It lives
+    /// outside the zero-footprint toolbar host so outside taps can be captured
+    /// in the safe-area coordinate space without touching private UIKit views.
+    @State var showChatMenuOverlay = false
     // [T-ios-json-open-provider-import-prompt] A shared/opened JSON file that
     // looks like a Provider export (providerType + credentialType + models)
     // prompts the user to choose: import as a provider, or add as a chat
@@ -878,7 +882,7 @@ struct AIChatView: View {
         // .background position — the gate silently never engaged. EquatableView
         // wrapping is the only guaranteed path to ==.
         .background(
-            ChatToolbarHost(key: chatToolbarKey, showsTrailing: !ChatNavMenuBarItem.isEnabled || ChatNavMenuBarItem.usesNativeSwiftUIFallback, title: {
+            ChatToolbarHost(key: chatToolbarKey, showsTrailing: !ChatNavMenuBarItem.isEnabled || ChatNavMenuBarItem.usesNativeSwiftUIFallback || ChatNavMenuBarItem.usesCustomOverlay, title: {
                 chatNavPrincipalContent
             }, trailing: {
                 trailingMenu
@@ -888,6 +892,14 @@ struct AIChatView: View {
         // [T-ios-navbar-menu-baritem] Outside the equatable host on purpose:
         // its update pass is what refreshes the menu's action closures.
         .background(navBarMenuInstaller)
+        // [T-chat-menu-overlay] Opt-in native-style fallback. The panel is
+        // right-top anchored in the safe-area coordinate space; UIKit UIMenu
+        // remains the default path and is untouched unless this flag is set.
+        .compatOverlay(alignment: .topTrailing) {
+            if ChatNavMenuBarItem.usesCustomOverlay && showChatMenuOverlay {
+                ChatMenuOverlayPanel(menu: trailingMenuButton, isPresented: $showChatMenuOverlay)
+            }
+        }
         .sheet(item: $titlePillEditSession) { session in
             SessionEditSheet(session: session) { newTitle, newCategory in
                 Task {

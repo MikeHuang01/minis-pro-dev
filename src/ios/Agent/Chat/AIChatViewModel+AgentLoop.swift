@@ -137,6 +137,10 @@ extension AIChatViewModel {
     }
 
     private func runAgentLoopCore(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil) async throws {
+        // R20 display identity is per agent-loop invocation, not per session.
+        // This makes a retry/resume generation distinct and cancels display-only
+        // work from an earlier run without affecting the active agent task.
+        _ = beginStreamingDisplayRun(sessionHandle: r20SessionHandle)
         // REPRO-DIAG(2026-05-16): bump global round counter and emit a clear
         // BEGIN/END marker so the user can grep `ROUND \d+` to slice the log
         // by attempt. A "round" = one runAgentLoop invocation, which is
@@ -2650,6 +2654,15 @@ extension AIChatViewModel {
                 messages[msgIdx].blocks[i].cachedMarkdown = MarkdownContent(prepareMarkdownForRender(messages[msgIdx].blocks[i].content))
                 cacheAttributedString(for: messages[msgIdx].blocks[i])
             }
+        }
+
+        // [R20-memory-auto-extraction] A completed ordinary turn may request a
+        // durable-memory summary through the real provider. This is deliberately
+        // one narrow terminal hook: the extraction service re-checks the same
+        // policy/revision before committing, and cancelled/limited turns do not
+        // create a background memory request.
+        if !userDidCancel, !hitTurnLimit, !Task.isCancelled {
+            await autoExtractDailyMemory(using: provider, history: agentHistory)
         }
 
     }

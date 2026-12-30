@@ -28,7 +28,7 @@ chk("jit.c maps at region_capacity", 'map_dual(region_capacity)' in jitC and 'ma
 chk("setter declared both", 'void ish_jit_set_region_size(size_t bytes)' in jitC and 'void ish_jit_set_region_size(size_t bytes)' in jitH)
 chk("setter band", 'bytes < (1u << 20) || bytes > REGION_SIZE' in jitC)
 chk("describe real capacity", '(region_full ? region_capacity : (size_t) region_used) / 1048576.0' in jitC and '(unsigned) (region_capacity >> 20)' in jitC)
-chk("kernel clamp", 'if (mb < 16 || mb > 256) mb = 192;' in kernel)
+chk("kernel clamp", 'mb = ish_jit_clamp_region_mb(mb);' in kernel and 'return (mb < 16 || mb > 256) ? 192 : mb;' in kernel)
 chk("kernel debugger clamp", 'if (bytes > (256u << 20)) bytes = 256u << 20;' in kernel)
 chk("region ceiling", '#define REGION_SIZE (256u << 20)' in jitC
     and '_Static_assert(REGION_SIZE <= (256u << 20)' in jitC)
@@ -89,6 +89,26 @@ chk("runtime JIT card reports real use and full fallback",
     and 'let fraction = min(max(usage.usedMB / Double(usage.capacityMB), 0), 1)' in runtime_section
     and 'static let defaultRegionMB = 192' in capability
     and 'static let maxRegionMB = 256' in capability)
+chk("S02 JIT gate is fail-closed with no probe handler or longjmp recovery",
+    'static uint64_t ish_jit_probe_serviced(void) { return 0; }' in kernel
+    and 'siglongjmp(' not in kernel and 'sigsetjmp(' not in kernel
+    and 'ish_jit_install_guard(' not in kernel and 'ish_brk_probe(' not in kernel
+    and 'g_jit_selftest_active' not in kernel and 'g_expecting_jit_trap' not in kernel
+    and 'static BOOL ish_ios_self_map_selftest(void) {' in kernel)
+_self_selftest = between(kernel, 'static BOOL ish_ios_self_map_selftest(void) {', '\n}\n')
+chk("S02 self-map probe observes unavailable without executing generated memory",
+    _self_selftest.count('return NO;') == 1 and 'mmap(' not in _self_selftest and 'mprotect(' not in _self_selftest and 'fn(' not in _self_selftest)
+_jit_install = between(kernel, 'static BOOL ish_ios_install_jit_region(size_t bytes, NSString **reason) {', '\n}\n')
+chk("S02 debugger route fails closed before mapping, trapping or detaching",
+    'return NO;' in _jit_install and 'vm_remap(' not in _jit_install and 'ish_brk_jit_detach(' not in _jit_install and 'ish_brk_get_jit_mapping(' not in _jit_install)
+_jit_memo = between(kernel, '+ (BOOL)jitSelfMapAvailable {', '\n}\n')
+chk("S02 self-map capability is memoized once per process",
+    'dispatch_once(&once, ^{' in _jit_memo and _jit_memo.count('ish_ios_self_map_selftest()') == 1 and 'sigaction(' not in _jit_memo)
+chk("S02 existing crash recovery handler and non-iSH forwarding are preserved",
+    'sa.sa_sigaction = jit_crash_handler;' in kernel
+    and 'minis_crash_signal_record(sig, info, ctx, "ish-chained");' in kernel
+    and 'minis_signal_finish(sig, info, ctx);' in kernel
+    and 'jit_forward_non_ish_signal(sig, info, ctx);' in kernel)
 b = between(kernel, 'if (!ish_os_enforces_txm() && [self jitSelfMapAvailable]) {', 'return YES;')
 chk("selfmap passes size", 'ish_jit_set_region_size((size_t) mb << 20)' in b)
 chk("weak import", 'ish_jit_set_region_size(size_t bytes) __attribute__((weak_import))' in kernel)

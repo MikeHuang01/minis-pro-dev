@@ -241,6 +241,65 @@ final class R20StorageTests: XCTestCase {
         await store.closeDatabase()
     }
 
+    func testExplicitArchiveRefusesUnpairedToolHistoryAndLeavesRowsReplayable() async throws {
+        let store = ChatStore(baseURL: root.appendingPathComponent("archive-unpaired", isDirectory: true))
+        let session = try await store.createSessionChecked(modelId: "m")
+        let call = ToolUse(toolUseId: "call-1", name: "read", input: "{}", description: nil, thoughtSignature: nil)
+        var use = RawMessage(id: "use", sessionId: session.id, role: .assistant, parts: [.toolUse(call)], createdAt: now)
+        use.sortOrder = 0
+        let appended = await store.appendMessage(use)
+        XCTAssertTrue(appended)
+        let archiveCount = await store.archiveOldestTurns(sessionId: session.id, maxRows: 0)
+        let rows = await store.loadMessages(sessionId: session.id)
+        XCTAssertEqual(archiveCount, 0)
+        XCTAssertEqual(rows.map(\.id), ["use"])
+        await store.closeDatabase()
+    }
+
+    func testOrdinaryTitleFolderAndMarkerWritesRefusePrivateRootIdentity() async throws {
+        let id = UUID().uuidString
+        let privateRoot = R20StoragePaths.defaultEphemeralBase()
+            .appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: privateRoot) }
+        let store = ChatStore(baseURL: root.appendingPathComponent("write-guard-ordinary", isDirectory: true))
+        _ = try await store.createSessionChecked(modelId: "m", fixedID: id)
+        await store.updateSessionTitle(id, title: "must remain unchanged")
+        await store.setFolder("folder", forSessions: [id])
+        let marker = CompactMarker(id: "guard-marker", sessionId: id, summary: "private", firstKeptSortOrder: 0,
+                                   compactedCount: 1, createdAt: now, uiBoundarySortOrder: nil,
+                                   boundaryMessageId: nil, firstKeptMessageId: nil, lastCompactedMessageId: nil, version: 1)
+        await store.insertCompactMarker(marker)
+        let row = await store.getSession(id)
+        let markers = await store.compactMarkers(sessionId: id)
+        XCTAssertNil(row?.title)
+        XCTAssertNil(row?.folderId)
+        XCTAssertTrue(markers.isEmpty)
+        do {
+            try await store.setMemoryEnabledChecked(sessionId: id, enabled: false)
+            XCTFail("ordinary memory preference write must reject private identity")
+        } catch {}
+        await store.closeDatabase()
+    }
+
+    func testOrdinaryCreateCannotClaimPrivateRootUUID() async throws {
+        let id = UUID().uuidString
+        let privateRoot = R20StoragePaths.defaultEphemeralBase()
+            .appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: privateRoot) }
+        let store = ChatStore(baseURL: root.appendingPathComponent("create-guard-ordinary", isDirectory: true))
+        do {
+            _ = try await store.createSessionChecked(modelId: "m", fixedID: id)
+            XCTFail("ordinary create must not claim a private UUID")
+        } catch {}
+        let created = await store.getSession(id)
+        XCTAssertNil(created)
+        await store.closeDatabase()
+    }
+
     // MARK: - D5/D6 creation truth and SQLite string lifetime
 
     func testCreationFailureReturnsTypedErrorAndDoesNotInsert() async throws {
@@ -313,6 +372,43 @@ final class R20StorageTests: XCTestCase {
     }
 
     // MARK: - B3 private root isolation, expiry, cleanup
+
+    func testPrivateRootOwnershipProbeIsCaseInsensitiveAndFailsClosedForAmbiguousIDs() throws {
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        let id = UUID().uuidString
+        XCTAssertFalse(R20PrivateRootLocator.mayBelongToPrivateDomain(id: "not-a-uuid", baseURL: vault))
+        // A readable, existing namespace with no matching root is ordinary.
+        let roots = vault.appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+        try fm.createDirectory(at: roots, withIntermediateDirectories: true)
+        XCTAssertFalse(R20PrivateRootLocator.mayBelongToPrivateDomain(id: id.lowercased(), baseURL: vault))
+        let privateRoot = roots.appendingPathComponent(id, isDirectory: true)
+        try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        XCTAssertTrue(R20PrivateRootLocator.mayBelongToPrivateDomain(id: id.lowercased(), baseURL: vault))
+        XCTAssertTrue(R20PrivateRootLocator.hasRoot(id: id.lowercased(), baseURL: vault))
+
+        // A file where the roots directory should be is ambiguous and therefore
+        // cannot authorize ordinary sync/restore to proceed.
+        let brokenVault = root.appendingPathComponent("broken-vault", isDirectory: true)
+        try fm.createDirectory(at: brokenVault, withIntermediateDirectories: true)
+        try Data("not a directory".utf8).write(to: brokenVault.appendingPathComponent(R20StoragePaths.rootsFolderName))
+        XCTAssertTrue(R20PrivateRootLocator.mayBelongToPrivateDomain(id: id, baseURL: brokenVault))
+    }
+
+    func testOrdinarySQLiteSearchDoesNotReturnPrivateRootUUIDEvenWhenLegacyRowMatches() async throws {
+        let id = UUID().uuidString
+        let vault = root.appendingPathComponent("search-vault", isDirectory: true)
+        let rootURL = vault.appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        let store = ChatStore(baseURL: root.appendingPathComponent("search-ordinary", isDirectory: true))
+        let session = try await store.createSessionChecked(modelId: "m", title: "私密哨兵", fixedID: id)
+        _ = await store.appendMessage(message("search-private", session: id, order: 0, text: "私密哨兵正文", time: now))
+        let results = await store.searchSessions(query: "私密哨兵", privateRootBase: vault)
+        let stored = await store.getSession(session.id)
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertEqual(stored?.title, "私密哨兵")
+        await store.closeDatabase()
+    }
 
     func testEphemeralRootsAreSeparateAndRejectedAfterExpiryWithoutTouchingOrdinaryData() async throws {
         let ordinaryBase = root.appendingPathComponent("ordinary", isDirectory: true)

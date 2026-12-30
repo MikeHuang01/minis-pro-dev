@@ -253,6 +253,34 @@ do {
     check("reap clears ended phantom slots", reaped.pendingSlotCount == 0)
 }
 
+section("bounded tool input diagnostic snapshots")
+do {
+    var rings = BoundedToolInputPreviewRings(maximumEntries: 3, maximumBytesPerTool: 20, sampleInterval: 0.2)
+    check("first A diagnostic sample admitted", rings.append("第一份😀", for: "A", at: 0))
+    check("rapid A sample skipped before scanning snapshot", !rings.append(String(repeating: "x", count: 18) + "尾🙂", for: "A", at: 0.05))
+    check("B has independent sampling window", rings.append("B 独立内容", for: "B", at: 0.05))
+    check("A long snapshot admitted after interval", rings.append(String(repeating: "x", count: 18) + "尾🙂", for: "A", at: 0.2))
+    check("oversize snapshots retain valid UTF-8 suffix", rings.entriesByTool["A"]?.last?.hasSuffix("尾🙂") == true)
+    check("single oversize snapshot stays within byte budget", rings.entriesByTool["A"]?.count == 1 && rings.retainedBytes(for: "A") <= 20)
+    check("latest A snapshot admitted after interval", rings.append("最后", for: "A", at: 0.4))
+    check("ring remains bounded after newer snapshot", (rings.entriesByTool["A"]?.count ?? 99) <= 3)
+    check("ring bounds aggregate UTF-8 bytes", rings.retainedBytes(for: "A") <= 20)
+    check("interleaved tool IDs stay isolated", rings.entriesByTool["B"] == ["B 独立内容"])
+    check("drain returns diagnostics and releases bytes", rings.drain(for: "A").last == "最后" && rings.retainedBytes(for: "A") == 0)
+    rings.reap(keeping: ["B"])
+    check("reap removes ended tool snapshots", rings.toolCount == 1 && rings.entriesByTool["B"] != nil)
+
+    // Provider raw IDs may be rewritten to a distinct UI ID on a repeated
+    // call. The integration must use that same rewritten key at append/drain.
+    var duplicateRaw = BoundedToolInputPreviewRings(maximumEntries: 3, maximumBytesPerTool: 64, sampleInterval: 0)
+    let firstUIID = "raw"
+    let secondUIID = "raw-2"
+    _ = duplicateRaw.append("first", for: firstUIID, at: 0)
+    _ = duplicateRaw.append("second", for: secondUIID, at: 0)
+    check("duplicate raw IDs use independent rewritten UI ring keys",
+          duplicateRaw.drain(for: firstUIID) == ["first"] && duplicateRaw.drain(for: secondUIID) == ["second"])
+}
+
 section("scroll-to-top hold")
 do {
     var s = StreamingTopScrollCoordinator()

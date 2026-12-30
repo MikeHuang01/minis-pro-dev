@@ -185,6 +185,10 @@ extension ChatStore {
         privateExpiresAt: Date? = nil
     ) throws -> ChatSession {
         guard let db else { throw R20StorageError.databaseClosed }
+        if !isEphemeralStore, let fixedID,
+           R20PrivateRootLocator.mayBelongToPrivateDomain(id: fixedID) {
+            throw R20StorageError.invalidArgument("ordinary store cannot claim a private or ambiguous root id")
+        }
         if isEphemeralStore, closedForPrivateDomain { throw R20StorageError.sessionClosed }
         let now = Date()
         let id = fixedID ?? UUID().uuidString
@@ -331,6 +335,9 @@ extension ChatStore {
     /// No sync, UI or cache mutation runs unless the write transaction commits.
     func setMemoryEnabledChecked(sessionId: String, enabled: Bool) throws {
         guard let db else { throw R20StorageError.databaseClosed }
+        if !isEphemeralStore, R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) {
+            throw R20StorageError.invalidArgument("ordinary store cannot mutate private or ambiguous session identity")
+        }
         if isEphemeralStore, closedForPrivateDomain { throw R20StorageError.sessionClosed }
         var committed = false
         try R20SQLite.withImmediateTransaction(db) { db in

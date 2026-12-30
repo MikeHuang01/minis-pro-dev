@@ -347,7 +347,11 @@ final class SpeechRecognitionManager: ObservableObject {
         recognitionTask = nil
         state = .idle
 
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        // Release the audio session even if the engine was already stopped by
+        // an interruption. This is idempotent and prevents a stale recording
+        // owner from keeping the mic route active after cancel/timeout.
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func computeRMS(buffer: AVAudioPCMBuffer) -> Float {

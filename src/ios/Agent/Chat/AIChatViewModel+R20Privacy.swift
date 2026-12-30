@@ -7,7 +7,7 @@ extension AIChatViewModel {
     /// A private root exists durably but this freshly constructed VM has not
     /// been given a lease. Never let its UUID fall through to ordinary storage.
     var r20HasUnleasedPrivateRoot: Bool {
-        r20Domain == .persistent && R20PrivateRootLocator.hasRoot(id: sessionId)
+        r20Domain == .persistent && R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId)
     }
 
     var r20SessionHandle: SessionHandle {
@@ -45,8 +45,20 @@ extension AIChatViewModel {
             isEphemeral: r20WillUsePrivateStorage,
             isBurnEnabled: r20BurnEnabled,
             suppressMemoryForBurn: r20BurnRecord?.suppressMemory ?? BurnPreferences.load().suppressMemory,
-            policyRevision: r20PolicyRevision
+            // The raw session preference and R20 overlay share one revision
+            // domain for request/prompt snapshots. `setSessionMemoryEnabled`
+            // historically advanced only memoryPreferenceRevision; folding it
+            // here prevents an in-flight extraction or frozen prompt from
+            // surviving that change.
+            policyRevision: r20UnifiedMemoryRevision
         )
+    }
+
+    /// Monotonic-enough combined revision used by every memory snapshot. The
+    /// two counters are retained for their existing persistence semantics, but
+    /// no caller may treat a preference change as invisible to R20 policy.
+    var r20UnifiedMemoryRevision: UInt64 {
+        (r20PolicyRevision &* 2_147_483_647) &+ UInt64(memoryPreferenceRevision)
     }
 
     var memoryPolicySnapshot: MemoryPolicySnapshot { r20MemoryPolicy }
@@ -65,6 +77,7 @@ extension AIChatViewModel {
     var r20MemoryScopeForOverrides: String? {
         if isHelper { return helperConfig?.parentSessionId }
         guard !r20WillUsePrivateStorage else { return nil }
+        guard let sessionId, !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return nil }
         return sessionId
     }
 

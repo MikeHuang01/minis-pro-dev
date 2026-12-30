@@ -12,6 +12,72 @@ enum ToolPreviewThrottleClass: Equatable, Sendable {
     case standard
 }
 
+/// Diagnostic-only tail snapshots for streamed tool arguments. Full arguments
+/// remain in the protocol assembler; retained previews are bounded by count
+/// and UTF-8 bytes per tool ID.
+struct BoundedToolInputPreviewRings {
+    private(set) var entriesByTool: [String: [String]] = [:]
+    private var bytesByTool: [String: Int] = [:]
+    private var nextSampleAt: [String: TimeInterval] = [:]
+    let maximumEntries: Int
+    let maximumBytesPerTool: Int
+    let sampleInterval: TimeInterval
+
+    init(maximumEntries: Int = 10, maximumBytesPerTool: Int = 64 * 1024,
+         sampleInterval: TimeInterval = 0.2) {
+        self.maximumEntries = max(1, maximumEntries)
+        self.maximumBytesPerTool = max(0, maximumBytesPerTool)
+        self.sampleInterval = max(0, sampleInterval)
+    }
+
+    var toolCount: Int { entriesByTool.count }
+    func retainedBytes(for toolID: String) -> Int { bytesByTool[toolID, default: 0] }
+
+    @discardableResult
+    mutating func append(_ accumulated: String, for toolID: String,
+                         at now: TimeInterval, force: Bool = false) -> Bool {
+        guard maximumBytesPerTool > 0 else { return false }
+        if !force, now < nextSampleAt[toolID, default: -.greatestFiniteMagnitude] { return false }
+        nextSampleAt[toolID] = now + sampleInterval
+        let entry = Self.utf8Suffix(accumulated, maximumBytes: maximumBytesPerTool)
+        var entries = entriesByTool[toolID, default: []]
+        var byteCount = bytesByTool[toolID, default: 0]
+        entries.append(entry)
+        byteCount += entry.utf8.count
+        while entries.count > maximumEntries || byteCount > maximumBytesPerTool {
+            byteCount -= entries.removeFirst().utf8.count
+        }
+        entriesByTool[toolID] = entries
+        bytesByTool[toolID] = byteCount
+        return true
+    }
+
+    mutating func drain(for toolID: String) -> [String] {
+        bytesByTool.removeValue(forKey: toolID)
+        nextSampleAt.removeValue(forKey: toolID)
+        return entriesByTool.removeValue(forKey: toolID) ?? []
+    }
+
+    mutating func reap(keeping activeToolIDs: Set<String>) {
+        entriesByTool = entriesByTool.filter { activeToolIDs.contains($0.key) }
+        bytesByTool = bytesByTool.filter { activeToolIDs.contains($0.key) }
+        nextSampleAt = nextSampleAt.filter { activeToolIDs.contains($0.key) }
+    }
+
+    private static func utf8Suffix(_ value: String, maximumBytes: Int) -> String {
+        guard value.utf8.count > maximumBytes else { return value }
+        var suffix: [Unicode.Scalar] = []
+        var used = 0
+        for scalar in value.unicodeScalars.reversed() {
+            let count = scalar.utf8.count
+            guard used + count <= maximumBytes else { break }
+            suffix.append(scalar)
+            used += count
+        }
+        return String(String.UnicodeScalarView(suffix.reversed()))
+    }
+}
+
 struct ToolPreviewFrameConfiguration: Equatable, Sendable {
     var fileMutationInterval: TimeInterval = 1.0
     var standardInterval: TimeInterval = 0.2

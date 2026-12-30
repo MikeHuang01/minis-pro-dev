@@ -47,6 +47,9 @@ enum MemoryInjectionPolicy {
     @discardableResult
     static func setInjectionEnabled(_ enabled: Bool, fileName: String, sessionId: String? = nil, defaults: UserDefaults = .standard) -> Bool {
         guard !fileName.isEmpty, sessionId != "", sessionId != nil || fileName != soulFileName else { return false }
+        // Per-session UserDefaults overrides are persistent side-channel state;
+        // private session IDs must never be written there.
+        if let sessionId, R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) { return false }
         let storageKey = sessionId.map { key($0) } ?? disabledFilesDefaultsKey
         var disabled = Set(defaults.stringArray(forKey: storageKey) ?? [])
         let changed: Bool
@@ -63,17 +66,20 @@ enum MemoryInjectionPolicy {
     }
 
     static func hasSessionOverrides(sessionId: String, defaults: UserDefaults = .standard) -> Bool {
-        !sessionId.isEmpty && !(defaults.stringArray(forKey: key(sessionId)) ?? []).isEmpty
+        !sessionId.isEmpty && !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId)
+            && !(defaults.stringArray(forKey: key(sessionId)) ?? []).isEmpty
     }
 
     static func resetSessionOverrides(sessionId: String, defaults: UserDefaults = .standard) {
-        guard !sessionId.isEmpty, defaults.object(forKey: key(sessionId)) != nil else { return }
+        guard !sessionId.isEmpty, !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId),
+              defaults.object(forKey: key(sessionId)) != nil else { return }
         defaults.removeObject(forKey: key(sessionId))
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     static func moveDraftOverrides(from draftID: String, to sessionID: String, defaults: UserDefaults = .standard) {
         guard draftID.hasPrefix("draft:"), !sessionID.isEmpty, draftID != sessionID,
+              !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionID),
               let saved = defaults.stringArray(forKey: key(draftID)) else { return }
         let current = Set(defaults.stringArray(forKey: key(sessionID)) ?? [])
         defaults.set(current.union(saved).sorted(), forKey: key(sessionID))
@@ -155,6 +161,60 @@ enum MemoryInjectionPolicy {
 extension AIChatViewModel {
 
     // MARK: - Memory Tools
+
+    /// Extract durable notes after a completed ordinary turn through the same
+    /// provider route as the agent loop. The policy/revision snapshot is frozen
+    /// before the request and checked again by `extractAndCommit`, so disabling
+    /// memory while the model is responding cannot produce a late write.
+    func autoExtractDailyMemory(using provider: any AgentProvider,
+                                history: [AgentMessage]) async {
+        let policy = memoryPolicySnapshot
+        guard policy.longTermWriteEnabled, !r20WillUsePrivateStorage, !isHelper,
+              let handle = Optional(r20SessionHandle), let sid = sessionId else { return }
+        let revision = r20UnifiedMemoryRevision
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let dateKey = formatter.string(from: Date())
+        let transcript = Self.memoryExtractionTranscript(history)
+        guard !transcript.isEmpty else { return }
+        let destination = Self.minisMemoryPersistentDir.appendingPathComponent(dateKey + ".md")
+        let transport = R20AgentProviderMemoryTransport(provider: provider, maxTokens: 800)
+        do {
+            let changed = try await R20DailyMemoryExtraction.extractAndCommit(
+                dateKey: dateKey, transcript: transcript, transport: transport,
+                destination: destination,
+                canUseMemory: { [weak self] in
+                    guard let self else { return false }
+                    return !Task.isCancelled && self.sessionId == sid
+                        && self.memoryPolicySnapshot == policy
+                        && self.r20UnifiedMemoryRevision == revision
+                        && self.r20CanCommit(handle)
+                })
+            guard changed else { return }
+            ensureFakefsMetadata(for: "\(Self.minisMemoryLinuxDir)/\(dateKey).md", isDirectory: false)
+            await ChatStore.shared.markDirty(recordType: "MemoryDailyV2", recordId: dateKey)
+            NotificationCenter.default.post(name: .memoryFilesDidChange, object: nil)
+        } catch {
+            AppLogger(category: "MemoryExtraction").warning("daily extraction skipped: \(String(describing: error))")
+        }
+    }
+
+    private nonisolated static func memoryExtractionTranscript(_ history: [AgentMessage]) -> String {
+        var result = ""
+        for message in history {
+            let role = message.role == .user ? "User" : "Assistant"
+            for part in message.parts {
+                if case .text(let text) = part, !text.isEmpty {
+                    result += "\(role): \(text)\n"
+                    if result.utf8.count >= 60_000 {
+                        return String(decoding: result.utf8.prefix(60_000), as: UTF8.self)
+                    }
+                }
+            }
+        }
+        return result
+    }
 
     /// Load full global memory content for system prompt injection.
     nonisolated static func loadGlobalMemoryFragment(sessionId: String? = nil) -> String? {

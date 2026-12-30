@@ -25,6 +25,7 @@ extension ChatStore {
 
     /// Insert a compact marker after a successful compaction.
     func insertCompactMarker(_ marker: CompactMarker) {
+        guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: marker.sessionId) else { return }
         let sql = """
             INSERT INTO compact_markers (id, session_id, summary, first_kept_sort_order, compacted_count, created_at, ui_boundary_sort_order, boundary_message_id, first_kept_message_id, last_compacted_message_id, version)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -77,6 +78,7 @@ extension ChatStore {
     /// the same code path so all columns (including legacy migrations) flow
     /// through one INSERT.
     func updateCompactMarker(_ marker: CompactMarker) {
+        guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: marker.sessionId) else { return }
         let delSql = "DELETE FROM compact_markers WHERE id = ?"
         var delStmt: OpaquePointer?
         if sqlite3_prepare_v2(db, delSql, -1, &delStmt, nil) == SQLITE_OK {
@@ -106,6 +108,7 @@ extension ChatStore {
     /// Phase A: createdAt-based UPSERT — remote newer wins, otherwise keep local.
     /// This lets newer builds propagate upgraded boundary fields to older remote markers.
     func mergeRemoteCompactMarker(_ marker: CompactMarker) {
+        guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: marker.sessionId) else { return }
         // [T-icloud-record-delete-resurrection] A marker we just deleted
         // locally (revertCompact) coming back via fetchRecentV2 before the
         // cloud delete lands must not be re-inserted. Markers are immutable,

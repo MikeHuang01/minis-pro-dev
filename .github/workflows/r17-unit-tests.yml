@@ -176,6 +176,7 @@ jobs:
             -only-testing:MinisTests/ContextPolicyTests \
             -only-testing:MinisTests/R20DisplayTests \
             -only-testing:MinisTests/R20InteractionTests \
+            -only-testing:MinisTests/R20DailyMemoryExtractionTests \
             -only-testing:MinisTests/R20MemoryContractTests \
             -only-testing:MinisTests/R20StorageTests \
             -only-testing:MinisTests/R20ToolsRuntimeTests \

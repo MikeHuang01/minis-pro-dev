@@ -155,16 +155,17 @@ let project = source("Minis.xcodeproj/project.pbxproj")
 check("kernel boots the engine from the existing acceleration mode key",
       kernel.contains("stringForKey:@\"agent.linux.acceleration.mode\"")
       && kernel.contains("setenv(\"ISH_JIT\", jitPref ? \"1\" : \"0\", 1)"))
-check("installer prefers self-mapping, then the debugger",
+check("installer presents self-mapping before the fail-closed debugger route",
       idx(kernel, "ish_os_enforces_txm() && [self jitSelfMapAvailable]")
       < idx(kernel, "ish_ios_install_jit_region((size_t)mb << 20, &reason)")
       && kernel.contains("ish_os_enforces_txm() && [self jitSelfMapAvailable]"))
-check("installer refuses to trap without CS_DEBUGGED",
-      kernel.contains("if (!ish_cs_debugged()) {")
-      && kernel.contains("no debugger attached (CS_DEBUGGED clear)"))
-check("installer refuses to trap without a servicer",
-      kernel.contains("if (!atomic_load(&g_jit_trap_servicer_expected)) {")
-      && kernel.contains("nothing will answer JIT traps"))
+check("S02 debugs no unowned trap recovery; both generated-code routes fail closed",
+      kernel.contains("static BOOL ish_ios_self_map_selftest(void) {\n    // R20 S02:")
+      && kernel.contains("return NO;")
+      && kernel.contains("static uint64_t ish_jit_probe_serviced(void) { return 0; }")
+      && !kernel.contains("sigsetjmp(") && !kernel.contains("siglongjmp(")
+      && !kernel.contains("g_jit_selftest_active") && !kernel.contains("g_expecting_jit_trap")
+      && kernel.contains("minis_crash_signal_record(sig, info, ctx, \"ish-chained\");"))
 check("the section writes the same key the kernel reads",
       section.contains("@AppStorage(LinuxAcceleration.modeKey) private var mode")
       && section.contains("mode = LinuxAcceleration.jit")
@@ -314,7 +315,8 @@ check("a region allocation reserves code and trampolines together and cannot ove
       && jitC.contains("off > region_capacity - code_rounded - extra_bytes")
       && jitC.contains("extra_bytes > region_capacity - code_rounded"))
 check("the kernel clamps agent.jit.regionMB to 16...256, default 192, before either route",
-      kernel.contains("if (mb < 16 || mb > 256) mb = 192;")
+      kernel.contains("mb = ish_jit_clamp_region_mb(mb);")
+      && kernel.contains("return (mb < 16 || mb > 256) ? 192 : mb;")
       && kernel.contains("if (bytes > (256u << 20)) bytes = 256u << 20;"))
 check("capability constants mirror the 16...256 range, 192 default and 16 step",
       capability.contains("static let minRegionMB = 16")

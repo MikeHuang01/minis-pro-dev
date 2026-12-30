@@ -1053,92 +1053,26 @@ static void install_jit_crash_handler(void) {
 
 #pragma mark - iOS JIT substrate
 
-// [T-ios-jit-substrate] On iOS 26/27 an app cannot make its own executable
-// memory: TXM enforces W^X, and `dynamic-codesigning` is only honoured for
-// platform binaries (TrollStore / jailbroken devices). The route that also
-// works on a normally-sideloaded build is a debugger attached to this process
-// (StikDebug, or the built-in StikJIT helper Husk uses): it allocates an RX
-// region for us and writes one byte into every 16 KiB page through the
-// debugger, after which the app may make its own writable alias of the same
-// physical pages and emit code there. Split W^X, exactly what
-// asbestos/guest-arm64/jit.c's dual_map path expects.
-//
-// Wire protocol (from Husk, GPL-2.0-or-later, docs/02-jit-substrate.md):
-//   brk #0xf00d, x16 = 1, x0 = 0, x1 = bytes -> prepared RX region returned in x0
-//   brk #0xf00d, x16 = 0                     -> detach (no further allocations)
-//   brk #0x69                                -> liveness probe; non-zero = serviced
-//
-// An unserviced `brk` raises a real SIGTRAP and kills the process, so the guard
-// below steps over it (pc += 4, x0 = 0) when no debugger is attached. That is
-// what makes "no debugger" a clean NO instead of a crash.
 
-static _Atomic(bool) g_expecting_jit_trap;
-static _Atomic(bool) g_jit_selftest_active;
-static sigjmp_buf g_jit_selftest_jmp;
-static struct sigaction g_prev_sigtrap;
-static struct sigaction g_prev_sigbus;
-static bool g_jit_guard_installed;
+// R20 S02: process-level JIT capability gate.
+//
+// Earlier revisions ran a BRK liveness probe and executed generated code while
+// SIGTRAP/SIGBUS could siglongjmp through a process-global jump buffer. There is
+// no reliable exception-owner token here: a signal on another thread, a late
+// delivery or an unrelated fault in the same window could consume it. On TXM
+// devices we therefore install no probe handler, issue no debugger traps and
+// decline generated-code JIT. Boot still reaches AOJIT or the interpreter; the
+// existing recovery handler for verified guest JIT faults and all OS
+// permissions/signing rules are left untouched.
+static _Atomic(bool) g_jit_trap_servicer_expected;
+static _Atomic(bool) g_jit_region_claimed;
 
 // Only present when libish was built with -Djit=true. Weak so a build without
 // the translator still links.
 extern void ish_jit_install_region(void *rx, void *rw, size_t bytes)
     __attribute__((weak_import));
 
-#if defined(__aarch64__)
-__attribute__((naked)) static void *ish_brk_get_jit_mapping(void *addr, size_t len) {
-    __asm__ volatile("mov x16, #1\n\tbrk #0xf00d\n\tret");
-}
-__attribute__((naked)) static void ish_brk_jit_detach(void) {
-    __asm__ volatile("mov x16, #0\n\tbrk #0xf00d\n\tret");
-}
-__attribute__((naked)) static uint64_t ish_brk_probe(void) {
-    __asm__ volatile("brk #0x69\n\tret");
-}
-#endif
-
-static void ish_jit_trap_handler(int sig, siginfo_t *info, void *uap) {
-    // A bad region must fail the self-test, not kill the app at launch.
-    if (atomic_load(&g_jit_selftest_active)) {
-        atomic_store(&g_jit_selftest_active, false);
-        siglongjmp(g_jit_selftest_jmp, 1);
-    }
-#if defined(__aarch64__)
-    if (atomic_load(&g_expecting_jit_trap)) {
-        atomic_store(&g_expecting_jit_trap, false);
-        ucontext_t *uc = (ucontext_t *)uap;
-        uc->uc_mcontext->__ss.__pc += 4;
-        uc->uc_mcontext->__ss.__x[0] = 0;
-        return;
-    }
-#endif
-    struct sigaction *prev = (sig == SIGTRAP) ? &g_prev_sigtrap : &g_prev_sigbus;
-    sigaction(sig, prev, NULL);
-    raise(sig);
-}
-
-static void ish_jit_install_guard(void) {
-    if (g_jit_guard_installed) return;
-    g_jit_guard_installed = true;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_flags = SA_SIGINFO;
-    sa.sa_sigaction = ish_jit_trap_handler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGTRAP, &sa, &g_prev_sigtrap);
-    sigaction(SIGBUS, &sa, &g_prev_sigbus);
-}
-
-static uint64_t ish_jit_probe_serviced(void) {
-#if defined(__aarch64__)
-    ish_jit_install_guard();
-    atomic_store(&g_expecting_jit_trap, true);
-    uint64_t v = ish_brk_probe();
-    atomic_store(&g_expecting_jit_trap, false);
-    return v;
-#else
-    return 0;
-#endif
-}
+static uint64_t ish_jit_probe_serviced(void) { return 0; } // ownership unavailable
 
 // [T-jit-husk-parity] Code-signing status via csops(CS_OPS_STATUS). Reading
 // CS_DEBUGGED asks "is a debugger attached" without executing anything; the
@@ -1161,96 +1095,21 @@ static BOOL ish_os_enforces_txm(void) {
     return [[NSProcessInfo processInfo] operatingSystemVersion].majorVersion >= 26;
 }
 
-// [T-jit-husk-parity] Set from Swift: StikDebug is installed, i.e. the attached
-// debugger (if any) runs the trap-servicing script. A brk issued to a debugger
-// that does not answer it stops the whole process for good (TrollStore's
-// enable-jit attaches for ~100 ms and services nothing; LiveContainer marks
-// apps debugged and answers no brk).
-static _Atomic(bool) g_jit_trap_servicer_expected;
-static _Atomic(bool) g_jit_region_claimed;
-
 // Install a prepared region into libish. Returns NO (with a reason) when the
 // device offers no route; the caller must treat that as "run gadgets".
 static BOOL ish_ios_install_jit_region(size_t bytes, NSString **reason) {
-#if !defined(__aarch64__)
-    if (reason) *reason = @"JIT substrate requires arm64";
-    return NO;
-#else
-    if (ish_jit_install_region == NULL) {
-        if (reason) *reason = @"libish was built without -Djit=true";
-        return NO;
-    }
-    if (bytes < (16u << 20)) bytes = 16u << 20;
     if (bytes > (256u << 20)) bytes = 256u << 20;
+    (void)bytes;
+    // R20 S02: no trap, generated-code call, debugger mapping request, signal
+    // handler install, or fallback to a weaker probe. The existing crash chain
+    // stays authoritative; AOJIT/interpreter and all permissions are untouched.
+    if (reason) *reason = @"generated-code JIT is disabled by the process safety gate; using AOJIT or interpreter";
+    return NO;
+}
 
-    // [T-jit-husk-parity] Never trap without a debugger that runs the script.
-    if (!ish_cs_debugged()) {
-        if (reason) *reason = @"no debugger attached (CS_DEBUGGED clear)";
-        return NO;
-    }
-    if (!atomic_load(&g_jit_trap_servicer_expected)) {
-        if (reason) *reason = @"a debugger is attached but StikDebug is not installed, so nothing will answer JIT traps";
-        return NO;
-    }
-    if (ish_jit_probe_serviced() == 0) {
-        if (reason) *reason = @"no debugger is servicing JIT traps (StikDebug not attached)";
-        return NO;
-    }
-
-    void *rx = NULL;
-    for (int attempt = 0; attempt < 3 && rx == NULL; attempt++) {
-        atomic_store(&g_expecting_jit_trap, true);
-        rx = ish_brk_get_jit_mapping(NULL, bytes);
-        atomic_store(&g_expecting_jit_trap, false);
-        if (rx == NULL) usleep(50 * 1000);
-    }
-    if (rx == NULL) {
-        if (reason) *reason = @"debugger did not return an executable region";
-        return NO;
-    }
-
-    vm_address_t rw = 0;
-    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
-    kern_return_t kr = vm_remap(mach_task_self(), &rw, (vm_size_t)bytes, 0,
-                                VM_FLAGS_ANYWHERE, mach_task_self(),
-                                (vm_address_t)rx, /*copy=*/FALSE,
-                                &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) {
-        if (reason) *reason = [NSString stringWithFormat:@"vm_remap failed (%d)", (int)kr];
-        ish_brk_jit_detach();
-        return NO;
-    }
-    vm_protect(mach_task_self(), rw, (vm_size_t)bytes, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-
-    // Decisive check: a region can be returned, and the alias can succeed, while
-    // the pages were never actually prepared. Write "mov w0,#42; ret" through
-    // the RW alias and CALL it through RX. Anything but 42 means no JIT.
-    uint32_t code[2] = {0x52800540u, 0xD65F03C0u};   // mov w0, #42 ; ret
-    memcpy((void *)rw, code, sizeof(code));
-    sys_icache_invalidate((void *)rx, sizeof(code));
-    int (*fn)(void) = (int (*)(void))rx;
-    int answer = -1;
-    // Arm the guard BEFORE the jump buffer is live can't work — setjmp must
-    // return first, so the active flag is raised inside the zero branch, i.e.
-    // immediately before the call, with the buffer already valid.
-    if (sigsetjmp(g_jit_selftest_jmp, 1) == 0) {
-        atomic_store(&g_jit_selftest_active, true);
-        answer = fn();
-        atomic_store(&g_jit_selftest_active, false);
-    } else {
-        atomic_store(&g_jit_selftest_active, false);
-    }
-    if (answer != 42) {
-        if (reason) *reason = [NSString stringWithFormat:@"JIT self-test returned %d", answer];
-        ish_brk_jit_detach();
-        return NO;
-    }
-
-    ish_jit_install_region(rx, (void *)rw, bytes);
-    ish_brk_jit_detach();
-    NSLog(@"[JIT] installed %zu MiB prepared region rx=%p rw=%p", bytes >> 20, rx, (void *)rw);
-    return YES;
-#endif
+// Keep the preference clamp identical for diagnostics and future routes.
+static NSInteger ish_jit_clamp_region_mb(NSInteger mb) {
+    return (mb < 16 || mb > 256) ? 192 : mb;
 }
 
 // [T-trollstore-root] Root-execution probe. DeviceRootExecution spawns this
@@ -1265,81 +1124,10 @@ static void minis_root_probe_entry(int argc, const char **argv) {
     }
 }
 
-// [T-trollstore-jit] Executable memory WITHOUT a debugger. Mirrors libish's
-// map_dual(): RW anonymous memory, an RX alias via vm_remap, mprotect(RX). The
-// kernel refuses that mprotect unless the process carries dynamic-codesigning
-// (TrollStore / jailbreak below iOS 26), so a failure there is the normal
-// "no route" answer and the code is never executed. When it succeeds the same
-// "mov w0,#42; ret" self-test as the debugger path confirms the pages run.
-// [T-trollstore-jit] Current protection of the region containing `addr`.
-// iOS 27 answers mprotect(PROT_EXEC) on memory the process may not execute
-// with SUCCESS and silently leaves the pages r-- — jumping there is then a
-// CODESIGNING "Invalid Page" kill that no signal handler can catch (seen in
-// the field from Settings › Agent Tools). The return value of mprotect is
-// therefore never proof; the region's real protection is.
-static BOOL ish_region_is_executable(vm_address_t addr) {
-    vm_address_t address = addr;
-    vm_size_t size = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object = MACH_PORT_NULL;
-    kern_return_t kr = vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &count, &object);
-    if (kr != KERN_SUCCESS || address > addr) return NO;
-    return (info.protection & VM_PROT_EXECUTE) != 0;
-}
-
-// [T-trollstore-jit] Below iOS 26 (no TXM) a TrollStore or jailbroken process
-// can make its own executable memory. No flag is required up front: Dopamine
-// hides CS_DEBUGGED unless "Allow JIT in Apps" is on while still letting apps
-// run code they wrote (Husk, docs/02). The real gate is the region's actual
-// protection after mprotect, checked below before anything is executed. On
-// iOS 26+ only a debugger can grant executable memory, so it is never tried.
-static BOOL ish_process_may_self_map(void) {
-    return !ish_os_enforces_txm();
-}
-
-
 static BOOL ish_ios_self_map_selftest(void) {
-#if !defined(__aarch64__)
+    // R20 S02: do not execute unverified generated memory. An ownership proof
+    // is unavailable, so an explicit NO is safer than swallowing a real fault.
     return NO;
-#else
-    if (!ish_process_may_self_map()) return NO;
-    const size_t bytes = 1u << 20;
-    void *rw = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (rw == MAP_FAILED) return NO;
-    vm_address_t rx = 0;
-    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
-    kern_return_t kr = vm_remap(mach_task_self(), &rx, (vm_size_t)bytes, 0,
-                                VM_FLAGS_ANYWHERE, mach_task_self(),
-                                (vm_address_t)rw, /*copy=*/FALSE,
-                                &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) {
-        munmap(rw, bytes);
-        return NO;
-    }
-    BOOL ok = NO;
-    if (mprotect((void *)rx, bytes, PROT_READ | PROT_EXEC) == 0
-        && ish_region_is_executable(rx)) {
-        uint32_t code[2] = {0x52800540u, 0xD65F03C0u};   // mov w0, #42 ; ret
-        memcpy(rw, code, sizeof(code));
-        sys_icache_invalidate((void *)rx, sizeof(code));
-        int (*fn)(void) = (int (*)(void))rx;
-        int answer = -1;
-        ish_jit_install_guard();
-        if (sigsetjmp(g_jit_selftest_jmp, 1) == 0) {
-            atomic_store(&g_jit_selftest_active, true);
-            answer = fn();
-            atomic_store(&g_jit_selftest_active, false);
-        } else {
-            atomic_store(&g_jit_selftest_active, false);
-        }
-        ok = (answer == 42);
-    }
-    munmap((void *)rx, bytes);
-    munmap(rw, bytes);
-    return ok;
-#endif
 }
 
 @interface ISHKernel()
@@ -3458,8 +3246,8 @@ void ish_cpu_top_start(void) {
 + (BOOL)jitDebuggerAttached {
     // [T-jit-husk-parity] CS_DEBUGGED, not the brk probe: this is called from
     // view appearance and "Check again", and a brk to a debugger that does not
-    // answer it freezes the app. The probe still runs once, inside the
-    // allocator, where its answer is acted on immediately.
+    // answer it freezes the app. R20 S02 removed the probe; this is only an
+    // observer of code signing and makes no capability promise.
     return ish_cs_debugged();
 }
 
@@ -3475,6 +3263,8 @@ void ish_cpu_top_start(void) {
     static BOOL available = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // One memoized answer per process. No probe runs before or after the
+        // setting changes; a fresh process is required to reconsider capability.
         available = ish_ios_self_map_selftest();
         NSLog(@"[JIT] self-mapped executable memory %@", available ? @"available" : @"unavailable");
     });
@@ -3497,21 +3287,17 @@ void ish_cpu_top_start(void) {
     // values use the new default. ish_jit_set_region_size() and
     // ish_jit_install_region() both enforce libish's 256 MB ceiling.
     NSInteger mb = [[NSUserDefaults standardUserDefaults] integerForKey:@"agent.jit.regionMB"];
-    if (mb < 16 || mb > 256) mb = 192;
+    mb = ish_jit_clamp_region_mb(mb);
     // Below iOS 26 a TrollStore / jailbroken process makes its own region
     // (libish's map_dual at first translation) and must not trap at all.
     if (!ish_os_enforces_txm() && [self jitSelfMapAvailable]) {
-        // [T-jit-region-size] Hand the size to libish before its first
-        // translation. The weak call is a no-op on a libish without the hook, so
-        // the behaviour falls back to the old fixed 120 MB rather than crashing.
+        // Kept as the sole size handoff for a future safe self-map capability;
+        // today jitSelfMapAvailable observes NO and this branch is never taken.
         if (ish_jit_set_region_size) ish_jit_set_region_size((size_t) mb << 20);
         NSLog(@"[JIT] self-mapped executable memory available; libish will map its own region (%ld MB)", (long) mb);
         atomic_store(&g_jit_region_claimed, true);
         return YES;
     }
-    // The region is a bump allocator that is never reclaimed: once full, every
-    // block compiled afterwards runs on the slow gadget path until the app
-    // restarts.
     NSString *reason = nil;
     BOOL ok = ish_ios_install_jit_region((size_t)mb << 20, &reason);
     if (ok) {

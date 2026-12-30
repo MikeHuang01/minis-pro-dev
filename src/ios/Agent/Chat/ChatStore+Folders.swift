@@ -216,6 +216,7 @@ extension ChatStore {
         invalidateSessionListCache()
         let sql = "UPDATE sessions SET folder_id = ? WHERE id = ?"
         for sid in sessionIds {
+            guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sid) else { continue }
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 if let folderId {
@@ -240,6 +241,7 @@ extension ChatStore {
     /// read-then-write in the caller.
     @discardableResult
     func setFolderIfUnfiled(_ folderId: String, forSession sessionId: String) -> Bool {
+        guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return false }
         // FULL: folder membership feeds the sidebar's grouping, which is part
         // of how rows are arranged rather than a field of one row.
         invalidateSessionListCache()

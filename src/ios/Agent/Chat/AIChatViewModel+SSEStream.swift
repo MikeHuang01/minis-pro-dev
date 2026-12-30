@@ -210,11 +210,11 @@ extension AIChatViewModel {
         case .contentBlockStart(let s):
             switch s {
             case .text: return "contentBlockStart(text)"
-            case .toolUse(_, let name): return "contentBlockStart(tool:\(name))"
+            case .toolUse(_, let name, _): return "contentBlockStart(tool:\(name))"
             }
         case .textDelta: return "textDelta"
-        case .toolInputDelta(let name, _): return "toolInputDelta(\(name))"
-        case .toolCallComplete(_, let name, _, _): return "toolCallComplete(\(name))"
+        case .toolInputDelta(_, let name, _, _): return "toolInputDelta(\(name))"
+        case .toolCallComplete(_, let name, _, _, _): return "toolCallComplete(\(name))"
         case .usage: return "usage"
         case .responseModel: return "responseModel"
         case .thinkingDelta: return "thinkingDelta"
@@ -241,7 +241,7 @@ extension AIChatViewModel {
             return !text.isEmpty
         case .thinkingDelta(let text):
             return !text.isEmpty
-        case .toolInputDelta(_, let accumulated):
+        case .toolInputDelta(_, _, let accumulated, _):
             return !accumulated.isEmpty
         case .reasoningContent(let content):
             return !content.isEmpty
@@ -449,7 +449,8 @@ extension AIChatViewModel {
     /// few characters per tick, faster the further it lags (and faster still
     /// once the stream finished). Never shortens the block: a final flush
     /// that already wrote more text wins.
-    nonisolated func startTextDrip(_ drip: SmoothTextDrip, msgIdx: Int, blockIdx: Int) -> Task<Void, Never> {
+    nonisolated func startTextDrip(_ drip: SmoothTextDrip, msgIdx: Int, blockIdx: Int,
+                                   runToken: DisplayRunToken, messageId: UUID, blockId: UUID) -> Task<Void, Never> {
         Task { [weak self] in
             var shown = 0
             while !Task.isCancelled {
@@ -468,18 +469,16 @@ extension AIChatViewModel {
                 let snapshot = String(target.prefix(shown))
                 guard let self else { return }
                 await MainActor.run {
-                    guard !drip.read().cancelled,
-                          msgIdx < self.messages.count, blockIdx < self.messages[msgIdx].blocks.count else { return }
-                    let message = self.messages[msgIdx]
-                    let block = message.blocks[blockIdx]
+                    guard !drip.read().cancelled, self.isDisplayTokenCurrent(runToken) else { return }
+                    let token = DisplayBlockToken(run: runToken, messageId: messageId, blockId: blockId)
+                    guard let block = self.displayTextBlock(for: token) else { return }
                     guard snapshot.utf8.count >= block.content.utf8.count else { return }
                     // Full-snapshot display scheduler: single-flight parse,
                     // newest waiting snapshot, generation-checked completion.
-                    self.streamingDisplayCoordinator.submit(
-                        msgIdx: msgIdx,
-                        blockIdx: blockIdx,
-                        messageId: message.id,
-                        blockId: block.id,
+                    self.submitStreamingTextBlockContent(
+                        runToken: runToken,
+                        messageId: messageId,
+                        blockId: blockId,
                         text: snapshot,
                         cacheAttributedString: false,
                         requestScroll: true
@@ -497,6 +496,9 @@ extension AIChatViewModel {
         provider: any AgentProvider,
         firstTokenClock: FirstTokenClock? = nil
     ) async throws -> StreamResult {
+        // Capture the run before consuming events. A later MainActor callback
+        // must never look up a replacement run and adopt its generation.
+        let displayRunToken = await MainActor.run { self.currentDisplayRunToken }
         var result = StreamResult()
         var currentTextBlockIdx: Int? = nil
         var currentThinkingBlockIdx: Int? = nil
@@ -519,13 +521,12 @@ extension AIChatViewModel {
         var lastToolInputStreamUpdate: Date = .distantPast
         var lastToolInputScroll: Date = .distantPast
         var currentStreamingToolId: String? = nil
-        /// Per-tool-id ring of the most recent `accumulated` snapshots seen
-        /// in `.toolInputDelta`. Capped to the last 10 entries to bound
-        /// memory. Drained into `ToolEntry.inputChunkRing` on
+        /// Per-tool-id ring of bounded diagnostic tails from accumulated
+        /// snapshots. Both count and UTF-8 bytes are capped; full arguments
+        /// remain in the protocol assembler. Drained into `ToolEntry.inputChunkRing` on
         /// `.toolCallComplete` so the downstream preflight validator can
         /// dump them when an empty/invalid tool call is detected.
-        var toolInputChunkRings: [String: [String]] = [:]
-        let toolInputChunkRingMax = 10
+        var toolInputChunkRings = BoundedToolInputPreviewRings()
 
         /// [R18-P4] Flush buffered thinking deltas to the current thinking
         /// block. First segment / time / size are the normal coalescing flushes;
@@ -537,7 +538,8 @@ extension AIChatViewModel {
                 ? result.thinkingText : nil
             guard !delta.isEmpty || finalText != nil else { return }
             await MainActor.run {
-                guard msgIdx < messages.count,
+                guard self.isDisplayTokenCurrent(displayRunToken),
+                      msgIdx >= 0, msgIdx < messages.count,
                       let thinkIdx = currentThinkingBlockIdx,
                       thinkIdx < messages[msgIdx].blocks.count else { return }
                 let block = messages[msgIdx].blocks[thinkIdx]
@@ -564,15 +566,19 @@ extension AIChatViewModel {
         // the `index` field).
         var dedupeStartCounts: [String: Int] = [:]
         var dedupeCompleteCounts: [String: Int] = [:]
+        var streamingToolIdByRawId: [String: String] = [:]
+        var streamingToolIdBySlot: [String: String] = [:]
         func dedupeToolStartId(_ raw: String) -> String {
             let n = (dedupeStartCounts[raw] ?? 0) + 1
             dedupeStartCounts[raw] = n
-            if n == 1 { return raw }
+            if n == 1 { streamingToolIdByRawId[raw] = raw; return raw }
             let renamed = "\(raw)-\(n)"
+            streamingToolIdByRawId[raw] = renamed
             logger.warning("[ToolDedupe] duplicate tool_call id on stream start: '\(raw)' #\(n) → renamed '\(renamed)'")
             return renamed
         }
-        func dedupeToolCompleteId(_ raw: String) -> String {
+        func dedupeToolCompleteId(_ raw: String, slot: String?) -> String {
+            if let slot, let mapped = streamingToolIdBySlot[slot] { return mapped }
             let n = (dedupeCompleteCounts[raw] ?? 0) + 1
             dedupeCompleteCounts[raw] = n
             if n == 1 { return raw }
@@ -699,7 +705,8 @@ extension AIChatViewModel {
             case .contentBlockStart(let start):
                 // Model started producing output — clear the "thinking" indicator
                 await MainActor.run {
-                    guard msgIdx < messages.count else { return }
+                    guard self.isDisplayTokenCurrent(displayRunToken),
+                          msgIdx >= 0, msgIdx < messages.count else { return }
                     if messages[msgIdx].isAwaitingModelResponse {
                         messages[msgIdx].isAwaitingModelResponse = false
                     }
@@ -715,7 +722,8 @@ extension AIChatViewModel {
                     }
                     if currentTextBlockIdx == nil {
                         let idx = await MainActor.run {
-                            guard msgIdx < messages.count else { return -1 }
+                            guard self.isDisplayTokenCurrent(displayRunToken),
+                                  msgIdx >= 0, msgIdx < messages.count else { return -1 }
                             let blockCount = messages[msgIdx].blocks.count
                             let prevBlockKind: String = blockCount > 0 ? "\(messages[msgIdx].blocks[blockCount - 1].kind)" : "none"
                             messages[msgIdx].blocks.append(
@@ -730,12 +738,13 @@ extension AIChatViewModel {
                         guard idx >= 0 else { continue }
                         currentTextBlockIdx = idx
                     }
-                case .toolUse(let rawTuId, let name):
+                case .toolUse(let rawTuId, let name, let providerSlot):
                     // [T-dedupe-toolcallid] Rewrite duplicate id ASAP — the
                     // renamed value is what gets persisted to the
                     // AssistantBlock.toolUseId, which is the source of
                     // truth for the next request's tool_calls array.
                     let tuId = dedupeToolStartId(rawTuId)
+                    if let providerSlot { streamingToolIdBySlot[providerSlot] = tuId }
                     // Finalize any in-flight thinking block before the tool block appends,
                     // so the next thinking segment (after this tool) opens its own block.
                     if currentThinkingBlockIdx != nil, !result.thinkingText.isEmpty {
@@ -776,17 +785,26 @@ extension AIChatViewModel {
                     // streamingUIUpdatesSuspended to prevent "swallowed text" when
                     // the user is scrolling during streaming.
                     if let textIdx, !assistantText.isEmpty {
+                        let textIdentity: (UUID, UUID)? = await MainActor.run {
+                            guard self.isDisplayTokenCurrent(displayRunToken),
+                                  msgIdx >= 0, msgIdx < self.messages.count,
+                                  textIdx >= 0, textIdx < self.messages[msgIdx].blocks.count,
+                                  case .text = self.messages[msgIdx].blocks[textIdx].kind else { return nil }
+                            return (self.messages[msgIdx].id, self.messages[msgIdx].blocks[textIdx].id)
+                        }
+                        guard let (messageId, blockId) = textIdentity else { continue }
                         let prepared = prepareMarkdownForRender(assistantText)
                         let parsed = MarkdownContent(prepared)
                         await MainActor.run {
-                            guard msgIdx < messages.count, textIdx < messages[msgIdx].blocks.count else { return }
-                            // Write content directly, bypassing suspend check
-                            let block = messages[msgIdx].blocks[textIdx]
-                            self.streamingDisplayCoordinator.invalidate(blockId: block.id)
-                            let wasEmpty = block.content.isEmpty
-                            block.content = assistantText
-                            block.cachedMarkdown = parsed
-                            cacheAttributedString(for: block)
+                            guard self.isDisplayTokenCurrent(displayRunToken),
+                                  let block = self.displayTextBlock(for: DisplayBlockToken(
+                                    run: displayRunToken, messageId: messageId, blockId: blockId
+                                  )) else { return }
+                            guard self.commitStreamingDisplayFinal(
+                                runToken: displayRunToken, messageId: messageId, blockId: blockId,
+                                text: assistantText, parsedMarkdown: parsed,
+                                cacheAttributedString: true, requestScroll: false
+                            ) else { return }
                             // [T-ios-stream-publish-transition-gap] "Bypassing
                             // the suspend check" (above) refers to
                             // `streamingUIUpdatesSuspended` — the scroll/defer
@@ -795,19 +813,14 @@ extension AIChatViewModel {
                             // `transitionSuspended`: that one exists solely to
                             // keep publishes out of a hosting-subgraph teardown.
                             publishUnlessTransitioning()
-                            if wasEmpty {
-                                blockContentFilledSignal.send((
-                                    messageId: messages[msgIdx].id,
-                                    blockId: block.id
-                                ))
-                            }
                         }
                         // Yield to let SwiftUI process the text update before we mutate blocks again.
                         await Task.yield()
                     }
                     // Step 2: Append the tool block in a separate transaction.
                     await MainActor.run {
-                        guard msgIdx < messages.count else { return }
+                        guard self.isDisplayTokenCurrent(displayRunToken),
+                              msgIdx >= 0, msgIdx < messages.count else { return }
                         #if DEBUG
                         // [T-ios-concurrent-toolcall-dup-id] Collision check —
                         // if another block already carries this tuId, the
@@ -897,7 +910,17 @@ extension AIChatViewModel {
                             let drip = SmoothTextDrip()
                             textDrip = drip
                             textDripBlockIdx = blockIdx
-                            textDripTask = startTextDrip(drip, msgIdx: msgIdx, blockIdx: blockIdx)
+                            let identity: (UUID, UUID)? = await MainActor.run {
+                                guard self.isDisplayTokenCurrent(displayRunToken),
+                                      msgIdx >= 0, msgIdx < self.messages.count,
+                                      blockIdx >= 0, blockIdx < self.messages[msgIdx].blocks.count else { return nil }
+                                return (self.messages[msgIdx].id, self.messages[msgIdx].blocks[blockIdx].id)
+                            }
+                            guard let (messageId, blockId) = identity else { continue }
+                            textDripTask = startTextDrip(
+                                drip, msgIdx: msgIdx, blockIdx: blockIdx,
+                                runToken: displayRunToken, messageId: messageId, blockId: blockId
+                            )
                         }
                         textDrip?.update(result.assistantText)
                     } else if let drip = textDrip {
@@ -914,12 +937,13 @@ extension AIChatViewModel {
                         // Parsing is off-main, single-flight per block with one
                         // latest waiting snapshot; pause is checked before parse.
                         await MainActor.run {
-                            guard msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count else { return }
+                            guard self.isDisplayTokenCurrent(displayRunToken),
+                                  msgIdx >= 0, msgIdx < messages.count,
+                                  blockIdx >= 0, blockIdx < messages[msgIdx].blocks.count else { return }
                             let message = messages[msgIdx]
                             let block = message.blocks[blockIdx]
-                            self.streamingDisplayCoordinator.submit(
-                                msgIdx: msgIdx,
-                                blockIdx: blockIdx,
+                            self.submitStreamingTextBlockContent(
+                                runToken: displayRunToken,
                                 messageId: message.id,
                                 blockId: block.id,
                                 text: snapshot,
@@ -930,20 +954,16 @@ extension AIChatViewModel {
                     }
                 }
 
-            case .toolInputDelta(let name, let accumulated):
-                // Maintain a per-tool ring buffer of the most recent `accumulated`
-                // snapshots. Cheap (a single Array append + drop-first) and lives
-                // outside the throttle so even a fast-truncating stream still
-                // leaves a usable tail for diagnosis when the preflight validator
-                // later flags an empty/invalid call. Tool-id-keyed so multiple
-                // concurrent tool blocks in the same turn don't shadow each other.
-                if let toolId = currentStreamingToolId {
-                    var ring = toolInputChunkRings[toolId] ?? []
-                    ring.append(accumulated)
-                    if ring.count > toolInputChunkRingMax {
-                        ring.removeFirst(ring.count - toolInputChunkRingMax)
-                    }
-                    toolInputChunkRings[toolId] = ring
+            case .toolInputDelta(let toolId, let name, let accumulated, let providerSlot):
+                // The event carries its native tool id; never bind a delta to a
+                // mutable "current tool" slot (providers may interleave calls).
+                let stableToolId = providerSlot.flatMap { streamingToolIdBySlot[$0] }
+                    ?? toolId.map { streamingToolIdByRawId[$0] ?? $0 }
+                if let stableToolId {
+                    _ = toolInputChunkRings.append(
+                        accumulated, for: stableToolId,
+                        at: ProcessInfo.processInfo.systemUptime
+                    )
                 }
                 // CPU-hot path: this fires for every input_json_delta SSE chunk
                 // (Anthropic eager_input_streaming = ~150–200/sec for large tool
@@ -965,18 +985,14 @@ extension AIChatViewModel {
                 }
 
                 // Past the throttle — find the target block.
+                let resolvedToolId = providerSlot.flatMap { streamingToolIdBySlot[$0] }
+                    ?? toolId.map { streamingToolIdByRawId[$0] ?? $0 }
                 let updateInfo: (blockIdx: Int, blk: AssistantBlock)? = await MainActor.run {
                     guard msgIdx < messages.count else { return nil }
-                    if let toolId = currentStreamingToolId,
-                       let blockIdx = messages[msgIdx].blocks.indices.last(where: {
-                           messages[msgIdx].blocks[$0].toolUseId == toolId
-                       }) {
-                        return (blockIdx, messages[msgIdx].blocks[blockIdx])
-                    }
-                    // Fallback: last block with a toolStatus (preserves prior behaviour)
-                    guard let blockIdx = messages[msgIdx].blocks.indices.last(where: {
-                        messages[msgIdx].blocks[$0].toolStatus != nil
-                    }) else { return nil }
+                    guard let resolvedToolId,
+                          let blockIdx = messages[msgIdx].blocks.indices.last(where: {
+                              messages[msgIdx].blocks[$0].toolUseId == resolvedToolId
+                          }) else { return nil }
                     return (blockIdx, messages[msgIdx].blocks[blockIdx])
                 }
                 guard let (_, blk) = updateInfo else { continue }
@@ -1051,12 +1067,13 @@ extension AIChatViewModel {
                     }
                 }
 
-            case .toolCallComplete(let rawId, let name, let args, let metadata):
+            case .toolCallComplete(let rawId, let name, let args, let metadata, let providerSlot):
+
                 // [T-dedupe-toolcallid] Mirror the rewrite applied at
                 // contentBlockStart so the block-by-toolUseId lookup
                 // below finds the renamed block (the FIRST tool keeps
                 // the raw id; subsequent collisions get -2 / -3 / ...).
-                let id = dedupeToolCompleteId(rawId)
+                let id = dedupeToolCompleteId(rawId, slot: providerSlot)
                 let content = makeToolPreview(name: name, args: args)
                 let assistantText = result.assistantText
                 let textIdx = currentTextBlockIdx
@@ -1090,7 +1107,9 @@ extension AIChatViewModel {
                     : nil
 
                 let blockIdx: Int = await MainActor.run {
-                    guard msgIdx < messages.count, !messages[msgIdx].blocks.isEmpty else { return -1 }
+                    guard self.isDisplayTokenCurrent(displayRunToken),
+                          msgIdx >= 0, msgIdx < messages.count,
+                          !messages[msgIdx].blocks.isEmpty else { return -1 }
                     let blockIdx = messages[msgIdx].blocks.indices.last(where: {
                         messages[msgIdx].blocks[$0].toolUseId == id
                     }) ?? messages[msgIdx].blocks.indices.last(where: {
@@ -1176,10 +1195,14 @@ extension AIChatViewModel {
                     // SelectableMarkdownView to render the stale prefix
                     // instead of the full text (user-visible "dropped characters").
                     if let textIdx, let freshParsedMarkdown, !assistantText.isEmpty,
-                       textIdx < messages[msgIdx].blocks.count {
-                        self.setStreamingTextBlockContent(
-                            msgIdx: msgIdx,
-                            blockIdx: textIdx,
+                       textIdx < messages[msgIdx].blocks.count,
+                       case .text = messages[msgIdx].blocks[textIdx].kind {
+                        let messageId = messages[msgIdx].id
+                        let textBlockId = messages[msgIdx].blocks[textIdx].id
+                        _ = self.commitStreamingDisplayFinal(
+                            runToken: displayRunToken,
+                            messageId: messageId,
+                            blockId: textBlockId,
                             text: assistantText,
                             parsedMarkdown: freshParsedMarkdown,
                             cacheAttributedString: true,
@@ -1193,7 +1216,7 @@ extension AIChatViewModel {
                 // Harvest the per-tool streaming-chunk ring before it goes out
                 // of scope — the preflight validator downstream uses it for
                 // diagnosis when args turn out to be empty / missing fields.
-                let harvestedRing = toolInputChunkRings.removeValue(forKey: id) ?? []
+                let harvestedRing = toolInputChunkRings.drain(for: id)
                 result.toolEntries.append(StreamResult.ToolEntry(id: id, name: name, args: args, blockIdx: blockIdx, metadata: metadata, inputChunkRing: harvestedRing))
 
                 // Record metadata for Gemini thought signature echoing
@@ -1228,7 +1251,8 @@ extension AIChatViewModel {
                 // (matches how messages render after reload from RawMessage history).
                 if currentThinkingBlockIdx == nil {
                     let idx = await MainActor.run { () -> Int in
-                        guard msgIdx < messages.count else { return -1 }
+                        guard self.isDisplayTokenCurrent(displayRunToken),
+                              msgIdx >= 0, msgIdx < messages.count else { return -1 }
                         messages[msgIdx].blocks.append(
                             AssistantBlock(kind: .thinking, content: "")
                         )
@@ -1293,7 +1317,8 @@ extension AIChatViewModel {
                     await flushThinkingToUI(.streamEnd)
                     let finalThinking = result.thinkingText
                     await MainActor.run {
-                        guard msgIdx < messages.count,
+                        guard self.isDisplayTokenCurrent(displayRunToken),
+                              msgIdx >= 0, msgIdx < messages.count,
                               thinkIdx < messages[msgIdx].blocks.count else { return }
                         messages[msgIdx].blocks[thinkIdx].content = finalThinking
                     }
@@ -1326,16 +1351,26 @@ extension AIChatViewModel {
             if let blockIdx = currentTextBlockIdx, !result.assistantText.isEmpty {
                 let snapshot = result.assistantText
                 let parsed = MarkdownContent(prepareMarkdownForRender(snapshot))
-                await MainActor.run {
-                    guard msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count else { return }
-                    self.setStreamingTextBlockContent(
-                        msgIdx: msgIdx,
-                        blockIdx: blockIdx,
-                        text: snapshot,
-                        parsedMarkdown: parsed,
-                        cacheAttributedString: true,
-                        requestScroll: false
-                    )
+                let identity: (UUID, UUID)? = await MainActor.run {
+                    guard self.isDisplayTokenCurrent(displayRunToken),
+                          msgIdx >= 0, msgIdx < self.messages.count,
+                          blockIdx >= 0, blockIdx < self.messages[msgIdx].blocks.count,
+                          case .text = self.messages[msgIdx].blocks[blockIdx].kind else { return nil }
+                    return (self.messages[msgIdx].id, self.messages[msgIdx].blocks[blockIdx].id)
+                }
+                if let (messageId, blockId) = identity {
+                    await MainActor.run {
+                        guard self.isDisplayTokenCurrent(displayRunToken) else { return }
+                        _ = self.commitStreamingDisplayFinal(
+                            runToken: displayRunToken,
+                            messageId: messageId,
+                            blockId: blockId,
+                            text: snapshot,
+                            parsedMarkdown: parsed,
+                            cacheAttributedString: true,
+                            requestScroll: false
+                        )
+                    }
                 }
             }
             throw CancellationError()

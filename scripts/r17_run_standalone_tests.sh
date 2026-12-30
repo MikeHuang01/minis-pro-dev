@@ -61,6 +61,8 @@ for name in \
   R198ScheduleManagerTests \
   UsageViewResponsivenessTests \
   RuntimeJITCapabilityTests \
+  ChatMenuGeometryPolicyTests \
+  R20StreamingDisplayWiringTests \
   ResumeRecoveryTests \
   RetryRecoveryFailureTests \
   SessionMemoryViewLayoutTests \

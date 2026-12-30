@@ -26,7 +26,11 @@ extension AIChatView {
 
     @ViewBuilder
     var trailingMenu: some View {
-        trailingMenuButton
+        if ChatNavMenuBarItem.usesCustomOverlay {
+            ChatMenuOverlayButton(menu: trailingMenuButton, isPresented: $showChatMenuOverlay)
+        } else {
+            trailingMenuButton
+        }
     }
 
     /// [T-ios-navbar-menu-baritem] The menu with this page's actions; shown
@@ -53,6 +57,7 @@ extension AIChatView {
              memoryEnabled: vm.memoryEnabled,
              speakEnabled: cached.vm.speakEnabled,
             burnEnabled: r20UsesPrivateUI,
+            workspaceItemsEnabled: !r20UsesPrivateUI || vm.r20AllowsEphemeralWorkspaceUI,
             showEnhancedCacheToggle: cached.vm.showEnhancedCacheToggle,
             enhancedCacheEnabled: cached.vm.enhancedCacheEnabled,
             showFastModeToggle: activeModelSupportsFastMode,
@@ -145,7 +150,7 @@ extension AIChatView {
     /// navigation item as a UIBarButtonItem (see ChatNavMenuBarItemInstaller).
     @ViewBuilder
     var navBarMenuInstaller: some View {
-        if ChatNavMenuBarItem.isEnabled {
+        if ChatNavMenuBarItem.isEnabled && !ChatNavMenuBarItem.usesCustomOverlay {
             ChatNavMenuBarItemInstaller(menu: trailingMenuButton)
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)

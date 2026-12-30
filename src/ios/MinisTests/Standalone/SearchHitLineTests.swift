@@ -432,7 +432,7 @@ check("hidden reminders / attachment XML are not searched as visible text",
       snip.contains("RawMessage.stripSystemReminders(t)") && snip.contains("<user-attached-files>"))
 check("tool hits are marked 🔧", snip.contains("return \"🔧 \\(tu.name): \\(line)\"") && snip.contains("return \"🔧 \\(line)\""))
 check("tool input searched as parsed text first, raw JSON last", snip.contains("for text in Self.toolInputStrings(tu.input) + [tu.input] {"))
-let search = between(store, "func searchSessions(query: String) -> [SearchResult] {", "\n    }\n")
+let search = between(store, "func searchSessions(query: String, privateRootBase: URL = R20StoragePaths.defaultEphemeralBase()) -> [SearchResult] {", "\n    }\n")
 check("searchSessions uses the hit line, not the generic preview",
       search.contains("searchSnippet(fromPartsJSON: $0, terms: terms)") && !search.contains("extractTextFromPartsJSON"))
 check("…and looks further back when the newest match shows nothing",

@@ -207,6 +207,13 @@ extension BackupImporter {
             var report = currentReport
             for rec in records {
                 let sid = rec.session.id
+                // Private-root UUIDs are never a valid ordinary restore target,
+                // even if the package labels the row as a normal SessionV2.
+                if R20PrivateRootLocator.mayBelongToPrivateDomain(id: sid) {
+                    report.skipped += 1
+                    report.filesSkippedByPermission += 1
+                    continue
+                }
                 // Refuse rather than silently skip: a running agent loop owns its
                 // message list, and writing under it would scramble sort_order.
                 if await store.isSessionRunning(sid) {

@@ -518,7 +518,7 @@ final class OpenAIAgentProvider: AgentProvider {
                                     emittedTextStart = false
                                     hasToolCalls = true
                                     toolCallAccum[index] = (id: id, name: name, json: "")
-                                    continuation.yield(.contentBlockStart(.toolUse(id: id, name: name)))
+                                        continuation.yield(.contentBlockStart(.toolUse(id: id, name: name, slot: "chat:\(index)")))
                                     diagYieldedAnyContent = true
                                 }
 
@@ -526,7 +526,7 @@ final class OpenAIAgentProvider: AgentProvider {
                                    var entry = toolCallAccum[index] {
                                     entry.json += argDelta
                                     toolCallAccum[index] = entry
-                                    continuation.yield(.toolInputDelta(name: entry.name, accumulated: entry.json))
+                                    continuation.yield(.toolInputDelta(id: entry.id, name: entry.name, accumulated: entry.json, slot: "chat:\(index)"))
                                 }
                             }
                         }
@@ -546,14 +546,15 @@ final class OpenAIAgentProvider: AgentProvider {
                             emitParsed(thinkParser.finishTurn())
                             logger.info("SSE finish_reason=\(fr) hasToolCalls=\(hasToolCalls) emittedTextStart=\(emittedTextStart) reasoningLen=\(reasoningContent.count) encryptedReasoningChunks=\(encryptedReasoningChunks)")
                             // Emit completed tool calls
-                            for (_, entry) in toolCallAccum.sorted(by: { $0.key < $1.key }) {
+                            for (index, entry) in toolCallAccum.sorted(by: { $0.key < $1.key }) {
                                 let args = Self.parseJsonToDict(entry.json)
                                 RawToolArguments.record(id: entry.id, raw: entry.json, parsed: args)
                                 if args.isEmpty {
                                     Self.diagEmptyToolArgs(rawJson: entry.json, toolName: entry.name, toolId: entry.id, model: self.model.id, source: "chatCompletions.finishReason")
                                 }
                                 continuation.yield(.toolCallComplete(
-                                    id: entry.id, name: entry.name, args: args, metadata: nil
+                                    id: entry.id, name: entry.name, args: args, metadata: nil,
+                                    slot: "chat:\(index)"
                                 ))
                             }
                             toolCallAccum.removeAll()
@@ -761,14 +762,15 @@ final class OpenAIAgentProvider: AgentProvider {
                     if !call.announced {
                         emittedTextStart = false
                         hasToolCalls = true
-                        continuation.yield(.contentBlockStart(.toolUse(id: combinedId, name: call.name)))
+                        continuation.yield(.contentBlockStart(.toolUse(id: combinedId, name: call.name, slot: call.slot)))
                     }
                     let args = Self.parseJsonToDict(call.json)
                     if args.isEmpty {
                         Self.diagEmptyToolArgs(rawJson: call.json, toolName: call.name, toolId: combinedId, model: self.model.id, source: source)
                     }
                     continuation.yield(.toolCallComplete(
-                        id: combinedId, name: call.name, args: args, metadata: nil
+                        id: combinedId, name: call.name, args: args, metadata: nil,
+                        slot: call.slot
                     ))
                 }
 
@@ -831,7 +833,7 @@ final class OpenAIAgentProvider: AgentProvider {
                                let progress = functionCalls.delta(
                                 itemId: event["item_id"] as? String,
                                 outputIndex: event["output_index"] as? Int, delta: delta) {
-                                continuation.yield(.toolInputDelta(name: progress.name, accumulated: progress.accumulated))
+                                continuation.yield(.toolInputDelta(id: progress.id, name: progress.name, accumulated: progress.accumulated, slot: progress.slot))
                             }
                             logFunctionCallNotes()
 
@@ -898,7 +900,7 @@ final class OpenAIAgentProvider: AgentProvider {
                                 let combinedId = Self.combineResponsesAPIIds(callId: callId, fcId: itemId)
                                 functionCalls.added(itemId: itemId, callId: callId, name: name,
                                                     outputIndex: event["output_index"] as? Int)
-                                continuation.yield(.contentBlockStart(.toolUse(id: combinedId, name: name)))
+                                continuation.yield(.contentBlockStart(.toolUse(id: combinedId, name: name, slot: "responses:\(itemId)")))
                             }
 
                         case "response.failed":
@@ -2671,12 +2673,14 @@ struct ResponsesFunctionCallAssembler {
         /// False when no `output_item.added` announced this call, so the caller
         /// still owes the UI its block start.
         let announced: Bool
+        let slot: String
     }
 
     private struct Pending {
         let callId: String
         let name: String
         let announced: Bool
+        let slot: String
         var deltas = ""
         var argumentsDone: String?
     }
@@ -2696,7 +2700,7 @@ struct ResponsesFunctionCallAssembler {
 
     mutating func added(itemId: String, callId: String, name: String, outputIndex: Int?) {
         guard pending[itemId] == nil, !completedIds.contains(itemId) else { return }
-        pending[itemId] = Pending(callId: callId, name: name, announced: true)
+        pending[itemId] = Pending(callId: callId, name: name, announced: true, slot: outputIndex.map { "responses-index:\($0)" } ?? "responses:\(itemId)")
         order.append(itemId)
         if let outputIndex { itemIdByOutputIndex[outputIndex] = itemId }
     }
@@ -2712,7 +2716,7 @@ struct ResponsesFunctionCallAssembler {
 
     /// Returns the call's name and arguments so far (for `.toolInputDelta`),
     /// or nil when the delta matches no open call.
-    mutating func delta(itemId: String?, outputIndex: Int?, delta: String) -> (name: String, accumulated: String)? {
+    mutating func delta(itemId: String?, outputIndex: Int?, delta: String) -> (id: String, name: String, accumulated: String, slot: String)? {
         guard let id = resolve(itemId: itemId, outputIndex: outputIndex), var entry = pending[id] else {
             notes.append("arguments delta for unknown item_id=\(itemId ?? "nil") output_index=\(outputIndex.map(String.init) ?? "nil") dropped (\(delta.utf8.count) bytes)")
             return nil
@@ -2722,7 +2726,7 @@ struct ResponsesFunctionCallAssembler {
         }
         entry.deltas += delta
         pending[id] = entry
-        return (entry.name, entry.deltas)
+        return (id, entry.name, entry.deltas, entry.slot)
     }
 
     mutating func argumentsDone(itemId: String?, outputIndex: Int?, arguments: String?) {
@@ -2749,7 +2753,7 @@ struct ResponsesFunctionCallAssembler {
                 return nil
             }
             notes.append("output_item.done for unannounced item \(itemId); delivering it anyway")
-            entry = Pending(callId: callId, name: name, announced: false)
+            entry = Pending(callId: callId, name: name, announced: false, slot: "responses:\(itemId)")
         }
         order.removeAll { $0 == itemId }
         completedIds.insert(itemId)
@@ -2784,7 +2788,7 @@ struct ResponsesFunctionCallAssembler {
             notes.append("call \(itemId) name=\(entry.name) arguments from \(source) (\(json.utf8.count) bytes); streamed deltas had \(entry.deltas.utf8.count) bytes")
         }
         return Completed(itemId: itemId, callId: entry.callId, name: entry.name, json: json,
-                         source: source, announced: entry.announced)
+                         source: source, announced: entry.announced, slot: entry.slot)
     }
 }
 // END ResponsesFunctionCallAssembler

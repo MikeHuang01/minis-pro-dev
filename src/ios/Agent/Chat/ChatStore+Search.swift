@@ -303,11 +303,14 @@ extension ChatStore {
         }
     }
 
-    func searchSessions(query: String) -> [SearchResult] {
+    func searchSessions(query: String, privateRootBase: URL = R20StoragePaths.defaultEphemeralBase()) -> [SearchResult] {
         // [T-search-multi-keyword] Whitespace separates keywords; a session
         // matching ANY of them is a result. Nothing but whitespace: no search.
         let terms = SearchKeywords.terms(query)
         guard !terms.isEmpty else { return [] }
+        // The ordinary database is never allowed to surface an ID whose private
+        // owner cannot be disproven. This is a fail-closed boundary for stale
+        // rows or interrupted migrations; normal persistent IDs remain intact.
         let visibleSQL = SearchKeywords.visibleSQL(termCount: terms.count)
         let legacySQL = SearchKeywords.legacySQL(termCount: terms.count)
         var stmt: OpaquePointer?
@@ -332,6 +335,10 @@ extension ChatStore {
         var dropped = 0
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = String(cString: sqlite3_column_text(stmt, 0))
+            guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: id, baseURL: privateRootBase) else {
+                dropped += 1
+                continue
+            }
             let title = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
             let modelId = String(cString: sqlite3_column_text(stmt, 2))
             let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))

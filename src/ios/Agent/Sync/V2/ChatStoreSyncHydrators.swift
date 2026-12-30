@@ -161,6 +161,13 @@ enum ChatStoreSyncHydrators {
 
     // MARK: - Session
 
+    /// A private root UUID is reserved to the private domain, even if a legacy
+    /// ordinary row happens to collide. Inbound data is ambiguous without a
+    /// domain field, so fail closed rather than merging it into that row.
+    private static func mayMergeIntoPersistentSession(_ id: String) async -> Bool {
+        return !R20PrivateRootLocator.mayBelongToPrivateDomain(id: id)
+    }
+
     private static func buildSession(id: String) async -> PortableRecord? {
         guard let session = await ChatStore.shared.getSession(id) else { return nil }
         let extras = await ChatStore.shared.getSessionExtras(id)
@@ -175,6 +182,7 @@ enum ChatStoreSyncHydrators {
         // pass through ChatStore.mergeRemoteSession (which already has
         // LWW-by-updatedAt logic for v1 — reused as-is).
         guard let id = stringField(record, "sessionId") else { return }
+        guard await mayMergeIntoPersistentSession(id) else { return }
         let title = optionalStringField(record, "title")
         let modelId = stringField(record, "modelId") ?? "unknown"
         let createdAt = dateField(record, "createdAt") ?? Date()
@@ -279,6 +287,7 @@ enum ChatStoreSyncHydrators {
               let sessionId = stringField(record, "sessionId"),
               let role = stringField(record, "role"),
               let createdAt = dateField(record, "createdAt") else { return }
+        guard await mayMergeIntoPersistentSession(sessionId) else { return }
         let partsJson = stringField(record, "partsJson") ?? "[]"
         let tokenUsageJson = optionalStringField(record, "tokenUsageJson")
         let reasoningContent = optionalStringField(record, "reasoningContent")
@@ -355,6 +364,7 @@ enum ChatStoreSyncHydrators {
     private static func mergeCompactMarker(record: PortableRecord) async {
         guard let id = stringField(record, "markerId"),
               let sessionId = stringField(record, "sessionId") else { return }
+        guard await mayMergeIntoPersistentSession(sessionId) else { return }
         let summary = stringField(record, "summary") ?? ""
         let firstKeptSortOrder = intField(record, "firstKeptSortOrder") ?? 0
         let compactedCount = intField(record, "compactedCount") ?? 0
@@ -396,6 +406,7 @@ enum ChatStoreSyncHydrators {
         guard parts.count == 2 else { return nil }
         let sessionId = String(parts[0])
         let relativePath = String(parts[1])
+        guard await ChatStore.shared.getSession(sessionId) != nil else { return nil }
         let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
         let fileURL = library.appendingPathComponent("MinisChat/minis/\(sessionId)/\(relativePath)")
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
@@ -440,6 +451,7 @@ enum ChatStoreSyncHydrators {
             logger.warning("[SyncCore] mergeSessionFile: missing asset for id=\(record.id.id.prefix(16))")
             return
         }
+        guard await mayMergeIntoPersistentSession(sessionId) else { return }
         let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
         let destURL = library.appendingPathComponent("MinisChat/minis/\(sessionId)/\(relativePath)")
         let fm = FileManager.default

@@ -19,6 +19,10 @@ final class SessionForkManager {
 
     /// Fork a remote session into a new local session with deep-copied messages.
     func forkSession(remoteSessionId: String, remoteDeviceId: String) async -> ChatSession? {
+        guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: remoteSessionId) else {
+            logger.error("[Fork] Refusing fork of private-root session: \(remoteSessionId.prefix(8))")
+            return nil
+        }
         let store = ChatStore.shared
 
         // Load remote session
@@ -84,6 +88,13 @@ final class SessionForkManager {
     func duplicateSession(sessionId: String) async -> ChatSession? {
         let store = ChatStore.shared
 
+        // A private-root UUID is not an ordinary ChatStore source. Refuse
+        // duplication rather than reading a same-ID legacy row and copying
+        // private content into the persistent domain.
+        guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else {
+            logger.error("[Fork] Refusing duplicate of private-root session: \(sessionId.prefix(8))")
+            return nil
+        }
         guard let session = await store.getSession(sessionId) else {
             logger.error("[Fork] Local session not found: \(sessionId)")
             return nil

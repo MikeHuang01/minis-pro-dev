@@ -226,6 +226,46 @@ enum R20StoragePaths {
 /// conversation just because the process lost its in-memory lease registry.
 /// This probe grants no access and performs no filesystem mutation.
 enum R20PrivateRootLocator {
+    /// Returns false only when the private-root namespace and probe completed
+    /// successfully and no matching root exists. Ambiguous filesystem state is
+    /// treated as private ownership so ordinary sync/restore cannot fall back.
+    static func mayBelongToPrivateDomain(id: String?, baseURL: URL = R20StoragePaths.defaultEphemeralBase(),
+                                         fm: FileManager = .default) -> Bool {
+        // Only UUID session IDs can address a private root. Other legacy IDs
+        // are provably outside that namespace and remain eligible for search.
+        guard let id, uuidOrNil(id) != nil else { return false }
+        let roots = baseURL.standardizedFileURL
+            .appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: roots.path, isDirectory: &isDirectory) else {
+            // Walk to the nearest readable existing ancestor. A missing path
+            // component proves no private root can exist beneath it; an entry
+            // that exists but cannot be inspected is ambiguous and rejected.
+            var missing = [String]()
+            var cursor = roots
+            while !fm.fileExists(atPath: cursor.path) {
+                missing.append(cursor.lastPathComponent)
+                let parent = cursor.deletingLastPathComponent()
+                guard parent.path != cursor.path else { return true }
+                cursor = parent
+            }
+            guard !missing.isEmpty,
+                  (try? fm.contentsOfDirectory(atPath: cursor.path)) != nil else { return true }
+            return false
+        }
+        guard isDirectory.boolValue, !R20StoragePaths.isSymbolicLink(roots),
+              let entries = try? fm.contentsOfDirectory(atPath: roots.path) else { return true }
+        let target = UUID(uuidString: id)!.uuidString.lowercased()
+        for name in entries where UUID(uuidString: name)?.uuidString.lowercased() == target {
+            let candidate = roots.appendingPathComponent(name, isDirectory: true)
+            var isRootDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: candidate.path, isDirectory: &isRootDirectory),
+                  isRootDirectory.boolValue, !R20StoragePaths.isSymbolicLink(candidate) else { return true }
+            return true
+        }
+        return false
+    }
+
     static func hasRoot(id: String?, baseURL: URL = R20StoragePaths.defaultEphemeralBase(),
                         fm: FileManager = .default) -> Bool {
         guard let id, uuidOrNil(id) != nil else { return false }

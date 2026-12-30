@@ -451,6 +451,7 @@ extension ChatStore {
     }
 
     func updateSessionModelId(_ id: String, modelId: String) {
+        guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: id) else { return }
         // PER-SESSION: changes one row's displayed model. Row set and order
         // (updated_at) are untouched.
         invalidateSessionListCache(sessionId: id)
@@ -465,6 +466,7 @@ extension ChatStore {
     }
 
     func updateSessionTitle(_ id: String, title: String, category: String? = nil) {
+        guard isEphemeralStore || !R20PrivateRootLocator.mayBelongToPrivateDomain(id: id) else { return }
         // PER-SESSION: title/category are this row's own fields. It also bumps
         // updated_at, which reorders — the incremental patch re-sorts, so that
         // is expressible without a full rebuild.

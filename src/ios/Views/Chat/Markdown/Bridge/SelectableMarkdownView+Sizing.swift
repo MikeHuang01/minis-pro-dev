@@ -79,7 +79,7 @@ extension SelectableMarkdownView {
         // keyed on the stale length, locking the cell at the old size and
         // clipping the newly arrived characters until the cell was recycled.
         let coord = context.coordinator
-        let key = renderKey
+        let key = renderKey(layoutWidth: width)
         let committed = uiView.committedRenderKey == key
         if coord.cachedSizeKey != key {
             coord.cachedSizes.removeAll(keepingCapacity: true)

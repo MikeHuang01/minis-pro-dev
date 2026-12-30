@@ -607,8 +607,9 @@ final class AnthropicProvider: LLMProvider {
         // body: it is the real `HTTPURLResponse.statusCode` recorded at the
         // capture site, so classification no longer depends on what digits
         // happen to appear in the SDK's description string.
-        let captured = LastAPIErrorBody.shared.takeWithStatus()
+        let captured = LastAPIErrorBody.shared.takeWithStatusAndRetryAfter()
         let capturedBody = captured.body
+        let retryAfter = captured.retryAfter
         let description = String(describing: error)
 
         func detail() -> String {
@@ -618,6 +619,9 @@ final class AnthropicProvider: LLMProvider {
 
         // Preferred path: a real status code. Classify purely from it.
         if let status = captured.statusCode {
+            if status == 429 || (500...599).contains(status), let retryAfter {
+                return RetryRuntime.httpError(statusCode: status, message: detail(), retryAfter: retryAfter)
+            }
             switch status {
             case 401, 403:
                 return .invalidAPIKey(detail: detail())
@@ -640,6 +644,9 @@ final class AnthropicProvider: LLMProvider {
         // explicit "status code: 503" phrase, never a bare digit run, so a body
         // mentioning `max_tokens: 8500` can no longer masquerade as a 5xx.
         if let status = Self.extractStatusCode(from: description) {
+            if status == 429 || (500...599).contains(status), let retryAfter {
+                return RetryRuntime.httpError(statusCode: status, message: detail(), retryAfter: retryAfter)
+            }
             switch status {
             case 401, 403:
                 return .invalidAPIKey(detail: detail())

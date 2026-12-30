@@ -27,6 +27,23 @@ final class R20InteractionTests: XCTestCase {
         XCTAssertNil(p.registerTab(poolID: "", tabID: 0, generation: 1, at: t0))
     }
 
+    func testManualElapsedClockAndGraceAfterAChangedIdleTTL() {
+        let clock = BrowserLeaseClock(now: { self.t(62) }, sleep: { _ in })
+        let p = BrowserLeasePolicy(capacity: 1, idleTimeout: 60, postActionGrace: 90, now: t0)
+        _ = p.registerTab(poolID: "clock", tabID: 0, generation: 1, at: t0)
+        XCTAssertEqual(p.acquire(poolID: "clock", tabID: 0, generation: 1, role: .executing, at: t(1)), .unavailable)
+        p.advanceClock(to: t(1))
+        guard case .granted(let action) = p.acquire(poolID: "clock", tabID: 0, generation: 1, role: .executing, at: t(1)) else { return XCTFail() }
+        p.advanceClock(to: t(2))
+        _ = p.release(action, at: t(2))
+        XCTAssertEqual(clock.now(), t(62))
+        XCTAssertEqual(p.nextMaintenanceDeadline(at: clock.now()), t(92), "grace must suppress a useless early TTL wakeup")
+        XCTAssertEqual(clock.delayNanoseconds(until: t(92), from: clock.now()), 30_000_000_000)
+        XCTAssertTrue(p.idleCandidates(at: t(91)).isEmpty)
+        XCTAssertEqual(p.expireIfDue(poolID: "clock", tabID: 0, generation: 1, at: t(92)),
+                       .expired(.init(tab: .init(poolID: "clock", tabID: 0, generation: 1), dueAt: t(92), reason: .idleTTL)))
+    }
+
     func testAThenBLongOverGraceNeitherProtectsEarlyNorLosesProtection() {
         let p = BrowserLeasePolicy(capacity: 2, idleTimeout: 60, postActionGrace: 15)
         let key = p.registerTab(poolID: "pool", tabID: 0, generation: 1, at: t0)!
@@ -236,6 +253,17 @@ final class R20InteractionTests: XCTestCase {
         XCTAssertTrue(BrowserPrivacyPolicy.canReturnURLToCaller(ordinary))
     }
 
+    func testBrowserTrustRequiresCurrentHandleAndCorrectPrivateRoot() {
+        let ordinary = BrowserPrivacyPolicy.mode(for: SessionHandle(id: "loaded"))
+        let ephemeral = BrowserPrivacyPolicy.mode(for: SessionHandle(domain: .ephemeral, id: "leased"))
+        XCTAssertTrue(BrowserPrivacyPolicy.trusted(ordinary, leaseCurrent: true, exactEphemeralRoot: false, ordinarySessionLoaded: true))
+        XCTAssertFalse(BrowserPrivacyPolicy.trusted(ordinary, leaseCurrent: true, exactEphemeralRoot: true, ordinarySessionLoaded: true))
+        XCTAssertTrue(BrowserPrivacyPolicy.trusted(ephemeral, leaseCurrent: true, exactEphemeralRoot: true, ordinarySessionLoaded: false))
+        XCTAssertFalse(BrowserPrivacyPolicy.trusted(ephemeral, leaseCurrent: true, exactEphemeralRoot: false, ordinarySessionLoaded: false))
+        XCTAssertFalse(BrowserPrivacyPolicy.trusted(ordinary, leaseCurrent: false, exactEphemeralRoot: false, ordinarySessionLoaded: true))
+        XCTAssertFalse(BrowserPrivacyPolicy.trusted(.denied, leaseCurrent: true, exactEphemeralRoot: false, ordinarySessionLoaded: false))
+    }
+
     func testLogSanitizerLeaksNeitherURLNorSecretErrors() {
         let secret = "https://user:pass@example.invalid/path?private=sentinel#token"
         XCTAssertEqual(BrowserLogSanitizer.urlBytes(secret), secret.utf8.count)
@@ -259,38 +287,35 @@ final class R20InteractionTests: XCTestCase {
 
     private let centre = VoicePoint(x: 17, y: 17)
     private let startingPoint = VoicePoint(x: 24, y: 17)
-    private func sample(_ p: VoicePoint, at now: TimeInterval, from: TimeInterval = 10) -> VoicePressSample {
-        .init(location: p, startedAt: from, now: now, origin: centre)
-    }
 
     func testOnlyButtonOriginatedShortTouchActivates() {
         var g = VoicePressGesture()
         XCTAssertNotNil(g.began(fromButton: true, location: startingPoint, origin: centre, at: 10))
-        XCTAssertEqual(g.ended(sample(startingPoint, at: 10.2)), .activate)
+        XCTAssertEqual(g.ended(at: startingPoint, time: 10.2), .activate)
         XCTAssertNil(g.began(fromButton: false, location: startingPoint, origin: centre, at: 30),
                      "a press that did not originate from the button is rejected")
         XCTAssertFalse(g.isPressing)
-        XCTAssertEqual(g.ended(sample(startingPoint, at: 30.2)), .rejected(.wrongOwner))
+        XCTAssertEqual(g.ended(at: startingPoint, time: 30.2), .rejected(.wrongOwner))
     }
 
     func testLongPressMoveOutAndReturnAndStaleEndDoNotActivate() {
         var hold = VoicePressGesture()
         _ = hold.began(fromButton: true, location: startingPoint, origin: centre, at: 10)
-        XCTAssertTrue(hold.changed(sample(startingPoint, at: 10.3)))
-        XCTAssertFalse(hold.changed(sample(startingPoint, at: 10.9)))
-        XCTAssertEqual(hold.ended(sample(startingPoint, at: 10.91)), .rejected(.longPress))
+        XCTAssertTrue(hold.changed(to: startingPoint, at: 10.3))
+        XCTAssertFalse(hold.changed(to: startingPoint, at: 10.9))
+        XCTAssertEqual(hold.ended(at: startingPoint, time: 10.91), .rejected(.longPress))
         var move = VoicePressGesture()
         _ = move.began(fromButton: true, location: startingPoint, origin: centre, at: 10)
-        XCTAssertFalse(move.changed(sample(VoicePoint(x: 32, y: 17), at: 10.1)),
+        XCTAssertFalse(move.changed(to: VoicePoint(x: 32, y: 17), at: 10.1),
                        "travel beyond maxTravel cancels even while still inside the hit target")
-        XCTAssertFalse(move.changed(sample(startingPoint, at: 10.2)))
+        XCTAssertFalse(move.changed(to: startingPoint, at: 10.2))
         XCTAssertFalse(move.isPressing)
-        XCTAssertEqual(move.ended(sample(startingPoint, at: 10.21)), .rejected(.movedDuringPress))
+        XCTAssertEqual(move.ended(at: startingPoint, time: 10.21), .rejected(.movedDuringPress))
         var leaveReturn = VoicePressGesture()
         _ = leaveReturn.began(fromButton: true, location: startingPoint, origin: centre, at: 10)
-        _ = leaveReturn.changed(sample(VoicePoint(x: 80, y: 80), at: 10.1))
-        XCTAssertFalse(leaveReturn.changed(sample(startingPoint, at: 10.11)))
-        XCTAssertEqual(leaveReturn.ended(sample(startingPoint, at: 10.2)), .rejected(.leftTarget),
+        _ = leaveReturn.changed(to: VoicePoint(x: 80, y: 80), at: 10.1)
+        XCTAssertFalse(leaveReturn.changed(to: startingPoint, at: 10.11))
+        XCTAssertEqual(leaveReturn.ended(at: startingPoint, time: 10.2), .rejected(.leftTarget),
                        "return cannot revive cancelled press")
     }
 
@@ -298,16 +323,29 @@ final class R20InteractionTests: XCTestCase {
         var g = VoicePressGesture()
         _ = g.began(fromButton: true, location: startingPoint, origin: centre, at: 10)
         g.systemCancelled(.leftForeground)
-        XCTAssertNotEqual(g.ended(sample(startingPoint, at: 10.1)), .activate)
+        XCTAssertNotEqual(g.ended(at: startingPoint, time: 10.1), .activate)
         var editor = VoicePressGesture()
         _ = editor.began(fromButton: true, location: startingPoint, origin: centre, at: 10)
         editor.systemCancelled(.editorBecameActive)
-        XCTAssertNotEqual(editor.ended(sample(startingPoint, at: 10.2)), .activate)
+        XCTAssertNotEqual(editor.ended(at: startingPoint, time: 10.2), .activate)
         var second = VoicePressGesture()
         _ = second.began(fromButton: true, location: startingPoint, origin: centre, at: 10)
         _ = second.began(fromButton: true, location: startingPoint, origin: centre, at: 11)
-        XCTAssertEqual(second.ended(sample(startingPoint, at: 11.1, from: 11)), .activate)
-        XCTAssertNotEqual(second.ended(sample(startingPoint, at: 11.2, from: 11)), .activate)
+        XCTAssertEqual(second.ended(at: startingPoint, time: 11.1), .activate)
+        XCTAssertNotEqual(second.ended(at: startingPoint, time: 11.2), .activate)
+    }
+
+    func testMicContactUsesOneStartTimeEvenWhenLaterGestureSamplesAreFresh() {
+        var press = VoicePressGesture()
+        XCTAssertNotNil(press.began(fromButton: true, location: startingPoint, origin: centre, at: 10))
+        XCTAssertTrue(press.changed(to: startingPoint, at: 10.79))
+        XCTAssertFalse(press.changed(to: startingPoint, at: 10.81))
+        XCTAssertEqual(press.ended(at: startingPoint, time: 10.82), .rejected(.longPress))
+        XCTAssertNil(press.contactID)
+        XCTAssertTrue(press.began(fromButton: true, location: startingPoint, origin: centre, at: 11))
+        press.resetContact()
+        XCTAssertFalse(press.isPressing)
+        XCTAssertTrue(press.began(fromButton: true, location: startingPoint, origin: centre, at: 12), "system reset permits a later independent tap")
     }
 
     func testTouchTargetIs44InsideTextAndDoesNotUseZeroDistanceTap() {

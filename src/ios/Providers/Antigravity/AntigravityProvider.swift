@@ -517,10 +517,16 @@ final class AntigravityProvider: LLMProvider {
             throw LLMError.invalidAPIKey(detail: "Antigravity HTTP \(http.statusCode): \(String(body.prefix(200)))")
         }
         if http.statusCode == 429 {
+            if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                throw RetryRuntime.httpError(statusCode: 429, message: "Antigravity API error 429: \(body.prefix(200))", retryAfter: retryAfter)
+            }
             throw LLMError.rateLimited
         }
         let transientStatusCodes: Set<Int> = [500, 502, 503, 504, 529]
         if transientStatusCodes.contains(http.statusCode) {
+            if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                throw RetryRuntime.httpError(statusCode: http.statusCode, message: "Antigravity API error \(http.statusCode): \(body.prefix(200))", retryAfter: retryAfter)
+            }
             throw LLMError.transientError(message: "Antigravity API error \(http.statusCode): \(body.prefix(200))", statusCode: http.statusCode)
         }
         throw LLMError.providerError(message: "Antigravity API error \(http.statusCode): \(body.prefix(500))")
@@ -534,6 +540,10 @@ final class AntigravityProvider: LLMProvider {
             throw LLMError.invalidAPIKey(detail: "Antigravity HTTP \(http.statusCode): \(String(bodyStr.prefix(200)))")
         }
         if http.statusCode == 429 {
+            let bodyStr = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                throw RetryRuntime.httpError(statusCode: 429, message: "Antigravity API error 429: \(bodyStr.prefix(200))", retryAfter: retryAfter)
+            }
             throw LLMError.rateLimited
         }
 
@@ -551,6 +561,9 @@ final class AntigravityProvider: LLMProvider {
             #endif
             let transientStatusCodes: Set<Int> = [500, 502, 503, 504, 529]
             if transientStatusCodes.contains(http.statusCode) {
+                if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                    throw RetryRuntime.httpError(statusCode: http.statusCode, message: "Antigravity API error \(http.statusCode): \(body.prefix(200))", retryAfter: retryAfter)
+                }
                 throw LLMError.transientError(message: "Antigravity API error \(http.statusCode): \(body.prefix(200))", statusCode: http.statusCode)
             }
             throw LLMError.providerError(message: "Antigravity API error \(http.statusCode): \(body.prefix(200))")

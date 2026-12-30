@@ -20,6 +20,9 @@ let message = UUID(), block = UUID()
 func key(_ text: String, m: UUID = message, b: UUID = block, size: CGFloat = 16.5,
          parsed: Bool = false, pre: NSAttributedString? = nil) -> MarkdownRenderKey {
     MarkdownRenderKey(source: text, messageId: m, blockId: b, fontSize: size,
+                      displayMetrics: StreamingDisplayMetricsIdentity(
+                        fontSize: size, layoutWidth: 320, displayScale: 2,
+                        dynamicTypeIdentity: "large"),
                       hasParsedContent: parsed, prebuilt: pre)
 }
 let paragraph = String(repeating: "# 章节 **bold** [链接](https://example.org/) `x` 👩‍💻\n\n", count: 1500)

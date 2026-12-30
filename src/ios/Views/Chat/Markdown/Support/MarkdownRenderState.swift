@@ -10,17 +10,32 @@ struct MarkdownRenderKey: Equatable {
     let messageId: UUID?
     let blockId: UUID?
     let fontSize: CGFloat
+    let displayMetrics: StreamingDisplayMetricsIdentity
     let hasParsedContent: Bool
     let prebuilt: NSAttributedString?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.messageId == rhs.messageId && lhs.blockId == rhs.blockId
-            && lhs.fontSize == rhs.fontSize && lhs.hasParsedContent == rhs.hasParsedContent
+            && lhs.fontSize == rhs.fontSize && lhs.displayMetrics == rhs.displayMetrics
+            && lhs.hasParsedContent == rhs.hasParsedContent
             && lhs.prebuilt === rhs.prebuilt
             && sourceBytesEqual(lhs.source, rhs.source)
     }
 
-    private static func sourceBytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+    /// Width-only changes can preserve the AST/attributed text while forcing
+    /// table and height-layout invalidation. Every other metric requires the
+    /// regular render path.
+    func hasSameContentAndStyle(exceptLayoutWidth other: Self) -> Bool {
+        messageId == other.messageId && blockId == other.blockId
+            && fontSize == other.fontSize
+            && displayMetrics.fontSizeBucket == other.displayMetrics.fontSizeBucket
+            && displayMetrics.displayScaleBucket == other.displayMetrics.displayScaleBucket
+            && displayMetrics.dynamicTypeIdentity == other.displayMetrics.dynamicTypeIdentity
+            && hasParsedContent == other.hasParsedContent && prebuilt === other.prebuilt
+            && Self.sourceBytesEqual(source, other.source)
+    }
+
+    fileprivate static func sourceBytesEqual(_ lhs: String, _ rhs: String) -> Bool {
         // Repeated sizing probes normally compare the same immutable Markdown
         // value. When both views expose the identical non-empty contiguous
         // buffer, equal address + length proves byte-exact equality in O(1).

@@ -304,6 +304,9 @@ extension ChatStore {
     }
 
     func searchSessions(query: String, privateRootBase: URL = R20StoragePaths.defaultEphemeralBase()) -> [SearchResult] {
+        // Ordinary cross-session search must never run inside a leased store,
+        // including an injected vault not discoverable by the default locator.
+        guard !isEphemeralStore, let db, !Task.isCancelled else { return [] }
         // [T-search-multi-keyword] Whitespace separates keywords; a session
         // matching ANY of them is a result. Nothing but whitespace: no search.
         let terms = SearchKeywords.terms(query)
@@ -316,6 +319,10 @@ extension ChatStore {
         var stmt: OpaquePointer?
         var results: [SearchResult] = []
         var visibleOnly = true
+        // This actor method does not suspend: the handler is scoped to the
+        // search statements and cannot interrupt a later writer operation.
+        sqlite3_progress_handler(db, 1_000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
         if sqlite3_prepare_v2(db, visibleSQL, -1, &stmt, nil) != SQLITE_OK {
             logger.warning("[Search] visible-field query unavailable (\(String(cString: sqlite3_errmsg(db)))) — raw-JSON fallback")
             sqlite3_finalize(stmt)
@@ -326,6 +333,7 @@ extension ChatStore {
                 return []
             }
         }
+        defer { sqlite3_finalize(stmt) }
         Self.bindSearchPatterns(terms, to: stmt)
 
         // [T-search-hit-line] Bound the look-further-back work: each attempt
@@ -333,7 +341,7 @@ extension ChatStore {
         // so the budget goes to the rows users see.
         var fallbackBudget = 40
         var dropped = 0
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while !Task.isCancelled, sqlite3_step(stmt) == SQLITE_ROW {
             let id = String(cString: sqlite3_column_text(stmt, 0))
             guard !R20PrivateRootLocator.mayBelongToPrivateDomain(id: id, baseURL: privateRootBase) else {
                 dropped += 1
@@ -370,7 +378,7 @@ extension ChatStore {
             )
             results.append(SearchResult(session: session, matchSnippet: snippet, titleMatched: titleMatched))
         }
-        sqlite3_finalize(stmt)
+        guard !Task.isCancelled else { return [] }
         if dropped > 0 {
             logger.info("[Search] dropped \(dropped) session(s) with no visible hit (visibleOnly=\(visibleOnly), budgetLeft=\(fallbackBudget))")
         }

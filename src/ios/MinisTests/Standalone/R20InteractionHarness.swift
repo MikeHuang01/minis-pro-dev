@@ -18,6 +18,21 @@ func check(_ name: String, _ passed: Bool) {
 let base = Date(timeIntervalSinceReferenceDate: 100_000)
 func at(_ sec: TimeInterval) -> Date { base.addingTimeInterval(sec) }
 
+let manualClock = BrowserLeaseClock(now: { Date(timeIntervalSinceReferenceDate: 100_000) }, sleep: { _ in })
+let overlap = BrowserLeasePolicy(idleTimeout: 60, postActionGrace: 90, now: manualClock.now())
+overlap.registerTab(poolID: "overlap", tabID: 0, generation: 1, at: manualClock.now())
+check("manual lease clock refuses stale operation timestamps", overlap.acquire(poolID: "overlap", tabID: 0, generation: 1, role: .executing, at: at(1)) == .unavailable)
+overlap.advanceClock(to: at(1))
+guard case .granted(let overlapAction) = overlap.acquire(poolID: "overlap", tabID: 0, generation: 1, role: .executing, at: at(1)) else { fatalError("overlap lease") }
+overlap.advanceClock(to: at(2))
+_ = overlap.release(overlapAction, at: at(2))
+overlap.advanceClock(to: at(62))
+check("clock schedules grace rather than spinning at an earlier TTL", overlap.nextMaintenanceDeadline(at: at(62)) == at(92) && manualClock.delayNanoseconds(until: at(92), from: at(62)) == 30_000_000_000)
+overlap.advanceClock(to: at(91))
+check("overlap stays protected before grace", overlap.idleCandidates(at: at(91)).isEmpty)
+overlap.advanceClock(to: at(92))
+check("overlap expires once on the exact grace boundary", overlap.expireIfDue(poolID: "overlap", tabID: 0, generation: 1, at: at(92)).isExpired)
+
 let p = BrowserLeasePolicy(capacity: 3, idleTimeout: 60, postActionGrace: 15)
 let key = p.registerTab(poolID: "main", tabID: 0, generation: 1, at: base)!
 check("default grace and idle settings", BrowserLeasePolicy.defaultIdleTimeout == 900 && BrowserLeasePolicy.defaultPostActionGrace == 15)
@@ -76,22 +91,59 @@ check("log helpers contain byte count not URL", BrowserLogSanitizer.urlBytes("ht
 var press = VoicePressGesture(policy: .init())
 let centre = VoicePoint(x: 17, y: 17), tap = VoicePoint(x: 22, y: 17)
 _ = press.began(fromButton: true, location: tap, origin: centre, at: 5)
-check("real button-originated short press activates", press.ended(VoicePressSample(location: tap, startedAt: 5, now: 5.2, origin: centre)) == .activate)
+check("real button-originated short press activates", press.ended(at: tap, time: 5.2) == .activate)
 var wrong = VoicePressGesture()
 _ = wrong.began(fromButton: false, location: tap, origin: centre, at: 5)
-check("outside-origin press rejected", wrong.ended(VoicePressSample(location: tap, startedAt: 5, now: 5.21, origin: centre)) == .rejected(.wrongOwner))
+check("outside-origin press rejected", wrong.ended(at: tap, time: 5.21) == .rejected(.wrongOwner))
 var hold = VoicePressGesture()
 _ = hold.began(fromButton: true, location: tap, origin: centre, at: 5)
-check("long press is cancelled not truncated", hold.changed(.init(location: tap, startedAt: 5, now: 5.81, origin: centre)) == false && hold.ended(.init(location: tap, startedAt: 5, now: 5.9, origin: centre)) == .rejected(.longPress))
+check("long press is cancelled not truncated", !hold.changed(to: tap, at: 5.81) && hold.ended(at: tap, time: 5.9) == .rejected(.longPress))
 var left = VoicePressGesture()
 _ = left.began(fromButton: true, location: tap, origin: centre, at: 5)
-_ = left.changed(.init(location: VoicePoint(x: 80, y: 80), startedAt: 5, now: 5.1, origin: centre))
-check("returning to mic cannot activate", left.ended(.init(location: tap, startedAt: 5, now: 5.2, origin: centre)) != .activate)
+_ = left.changed(to: VoicePoint(x: 80, y: 80), at: 5.1)
+check("returning to mic cannot activate", left.ended(at: tap, time: 5.2) != .activate)
 var interrupted = VoicePressGesture()
 _ = interrupted.began(fromButton: true, location: tap, origin: centre, at: 5)
 interrupted.systemCancelled(.leftForeground)
-check("system interrupt leaves no residue", !interrupted.isPressing && interrupted.ended(.init(location: tap, startedAt: 5, now: 5.25, origin: centre)) != .activate)
+check("system interrupt leaves no residue", !interrupted.isPressing && interrupted.ended(at: tap, time: 5.25) != .activate)
+var refreshed = VoicePressGesture()
+_ = refreshed.began(fromButton: true, location: tap, origin: centre, at: 5)
+check("fresh movement cannot renew a physical press", refreshed.changed(to: tap, at: 5.79) && refreshed.ended(at: tap, time: 5.81) == .rejected(.longPress))
+_ = refreshed.began(fromButton: true, location: tap, origin: centre, at: 6)
+refreshed.resetContact()
+check("gesture reset suppresses stray release and permits next touch", refreshed.ended(at: tap, time: 6.1) != .activate && refreshed.began(fromButton: true, location: tap, origin: centre, at: 7) != nil && refreshed.ended(at: tap, time: 7.1) == .activate)
 check("44pt target is symmetrically larger and separate from text", VoicePressGesture().policy.hitRadius == 22 && VoicePressPolicy().requiredComposerSpace >= 50)
+
+func source(_ relative: String) -> String {
+    let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("src/ios/" + relative)
+    return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+}
+let micSource = source("Views/Chat/AIChatView/Composer/MicButton.swift")
+check("mic adapter injects a single elapsed clock and observes cancelled gestures",
+      micSource.contains("at: now()") && micSource.contains("time: now()") && !micSource.contains("value.time")
+      && micSource.contains(".updating($gestureActive)") && micSource.contains("press.resetContact()"))
+let speechSource = source("Agent/Speech/SpeechRecognitionManager.swift")
+check("speech rollback releases tap/request/session and rejects late recognition callbacks",
+      speechSource.contains("defer { if !didStart { tearDown() } }")
+      && speechSource.contains("self.recognitionRequest === request")
+      && speechSource.contains("inputNode.removeTap(onBus: 0)") && speechSource.contains("request?.endAudio()")
+      && speechSource.contains("setActive(false, options: .notifyOthersOnDeactivation)"))
+let poolSource = source("Agent/BrowserUse/BrowserTabPool.swift")
+check("pool shares its registry's clock with scheduled wakeups",
+      poolSource.contains("registry.clock.now()") && poolSource.contains("try await clock.sleep(clock.delayNanoseconds")
+      && !poolSource.contains("Date()") && !poolSource.contains("timeIntervalSinceNow")
+      && poolSource.contains("if policy.totalTabs == 0 { _ = policy.setIdleTimeout(Self.storedIdleTimeout()) }"))
+let privacyModeSource = source("R20Interaction/BrowserPrivacyPolicy.swift")
+let managerSource = source("Agent/BrowserUse/BrowserUseManager.swift")
+check("R20 UI browser lease denies drafts, stale handles and unleased private roots",
+      privacyModeSource.contains("static func trusted(") && privacyModeSource.contains("guard let handle = mode.handle, leaseCurrent")
+      && privacyModeSource.contains("return ordinarySessionLoaded && !exactEphemeralRoot")
+      && source("Agent/Chat/AIChatViewModel.swift").contains("browserTabPool = BrowserTabPool(privacy: .denied)"))
+check("private WebKit domain rejects shared minis, history, print and download sinks",
+      managerSource.contains("if browserPrivacy.isOrdinary {\n            config.setURLSchemeHandler")
+      && managerSource.contains("BrowserHistoryStore.shared.record")
+      && managerSource.contains("guard browserCanRun, browserPrivacyMode.isOrdinary")
+      && managerSource.contains("decisionHandler(access.download ? .download : .cancel, preferences)"))
 
 var ledger = VoiceTranscriptionLedger()
 let oldTask = ledger.register(); ledger.invalidate(); let newTask = ledger.register()

@@ -1551,8 +1551,7 @@ static void handle_process_exit(struct task *task, int code) {
     // ledger install stays because it is the fallback regime if the governor
     // can never measure (footprint mode never activates).
     ish_memory_governor_start();
-    // [T-ish-cpu-top] Continuous per-thread CPU attribution in the daily log
-    // (defined with the governor code further down).
+    // [T-ish-cpu-top] Optional per-thread attribution; independent of governors.
     extern void ish_cpu_top_start(void);
     ish_cpu_top_start();
     // [T-ish-fork-rate] Thermal-driven fork-rate governor (defined next to [CPUTop]).
@@ -2984,13 +2983,13 @@ static void gov_tick(void) {
 
 @end
 
-#pragma mark - CPU Top diagnostic (per-thread CPU attribution, every 10 s)
+#pragma mark - CPU Top diagnostic (opt-in per-thread CPU attribution)
 
 // [T-ish-cpu-top] Answers "which thread is burning CPU right now, and what is
 // it doing" from inside the app, in every scenario: foreground or background,
 // fork storm or idle drain, iSH guest or app-side thread. A `bt all` or an
-// Instruments trace needs Xcode attached and shows one instant; this samples
-// continuously and lands in the daily log next to the [Governor] lines.
+// Instruments trace needs Xcode attached and shows one instant; when enabled
+// at iSH boot this samples into the daily log next to the [Governor] lines.
 //
 // Every 10 s: walk task_threads(), read THREAD_EXTENDED_INFO (cumulative
 // user+system time, run state, pthread name), diff against the previous
@@ -3177,6 +3176,9 @@ void ish_fork_rate_governor_start(void) {
 
 void ish_cpu_top_start(void) {
     if (g_cputop_timer) return;
+    // Read once at boot; for a diagnostic run use the launch arguments
+    // -agent.ish.diagnostics.cpuTop YES. No timer or Mach walk by default.
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"agent.ish.diagnostics.cpuTop"]) return;
     // pthread_main_thread_np() is not in the iOS SDK; the main queue always
     // runs on the main thread, so capture its port from there.
     dispatch_async(dispatch_get_main_queue(), ^{ g_cputop_main_port = pthread_mach_thread_np(pthread_self()); });

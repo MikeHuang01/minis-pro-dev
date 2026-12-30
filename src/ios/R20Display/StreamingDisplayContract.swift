@@ -26,6 +26,32 @@ struct StreamingDisplayPreferences: Equatable, Sendable {
     )
 }
 
+/// Quantized, non-content rendering identity shared by Markdown and height
+/// caches. Width is kept in half-point buckets; font and display scale use
+/// hundredths. The Dynamic Type identity is a small trait label, never text.
+/// This key is deliberately independent of run/session tokens and message data.
+struct StreamingDisplayMetricsIdentity: Hashable, Sendable {
+    let fontSizeBucket: Int
+    let layoutWidthBucket: Int
+    let displayScaleBucket: Int
+    let dynamicTypeIdentity: String
+
+    init(fontSize: CGFloat, layoutWidth: CGFloat, displayScale: CGFloat,
+         dynamicTypeIdentity: String) {
+        self.fontSizeBucket = Self.bucket(fontSize, multiplier: 100)
+        self.layoutWidthBucket = Self.bucket(layoutWidth, multiplier: 2)
+        self.displayScaleBucket = Self.bucket(displayScale, multiplier: 100)
+        self.dynamicTypeIdentity = dynamicTypeIdentity
+    }
+
+    private static func bucket(_ value: CGFloat, multiplier: Double) -> Int {
+        let scaled = Double(value) * multiplier
+        guard scaled.isFinite else { return 0 }
+        let bound = Double(Int.max / 4)
+        return Int(min(max(scaled.rounded(), -bound), bound))
+    }
+}
+
 /// Thread-safe snapshot read by the stream producer without hopping to the
 /// MainActor for every delta. UserDefaults writes are observed and collapsed
 /// into this one value; callers may also call refresh() at a turn boundary.

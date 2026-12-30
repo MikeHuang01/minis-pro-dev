@@ -4,6 +4,24 @@ import Combine
 // R20 VM bridge. Storage implementations and the visible controls remain
 // separate modules; both resolve through this one policy and domain handle.
 extension AIChatViewModel {
+    /// Immutable privacy-bound browser lease captured from the same session
+    /// handle used by send/storage gates; it never follows selection changes.
+    @MainActor var r20BrowserPrivacyMode: BrowserPrivacyMode {
+        BrowserPrivacyPolicy.mode(for: r20SessionHandle)
+    }
+
+    @MainActor var r20BrowserPrivacyIsCurrent: Bool {
+        let handle = r20SessionHandle
+        let exactEphemeralRoot = R20PrivateRootLocator.hasRoot(id: sessionId)
+        let ordinaryLoaded = !exactEphemeralRoot && sessionId != nil
+        return BrowserPrivacyPolicy.trusted(
+            r20BrowserPrivacyMode,
+            leaseCurrent: SessionGenerationStore.shared.isCurrent(handle),
+            exactEphemeralRoot: exactEphemeralRoot && r20LeasedEphemeralStore != nil,
+            ordinarySessionLoaded: ordinaryLoaded
+        )
+    }
+
     /// A private root exists durably but this freshly constructed VM has not
     /// been given a lease. Never let its UUID fall through to ordinary storage.
     var r20HasUnleasedPrivateRoot: Bool {

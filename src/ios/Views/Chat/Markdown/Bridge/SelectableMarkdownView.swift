@@ -89,9 +89,17 @@ struct SelectableMarkdownView: UIViewRepresentable {
     let markdown: String
     var cachedContent: MarkdownContent?
     var cachedAttributedString: NSAttributedString?
-    var renderKey: MarkdownRenderKey {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.displayScale) private var displayScale
+
+    func renderKey(layoutWidth: CGFloat) -> MarkdownRenderKey {
         MarkdownRenderKey(source: markdown, messageId: messageId, blockId: blockId,
                           fontSize: FontSettings.shared.scaledMessage(16.5),
+                          displayMetrics: StreamingDisplayMetricsIdentity(
+                            fontSize: FontSettings.shared.scaledMessage(16.5),
+                            layoutWidth: layoutWidth, displayScale: displayScale,
+                            dynamicTypeIdentity: String(describing: dynamicTypeSize)
+                          ),
                           hasParsedContent: cachedContent != nil, prebuilt: cachedAttributedString)
     }
     /// Optional owning assistant message id. When set, inline image tap
@@ -301,7 +309,7 @@ struct SelectableMarkdownView: UIViewRepresentable {
             key: messageId.flatMap { mid in blockId.map { ChatSearchUnitKey(messageId: mid, blockId: $0, field: .body) } },
             dimmed: searchDimmed)
 
-        let key = renderKey
+        let key = renderKey(layoutWidth: textView.textContainer.size.width)
         let previous = textView.committedRenderKey
         let alreadyCommitted = previous == key
         let currentFontSize = key.fontSize
@@ -322,7 +330,9 @@ struct SelectableMarkdownView: UIViewRepresentable {
         let _curW = textView.textContainer.size.width
         let _prevW = context.coordinator.lastRenderedWidth
         let _widthChanged = _curW > 1 && _prevW > 1 && abs(_curW - _prevW) > 0.5
-        if _widthChanged && alreadyCommitted && !fontChanged {
+        let widthOnlyIdentityChange = previous?.hasSameContentAndStyle(exceptLayoutWidth: key) == true
+            && previous?.displayMetrics.layoutWidthBucket != key.displayMetrics.layoutWidthBucket
+        if _widthChanged && widthOnlyIdentityChange && !fontChanged {
             // [WordFade] Width change (rotation) re-lays-out everything; snap
             // any mid-fade words to full opacity so none stick translucent.
             context.coordinator.fadeAnimator.cancelAll()
@@ -332,6 +342,8 @@ struct SelectableMarkdownView: UIViewRepresentable {
             textView.invalidateIntrinsicContentSize()
             textView.setNeedsLayout()
             textView.invalidateCellSizeIfNeeded()
+            textView.committedRenderKey = key
+            return
         }
         if _curW > 1 {
             context.coordinator.lastRenderedWidth = _curW

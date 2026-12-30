@@ -50,13 +50,6 @@ struct VoicePressPolicy: Equatable, Sendable {
     }
 }
 
-struct VoicePressSample: Equatable, Sendable {
-    let location: VoicePoint
-    let startedAt: TimeInterval
-    let now: TimeInterval
-    let origin: VoicePoint
-}
-
 /// State belongs to one physical contact sequence. An interruption, scene
 /// transition, editor edit or new owner cancels it permanently. It cannot be
 /// revived by a final sample that happens to be back inside the circle.
@@ -77,6 +70,7 @@ struct VoicePressGesture: Equatable, Sendable {
     private(set) var maximumTravel: Double = 0
     private(set) var cancelReason: CancelReason?
     private(set) var isPressing = false
+    private var contactStartedAt: TimeInterval = 0
     private var nextContact: UInt64 = 0
 
     init(policy: VoicePressPolicy = .init()) {
@@ -96,27 +90,28 @@ struct VoicePressGesture: Equatable, Sendable {
         if nextContact == 0 { nextContact = 1 }
         contactID = nextContact
         self.origin = origin
+        contactStartedAt = timestamp
         maximumTravel = 0
         cancelReason = nil
         guard fromButton else { _ = cancel(.wrongOwner); return nil }
         guard timestamp.isFinite else { _ = cancel(.outsideAtStart); return nil }
         guard VoicePressPolicy.hitOrigin(origin, policy: policy) else { _ = cancel(.outsideAtStart); return nil }
-        guard isInsideHitTarget(location) else { _ = cancel(.leftTarget); return nil }
         isPressing = true
-        return contactID
+        return changed(to: location, at: timestamp) ? contactID : nil
     }
 
     @discardableResult
-    mutating func changed(_ sample: VoicePressSample) -> Bool {
-        guard isPressing, cancelReason == nil, sample.startedAt.isFinite, sample.now.isFinite else { return false }
-        let dx = sample.location.x - sample.origin.x
-        let dy = sample.location.y - sample.origin.y
+    mutating func changed(to location: VoicePoint, at now: TimeInterval) -> Bool {
+        guard isPressing, cancelReason == nil, let origin = self.origin else { return false }
+        guard now.isFinite else { _ = cancel(.cancelledBySystem); return false }
+        let dx = location.x - origin.x
+        let dy = location.y - origin.y
         guard dx.isFinite, dy.isFinite else { _ = cancel(.leftTarget); return false }
         maximumTravel = max(maximumTravel, hypot(Double(dx), Double(dy)))
-        guard isInsideHitTarget(sample.location) else { _ = cancel(.leftTarget); return false }
+        guard isInsideHitTarget(location) else { _ = cancel(.leftTarget); return false }
         guard maximumTravel <= policy.maxTravel else { _ = cancel(.movedDuringPress); return false }
-        guard sample.now >= sample.startedAt,
-              sample.now - sample.startedAt <= policy.maxDuration else { _ = cancel(.longPress); return false }
+        guard now >= contactStartedAt,
+              now - contactStartedAt <= policy.maxDuration else { _ = cancel(.longPress); return false }
         return true
     }
 
@@ -130,36 +125,25 @@ struct VoicePressGesture: Equatable, Sendable {
 
     /// onEnded is consumed only if this contact is still the active, uncancelled
     /// press. A long press may not "activate early"; it must end with no mic.
-    mutating func ended(_ sample: VoicePressSample) -> End {
-        guard isPressing, cancelReason == nil else {
-            let reason = cancelReason ?? .cancelledBySystem
-            contactID = nil
-            isPressing = false
-            return .rejected(reason)
-        }
-        guard sample.startedAt.isFinite, sample.now.isFinite else {
-            return finish(.cancelled(.cancelledBySystem))
-        }
-        let dx = sample.location.x - sample.origin.x
-        let dy = sample.location.y - sample.origin.y
-        maximumTravel = max(maximumTravel, dx.isFinite && dy.isFinite ? hypot(Double(dx), Double(dy)) : .infinity)
-        let elapsed = sample.now - sample.startedAt
-        if maximumTravel > policy.maxTravel { return finish(.rejected(.movedDuringPress)) }
-        if elapsed < 0 || elapsed > policy.maxDuration { return finish(.rejected(.longPress)) }
-        if !isInsideHitTarget(sample.location) { return finish(.rejected(.leftTarget)) }
-        return finish(.activate)
-    }
-
-    private mutating func finish(_ end: End) -> End {
-        contactID = nil
-        isPressing = false
-        return end
+    mutating func ended(at location: VoicePoint, time: TimeInterval) -> End {
+        let eligible = isPressing && changed(to: location, at: time)
+        let reason = cancelReason ?? .cancelledBySystem
+        resetContact()
+        return eligible ? .activate : .rejected(reason)
     }
 
     /// Explicit app lifecycle / editor cancellation. It also handles the
     /// SwiftUI synthetic onEnded after a cancelled touch.
     mutating func systemCancelled(_ reason: CancelReason = .cancelledBySystem) {
         _ = cancel(reason)
+    }
+
+    /// SwiftUI can reset its gesture without delivering onEnded.
+    mutating func resetContact() {
+        contactID = nil
+        origin = nil
+        isPressing = false
+        cancelReason = nil
     }
 }
 

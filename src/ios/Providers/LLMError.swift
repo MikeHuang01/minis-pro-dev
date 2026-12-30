@@ -14,6 +14,9 @@ enum LLMError: LocalizedError {
     /// this model has no capacity" from "our link/stream misbehaved" WITHOUT
     /// substring-matching a body that may legitimately contain "503".
     case transientError(message: String, statusCode: Int? = nil)
+    /// Retryable HTTP failure that also carried `Retry-After`. Kept separate
+    /// from the legacy cases so existing mapping/pattern contracts stay intact.
+    case retryableHTTPError(message: String, statusCode: Int, retryAfter: TimeInterval)
     case decodingError(underlying: Error)
     case rateLimited
     case cancelled
@@ -29,6 +32,9 @@ enum LLMError: LocalizedError {
             return "Provider error: \(message)"
         case .transientError(let message, _):
             return "Service temporarily unavailable: \(message)"
+        case .retryableHTTPError(let message, let status, _):
+            return status == 429 ? "Rate limited — please try again later"
+                : "Service temporarily unavailable: \(message)"
         case .decodingError(let error):
             return "Decoding error: \(error.localizedDescription)"
         case .rateLimited:
@@ -51,6 +57,8 @@ enum LLMError: LocalizedError {
         switch self {
         case .networkError, .transientError:
             return true
+        case .retryableHTTPError:
+            return true
         case .invalidAPIKey, .providerError, .decodingError, .rateLimited, .cancelled, .unknown:
             return false
         }
@@ -65,6 +73,7 @@ enum LLMError: LocalizedError {
     var fallbackReason: String {
         switch self {
         case .rateLimited: return "Rate limited"
+        case .retryableHTTPError(_, let status, _): return status == 429 ? "Rate limited" : "Error"
         case .invalidAPIKey: return "Invalid API key"
         case .providerError(let msg): return "Provider error: \(String(msg.prefix(60)))"
         default: return "Error"
@@ -75,6 +84,8 @@ enum LLMError: LocalizedError {
         switch self {
         case .rateLimited, .invalidAPIKey, .providerError:
             return true
+        case .retryableHTTPError:
+            return false
         case .transientError, .networkError, .decodingError, .cancelled, .unknown:
             return false
         }
@@ -84,7 +95,18 @@ enum LLMError: LocalizedError {
     /// the mapping site had one. nil for every non-HTTP condition.
     var httpStatusCode: Int? {
         if case .transientError(_, let code) = self { return code }
+        if case .retryableHTTPError(_, let code, _) = self { return code }
         return nil
+    }
+
+    var retryAfter: TimeInterval? {
+        if case .retryableHTTPError(_, _, let retryAfter) = self { return retryAfter }
+        return nil
+    }
+
+    var isCancellation: Bool {
+        if case .cancelled = self { return true }
+        return false
     }
 
     /// A transient error the SERVER produced with a 5xx status — i.e. this

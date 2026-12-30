@@ -103,7 +103,6 @@ final class BrowserUseManager: NSObject, ObservableObject {
     /// always build with a fresh nonPersistent store; `browserPrivacyMode` is
     /// also checked before every tool action and again before committing files.
     let browserPrivacyMode: BrowserPrivacyMode
-    private let ownsEphemeralStore: Bool
     private let privateWebsiteStore: Bool
     private let browserWebsiteDataStore: WKWebsiteDataStore
     private let persistentBrowserSiteData: Bool
@@ -177,7 +176,6 @@ final class BrowserUseManager: NSObject, ObservableObject {
          persistentBrowserSiteData: Bool = false) {
         self.currentProfile = profile
         self.browserPrivacyMode = browserPrivacy
-        self.ownsEphemeralStore = browserPrivacy.isEphemeral
         self.privateWebsiteStore = browserPrivacy.isEphemeral || (persistentBrowserSiteData && !browserPrivacy.isEphemeral)
         self.persistentBrowserSiteData = persistentBrowserSiteData && !browserPrivacy.isEphemeral
         self.browserWebsiteDataStore = browserPrivacy.isEphemeral
@@ -208,7 +206,6 @@ final class BrowserUseManager: NSObject, ObservableObject {
          persistentBrowserSiteData: Bool = false) {
         self.currentProfile = profile
         self.browserPrivacyMode = browserPrivacy
-        self.ownsEphemeralStore = browserPrivacy.isEphemeral
         self.privateWebsiteStore = browserPrivacy.isEphemeral || (persistentBrowserSiteData && !browserPrivacy.isEphemeral)
         self.persistentBrowserSiteData = persistentBrowserSiteData && !browserPrivacy.isEphemeral
         self.browserWebsiteDataStore = browserPrivacy.isEphemeral
@@ -268,12 +265,16 @@ final class BrowserUseManager: NSObject, ObservableObject {
             ? (websiteDataStore ?? WKWebsiteDataStore.nonPersistent())
             : (usesPrivateWebsiteStore ? (websiteDataStore ?? WKWebsiteDataStore.nonPersistent()) : .default())
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.setURLSchemeHandler(Self.sharedMinisSchemeHandler, forURLScheme: "minis")
+        if browserPrivacy.isOrdinary {
+            config.setURLSchemeHandler(Self.sharedMinisSchemeHandler, forURLScheme: "minis")
+        }
 
         // Bridge JS window.print() to the native iOS print dialog. Injected on
         // every page (minis:// and external http/https) at document start so a
         // print button works even if it fires before the page finishes loading.
-        config.userContentController.addUserScript(printBridgeScript())
+        if BrowserPrivacyPolicy.canPrint(browserPrivacy) {
+            config.userContentController.addUserScript(printBridgeScript())
+        }
 
         let vp = resolveViewport(profile: profile, width: viewportWidth, height: viewportHeight)
 
@@ -314,8 +315,12 @@ final class BrowserUseManager: NSObject, ObservableObject {
         // No shared WKUserContentController or JS preferences are inherited
         // from the opener. This may drop opener-only fullscreen preferences;
         // fail closed for private browsing instead of sharing page state.
-        config.setURLSchemeHandler(sharedMinisSchemeHandler, forURLScheme: "minis")
-        config.userContentController.addUserScript(printBridgeScript())
+        if browserPrivacy.isOrdinary {
+            config.setURLSchemeHandler(sharedMinisSchemeHandler, forURLScheme: "minis")
+        }
+        if BrowserPrivacyPolicy.canPrint(browserPrivacy) {
+            config.userContentController.addUserScript(printBridgeScript())
+        }
         return config
     }
 
@@ -402,11 +407,14 @@ final class BrowserUseManager: NSObject, ObservableObject {
     private func registerPrintHandler(on webView: WKWebView) {
         let controller = webView.configuration.userContentController
         controller.removeScriptMessageHandler(forName: Self.printMessageHandlerName)
-        controller.add(WeakScriptMessageHandler(self), name: Self.printMessageHandlerName)
+        if BrowserPrivacyPolicy.canPrint(browserPrivacyMode) {
+            controller.add(WeakScriptMessageHandler(self), name: Self.printMessageHandlerName)
+        }
     }
 
     /// Present the iOS system print dialog for the current page contents.
     private func presentPrintDialog() {
+        guard browserCanRun, browserPrivacyMode.isOrdinary else { return }
         let printController = UIPrintInteractionController.shared
         let printInfo = UIPrintInfo.printInfo()
         printInfo.outputType = .general
@@ -935,8 +943,10 @@ final class BrowserUseManager: NSObject, ObservableObject {
 
         // Only allow HTTP(S) and minis:// schemes for direct navigation
         let scheme = url.scheme?.lowercased() ?? ""
-        if !["http", "https", "minis"].contains(scheme) {
-            return .error("Cannot navigate to \(scheme):// URLs. Only http://, https://, and minis:// are supported.")
+        if !["http", "https"].contains(scheme) {
+            if !(scheme == "minis" && browserPrivacyMode.isOrdinary) {
+                return .error("Cannot navigate to \(scheme):// URLs. Only http:// and https:// are supported.")
+            }
         }
 
         logger.info("[NavTiming] load_start url_bytes=\(BrowserLogSanitizer.urlBytes(url.absoluteString))")
@@ -2526,6 +2536,7 @@ final class BrowserUseManager: NSObject, ObservableObject {
 extension BrowserUseManager: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
+            guard self.webView === webView, self.browserCanRun else { return }
             self.isLoading = false
             self.loadError = nil  // [T-ios-webview-error-ui]
             self.currentURL = webView.url?.absoluteString ?? self.currentURL
@@ -2547,6 +2558,7 @@ extension BrowserUseManager: WKNavigationDelegate {
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
+            guard self.webView === webView, self.browserCanRun else { return }
             self.isLoading = false
             // [T-ios-webview-error-ui] Show a Safari-style overlay in the
             // browser sheet instead of a blank page. Still thrown to the agent.
@@ -2562,6 +2574,7 @@ extension BrowserUseManager: WKNavigationDelegate {
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
+            guard self.webView === webView, self.browserCanRun else { return }
             self.isLoading = false
             // [T-ios-webview-error-ui] see didFail above.
             self.loadError = WebLoadError(error: error, failedURL: self.lastRequestedURL)
@@ -2580,12 +2593,18 @@ extension BrowserUseManager: WKNavigationDelegate {
         preferences: WKWebpagePreferences,
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
-        let allowedSchemes: Set<String> = ["http", "https", "about", "blob", "minis"]
+        let access = MainActor.assumeIsolated {
+            (current: self.webView === webView && self.browserCanRun,
+             ordinary: self.browserPrivacyMode.isOrdinary,
+             download: self.allowsBrowserAction(.download))
+        }
+        guard access.current else { decisionHandler(.cancel, preferences); return }
+        let allowedSchemes: Set<String> = access.ordinary ? ["http", "https", "about", "blob", "minis"] : ["http", "https", "about", "blob"]
 
         // <a download> anchors (including blob: URLs) mark the action as a
         // download — route it through WKDownload instead of navigating.
         if navigationAction.shouldPerformDownload {
-            decisionHandler(.download, preferences)
+            decisionHandler(access.download ? .download : .cancel, preferences)
             return
         }
 
@@ -2597,7 +2616,7 @@ extension BrowserUseManager: WKNavigationDelegate {
             decisionHandler(.cancel, preferences)
             // Resolve the pending navigation continuation so navigate() doesn't hang
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.webView === webView, self.browserCanRun else { return }
                 self.isLoading = false
                 self.currentURL = webView.url?.absoluteString ?? self.currentURL
                 if let cont = self.navigationContinuation {
@@ -2634,6 +2653,11 @@ extension BrowserUseManager: WKNavigationDelegate {
     ) {
         // Server-driven downloads: Content-Disposition: attachment, or a MIME
         // type WebKit can't render inline (zip, octet-stream, …).
+        let access = MainActor.assumeIsolated {
+            (current: self.webView === webView && self.browserCanRun,
+             download: self.allowsBrowserAction(.download))
+        }
+        guard access.current else { decisionHandler(.cancel); return }
         let isAttachment: Bool = {
             guard let http = navigationResponse.response as? HTTPURLResponse,
                   let disposition = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() else {
@@ -2643,7 +2667,7 @@ extension BrowserUseManager: WKNavigationDelegate {
         }()
 
         if isAttachment || !navigationResponse.canShowMIMEType {
-            decisionHandler(.download)
+            decisionHandler(access.download ? .download : .cancel)
             return
         }
         decisionHandler(.allow)
@@ -2653,17 +2677,17 @@ extension BrowserUseManager: WKNavigationDelegate {
         // Delegate callbacks arrive on the main thread per the WebKit contract.
         // Set download.delegate synchronously — decideDestinationUsing fires
         // right after this returns and needs the delegate in place.
-        MainActor.assumeIsolated { self.attachDownload(download) }
+        MainActor.assumeIsolated { self.attachDownload(download, from: webView) }
     }
 
     nonisolated func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        MainActor.assumeIsolated { self.attachDownload(download) }
+        MainActor.assumeIsolated { self.attachDownload(download, from: webView) }
     }
 
     /// Adopt a WKDownload: become its delegate, keep it alive, and unblock any
     /// pending navigate() continuation (the "navigation" turned into a download).
-    private func attachDownload(_ download: WKDownload) {
-        guard allowsBrowserAction(.download) else {
+    private func attachDownload(_ download: WKDownload, from source: WKWebView) {
+        guard source === webView, allowsBrowserAction(.download) else {
             download.cancel { _ in }
             return
         }
@@ -2689,6 +2713,7 @@ extension BrowserUseManager: WKNavigationDelegate {
     /// of hanging until the agent's own timeout — or never. [BrowserToolDiag]
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         MainActor.assumeIsolated {
+            guard self.webView === webView, self.browserCanRun else { return }
             let url = self.currentURL.isEmpty ? nil : self.currentURL
             let tabId = self.tabIdProvider?()
             BrowserResourceMonitor.shared.webContentProcessDidTerminate(tabId: tabId, url: url)
@@ -2913,14 +2938,15 @@ extension BrowserUseManager: WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
+        guard self.webView === webView, allowsBrowserAction(.windowOpen) else { return nil }
         // Create a new tab using the provided configuration so the child shares
         // the opener's session (cookies, window.opener) for OAuth flows.
         let url = navigationAction.request.url
         if let handler = self.newWindowHandler {
             return handler(configuration, url)
         }
-        // No pool attached — fall back to loading in current webview
-        webView.load(navigationAction.request)
+        // No verified private popup owner: do not navigate the opener as a fallback.
+        if browserPrivacyMode.isOrdinary { webView.load(navigationAction.request) }
         return nil
     }
 
@@ -3000,7 +3026,8 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 extension BrowserUseManager: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController,
                               didReceive message: WKScriptMessage) {
-        guard message.name == Self.printMessageHandlerName else { return }
+        guard message.name == Self.printMessageHandlerName, message.webView === webView,
+              BrowserPrivacyPolicy.canPrint(browserPrivacyMode), browserCanRun else { return }
         presentPrintDialog()
     }
 }

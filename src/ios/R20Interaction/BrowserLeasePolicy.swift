@@ -1,4 +1,29 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// One elapsed-time domain for the registry. Dates are synthetic and must
+/// not be persisted or compared with wall-clock dates.
+struct BrowserLeaseClock: Sendable {
+    let now: @Sendable () -> Date
+    let sleep: @Sendable (UInt64) async throws -> Void
+
+    static let live = BrowserLeaseClock(now: {
+        #if canImport(Darwin)
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        let seconds = Double(mach_continuous_time()) * Double(scale.numer) / Double(scale.denom) / 1e9
+        #else
+        let seconds = ProcessInfo.processInfo.systemUptime
+        #endif
+        return Date(timeIntervalSinceReferenceDate: seconds)
+    }, sleep: { try await Task.sleep(nanoseconds: $0) })
+
+    func delayNanoseconds(until deadline: Date, from snapshot: Date) -> UInt64 {
+        UInt64(ceil(min(max(0, deadline.timeIntervalSince(snapshot)), 24 * 3600) * 1e9))
+    }
+}
 
 // R20 S08 · one reference-counted lifecycle for browser tabs.
 //
@@ -92,12 +117,15 @@ final class BrowserLeasePolicy {
     private(set) var isMaintenancePaused = false
     private var tabs: [BrowserLeaseTabKey: TabState] = [:]
     private var nextTokenID: UInt64 = 0
+    private var manualNow: Date?
 
     init(capacity: Int = 8,
          idleTimeout: TimeInterval = BrowserLeasePolicy.defaultIdleTimeout,
          postActionGrace: TimeInterval = BrowserLeasePolicy.defaultPostActionGrace,
          maxWaitingPerTab: Int = BrowserLeasePolicy.defaultMaxWaitingPerTab,
-         queueRetryHint: TimeInterval = 1) {
+         queueRetryHint: TimeInterval = 1,
+         now: Date? = nil) {
+        self.manualNow = now
         self.capacity = max(1, capacity)
         self.idleTimeout = Self.validTimeout(idleTimeout) ?? Self.defaultIdleTimeout
         self.postActionGrace = postActionGrace.isFinite && postActionGrace >= 0
@@ -144,6 +172,10 @@ final class BrowserLeasePolicy {
 
     var totalTabs: Int { tabs.count }
 
+    /// Pins this registry to a deterministic clock sample until advanced again.
+    /// Production registries leave it unset and pass their live clock snapshot.
+    func advanceClock(to now: Date) { manualNow = now }
+
     func contains(_ key: BrowserLeaseTabKey) -> Bool { state(for: key) != nil }
 
     /// Generation is allocated once per web view/cache entry. Closing or
@@ -182,6 +214,7 @@ final class BrowserLeasePolicy {
     /// `inUse` from this registry instead.
     func acquire(poolID: String, tabID: Int, generation: UInt64,
                  role: BrowserLeaseRole, at now: Date) -> BrowserLeaseGrant {
+        if let manualNow, now != manualNow { return .unavailable }
         let key = BrowserLeaseTabKey(poolID: poolID, tabID: tabID, generation: generation)
         guard var current = state(for: key) else { return .unavailable }
         if role == .transfer, current.active.values.contains(.transfer) {
@@ -207,6 +240,9 @@ final class BrowserLeasePolicy {
         // A live role itself is protection. Do not leave the old grace wakeup
         // UIs to run concurrently; the pending start is retained only to hand
         // off if a waiting action is cancelled before it ever executes.
+        if let grace = current.graceDeadline, grace > now {
+            current.pendingGraceStart = grace.addingTimeInterval(-postActionGrace)
+        }
         current.graceDeadline = nil
         current.idleSince = now
         current.active[token.id] = role
@@ -256,12 +292,14 @@ final class BrowserLeasePolicy {
     /// Only a still-waiting token can be promoted. Deferred A→B work keeps its
     /// waiting count until promotion, so finishing A never opens a grace gap.
     func promoteToExecuting(_ token: BrowserLeaseToken, at now: Date) -> BrowserLeaseToken? {
+        if let manualNow, now != manualNow { return nil }
         guard token.role == .waiting, let found = state(for: token) else { return nil }
         let currentKey = found.key
         var current = found
         guard
               let alias = current.aliases[token.id] ?? Optional(token),
-              alias.tab == current.key, current.active[alias.id] == .waiting else { return nil }
+              alias.tab == current.key, current.active[alias.id] == .waiting,
+              !current.active.values.contains(.userTakeover) else { return nil }
         current.active.removeValue(forKey: alias.id)
         // Every alias of the same logical waiting action follows it into the
         // executing role. In particular a token issued before setViewport can
@@ -289,6 +327,7 @@ final class BrowserLeasePolicy {
     /// numeric tab id.
     @discardableResult
     func release(_ token: BrowserLeaseToken, at now: Date) -> BrowserLeaseRelease {
+        if let manualNow, now != manualNow { return .invalidated }
         guard let found = state(for: token) else {
             // A token pointing at a previous generation with no alias belongs
             // to a view that is already gone.
@@ -345,11 +384,6 @@ final class BrowserLeasePolicy {
     func hasRole(_ role: BrowserLeaseRole, poolID: String, tabID: Int, generation: UInt64, at now: Date) -> Bool {
         let key = BrowserLeaseTabKey(poolID: poolID, tabID: tabID, generation: generation)
         guard let current = state(for: key) else { return false }
-        if role == .executing {
-            // User takeover is stronger than the agent action; treating it as
-            // protected for both eviction and further agent writes is deliberate.
-            return current.active.values.contains(.userTakeover)
-        }
         return current.active.values.contains(role)
     }
 
@@ -460,7 +494,9 @@ final class BrowserLeasePolicy {
         var earliest: Date?
         for current in tabs.values where current.active.isEmpty {
             var due = current.idleDeadline
-            if let grace = current.graceDeadline, grace > now { due = min(due, grace) }
+            // If TTL falls during grace, a wake at TTL has no useful work and
+            // would repeatedly rearm a zero-delay timer until grace ends.
+            if let grace = current.graceDeadline, grace > now { due = grace }
             if due < now { due = now }
             if earliest == nil || due < earliest! { earliest = due }
         }
@@ -498,6 +534,7 @@ final class BrowserLeasePolicy {
     /// the live leases, visibility and grace; only then is state removed.
     func expireIfDue(poolID: String, tabID: Int, generation: UInt64, at now: Date,
                      reason: BrowserExpiryReason = .idleTTL) -> BrowserExpiryResult {
+        if let manualNow, now != manualNow { return .notDue }
         let key = BrowserLeaseTabKey(poolID: poolID, tabID: tabID, generation: generation)
         guard let current = state(for: key) else { return .stale }
         let ignoreTTL = reason == .memoryPressure

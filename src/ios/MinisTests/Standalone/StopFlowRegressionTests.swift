@@ -224,7 +224,7 @@ check("auto-retry still clears the countdown after a completed wait",
       fb.contains("self.autoRetryCountdown = 0\n                chatMessage?.error = nil")
       && fb.contains("if pendingModelSwitch, let entry = resolveCurrentEntry(), entry.id != checkedEntryId"))
 check("retryable errors still loop, others still throw",
-      fb.contains("catch let error as LLMError where error.isRetryable {\n                lastError = error\n                continue"))
+      fb.contains("catch let error as LLMError where error.isRetryable {\n                if didReserve { requestBudget.recordServiceFailure(cancelled: Task.isCancelled) }\n                lastError = error\n                continue"))
 
 print(failures == 0 ? "\n✅ ALL PASSED" : "\n❌ \(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

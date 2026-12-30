@@ -136,7 +136,12 @@ extension AIChatViewModel {
             r20PolicyNotice = AppLocalized("Queued follow-up messages are not available in temporary chats yet. Send after the current turn finishes.")
             return
         }
-        guard !text.isEmpty || !attachments.isEmpty, isProcessing else { return }
+        guard isProcessing else { return }
+        // A loading photo is not a sendable file yet. Leave the whole draft
+        // untouched until it settles; failed chips are not queued as content.
+        if usingComposer, hasLoadingAttachments { return }
+        let pendingAttachments = attachments.filter { $0.loadState == .ready }
+        guard !text.isEmpty || !pendingAttachments.isEmpty else { return }
         if !silent {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -147,7 +152,6 @@ extension AIChatViewModel {
         if !silent && !deferUntilIdle {
             supersedePendingUserAsk()
         }
-        let pendingAttachments = attachments
         // [T-paste-live-bubble-card] Same birth-time card plan as send(): the
         // queued bubble keeps the [Pasted#N] literal in its text and is born
         // with the chip-style cards; the drain writes the files to the
@@ -168,7 +172,8 @@ extension AIChatViewModel {
         // prompt carried its text in `overrideText` and must leave the user's
         // draft exactly as they left it.
         if usingComposer { inputText = "" }
-        attachments = []
+        let queuedIDs = Set(pendingAttachments.map(\.id))
+        attachments.removeAll { queuedIDs.contains($0.id) }
         logger.info("Enqueued prompt (\(text.count)ch, \(pendingAttachments.count) attachments), queue size=\(self.promptQueue.count)")
         // [T-ios-queued-candidate-not-onscreen] Log the queued candidate text
         // (prefix 100) + a queue/messages snapshot so we can later correlate a

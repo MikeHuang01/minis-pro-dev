@@ -17,6 +17,48 @@ IOS = HERE.parent
 SYSTEM = IOS / "R20System"
 
 
+class BrowserVoiceContract(unittest.TestCase):
+    """Source-level wiring checks for private WebKit and microphone lifecycle."""
+
+    def test_browser_clock_lease_and_private_sinks_fail_closed(self):
+        pool = (IOS / "Agent/BrowserUse/BrowserTabPool.swift").read_text(encoding="utf-8")
+        lease = (IOS / "R20Interaction/BrowserLeasePolicy.swift").read_text(encoding="utf-8")
+        privacy = (IOS / "R20Interaction/BrowserPrivacyPolicy.swift").read_text(encoding="utf-8")
+        manager = (IOS / "Agent/BrowserUse/BrowserUseManager.swift").read_text(encoding="utf-8")
+        vm = (IOS / "Agent/Chat/AIChatViewModel.swift").read_text(encoding="utf-8")
+        self.assertIn("browserTabPool = BrowserTabPool(privacy: .denied)", vm)
+        self.assertIn("bindPrivacy(r20BrowserPrivacyMode)", vm)
+        self.assertIn("guard tabs.isEmpty, browserPrivacyMode == .denied else { return }", pool)
+        self.assertIn("registry.clock.now()", pool)
+        self.assertIn("try await clock.sleep(clock.delayNanoseconds", pool)
+        self.assertIn("func advanceClock(to now: Date)", lease)
+        self.assertIn("now: Date? = nil", lease)
+        self.assertNotRegex(pool, r"\bDate\s*\(\)|timeIntervalSinceNow")
+        self.assertIn("grace > now { due = grace }", lease)
+        self.assertIn("static func trusted(", privacy)
+        self.assertIn("return ordinarySessionLoaded && !exactEphemeralRoot", privacy)
+        self.assertIn("if browserPrivacy.isOrdinary {\n            config.setURLSchemeHandler", manager)
+        self.assertIn("guard browserCanRun, browserPrivacyMode.isOrdinary", manager)
+        self.assertIn("decisionHandler(access.download ? .download : .cancel, preferences)", manager)
+
+    def test_mic_uses_fixed_contact_start_and_releases_every_failure_path(self):
+        mic = (IOS / "Views/Chat/AIChatView/Composer/MicButton.swift").read_text(encoding="utf-8")
+        policy = (IOS / "R20Interaction/VoiceInteractionPolicy.swift").read_text(encoding="utf-8")
+        speech = (IOS / "Agent/Speech/SpeechRecognitionManager.swift").read_text(encoding="utf-8")
+        self.assertIn("var now: () -> TimeInterval", mic)
+        self.assertIn("at: now()", mic)
+        self.assertIn("time: now()", mic)
+        self.assertNotIn("value.time", mic)
+        self.assertIn("private var contactStartedAt", policy)
+        self.assertIn("now - contactStartedAt", policy)
+        self.assertIn(".updating($gestureActive)", mic)
+        self.assertIn("press.resetContact()", mic)
+        self.assertIn("defer { if !didStart { tearDown() } }", speech)
+        self.assertIn("self.recognitionRequest === request", speech)
+        self.assertIn("request?.endAudio()", speech)
+        self.assertIn("setActive(false, options: .notifyOthersOnDeactivation)", speech)
+
+
 def swift_delimiters_balanced(path: pathlib.Path) -> bool:
     text = path.read_text(encoding="utf-8")
     stack = []
@@ -153,6 +195,37 @@ class RootfsPolicyContract(unittest.TestCase):
         self.assertNotIn(".alpine-rootfs-broken-", engine)
         self.assertIn("safeChild(record.stageName", engine)
         self.assertIn("isRecognizableExistingRootfs(rootURL)", engine)
+
+
+class NativeISHRegistryContract(unittest.TestCase):
+    def test_delayed_finalization_unregisters_only_its_own_context(self):
+        src = (IOS / "iSH" / "ISHShellExecutor.m").read_text(encoding="utf-8")
+        finalize = src.split("+ (void)finalizeContext:", 1)[1].split("+ (void)finalizeTimedOutPid:", 1)[0]
+        # Both drain-deadline and EOF/timeout branches must carry identity.
+        self.assertEqual(finalize.count("[self unregisterContext:ctx];"), 2)
+        self.assertNotIn("unregisterContextForPid:", src)
+        unregister = src.split("+ (void)unregisterContext:", 1)[1].split("#pragma mark", 1)[0]
+        self.assertRegex(unregister, r"NSNumber \*key = @\(ctx\.guestPid\);")
+        self.assertRegex(unregister, r"@synchronized\(_activeExecutions\)\s*\{\s*"
+                                     r"if \(_activeExecutions\[key\] == ctx\)\s*\{\s*"
+                                     r"\[_activeExecutions removeObjectForKey:key\];")
+
+
+class NativeISHDiagnosticsContract(unittest.TestCase):
+    def test_default_off_cpu_top_does_not_gate_safety_governors(self):
+        src = (IOS / "iSH" / "ISHKernel.m").read_text(encoding="utf-8")
+        start = src.split("\nvoid ish_cpu_top_start(void) {", 1)[1].split("\n}", 1)[0]
+        guard = 'if (![[NSUserDefaults standardUserDefaults] boolForKey:@"agent.ish.diagnostics.cpuTop"]) return;'
+        self.assertLess(start.index(guard), start.index("dispatch_source_create("))
+        self.assertLess(start.index(guard), start.index("dispatch_async("))
+        self.assertIn("dispatch_source_set_event_handler(g_cputop_timer, ^{ cputop_tick(); });", start)
+        self.assertEqual(src.count('boolForKey:@"agent.ish.diagnostics.cpuTop"'), 1)
+        # Boot still starts both safety governors directly, outside this guard.
+        self.assertRegex(src, r"(?m)^    ish_memory_governor_start\(\);\s*//[^\n]*\n"
+                              r"    extern void ish_cpu_top_start\(void\);\s*"
+                              r"ish_cpu_top_start\(\);\s*//[^\n]*\n"
+                              r"    extern void ish_fork_rate_governor_start\(void\);\s*"
+                              r"ish_fork_rate_governor_start\(\);")
 
 
 class BoundedOutputContract(unittest.TestCase):

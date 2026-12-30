@@ -216,12 +216,12 @@ struct BrowserSheetView: View {
                 }
             }
             .sheet(isPresented: $showHistory) {
-                BrowserHistoryView(historyStore: BrowserHistoryStore.shared) { url in
-                    // Ensure a tab exists, then navigate
-                    if pool.tabs.isEmpty {
-                        pool.ensureTabForUI()
+                if pool.allowsBrowserAction(.history) {
+                    BrowserHistoryView(historyStore: BrowserHistoryStore.shared) { url in
+                        // Ensure a tab exists, then navigate
+                        if pool.tabs.isEmpty { pool.ensureTabForUI() }
+                        pool.activeManager?.loadURL(url)
                     }
-                    manager?.loadURL(url)
                 }
             }
             .onAppear {

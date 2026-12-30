@@ -246,9 +246,11 @@ func runSourceGuards() {
     let abortFn = body(pool, from: "func abortAndRebuildTab(tabId: Int) -> Bool {")
     check("abortAndRebuildTab fires the in-flight abort",
           abortFn.contains("guard let entry = inFlightAborts[tabId] else {") && abortFn.contains("entry.abort()"))
-    check("the dead-tab catch still rebuilds the tab",
+    check("the dead-tab catch revalidates the original identity and accepts only a new tab",
           pool.contains("} catch let dead as ActionDeadTimeout {")
-            && pool.contains("let (newId, deadURL) = rebuildDeadTab(oldId: targetId)"))
+            && pool.contains("tabs.contains(where: { $0.id == targetId && $0.generation == actionGeneration && $0.manager === manager })")
+            && pool.contains("let (replacement, deadURL) = rebuildDeadTab(oldId: targetId)")
+            && pool.contains("guard let newId = replacement else"))
     check("the slot is released by executeInner's defer", pool.contains("defer { releaseSerialSlot() }"))
     check("the 300s last-resort ceiling is unchanged (DEBUG + release)",
           pool.contains("static var actionDeadTimeout: TimeInterval { actionDeadTimeoutOverride ?? 300 }")

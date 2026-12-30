@@ -1028,7 +1028,7 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
             @"\n…[post-exit drain deadline reached; inherited pipe may still be open]…"];
         ctx.result.errorOutput = @"";
         ctx.isCompleted = YES;
-        [self unregisterContextForPid:ctx.guestPid];
+        [self unregisterContext:ctx];
         [ctx closePipesIfNoReaders];
         if (ctx.completion) ctx.completion(ctx.result);
         if (ctx.waitSemaphore) dispatch_semaphore_signal(ctx.waitSemaphore);
@@ -1053,7 +1053,7 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
     ctx.result.output = [NSString stringWithFormat:@"%@%@", [ctx.outputRing outputText] ?: @"", drainNotice];
     ctx.result.errorOutput = @"";
 
-    [self unregisterContextForPid:ctx.guestPid];
+    [self unregisterContext:ctx];
 
     // Closes now only if the readers have already gone; otherwise the last
     // reader out does it. Never closes an fd that is still being polled.
@@ -1082,10 +1082,14 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
     [self finalizeContext:ctx exitCode:-1 error:ISHShellExecutorErrorTimeout];
 }
 
-/// Drop a context from the registry. Safe to call for a pid that is not there.
-+ (void)unregisterContextForPid:(int)pid {
+/// Deferred drain/sweep finalization can outlive the PID's registry entry.
+/// Remove only the exact context that finalized, never its replacement.
++ (void)unregisterContext:(ISHShellExecutionContext *)ctx {
+    NSNumber *key = @(ctx.guestPid);
     @synchronized(_activeExecutions) {
-        [_activeExecutions removeObjectForKey:@(pid)];
+        if (_activeExecutions[key] == ctx) {
+            [_activeExecutions removeObjectForKey:key];
+        }
     }
 }
 

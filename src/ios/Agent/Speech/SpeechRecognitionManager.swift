@@ -249,9 +249,15 @@ final class SpeechRecognitionManager: ObservableObject {
         recognitionTask?.cancel()
         recognitionTask = nil
 
+        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
+            throw NSError(domain: "SpeechRecognition", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey: "Speech recognizer is unavailable"])
+        }
         let audioSession = AVAudioSession.sharedInstance()
         // No `.duckOthers`: capturing the mic shouldn't quiet other apps' audio
         // (it sometimes stayed ducked after recording stopped).
+        var didStart = false
+        defer { if !didStart { tearDown() } }
         try audioSession.setCategory(.record, mode: .measurement)
         try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 
@@ -264,7 +270,7 @@ final class SpeechRecognitionManager: ObservableObject {
 
         let inputNode = audioEngine.inputNode
         // Defensive: remove any stale tap before installing a new one.
-        inputNode.removeTap(onBus: 0)
+            _ = noff_try_objc { inputNode.removeTap(onBus: 0) }
         let recordingFormat = inputNode.outputFormat(forBus: 0)
 
         guard recordingFormat.channelCount > 0 else {
@@ -303,10 +309,6 @@ final class SpeechRecognitionManager: ObservableObject {
         guard installOk, startError == nil else {
             // Roll back anything that partially succeeded so the next attempt
             // starts clean and no orphaned tap remains on the input node.
-            audioEngine.stop()
-            inputNode.removeTap(onBus: 0)
-            recognitionRequest = nil
-            state = .idle
             let reason = installOk
                 ? (startError?.localizedDescription ?? "audio engine failed to start")
                 : "installTap raised an exception (audio session unavailable?)"
@@ -315,9 +317,9 @@ final class SpeechRecognitionManager: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: reason])
         }
 
-        recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.recognitionRequest === request else { return }
                 if let result {
                     self.recognizedText = result.bestTranscription.formattedString
                 }
@@ -329,6 +331,7 @@ final class SpeechRecognitionManager: ObservableObject {
 
         recognizedText = ""
         state = .recording
+        didStart = true
         logger.info("Recording started (\(self.locale.identifier))")
     }
 
@@ -340,9 +343,10 @@ final class SpeechRecognitionManager: ObservableObject {
 
     private func tearDown() {
         audioEngine.stop()
-        audioEngine.inputNode.removeTap(onBus: 0)
-        recognitionRequest?.endAudio()
+        _ = noff_try_objc { self.audioEngine.inputNode.removeTap(onBus: 0) }
+        let request = recognitionRequest
         recognitionRequest = nil
+        request?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil
         state = .idle

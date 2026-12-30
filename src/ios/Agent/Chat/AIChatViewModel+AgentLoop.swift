@@ -544,6 +544,10 @@ extension AIChatViewModel {
         // accepted response below, or a different session's calibration.
         // [T-p1-delegate-task] Helpers get a much tighter ceiling (design §4.3).
         let turnCap = helperConfig?.maxTurns ?? Self.maxAgentTurns
+        // One shared allowance per logical model request. It spans direct send,
+        // provider establishment retries, auto-retry, the empty reminder and
+        // group failover; a tool round ends this scope before the next request.
+        var logicalRequestBudget: AttemptBudget?
         loopLabel: while turnCount < turnCap {
             defer { turnCount += 1 }
             // [T-ios-switch-model-next-request] The user picked another model
@@ -1149,6 +1153,9 @@ extension AIChatViewModel {
             // an older one).
             let foldRequestStartBlockIds = Set(messages[msgIdx].blocks.map(\.id))
             noteToolFoldRequestStarting(messageId: runMsgId)
+            // A new tool iteration is a new logical model request, so it gets
+            // fresh allowance. A provider preset needs no HTTP allowance.
+            logicalRequestBudget = nil
             // [T-scheduled-preset-tool] A scheduled fire with a preset first
             // step answers its own envelope with a local stream carrying that
             // tool call instead of a model request; everything downstream
@@ -1158,6 +1165,8 @@ extension AIChatViewModel {
             if let preset = takePresetToolStream(tools: tools) {
                 stream = preset
             } else {
+                let requestBudget = AttemptBudget.begin(maxAttempts: RetryRuntime.defaultMaxAttempts)
+                logicalRequestBudget = requestBudget
                 stream = try await streamWithGroupFallback(
                     provider: provider,
                     messages: contextHistory,
@@ -1168,6 +1177,7 @@ extension AIChatViewModel {
                     model: activeModel,
                     lastContextTokens: dispatchInputTokens,
                     chatMessage: messages[msgIdx],
+                    budget: requestBudget,
                     activeGroupId: &activeGroupId,
                     activeEntryId: &activeEntryId
                 )
@@ -1392,6 +1402,7 @@ extension AIChatViewModel {
                         throw LLMError.transientError(message: "Server returned an empty response (overloaded or upstream error)")
                     }
                     didInjectEmptyToolReminderThisRun = true
+                    logicalRequestBudget?.recordServiceFailure(cancelled: Task.isCancelled)
                     RetryLogStore.shared.record(RetryLogEvent(
                         kind: .emptyResponse,
                         reason: AppLocalized("Empty response"),
@@ -1433,6 +1444,8 @@ extension AIChatViewModel {
                             model: activeModel,
                             lastContextTokens: dispatchInputTokens,
                             chatMessage: messages[msgIdx],
+                            budget: logicalRequestBudget,
+                            attemptOutcome: .emptyResponse,
                             activeGroupId: &activeGroupId,
                             activeEntryId: &activeEntryId
                         )
@@ -1447,6 +1460,8 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
+                            budget: logicalRequestBudget,
+                            continuingAfter: LLMError.transientError(message: "Server returned an empty response"),
                             entryId: &activeEntryId
                         )
                         if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
@@ -1470,6 +1485,8 @@ extension AIChatViewModel {
                     streamResult = result
                 }
             } catch let streamError as LLMError where streamError.isRetryable || streamError.isFallbackable {
+                if Task.isCancelled || RetryRuntime.isCancellation(streamError) { throw CancellationError() }
+                logicalRequestBudget?.recordServiceFailure()
                 // [T-fallback-midstream-fallbackable] `isRetryable` and
                 // `isFallbackable` are DISJOINT sets (see LLMError's two
                 // switches): retryable = networkError/transientError,
@@ -1552,6 +1569,8 @@ extension AIChatViewModel {
                         chatMessage: messages[msgIdx],
                         msgIdx: msgIdx,
                         firstTokenClock: activeFirstTokenClock,
+                        budget: logicalRequestBudget,
+                        continuingAfter: streamError,
                         activeGroupId: &activeGroupId,
                         activeEntryId: &activeEntryId
                     )
@@ -1564,6 +1583,9 @@ extension AIChatViewModel {
                         throw streamError
                     }
                     msgIdx = resynced
+                    if let budget = logicalRequestBudget, budget.isCommittedTool {
+                        throw RetryRuntimeError.committedTool
+                    }
                     do {
                         let retryStartEntry = activeEntryId
                         let retryStream = try await streamWithAutoRetry(
@@ -1574,6 +1596,8 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
+                            budget: logicalRequestBudget,
+                            continuingAfter: streamError,
                             entryId: &activeEntryId
                         )
                         if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
@@ -1591,6 +1615,8 @@ extension AIChatViewModel {
                         }
                         streamResult = retryResult
                     } catch let retryError as LLMError where retryError.isFallbackable || retryError.isRetryable {
+                        if Task.isCancelled || RetryRuntime.isCancellation(retryError) { throw CancellationError() }
+                        logicalRequestBudget?.recordServiceFailure()
                         // Auto-retry exhausted or still empty — attempt group fallback.
                         logger.error("🔀STREAM retries exhausted, attempting group fallback: \(retryError.localizedDescription)")
                         if let eid = activeEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
@@ -1639,6 +1665,8 @@ extension AIChatViewModel {
                             chatMessage: messages[msgIdx],
                             msgIdx: msgIdx,
                             firstTokenClock: activeFirstTokenClock,
+                            budget: logicalRequestBudget,
+                            continuingAfter: retryError,
                             activeGroupId: &activeGroupId,
                             activeEntryId: &activeEntryId
                         )
@@ -2266,6 +2294,9 @@ extension AIChatViewModel {
             let searchEntrySnapshot = activeEntryId
             let batchNames = toolEntries.map(\.name)
             let batchPaths = toolEntries.map { ($0.args["path"] ?? $0.args["file_path"]) as? String }
+            // Tools may run from here on: close this round's model-request
+            // budget so no retry or failover can replay an executed call.
+            if let budget = logicalRequestBudget { RetryRuntime.markToolsExecuted(budget) }
             // [T-user-ask] Recovery snapshot for a user_ask in this batch.
             currentBatchAssistantRaw = deferredAssistantRaw
             currentBatchToolUseIds = toolEntries.map(\.id)

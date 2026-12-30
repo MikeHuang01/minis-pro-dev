@@ -32,6 +32,27 @@ var set: Set<DisplayBlockToken> = [T1, T1]
 set.insert(DisplayBlockToken(run: promoted, messageId: m1, blockId: b1))
 check("same run set dedup", set.count == 1)
 
+let metricBase = StreamingDisplayMetricsIdentity(
+    fontSize: 16.5, layoutWidth: 320, displayScale: 3, dynamicTypeIdentity: "large")
+let metricSubpixelWidth = StreamingDisplayMetricsIdentity(
+    fontSize: 16.5, layoutWidth: 320.1, displayScale: 3, dynamicTypeIdentity: "large")
+let metricHalfPointWidth = StreamingDisplayMetricsIdentity(
+    fontSize: 16.5, layoutWidth: 320.5, displayScale: 3, dynamicTypeIdentity: "large")
+let metricOtherFont = StreamingDisplayMetricsIdentity(
+    fontSize: 17, layoutWidth: 320, displayScale: 3, dynamicTypeIdentity: "large")
+let metricOtherDynamicType = StreamingDisplayMetricsIdentity(
+    fontSize: 16.5, layoutWidth: 320, displayScale: 3, dynamicTypeIdentity: "xxxLarge")
+let metricOtherScale = StreamingDisplayMetricsIdentity(
+    fontSize: 16.5, layoutWidth: 320, displayScale: 2, dynamicTypeIdentity: "large")
+check("metrics quantize subpixel width jitter", metricBase == metricSubpixelWidth)
+check("metrics invalidate half-point layout width change", metricBase != metricHalfPointWidth)
+check("metrics invalidate font, Dynamic Type and display scale changes",
+      metricBase != metricOtherFont && metricBase != metricOtherDynamicType && metricBase != metricOtherScale)
+let metricNonFinite = StreamingDisplayMetricsIdentity(
+    fontSize: .nan, layoutWidth: .infinity, displayScale: .nan, dynamicTypeIdentity: "large")
+check("metrics never trap on non-finite display values", metricNonFinite.fontSizeBucket == 0
+      && metricNonFinite.layoutWidthBucket == 0 && metricNonFinite.displayScaleBucket == 0)
+
 section("single-flight / latest")
 do {
     var c = TokenizedStreamingCoalescer()

@@ -68,7 +68,7 @@ let liftedFromPool = [
     "    func acquireTab() -> Int {",
     "    func newTab(url: String? = nil, owner: String? = nil) -> BrowserActionResult {",
     "    func openWithConfiguration(_ configuration: WKWebViewConfiguration, url: URL?) -> WKWebView? {",
-    "    private func rebuildDeadTab(oldId: Int) -> (newId: Int, deadURL: String) {",
+    "    private func rebuildDeadTab(oldId: Int) -> (newId: Int?, deadURL: String) {",
     "    private func makeManager() -> BrowserUseManager {",
     "    func resolvedUserAgentString() -> String? {",
     "    func resolvedViewportSize() -> (width: Int, height: Int) {",
@@ -208,7 +208,7 @@ final class BrowserTabPool {
     func agentSetUserAgent(_ profile: UserAgentProfile, tab: Int) -> BrowserActionResult {
         setUserAgent(profile, onTab: tab, manager: manager(tab))
     }
-    func replaceDeadTab(_ id: Int) -> Int { rebuildDeadTab(oldId: id).newId }
+    func replaceDeadTab(_ id: Int) -> Int { rebuildDeadTab(oldId: id).newId ?? -1 }
     func popup() -> BrowserUseManager {
         _ = openWithConfiguration(WKWebViewConfiguration(), url: nil)
         return tabs.last!.manager
@@ -402,7 +402,8 @@ check("the popup re-reads them before building its manager",
       index(popup, "syncGlobalDefaultsFromStore()") > 0 && index(popup, "syncGlobalDefaultsFromStore()") < index(popup, "BrowserUseManager(profile:"))
 check("acquireTab, the UI prefetch, new_tab and the implicit fan-out all go through makeManager",
       poolCode.components(separatedBy: "let manager = makeManager()").count - 1 == 4)
-check("a dead tab is replaced through newTab", block(pool, "    private func rebuildDeadTab(oldId: Int) -> (newId: Int, deadURL: String) {").contains("let r = newTab(url: nil)"))
+check("a dead tab is replaced through newTab", block(pool, "    private func rebuildDeadTab(oldId: Int) -> (newId: Int?, deadURL: String) {").contains("let r = newTab(url: nil)"))
+check("a failed replacement cannot claim an existing/selected tab was opened", block(pool, "    private func rebuildDeadTab(oldId: Int) -> (newId: Int?, deadURL: String) {").contains("guard let newId = r.tabId else"))
 check("init reads the defaults through the same function", block(pool, "    init() {").contains("syncGlobalDefaultsFromStore()"))
 check("the sync never walks the tabs", !block(pool, "    func syncGlobalDefaultsFromStore() {").contains("tabs"))
 

@@ -366,6 +366,8 @@ extension ChatStore {
     /// `relPath` must be "<subdir>/<rest>" matching the recordId scheme.
     func markSessionFileForCloudDeletion(sessionId: String, relPath: String) {
         guard !syncZoneName.isEmpty, !sessionId.isEmpty, !relPath.isEmpty else { return }
+        guard !isEphemeralStore,
+              !R20PrivateRootLocator.mayBelongToPrivateDomain(id: sessionId) else { return }
         markDirty(recordType: "SessionFile",
                   recordId: "\(sessionId):\(relPath)",
                   operation: "delete")

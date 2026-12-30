@@ -86,6 +86,16 @@ enum BrowserPrivacyPolicy {
     static func canUseSharedCookieBackup(_ mode: BrowserPrivacyMode) -> Bool { mode.isOrdinary }
     static func canReturnURLToCaller(_ mode: BrowserPrivacyMode) -> Bool { mode.isOrdinary }
     static func canCreateScreenshotFile(_ mode: BrowserPrivacyMode) -> Bool { mode.isOrdinary }
+    static func canPrint(_ mode: BrowserPrivacyMode) -> Bool { mode.isOrdinary }
+
+    /// Existing private roots may be reopened only when both the user-facing
+    /// row is confirmed private and the R20 lease is still attached.
+    static func trusted(_ mode: BrowserPrivacyMode, leaseCurrent: Bool,
+                        exactEphemeralRoot: Bool, ordinarySessionLoaded: Bool) -> Bool {
+        guard let handle = mode.handle, leaseCurrent else { return false }
+        if handle.isEphemeral { return exactEphemeralRoot }
+        return ordinarySessionLoaded && !exactEphemeralRoot
+    }
 }
 
 /// Logs must never be a second copy of the browsing history. This helper only

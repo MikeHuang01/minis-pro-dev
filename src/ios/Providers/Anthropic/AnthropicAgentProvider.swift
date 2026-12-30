@@ -229,7 +229,10 @@ final class AnthropicAgentProvider: AgentProvider {
         var establishAttempt = 0
         let inheritedBudget = LogicalRequestBudgetContext.current
         let budget = inheritedBudget ?? AttemptBudget.begin(maxAttempts: Self.maxStreamConnectRetries + 1)
-        if inheritedBudget == nil, budget.reserve(.direct) != .send { throw CancellationError() }
+        if inheritedBudget == nil {
+            let decision = budget.reserve(.direct, cancelled: Task.isCancelled)
+            if let stop = RetryRuntime.stopError(for: decision) { throw stop }
+        }
         while true {
             do {
                 // R19 E3: each establishment attempt (including the transient
@@ -244,14 +247,21 @@ final class AnthropicAgentProvider: AgentProvider {
                 }
                 break
             } catch {
+                if RetryRuntime.isCancellation(error) { throw CancellationError() }
                 // Transparent retry only for transient network drops, capped.
                 if Self.isTransientNetworkError(error), establishAttempt < Self.maxStreamConnectRetries {
+                    if budget.isCommittedTool { throw RetryRuntimeError.committedTool }
+                    guard budget.remainingAttempts > 0 else { throw RetryRuntimeError.budgetExhausted }
                     try Task.checkCancellation()
-                    guard budget.reserve(.retry) == .send else { throw error }
+                    budget.recordServiceFailure(cancelled: Task.isCancelled)
                     establishAttempt += 1
-                    let backoffNs = UInt64(RetryDelayPolicy.delay(attempt: establishAttempt, retryAfter: nil) * 1_000_000_000)
-                    logger.warning("streamMessage transient network error (\((error as NSError).code)) — retry \(establishAttempt)/\(Self.maxStreamConnectRetries) after \(establishAttempt)s")
-                    try await Task.sleep(nanoseconds: backoffNs)
+                    let delay = RetryRuntime.delay(after: LLMError.networkError(underlying: error), nominal: pow(2, Double(establishAttempt - 1)), budget: budget)
+                    do { try await TaskRetryClock().sleep(seconds: delay) }
+                    catch { throw CancellationError() }
+                    try Task.checkCancellation()
+                    let decision = budget.reserve(.retry, cancelled: Task.isCancelled)
+                    if let stop = RetryRuntime.stopError(for: decision) { throw stop }
+                    logger.warning("streamMessage transient network error (\((error as NSError).code)) — retry \(establishAttempt)/\(Self.maxStreamConnectRetries) after \(String(format: "%.2f", delay))s")
                     continue
                 }
                 // Capture failed request for debug server / Copy Requests

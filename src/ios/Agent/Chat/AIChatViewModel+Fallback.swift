@@ -52,9 +52,12 @@ extension AIChatViewModel {
         maxTokens: Int,
         chatMessage: ChatMessage?,
         delays: [Int]? = nil,
+        budget: AttemptBudget? = nil,
+        continuingAfter initialError: Error? = nil,
+        retryClock: any RetryClock = TaskRetryClock(),
         entryId: inout String?
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
-        var lastError: Error?
+        var lastError: Error? = initialError
         var currentProvider = initialProvider
         // [T-provider-live-check] The entry `currentProvider` was built for,
         // so each attempt can ask whether its provider instance still exists.
@@ -62,13 +65,25 @@ extension AIChatViewModel {
         var requestPrompt = systemPrompt
         var requestTools = tools
         let retryDelays = delays ?? Self.retryDelays
-        for attempt in 0...retryDelays.count {
+        let requestBudget = budget ?? LogicalRequestBudgetContext.current
+            ?? AttemptBudget.begin(maxAttempts: RetryRuntime.defaultMaxAttempts)
+        if let initialError {
+            if Task.isCancelled || RetryRuntime.isCancellation(initialError) { throw CancellationError() }
+            guard !(initialError is LLMError) || RetryRuntime.isRetryable(initialError) else { throw initialError }
+        }
+        let firstAttempt = initialError == nil ? 0 : 1
+        for attempt in firstAttempt..<(retryDelays.count + 1) {
             if attempt > 0 {
                 // [T-stop-queued-cancel-error] A stopped turn must not start a
                 // countdown: the failure it would show is most likely the
                 // Stop itself, and Stop has already reset the retry counters.
                 try Task.checkCancellation()
                 let delay = retryDelays[attempt - 1]
+                if requestBudget.isCommittedTool { throw RetryRuntimeError.committedTool }
+                guard requestBudget.remainingAttempts > 0 else { throw RetryRuntimeError.budgetExhausted }
+                let effectiveDelay = RetryRuntime.delay(
+                    after: lastError, nominal: TimeInterval(delay), budget: requestBudget
+                )
                 self.autoRetryAttempt = attempt
                 // Show the network error on the message during countdown
                 if let lastError {
@@ -84,11 +99,11 @@ extension AIChatViewModel {
                     model: retryLogModelLabel(entryId: resolveCurrentEntry()?.id)
                 ), key: retryLogKey)
                 do {
-                    for remaining in stride(from: delay, through: 1, by: -1) {
-                        self.autoRetryCountdown = remaining
-                        try await Task.sleep(nanoseconds: 1_000_000_000)
-                        try Task.checkCancellation()
-                    }
+                    // One cancellable clock wait (no UI wake loop). The pill
+                    // shows the wait rounded up; Stop cancels the wait at once.
+                    self.autoRetryCountdown = max(1, Int(effectiveDelay.rounded(.up)))
+                    try await retryClock.sleep(seconds: effectiveDelay)
+                    try Task.checkCancellation()
                 } catch {
                     // Stopped mid-countdown. Take down what the countdown put
                     // up, or the row keeps the error and a "Retry in Ns" pill
@@ -109,6 +124,7 @@ extension AIChatViewModel {
                     (requestPrompt, requestTools) = reroutedRequest(entry, base: baseSystemPrompt, tools: tools)
                 }
             }
+            var didReserve = false
             do {
                 var thinkLvl = sessionId.flatMap { ProviderConfigStore.shared.inferenceConfig(for: $0)?.thinkingLevel } ?? .off
                 // [T-fallback-thinking-preclamp] Clamp to the CURRENT entry's
@@ -137,13 +153,19 @@ extension AIChatViewModel {
                 // [T-cache-warmup-thinking] Remembered for the keep-alive warm-up.
                 self.lastRequestThinkingLevel = thinkLvl
                 self.lastRequestMaxTokens = maxTokens
-                let stream = try await currentProvider.streamAgentMessage(
-                    messages: messages,
-                    systemPrompt: requestPrompt,
-                    tools: requestTools,
-                    maxTokens: maxTokens,
-                    thinkingLevel: thinkLvl
-                )
+                let outcome: AttemptBudget.Outcome = attempt == 0 ? .direct : .retry
+                let decision = requestBudget.reserve(outcome, cancelled: Task.isCancelled)
+                if let stop = RetryRuntime.stopError(for: decision) { throw stop }
+                didReserve = true
+                let stream = try await LogicalRequestBudgetContext.withBudget(requestBudget) {
+                    try await currentProvider.streamAgentMessage(
+                        messages: messages,
+                        systemPrompt: requestPrompt,
+                        tools: requestTools,
+                        maxTokens: maxTokens,
+                        thinkingLevel: thinkLvl
+                    )
+                }
                 if attempt > 0 {
                     RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .succeeded, kind: .autoRetry)
                 }
@@ -151,13 +173,16 @@ extension AIChatViewModel {
                 self.autoRetryAttempt = 0
                 return stream
             } catch let error as LLMError where error.isRetryable {
+                if didReserve { requestBudget.recordServiceFailure(cancelled: Task.isCancelled) }
                 lastError = error
                 continue
             } catch {
+                if let stop = RetryRuntime.normalizedStop(error) { throw stop }
                 self.autoRetryAttempt = 0
                 if attempt > 0 {
                     RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .failed, kind: .autoRetry)
                 }
+                if didReserve { requestBudget.recordServiceFailure() }
                 throw error
             }
         }
@@ -232,15 +257,21 @@ extension AIChatViewModel {
         model: LLMModel,
         lastContextTokens: Int = 0,
         chatMessage: ChatMessage?,
+        budget: AttemptBudget? = nil,
+        retryClock: any RetryClock = TaskRetryClock(),
+        attemptOutcome: AttemptBudget.Outcome = .direct,
         activeGroupId: inout String?,
         activeEntryId: inout String?
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
+        let requestBudget = budget ?? LogicalRequestBudgetContext.current
+            ?? AttemptBudget.begin(maxAttempts: RetryRuntime.defaultMaxAttempts)
         var currentProvider = initialProvider
         var currentSystemPrompt = initialSystemPrompt
         var currentTools = tools
         var currentEntryId = activeEntryId
         var triedEntries: Set<String> = []
         if let eid = currentEntryId { triedEntries.insert(eid) }
+        var routedToAnotherEntry = false
 
         do {
             let _aeid = activeEntryId; let _agid = activeGroupId
@@ -303,6 +334,7 @@ extension AIChatViewModel {
                     fallbackReasons.append(trailLine)
                     logger.info("🔀ROUTE provider unavailable, advancing: \(unavailableEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                     triedEntries.insert(nextEntryId)
+                    routedToAnotherEntry = true
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
                     (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
@@ -310,6 +342,7 @@ extension AIChatViewModel {
                     continue
                 }
             }
+            var didReserve = false
             do {
                 logger.info("🔀ROUTE trying entry=\(currentEntryId ?? "nil") provider=\(currentProvider.name) tried=\(triedEntries)")
                 // First attempt: call provider directly (no auto-retry) so we can
@@ -337,13 +370,19 @@ extension AIChatViewModel {
                 // [T-cache-warmup-thinking] Remembered for the keep-alive warm-up.
                 self.lastRequestThinkingLevel = thinkLvl
                 self.lastRequestMaxTokens = maxTok
-                let stream = try await currentProvider.streamAgentMessage(
-                    messages: messages,
-                    systemPrompt: currentSystemPrompt,
-                    tools: currentTools,
-                    maxTokens: maxTok,
-                    thinkingLevel: thinkLvl
-                )
+                let outcome: AttemptBudget.Outcome = routedToAnotherEntry ? .routeChange : attemptOutcome
+                let decision = requestBudget.reserve(outcome, cancelled: Task.isCancelled)
+                if let stop = RetryRuntime.stopError(for: decision) { throw stop }
+                didReserve = true
+                let stream = try await LogicalRequestBudgetContext.withBudget(requestBudget) {
+                    try await currentProvider.streamAgentMessage(
+                        messages: messages,
+                        systemPrompt: currentSystemPrompt,
+                        tools: currentTools,
+                        maxTokens: maxTok,
+                        thinkingLevel: thinkLvl
+                    )
+                }
                 // Success — update binding if we fell back to a different entry
                 let prevEntryId = activeEntryId
                 if currentEntryId != activeEntryId, let currentEntryId,
@@ -382,6 +421,8 @@ extension AIChatViewModel {
                 }
                 return stream
             } catch let error as LLMError where error.isFallbackable {
+                if Task.isCancelled || RetryRuntime.isCancellation(error) { throw CancellationError() }
+                if didReserve { requestBudget.recordServiceFailure() }
                 // Provider-level error (rate limit, invalid key, provider rejection):
                 // immediately try next model in group without retry countdown.
                 logger.error("🔀ROUTE entry=\(currentEntryId ?? "nil") fallbackable error: \(error.localizedDescription)")
@@ -398,7 +439,6 @@ extension AIChatViewModel {
                     logger.error("🔀ROUTE no group context, re-throwing. groupId=\(gid ?? "nil") entryId=\(eid ?? "nil")")
                     throw error
                 }
-
                 let nextEntryId = ModelGroupRouter.nextFallback(
                     group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
                 )
@@ -412,21 +452,25 @@ extension AIChatViewModel {
                     fallbackReasons.append(contentsOf: skipped)
                     throw groupExhaustedError(fallbackTrail: fallbackReasons, finalError: error)
                 }
+                try await RetryRuntime.waitBeforeNextSend(after: error, budget: requestBudget, clock: retryClock)
 
                 logger.info("🔀ROUTE advancing: \(currentEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                 triedEntries.insert(nextEntryId)
+                routedToAnotherEntry = true
                 currentEntryId = nextEntryId
                 currentProvider = await makeAgentProvider(for: nextEntry)
                 // Rebuild system prompt for the new model's capabilities
                 (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
                 // continue loop — will try next entry immediately
             } catch {
-                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                if let stop = RetryRuntime.normalizedStop(error) { throw stop }
+                if didReserve { requestBudget.recordServiceFailure() }
                 // Check if group uses "always" fallback strategy — if so, treat all
                 // errors as immediately fallbackable (skip auto-retry on current model).
                 let groupFallbackStrategy = activeGroupId
                     .flatMap { ProviderConfigStore.shared.group(for: $0) }?.fallbackStrategy ?? .limited
                 if groupFallbackStrategy == .always {
+                    if error is LLMError, !RetryRuntime.isRetryable(error) { throw error }
                     logger.error("🔀ROUTE entry=\(currentEntryId ?? "nil") always-strategy, immediate fallback for: \(error.localizedDescription)")
                     if let eid = currentEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
                         let inst = ProviderConfigStore.shared.instance(for: entry.providerInstanceId)?.label ?? entry.model.provider
@@ -441,7 +485,6 @@ extension AIChatViewModel {
                         logger.error("🔀ROUTE no group context (always), re-throwing. groupId=\(gid ?? "nil") entryId=\(eid ?? "nil")")
                         throw error
                     }
-
                     let nextEntryId = ModelGroupRouter.nextFallback(
                         group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
                     )
@@ -455,9 +498,11 @@ extension AIChatViewModel {
                         fallbackReasons.append(contentsOf: skipped)
                         throw groupExhaustedError(fallbackTrail: fallbackReasons, finalError: error)
                     }
+                    try await RetryRuntime.waitBeforeNextSend(after: error, budget: requestBudget, clock: retryClock)
 
                     logger.info("🔀ROUTE always-strategy advancing: \(currentEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                     triedEntries.insert(nextEntryId)
+                    routedToAnotherEntry = true
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
                     (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
@@ -468,6 +513,7 @@ extension AIChatViewModel {
                 // on the *current* entry first. If retries are exhausted, fallback to
                 // the next model in the group.
                 logger.error("🔀ROUTE entry=\(currentEntryId ?? "nil") non-fallbackable error, using auto-retry: \(error.localizedDescription)")
+                if error is LLMError, !RetryRuntime.isRetryable(error) { throw error }
                 // [T-fallback-503-budget] The short ladder is only worth taking
                 // when there is somewhere to fall back TO. Gating on "has a
                 // group" alone cut a single-member group (or one whose other
@@ -486,19 +532,15 @@ extension AIChatViewModel {
                 }
                 let retryModel = currentEntryId.flatMap { ProviderConfigStore.shared.entry(for: $0)?.model } ?? model
                 do {
+                    // Already handled above for retryable errors; this path is
+                    // only reached for legacy non-LLM errors.
                     let stream = try await streamWithAutoRetry(
-                        provider: currentProvider,
-                        messages: messages,
-                        systemPrompt: currentSystemPrompt,
-                        // [T-sysprompt-split] Carry the split through the nested
-                        // ladder, or this path would quietly fall back to one
-                        // block for the rest of the turn.
-                        systemPromptStable: systemPromptStable,
-                        tools: currentTools,
+                        provider: currentProvider, messages: messages, systemPrompt: currentSystemPrompt,
+                        systemPromptStable: systemPromptStable, tools: currentTools,
                         maxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens),
-                        chatMessage: chatMessage,
-                        delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
-                        entryId: &currentEntryId
+                        chatMessage: chatMessage, delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
+                        budget: requestBudget, continuingAfter: error,
+                        retryClock: retryClock, entryId: &currentEntryId
                     )
                     // Auto-retry succeeded
                     let prevEntryId = activeEntryId
@@ -522,7 +564,9 @@ extension AIChatViewModel {
                     }
                     return stream
                 } catch {
-                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    if let stop = RetryRuntime.normalizedStop(error) { throw stop }
+                    if error is RetryRuntimeError { throw error }
+                    if error is LLMError, !RetryRuntime.isRetryable(error) { throw error }
                     // Auto-retry exhausted — attempt group fallback
                     logger.error("🔀ROUTE auto-retry exhausted for entry=\(currentEntryId ?? "nil"), attempting group fallback")
                     if let eid = currentEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
@@ -538,7 +582,6 @@ extension AIChatViewModel {
                         logger.error("🔀ROUTE no group context after retry exhaustion, re-throwing. groupId=\(gid ?? "nil") entryId=\(eid ?? "nil")")
                         throw error
                     }
-
                     let nextEntryId = ModelGroupRouter.nextFallback(
                         group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared
                     )
@@ -552,9 +595,11 @@ extension AIChatViewModel {
                         fallbackReasons.append(contentsOf: skipped)
                         throw groupExhaustedError(fallbackTrail: fallbackReasons, finalError: error)
                     }
+                    try await RetryRuntime.waitBeforeNextSend(after: error, budget: requestBudget, clock: retryClock)
 
                     logger.info("🔀ROUTE after retry exhaustion, advancing: \(currentEid) → \(nextEntryId) (model=\(nextEntry.model.id) instance=\(nextEntry.providerInstanceId))")
                     triedEntries.insert(nextEntryId)
+                    routedToAnotherEntry = true
                     currentEntryId = nextEntryId
                     currentProvider = await makeAgentProvider(for: nextEntry)
                     (currentSystemPrompt, currentTools) = reroutedRequest(nextEntry, base: baseSystemPrompt, tools: tools)
@@ -587,15 +632,24 @@ extension AIChatViewModel {
         // 尝试的 `processStreamEvents`，使组内 fallback 仍按本轮请求起点计时，
         // 而不是按切换后的模型重新起算。
         firstTokenClock: FirstTokenClock,
+        budget: AttemptBudget? = nil,
+        retryClock: any RetryClock = TaskRetryClock(),
+        continuingAfter initialError: Error? = nil,
         activeGroupId: inout String?,
         activeEntryId: inout String?
     ) async throws -> StreamResult {
+        let requestBudget = budget ?? LogicalRequestBudgetContext.current
+            ?? AttemptBudget.begin(maxAttempts: RetryRuntime.defaultMaxAttempts)
+        if let initialError {
+            try await RetryRuntime.waitBeforeNextSend(after: initialError, budget: requestBudget, clock: retryClock)
+        }
         // Track entries we've gotten empty responses from to avoid infinite loops.
         var emptyResponseEntries: Set<String> = []
         var attemptProvider = provider
         var attemptPrompt = systemPrompt
         var attemptTools = tools
         var attemptModel = model
+        var nextOutcome: AttemptBudget.Outcome = .retry
 
         while true {
             let startedOn = activeEntryId
@@ -609,6 +663,9 @@ extension AIChatViewModel {
                 model: attemptModel,
                 lastContextTokens: lastContextTokens,
                 chatMessage: chatMessage,
+                budget: requestBudget,
+                retryClock: retryClock,
+                attemptOutcome: nextOutcome,
                 activeGroupId: &activeGroupId,
                 activeEntryId: &activeEntryId
             )
@@ -636,6 +693,12 @@ extension AIChatViewModel {
                 && result.stopReason != .maxTokens
 
             guard isEmpty else { return result }
+
+            // An empty HTTP 200 is a real service failure and consumes the
+            // same logical-request allowance before any manual route advance.
+            requestBudget.recordServiceFailure(cancelled: Task.isCancelled)
+            guard !requestBudget.isCommittedTool else { throw RetryRuntimeError.committedTool }
+            nextOutcome = .emptyResponse
 
             // Empty response — record this entry and force-fail so the next
             // streamWithGroupFallback call advances to a different entry.

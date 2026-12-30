@@ -537,7 +537,8 @@ fi
 
   echo "::group::R20ProtocolBudgetTests"
   r20_budget_tmp="$(mktemp -d)"
-  if swiftc src/ios/R20Protocol/AttemptBudget.swift src/ios/R20Protocol/ToolWireIdentity.swift \
+  if swiftc src/ios/R20Protocol/AttemptBudget.swift src/ios/R20Protocol/RetryRuntime.swift \
+       src/ios/Providers/LLMError.swift src/ios/R20Protocol/ToolWireIdentity.swift \
        src/ios/MinisTests/Standalone/R20ProtocolBudgetTests.swift -o "$r20_budget_tmp/budget" \
        && "$r20_budget_tmp/budget"; then
     echo "PASS R20ProtocolBudgetTests"

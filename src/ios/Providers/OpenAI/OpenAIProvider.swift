@@ -692,7 +692,7 @@ final class OpenAIProvider: LLMProvider {
 
         guard (200..<300).contains(statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? ""
-            throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
+            throw mapHTTPError(statusCode: statusCode, body: body, url: request.url, response: response as? HTTPURLResponse)
         }
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -790,7 +790,7 @@ final class OpenAIProvider: LLMProvider {
             // session survives until URLSession's internal timeout.
             defer { session.finishTasksAndInvalidate() }
             let body = try await Self.readStreamError(byteStream)
-            throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
+            throw mapHTTPError(statusCode: statusCode, body: body, url: request.url, response: response as? HTTPURLResponse)
         }
 
         // [R19.5 PROV-STREAM] Live SSE line hook; nil when no active linked
@@ -1176,7 +1176,7 @@ final class OpenAIProvider: LLMProvider {
         if !(200..<300).contains(statusCode) {
             defer { session.finishTasksAndInvalidate() }
             let body = try await Self.readStreamError(byteStream)
-            throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
+            throw mapHTTPError(statusCode: statusCode, body: body, url: request.url, response: response as? HTTPURLResponse)
         }
 
         let definitionStream: ProviderDefinitionRuntime.StreamSession?
@@ -2085,7 +2085,7 @@ final class OpenAIProvider: LLMProvider {
 
             guard (200..<300).contains(statusCode) else {
                 let responseBody = String(data: data, encoding: .utf8) ?? ""
-                throw mapHTTPError(statusCode: statusCode, body: responseBody, url: request.url)
+                throw mapHTTPError(statusCode: statusCode, body: responseBody, url: request.url, response: response as? HTTPURLResponse)
             }
 
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -2277,7 +2277,7 @@ final class OpenAIProvider: LLMProvider {
 
         guard (200..<300).contains(statusCode) else {
             let responseBody = String(data: data, encoding: .utf8) ?? ""
-            throw mapHTTPError(statusCode: statusCode, body: responseBody, url: request.url)
+            throw mapHTTPError(statusCode: statusCode, body: responseBody, url: request.url, response: response as? HTTPURLResponse)
         }
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -2498,7 +2498,11 @@ final class OpenAIProvider: LLMProvider {
         return .providerError(message: error.localizedDescription)
     }
 
-    func mapHTTPError(statusCode: Int, body: String, url: URL? = nil) -> LLMError {
+    func mapHTTPError(statusCode: Int, body: String, url: URL? = nil, response: HTTPURLResponse? = nil) -> LLMError {
+        let retryAfter = RetryAfterHeader.seconds(from: response)
+        if statusCode == 429 || (500...599).contains(statusCode), let retryAfter {
+            return RetryRuntime.httpError(statusCode: statusCode, message: "HTTP \(statusCode): \(body.prefix(200))", retryAfter: retryAfter)
+        }
         if statusCode == 401 || statusCode == 403 { return .invalidAPIKey(detail: "HTTP \(statusCode): \(String(body.prefix(200)))") }
         if statusCode == 429 { return .rateLimited }
 

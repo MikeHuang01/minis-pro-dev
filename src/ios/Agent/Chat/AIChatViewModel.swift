@@ -1660,7 +1660,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// `var`, not `let`: a helper (child) vm adopts its PARENT's pool so both
     /// agents browse in one tab set (T-p2-shared-workspace). Per-agent default
     /// tabs keep them from stepping on each other — see BrowserTabPool.owner.
-    var browserTabPool = BrowserTabPool()
+    var browserTabPool = BrowserTabPool(privacy: .denied)
     /// Per-session explicit thumbnail state for the floating tool bar.
     let toolPreviewVisibility = ToolPreviewVisibility()
     /// When true, the agent loop pauses at the next checkpoint to let the user operate the browser.
@@ -1727,7 +1727,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             if sessionId != oldValue { idleSummaryTask?.cancel() }
             // A helper shares its parent's pool; never restamp it with the
             // child's id (that would move tab persistence to the child).
-            if helperConfig == nil { browserTabPool.sessionId = sessionId }
+            if helperConfig == nil {
+                browserTabPool.sessionId = sessionId
+                browserTabPool.bindPrivacy(r20BrowserPrivacyMode) { [weak self] in
+                    guard let self else { return false }
+                    return self.r20BrowserPrivacyIsCurrent
+                }
+            }
             // [T-opencode-dedicated-channel] Keep the off-MainActor mirror in
             // step. This `didSet` is the single choke point every promotion
             // path flows through (ensureSessionReturningId, loadSession, the

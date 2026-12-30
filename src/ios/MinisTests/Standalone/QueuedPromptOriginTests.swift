@@ -113,28 +113,35 @@ func queueInterruptFires(_ promptQueue: [QueuedPrompt]) -> Bool {
     promptQueue.contains(where: { !$0.deferUntilIdle })
 }
 
-/// Composer state as enqueuePrompt sees it.
+/// Composer state as enqueuePrompt sees it. Attachment states are `.ready`,
+/// `.loading` or `.failed`, mirroring InputAttachment.LoadState.
 struct ComposerState {
     var inputText: String
     var attachments: [String]
+    var loadStates: [String: String] = [:]
     var isProcessing: Bool
     var promptQueue: [QueuedPrompt] = []
+
+    var hasLoadingAttachments: Bool { attachments.contains { loadStates[$0] == "loading" } }
 }
 
-/// Verbatim port of the state transitions in enqueuePrompt (Misc.swift:69-100).
+/// Port of the state transitions in enqueuePrompt for the ready/loading guard.
 /// Returns false when the guard declined the prompt.
 @discardableResult
 func enqueuePrompt(_ s: inout ComposerState, deferUntilIdle: Bool = false,
                    overrideText: String? = nil) -> Bool {
     let usingComposer = overrideText == nil
     let text = (overrideText ?? s.inputText).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty || !s.attachments.isEmpty, s.isProcessing else { return false }
-    let pendingAttachments = s.attachments
+    guard s.isProcessing else { return false }
+    if usingComposer, s.hasLoadingAttachments { return false }
+    let pendingAttachments = s.attachments.filter { s.loadStates[$0, default: "ready"] == "ready" }
+    guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
     var prompt = QueuedPrompt(text: text, attachments: pendingAttachments)
     prompt.deferUntilIdle = deferUntilIdle
     s.promptQueue.append(prompt)
     if usingComposer { s.inputText = "" }
-    s.attachments = []
+    let queued = Set(pendingAttachments)
+    s.attachments.removeAll { queued.contains($0) }
     return true
 }
 
@@ -352,6 +359,28 @@ do {
     check("idle vm declines enqueue (send() owns that path)", enqueuePrompt(&idle), false)
     var empty = ComposerState(inputText: "   ", attachments: [], isProcessing: true)
     check("blank text with no attachments is declined", enqueuePrompt(&empty), false)
+
+    // [T-ios-photo-pick-placeholder] Queueing waits for picked files just as
+    // sending does. A loading/failed chip must not be discarded or consumed.
+    var loading = ComposerState(inputText: "use this photo", attachments: ["still-loading.jpg"],
+                                loadStates: ["still-loading.jpg": "loading"], isProcessing: true)
+    check("a loading attachment keeps the queue action unavailable", !enqueuePrompt(&loading))
+    check("the loading rejection changes neither text nor attachments",
+          loading.inputText == "use this photo" && loading.attachments == ["still-loading.jpg"]
+          && loading.promptQueue.isEmpty)
+    loading.loadStates["still-loading.jpg"] = "ready"
+    check("the same draft can be queued after its attachment becomes ready", enqueuePrompt(&loading))
+    checkEq("the settled attachment travels with the queued prompt", loading.promptQueue.last?.attachments, ["still-loading.jpg"])
+    check("the settled attachment is consumed from the composer", loading.attachments.isEmpty)
+
+    var readyAndFailed = ComposerState(inputText: "", attachments: ["ready.png", "failed.png"],
+                                       loadStates: ["failed.png": "failed"], isProcessing: true)
+    check("an attachment-only draft is queueable once its ready file exists", enqueuePrompt(&readyAndFailed))
+    checkEq("only ready attachments are queued", readyAndFailed.promptQueue.last?.attachments, ["ready.png"])
+    checkEq("a failed chip stays dismissible in the composer", readyAndFailed.attachments, ["failed.png"])
+    var failedOnly = ComposerState(inputText: "", attachments: ["failed.png"],
+                                   loadStates: ["failed.png": "failed"], isProcessing: true)
+    check("failed-only composer has no queueable content", !enqueuePrompt(&failedOnly) && failedOnly.attachments == ["failed.png"])
 }
 
 // MARK: - [4] The bridge
@@ -487,6 +516,14 @@ if [pp, vm, misc, store, models, cv3, persist].contains(where: { $0.isEmpty }) {
     check("QueuedPrompt carries deferUntilIdle", models.contains("var deferUntilIdle: Bool = false"))
     check("enqueuePrompt clears the draft only for the composer's own send",
           misc.contains("let usingComposer = overrideText == nil") && misc.contains("if usingComposer { inputText = \"\" }"))
+    check("composer enqueue rejects a still-loading draft before touching it",
+          misc.contains("if usingComposer, hasLoadingAttachments { return }"))
+    check("composer enqueue carries and consumes only ready attachments",
+          misc.contains("let pendingAttachments = attachments.filter { $0.loadState == .ready }")
+          && misc.contains("attachments.removeAll { queuedIDs.contains($0.id) }"))
+    let chatSendView = source("Views/Chat/AIChatView/AIChatView+Send.swift")
+    check("the busy queue action requires settled content and no loading attachment",
+          chatSendView.contains("return vm.isProcessing && !vm.hasLoadingAttachments\n            && (hasText || hasReadyAttachment || voiceOwesText)"))
     // [T-bridge-to-reminder]
     check("no assistant bridge row is written any more",
           !vm.contains("AgentMessage(role: .assistant, parts: [.text(bridgeText)])")

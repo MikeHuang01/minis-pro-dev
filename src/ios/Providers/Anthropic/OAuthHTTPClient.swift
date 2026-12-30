@@ -112,6 +112,7 @@ final class LastAPIErrorBody: @unchecked Sendable {
     private let lock = NSLock()
     private var _body: String?
     private var _statusCode: Int?
+    private var _retryAfter: TimeInterval?
 
     /// [T-anthropic-status-not-substring] The status is captured ALONGSIDE the
     /// body because the SwiftAnthropic SDK surfaces only a description string,
@@ -120,10 +121,11 @@ final class LastAPIErrorBody: @unchecked Sendable {
     /// read as a transient 5xx and was retried on a model that could never
     /// succeed. Every capture site already holds the real `HTTPURLResponse`,
     /// so the true status only needed carrying across.
-    func set(_ body: String?, statusCode: Int? = nil) {
+    func set(_ body: String?, statusCode: Int? = nil, retryAfter: TimeInterval? = nil) {
         lock.lock()
         _body = body
         _statusCode = statusCode
+        _retryAfter = retryAfter
         lock.unlock()
     }
 
@@ -140,11 +142,17 @@ final class LastAPIErrorBody: @unchecked Sendable {
     /// status it arrived with. Use this instead of `take()` when the status
     /// drives a classification decision.
     func takeWithStatus() -> (body: String?, statusCode: Int?) {
+        let captured = takeWithStatusAndRetryAfter()
+        return (captured.body, captured.statusCode)
+    }
+
+    func takeWithStatusAndRetryAfter() -> (body: String?, statusCode: Int?, retryAfter: TimeInterval?) {
         lock.lock()
         defer { lock.unlock() }
-        let val = (_body, _statusCode)
+        let val = (_body, _statusCode, _retryAfter)
         _body = nil
         _statusCode = nil
+        _retryAfter = nil
         return val
     }
 }
@@ -1034,7 +1042,8 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
                     #else
                     logger.error("[URLProtocol] Error body (\(http.statusCode))")
                     #endif
-                    LastAPIErrorBody.shared.set(body, statusCode: http.statusCode)
+                    LastAPIErrorBody.shared.set(body, statusCode: http.statusCode,
+                                                retryAfter: RetryAfterHeader.seconds(from: http))
                     #if DEBUG
                     AgentRequestTrace.shared.setHTTPResponse(status: http.statusCode, body: body)
                     AgentRequestTrace.shared.step("urlprotocol.errorBody", detail: String(body.prefix(500)))
@@ -2093,7 +2102,8 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         if let http = dataTask.response as? HTTPURLResponse, http.statusCode >= 400 {
             if let body = String(data: data, encoding: .utf8) {
-                LastAPIErrorBody.shared.set(body, statusCode: http.statusCode)
+                LastAPIErrorBody.shared.set(body, statusCode: http.statusCode,
+                                            retryAfter: RetryAfterHeader.seconds(from: http))
             }
         }
         #if DEBUG
@@ -2332,7 +2342,8 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         if let http = dataTask.response as? HTTPURLResponse, http.statusCode >= 400 {
             if let body = String(data: data, encoding: .utf8) {
-                LastAPIErrorBody.shared.set(body, statusCode: http.statusCode)
+                LastAPIErrorBody.shared.set(body, statusCode: http.statusCode,
+                                            retryAfter: RetryAfterHeader.seconds(from: http))
             }
         }
         #if DEBUG

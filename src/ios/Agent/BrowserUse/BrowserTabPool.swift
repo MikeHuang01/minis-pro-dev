@@ -18,14 +18,20 @@ private let registryLogger = AppLogger(category: "BrowserTabPoolRegistry")
 /// another.
 @MainActor
 final class BrowserTabPoolRegistry {
-    static let shared = BrowserTabPoolRegistry()
+    static let shared = BrowserTabPoolRegistry(observeLifecycle: true)
     static let globalTabCap = 8
-    private struct WeakPool { weak var pool: BrowserTabPool? }
+    private static var nextPoolSequence: UInt64 = 0
+    private struct WeakPool { weak var pool: BrowserTabPool?; let id: String }
     private var pools: [ObjectIdentifier: WeakPool] = [:]
     private var observers: [NSObjectProtocol] = []
     private var wakeTask: Task<Void, Never>?
 
-    private init() {
+    let clock: BrowserLeaseClock
+    let policy = BrowserLeasePolicy(capacity: BrowserTabPoolRegistry.globalTabCap)
+
+    init(clock: BrowserLeaseClock = .live, observeLifecycle: Bool = false) {
+        self.clock = clock
+        guard observeLifecycle else { return }
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in BrowserTabPoolRegistry.shared.handleMemoryWarning() }
@@ -46,31 +52,47 @@ final class BrowserTabPoolRegistry {
             return nil
         }
     }
-    private var policy: BrowserLeasePolicy { BrowserLeasePolicy.shared }
     private var allPools: [BrowserTabPool] { compactPools(); return pools.values.compactMap(\.pool) }
-    func register(_ pool: BrowserTabPool) { pools[ObjectIdentifier(pool)] = WeakPool(pool: pool); rescheduleMaintenance() }
-    func unregister(_ pool: BrowserTabPool) { pools.removeValue(forKey: ObjectIdentifier(pool)); rescheduleMaintenance() }
+    static func allocatePoolID() -> String {
+        let next = nextPoolSequence == UInt64.max ? 1 : nextPoolSequence + 1
+        nextPoolSequence = next
+        return "browser-pool-\(next)"
+    }
+    func register(_ pool: BrowserTabPool) { pools[ObjectIdentifier(pool)] = WeakPool(pool: pool, id: pool.poolID); rescheduleMaintenance() }
     func totalLiveTabs() -> Int { allPools.reduce(0) { $0 + $1.tabs.count } }
-    private func compactPools() { pools = pools.filter { $0.value.pool != nil } }
+    private func compactPools() {
+        for entry in pools.values where entry.pool == nil { policy.removePool(entry.id) }
+        pools = pools.filter { $0.value.pool != nil }
+    }
 
     func rescheduleMaintenance() {
         wakeTask?.cancel(); wakeTask = nil
-        guard let due = policy.nextMaintenanceDeadline(at: Date()) else { return }
-        let ns = UInt64(min(max(0, due.timeIntervalSinceNow), 24 * 3600) * 1_000_000_000)
+        compactPools()
+        let now = clock.now()
+        guard let due = policy.nextMaintenanceDeadline(at: now) else { return }
+        let clock = clock
         wakeTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: ns) } catch { return }
             guard !Task.isCancelled else { return }
-            self?.wakeTask = nil
-            let now = Date()
-            for item in self?.policy.idleCandidates(at: now) ?? [] {
-                self?.allPools.first(where: { $0.poolID == item.tab.poolID })?.expireIdleTab(item, at: now)
+            do { try await clock.sleep(clock.delayNanoseconds(until: due, from: clock.now())) } catch { return }
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            self.wakeTask = nil
+            let now = self.clock.now()
+            for item in self.policy.idleCandidates(at: now) {
+                if let pool = self.allPools.first(where: { $0.poolID == item.tab.poolID }) {
+                    _ = pool.expireIdleTab(item, at: now)
+                } else {
+                    _ = self.policy.expireIfDue(poolID: item.tab.poolID, tabID: item.tab.tabID,
+                                                generation: item.tab.generation, at: now)
+                }
             }
-            self?.rescheduleMaintenance()
+            self.rescheduleMaintenance()
         }
     }
     private func pauseMaintenance() { wakeTask?.cancel(); wakeTask = nil; policy.pauseMaintenance() }
     private func resumeMaintenance() {
-        let now = Date()
+        let now = clock.now()
+        for pool in allPools { pool.refreshVisibilityFromLifecycle() }
         for item in policy.resumeMaintenance(at: now) {
             allPools.first(where: { $0.poolID == item.tab.poolID })?.expireIdleTab(item, at: now)
         }
@@ -80,7 +102,8 @@ final class BrowserTabPoolRegistry {
 
     @discardableResult
     func requestSlot(for requester: BrowserTabPool) -> Bool {
-        let now = Date()
+        let now = clock.now()
+        compactPools()
         if policy.totalTabs < Self.globalTabCap { return true }
         guard let victim = policy.evictionVictim(for: requester.poolID, at: now),
               let owner = allPools.first(where: { $0.poolID == victim.tab.poolID }),
@@ -88,7 +111,7 @@ final class BrowserTabPoolRegistry {
         return true
     }
     private func handleMemoryWarning() {
-        let now = Date(); var count = 0
+        let now = clock.now(); var count = 0
         for item in policy.memoryPressureCandidates(at: now) {
             guard let pool = allPools.first(where: { $0.poolID == item.tab.poolID }) else { continue }
             if pool.expireIdleTab(item, at: now, reason: .memoryPressure) { count += 1 }
@@ -98,7 +121,7 @@ final class BrowserTabPoolRegistry {
     }
     struct TabSnapshot { let sessionId: String; let tabId: Int; let url: String; let title: String; let isLoading: Bool; let inUse: Bool; let lastActivityAgo: TimeInterval }
     func allTabSnapshots() -> [TabSnapshot] {
-        let now = Date()
+        let now = clock.now()
         return allPools.flatMap { pool in
             pool.tabs.map { tab in
                 // Crash diagnostics contain only opaque identities/counts, never
@@ -110,10 +133,6 @@ final class BrowserTabPoolRegistry {
             }
         }
     }
-}
-
-private extension BrowserLeasePolicy {
-    static let shared = BrowserLeasePolicy(capacity: BrowserTabPoolRegistry.globalTabCap)
 }
 
 @MainActor
@@ -134,7 +153,7 @@ final class BrowserTabPool: ObservableObject {
     func setIdleTimeout(seconds: TimeInterval) {
         guard let valid = BrowserLeasePolicy.validTimeout(seconds), policy.setIdleTimeout(valid) else { return }
         UserDefaults.standard.set(valid, forKey: Self.idleTimeoutKey)
-        BrowserTabPoolRegistry.shared.refreshIdleTimeout()
+        registry.refreshIdleTimeout()
     }
 
     /// Settings is a single shared value. The next maintenance decision is
@@ -148,13 +167,15 @@ final class BrowserTabPool: ObservableObject {
         let validated = BrowserLeasePolicy.validTimeout(raw) ?? Self.idleTimeout
         return validated
     }
-    let poolID = UUID().uuidString
-    let browserPrivacyMode: BrowserPrivacyMode
-    private let privacyIsValid: () -> Bool
+    private(set) var poolID: String
+    private(set) var browserPrivacyMode: BrowserPrivacyMode
+    private var privacyIsValid: () -> Bool
     private var nextTabGeneration: UInt64 = 0
     private var tabGenerations: [Int: UInt64] = [:]
     private var transferTokens: [ObjectIdentifier: BrowserLeaseToken] = [:]
-    private var policy: BrowserLeasePolicy { BrowserLeasePolicy.shared }
+    private let registry: BrowserTabPoolRegistry
+    private var policy: BrowserLeasePolicy { registry.policy }
+    private var leaseNow: Date { registry.clock.now() }
     private var notificationObservers: [NSObjectProtocol] = []
     private var lifecycleObservation: AnyCancellable?
     private var isVisible: Bool = false
@@ -167,7 +188,7 @@ final class BrowserTabPool: ObservableObject {
         /// Legacy stored values are ignored; a live lease or its post-action
         /// grace is the only authority for this read-only compatibility view.
         var inUse: Bool = false
-        var lastActivityDate: Date = Date()
+        var lastActivityDate: Date = .distantPast
         var generation: UInt64
         init(id: Int, manager: BrowserUseManager, inUse: Bool = false, generation: UInt64 = 1) {
             self.id = id
@@ -340,7 +361,7 @@ final class BrowserTabPool: ObservableObject {
 
     /// Whether the agent is actively executing a browser action on any tab.
     var isAgentBrowsing: Bool {
-        let now = Date()
+        let now = leaseNow
         return tabs.contains { isTabInUse($0, at: now) }
     }
 
@@ -377,13 +398,16 @@ final class BrowserTabPool: ObservableObject {
     /// keep the default persistent handle; runtime creates private pools only
     /// with the frozen session handle and its validity closure.
     init(privacy: BrowserPrivacyMode = .ordinary(SessionHandle(id: "legacy-browser")),
-         validatePrivacy: @escaping () -> Bool = { true }) {
+         validatePrivacy: @escaping () -> Bool = { true },
+         registry: BrowserTabPoolRegistry? = nil) {
+        self.registry = registry ?? .shared
+        self.poolID = BrowserTabPoolRegistry.allocatePoolID()
         self.browserPrivacyMode = privacy
         self.privacyIsValid = validatePrivacy
         self.ephemeralWebsiteDataStore = privacy.isEphemeral ? .nonPersistent() : nil
-        _ = policy.setIdleTimeout(Self.storedIdleTimeout())
         syncGlobalDefaultsFromStore()
-        BrowserTabPoolRegistry.shared.register(self)
+        if policy.totalTabs == 0 { _ = policy.setIdleTimeout(Self.storedIdleTimeout()) }
+        self.registry.register(self)
         let nc = NotificationCenter.default
         notificationObservers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.setBrowserVisible(false) }
@@ -391,15 +415,24 @@ final class BrowserTabPool: ObservableObject {
         notificationObservers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.setBrowserVisible(false) }
         })
-        notificationObservers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.refreshVisibilityFromLifecycle() }
-        })
         #if DEBUG
         Self.debugInstance = self
         #endif
     }
 
+    /// A session VM may know its frozen R20 handle after initialization. Bind
+    /// exactly once while empty; switching an active pool is refused.
+    func bindPrivacy(_ mode: BrowserPrivacyMode, validate: @escaping () -> Bool) {
+        guard tabs.isEmpty, browserPrivacyMode == .denied else { return }
+        guard let handle = mode.handle, !handle.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              validate() else { return }
+        browserPrivacyMode = mode
+        privacyIsValid = validate
+        if mode.isOrdinary, let sid = sessionId, !sid.isEmpty { loadPersistedURLs() }
+    }
+
     deinit {
+        policy.removePool(poolID)
         notificationObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
@@ -434,7 +467,7 @@ final class BrowserTabPool: ObservableObject {
         if visible {
             refreshSelectedTabVisibility()
         } else {
-            let now = Date()
+            let now = leaseNow
             for tab in tabs {
                 for role in [BrowserLeaseRole.visible, .userTakeover] where policy.hasRole(role, poolID: poolID, tabID: tab.id, generation: tab.generation, at: now) {
                     if case .granted(let token) = policy.acquire(poolID: poolID, tabID: tab.id, generation: tab.generation, role: role, at: now) {
@@ -443,7 +476,7 @@ final class BrowserTabPool: ObservableObject {
                 }
             }
         }
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        registry.rescheduleMaintenance()
     }
 
     private func releaseVisibleRoles(except tabId: Int?, at now: Date) {
@@ -454,14 +487,15 @@ final class BrowserTabPool: ObservableObject {
         }
     }
 
-    private func refreshVisibilityFromLifecycle() {
+    fileprivate func refreshVisibilityFromLifecycle() {
         guard UIApplication.shared.applicationState == .active else { return }
-        refreshSelectedTabVisibility()
+        guard privacyIsValid() else { setBrowserVisible(false); return }
+        setBrowserVisible(sheetPresentationDepth > 0)
     }
 
     private func refreshSelectedTabVisibility() {
         guard isVisible else { return }
-        let now = Date()
+        let now = leaseNow
         for tab in tabs where policy.hasRole(.visible, poolID: poolID, tabID: tab.id, generation: tab.generation, at: now) {
             if case .granted(let token) = policy.acquire(poolID: poolID, tabID: tab.id, generation: tab.generation, role: .visible, at: now) {
                 _ = policy.release(token, at: now)
@@ -471,7 +505,7 @@ final class BrowserTabPool: ObservableObject {
             releaseVisibleRoles(except: id, at: now)
             _ = acquireRole(.visible, forTab: id, at: now)
         }
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        registry.rescheduleMaintenance()
     }
 
     /// The owning sheet calls this onAppear and onDisappear. It is separate
@@ -499,21 +533,23 @@ final class BrowserTabPool: ObservableObject {
 
     func endUserTakeover(tabId: Int? = nil) {
         let id = tabId ?? selectedTabId
+        let now = leaseNow
         guard let tab = tabs.first(where: { $0.id == id }),
-              case .granted(let token) = policy.acquire(poolID: poolID, tabID: id, generation: tab.generation, role: .userTakeover, at: Date()) else { return }
-        _ = policy.release(token, at: Date())
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+              policy.hasRole(.userTakeover, poolID: poolID, tabID: id, generation: tab.generation, at: now),
+              case .granted(let token) = policy.acquire(poolID: poolID, tabID: id, generation: tab.generation, role: .userTakeover, at: now) else { return }
+        _ = policy.release(token, at: now)
+        registry.rescheduleMaintenance()
     }
 
-    private func acquireRole(_ role: BrowserLeaseRole, forTab id: Int, at now: Date = Date()) -> BrowserLeaseGrant {
+    private func acquireRole(_ role: BrowserLeaseRole, forTab id: Int, at now: Date? = nil) -> BrowserLeaseGrant {
         guard privacyIsValid(), let tab = tabs.first(where: { $0.id == id }) else { return .unavailable }
-        let grant = policy.acquire(poolID: poolID, tabID: id, generation: tab.generation, role: role, at: now)
-        if case .granted = grant { BrowserTabPoolRegistry.shared.rescheduleMaintenance() }
+        let grant = policy.acquire(poolID: poolID, tabID: id, generation: tab.generation, role: role, at: now ?? leaseNow)
+        if case .granted = grant { registry.rescheduleMaintenance() }
         return grant
     }
 
-    func isTabInUse(_ tab: Tab, at now: Date = Date()) -> Bool {
-        policy.isAgentInUse(poolID: poolID, tabID: tab.id, generation: tab.generation, at: now)
+    func isTabInUse(_ tab: Tab, at now: Date? = nil) -> Bool {
+        policy.isAgentInUse(poolID: poolID, tabID: tab.id, generation: tab.generation, at: now ?? leaseNow)
     }
 
     func lastActivity(for tab: Tab) -> Date {
@@ -525,12 +561,16 @@ final class BrowserTabPool: ObservableObject {
         nextTabGeneration &+= 1
         if nextTabGeneration == 0 { nextTabGeneration = 1 }
         let generation = nextTabGeneration
+        guard privacyIsValid() else {
+            manager.tearDownBrowserResources(erasePrivateStore: false)
+            return Tab(id: id, manager: manager, generation: 0)
+        }
         manager.onRuntimeRevoked = { [weak self] in self?.teardownAllTabs() }
         manager.configureRuntimeGate { [weak self, weak manager] in
             guard let self, let manager else { return false }
             return self.privacyIsValid() && self.tabs.contains { $0.manager === manager && $0.id == id }
         }
-        guard policy.registerTab(poolID: poolID, tabID: id, generation: generation, at: Date()) != nil else {
+        guard policy.registerTab(poolID: poolID, tabID: id, generation: generation, at: leaseNow) != nil else {
             manager.tearDownBrowserResources()
             return Tab(id: id, manager: manager, generation: 0)
         }
@@ -541,14 +581,14 @@ final class BrowserTabPool: ObservableObject {
         }
         manager.onWebViewReplaced = { [weak self] in
             guard let self else { return }
-            if let viewKey = self.policy.rotateView(poolID: self.poolID, tabID: id, at: Date()),
+            if let viewKey = self.policy.rotateView(poolID: self.poolID, tabID: id, at: self.leaseNow),
                let index = self.tabs.firstIndex(where: { $0.id == id }) {
                 self.tabs[index].generation = viewKey.generation
                 let refreshed = self.tabs[index]
                 self.tabs[index] = refreshed
                 if self.isVisible { self.refreshSelectedTabVisibility() }
             }
-            BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+            self.registry.rescheduleMaintenance()
         }
         return Tab(id: id, manager: manager, generation: generation)
     }
@@ -560,14 +600,14 @@ final class BrowserTabPool: ObservableObject {
         guard let tab = tabs.first(where: { $0.id == tabId }) else { return nil }
         if active {
             guard transferTokens[downloadID] == nil,
-                  case .granted(let token) = policy.acquire(poolID: poolID, tabID: tabId, generation: tab.generation, role: .transfer, at: Date()) else { return nil }
+                  case .granted(let token) = policy.acquire(poolID: poolID, tabID: tabId, generation: tab.generation, role: .transfer, at: leaseNow) else { return nil }
             transferTokens[downloadID] = token
-            BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+            registry.rescheduleMaintenance()
             return token
         }
         guard let token = transferTokens.removeValue(forKey: downloadID) else { return nil }
-        _ = policy.release(token, at: Date())
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        _ = policy.release(token, at: leaseNow)
+        registry.rescheduleMaintenance()
         return token
     }
 
@@ -591,12 +631,14 @@ final class BrowserTabPool: ObservableObject {
         loadingObservation?.cancel()
         loadingObservation = nil
         isBrowserLoading = false
+        for slot in tabSlots.values { slot.cancelAllWaiters() }
         tabSlots.removeAll()
+        inFlightAborts.removeAll()
         transferTokens.removeAll()
         if let store = ephemeralWebsiteDataStore {
             store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
         }
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        registry.rescheduleMaintenance()
     }
 
     /// Re-subscribe to the active manager's `isLoading` so `isBrowserLoading` stays in sync.
@@ -629,7 +671,7 @@ final class BrowserTabPool: ObservableObject {
         guard privacyIsValid(), tabs.count < effectiveMaxTabs(requestingOwner: owner) else {
             return .error("Browser is busy: its tab capacity is full or this session is no longer available. Retry after a tab closes.")
         }
-        guard BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
+        guard registry.requestSlot(for: self) else {
             return .error("Browser is busy: the shared tab capacity is full with active or visible tabs. Retry shortly without closing another session's work.")
         }
         let nextId = (tabs.map(\.id).max() ?? -1) + 1
@@ -640,6 +682,7 @@ final class BrowserTabPool: ObservableObject {
         }
         tabs.append(tab)
         if select { selectedTabId = nextId }
+        registry.rescheduleMaintenance()
         if let owner { tabOwner[nextId] = owner; lastTabByOwner[owner] = nextId }
         let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmed, !trimmed.isEmpty {
@@ -683,8 +726,7 @@ final class BrowserTabPool: ObservableObject {
     /// Open a URL in a new tab, or in the current tab if at max capacity.
     func openURL(_ url: URL) {
         if tabs.count < Self.maxTabs {
-            _ = newTab()
-            activeManager?.loadURL(url.absoluteString)
+            _ = newTab(url: url.absoluteString)
         } else {
             // At capacity — load in current tab
             touchActivity()
@@ -702,7 +744,7 @@ final class BrowserTabPool: ObservableObject {
         // opener's current tab as a substitute.
         guard privacyIsValid(), allowsBrowserAction(.windowOpen), tabs.count < Self.maxTabs,
                url.map({ browserPrivacyMode.isOrdinary || BrowserLogSanitizer.isWebScheme($0.absoluteString) }) ?? true,
-              BrowserTabPoolRegistry.shared.requestSlot(for: self) else {
+              registry.requestSlot(for: self) else {
             logger.info("Suppressing window.open: domain boundary or tab capacity")
             return nil
         }
@@ -719,6 +761,7 @@ final class BrowserTabPool: ObservableObject {
         guard tab.generation > 0 else { return nil }
         tabs.append(tab)
         selectedTabId = nextId
+        registry.rescheduleMaintenance()
         logger.info("Created popup tab id=\(nextId) total=\(self.tabs.count)")
         return manager.webView
     }
@@ -747,7 +790,7 @@ final class BrowserTabPool: ObservableObject {
         }
         tabSlots[id]?.cancelAllWaiters()
         tabSlots.removeValue(forKey: id)
-        inFlightAborts.removeValue(forKey: id)
+        inFlightAborts.removeValue(forKey: id)?.abort()
         tab.manager.tearDownBrowserResources(erasePrivateStore: false)
         tabs.remove(at: idx)
         tabOwner.removeValue(forKey: id)
@@ -755,7 +798,8 @@ final class BrowserTabPool: ObservableObject {
         if selectedTabId == id { selectedTabId = tabs.first?.id ?? 0 }
         if isVisible { refreshSelectedTabVisibility() }
         persistURLs()
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        registry.rescheduleMaintenance()
+        if let next = tabs.first(where: { $0.id == selectedTabId }) { _ = acquireRole(.visible, forTab: next.id) }
         logger.info("Closed browser tab id=\(id) remaining=\(self.tabs.count)")
         return BrowserActionResult(text: "Closed tab \(id). \(tabs.count) tab(s) remaining.")
     }
@@ -1083,11 +1127,8 @@ final class BrowserTabPool: ObservableObject {
         }
         var executionLease: BrowserLeaseToken? = nil
         defer {
-            if let executionLease { _ = policy.release(executionLease, at: Date()) }
-            else if case .released(let grace) = policy.release(waitingLease, at: Date()), grace != nil {
-                BrowserTabPoolRegistry.shared.rescheduleMaintenance()
-            }
-            BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+            _ = policy.release(executionLease ?? waitingLease, at: leaseNow)
+            registry.rescheduleMaintenance()
         }
         if isPrivileged(owner) { selectedTabId = targetId }
         if let owner {
@@ -1137,13 +1178,13 @@ final class BrowserTabPool: ObservableObject {
         guard tabs[liveIdx].generation == actionGeneration else {
             return .error("Browser tab \(targetId) was replaced or closed while waiting. Retry on the current tab.")
         }
-        guard let executing = policy.promoteToExecuting(waitingLease, at: Date()) else {
+        if policy.hasRole(.userTakeover, poolID: poolID, tabID: targetId, generation: actionGeneration, at: leaseNow) {
+            return .error("Browser is busy: the user has taken over tab \(targetId). Retry after they finish.")
+        }
+        guard let executing = policy.promoteToExecuting(waitingLease, at: leaseNow) else {
             return .error("Browser tab \(targetId) was replaced or closed while waiting. Retry on the current tab.")
         }
         executionLease = executing
-        if policy.hasRole(.executing, poolID: poolID, tabID: targetId, generation: tabs[liveIdx].generation, at: Date()) {
-            return .error("Browser is busy: the user has taken over tab \(targetId). Retry after they finish.")
-        }
         let manager = tabs[liveIdx].manager
         guard manager.browserCanRun else {
             return .error("This browser session is no longer available. No page or file was changed.")
@@ -1176,6 +1217,11 @@ final class BrowserTabPool: ObservableObject {
                 action: input.action.rawValue
             ) {
                 try await manager.execute(action: input)
+            }
+            try Task.checkCancellation()
+            guard manager.browserCanRun,
+                  tabs.contains(where: { $0.id == targetId && $0.generation == actionGeneration && $0.manager === manager }) else {
+                return .error("Browser tab was replaced, closed, or revoked before the action finished.")
             }
             let managerMs = Int((CFAbsoluteTimeGetCurrent() - managerStart) * 1000)
             logger.info("[PoolTiming] manager_execute_done elapsed=\(managerMs)ms tab=\(targetId) action=\(input.action.rawValue)")
@@ -1213,6 +1259,10 @@ final class BrowserTabPool: ObservableObject {
             }
             result = Self.stampTabId(r, targetId: targetId)
         } catch let dead as ActionDeadTimeout {
+            guard manager.browserCanRun,
+                  tabs.contains(where: { $0.id == targetId && $0.generation == actionGeneration && $0.manager === manager }) else {
+                return .error("Browser tab was replaced, closed, or revoked before recovery.")
+            }
             // [T-browser-bg-stuck-diag] The action blew past actionDeadTimeout
             // — or [T-browser-cli-timeout-reclaim] its caller gave up on it
             // first (`abortedByCaller`) and asked for the tab back.
@@ -1227,7 +1277,10 @@ final class BrowserTabPool: ObservableObject {
             // about the dialog explains the wedge, so this is the last chance to
             // tell the model — losing it here would be a silent, permanent drop.
             let deadTabDialogReport = manager.drainInterceptedDialogReport()
-            let (newId, deadURL) = rebuildDeadTab(oldId: targetId)
+            let (replacement, deadURL) = rebuildDeadTab(oldId: targetId)
+            guard let newId = replacement else {
+                return .error("The unresponsive tab was closed, but a replacement could not be opened. Retry opening a tab.")
+            }
             logger.warning("[PoolTiming] action_DEAD elapsed=\(elapsed)s tab=\(targetId) action=\(input.action.rawValue) abortedByCaller=\(dead.abortedByCaller) → rebuilt as tab \(newId)")
             let urlPart = deadURL.isEmpty || browserPrivacyMode.isEphemeral ? "" : " while on \(deadURL)"
             let ranFor = dead.abortedByCaller ? elapsed : Int(Self.actionDeadTimeout)
@@ -1404,7 +1457,7 @@ final class BrowserTabPool: ObservableObject {
     /// Separated so both the timeout path and future callers can reuse it.
     /// Returns (newTabId, deadURL). deadURL is the last-known URL of the wedged
     /// tab, surfaced to the model so it can choose to re-navigate.
-    private func rebuildDeadTab(oldId: Int) -> (newId: Int, deadURL: String) {
+    private func rebuildDeadTab(oldId: Int) -> (newId: Int?, deadURL: String) {
         // Force-remove the poisoned tab. Its WKWebView is unrecoverable (proven
         // on device), so we simply drop it — removing it from `tabs` frees its
         // slot in the registry, which counts live tabs directly (no separate
@@ -1422,7 +1475,7 @@ final class BrowserTabPool: ObservableObject {
 
         // Open a fresh tab (its own WebContent process). newTab selects it.
         let r = newTab(url: nil)
-        let newId = r.tabId ?? selectedTabId
+        guard let newId = r.tabId else { registry.rescheduleMaintenance(); return (nil, deadURL) }
         logger.warning("[PoolTiming] tab_rebuilt oldTab=\(oldId) newTab=\(newId) url_bytes=\(BrowserLogSanitizer.urlBytes(deadURL)) — dead tab dropped, fresh WebContent opened")
         return (newId, deadURL)
     }
@@ -1437,7 +1490,7 @@ final class BrowserTabPool: ObservableObject {
             return
         }
         persistURLs()
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        registry.rescheduleMaintenance()
         logger.info("Turn settled; leases remain authoritative total=\(self.tabs.count)")
     }
 
@@ -1465,8 +1518,8 @@ final class BrowserTabPool: ObservableObject {
     /// advances only the idle clock of the selected tab. No content is logged.
     func touchActivity() {
         guard privacyIsValid(), let tab = tabs.first(where: { $0.id == selectedTabId }) else { return }
-        _ = policy.noteUserActivity(poolID: poolID, tabID: tab.id, generation: tab.generation, at: Date())
-        BrowserTabPoolRegistry.shared.rescheduleMaintenance()
+        _ = policy.noteUserActivity(poolID: poolID, tabID: tab.id, generation: tab.generation, at: leaseNow)
+        registry.rescheduleMaintenance()
     }
 
     // MARK: - Idle Eviction (single registry timer)
@@ -1475,13 +1528,18 @@ final class BrowserTabPool: ObservableObject {
     /// the full identity and every live role in the policy before removing.
     @discardableResult
     func expireIdleTab(_ item: BrowserIdleExpiry, at now: Date, reason: BrowserExpiryReason = .idleTTL) -> Bool {
-        guard privacyIsValid(), item.tab.poolID == poolID, reason == .idleTTL || reason == .memoryPressure,
-              let idx = tabs.firstIndex(where: { $0.id == item.tab.tabID && $0.generation == item.tab.generation }) else { return false }
+        guard item.tab.poolID == poolID else { return false }
+        guard privacyIsValid() else { teardownAllTabs(); return false }
+        guard let idx = tabs.firstIndex(where: { $0.id == item.tab.tabID && $0.generation == item.tab.generation }) else {
+            // Drop the exact orphaned entry; a replacement has a new generation.
+            policy.removeTab(poolID: poolID, tabID: item.tab.tabID, generation: item.tab.generation)
+            return false
+        }
         guard case .expired = policy.expireIfDue(poolID: poolID, tabID: item.tab.tabID,
                                                  generation: item.tab.generation, at: now, reason: reason) else { return false }
         transferTokens = transferTokens.filter { $0.value.tab.poolID != poolID || $0.value.tab.tabID != item.tab.tabID }
         let tab = tabs[idx]
-        savedURLs.removeValue(forKey: item.tab.tabID)
+        if browserPrivacyMode.isOrdinary, !tab.manager.currentURL.isEmpty { savedURLs[tab.id] = tab.manager.currentURL }
         tabGenerations.removeValue(forKey: item.tab.tabID)
         tab.manager.tearDownBrowserResources(erasePrivateStore: false)
         tabs.remove(at: idx)
@@ -1524,11 +1582,11 @@ final class BrowserTabPool: ObservableObject {
     func evictTabForRegistry(id: Int) {
         guard let tab = tabs.first(where: { $0.id == id }) else { return }
         _ = evictIdleForCapacity(BrowserIdleExpiry(tab: .init(poolID: poolID, tabID: id, generation: tab.generation),
-                                                    dueAt: Date(), reason: .memoryPressure), at: Date())
+                                                    dueAt: leaseNow, reason: .memoryPressure), at: leaseNow)
     }
 
     func evictAllIdleForMemoryWarning() -> Int {
-        let now = Date()
+        let now = leaseNow
         return policy.memoryPressureCandidates(at: now).filter {
             $0.tab.poolID == poolID && expireIdleTab($0, at: now, reason: .memoryPressure)
         }.count

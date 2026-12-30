@@ -728,10 +728,16 @@ final class GeminiProvider: LLMProvider {
             throw LLMError.invalidAPIKey(detail: "Gemini HTTP \(http.statusCode): \(String(body.prefix(200)))")
         }
         if http.statusCode == 429 {
+            if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                throw RetryRuntime.httpError(statusCode: 429, message: "Gemini API error 429: \(body.prefix(200))", retryAfter: retryAfter)
+            }
             throw LLMError.rateLimited
         }
         let transientStatusCodes: Set<Int> = [500, 502, 503, 504, 529]
         if transientStatusCodes.contains(http.statusCode) {
+            if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                throw RetryRuntime.httpError(statusCode: http.statusCode, message: "Gemini API error \(http.statusCode): \(body.prefix(200))", retryAfter: retryAfter)
+            }
             throw LLMError.transientError(message: "Gemini API error \(http.statusCode): \(body.prefix(200))", statusCode: http.statusCode)
         }
         throw LLMError.providerError(message: "Gemini API error \(http.statusCode): \(body.prefix(500))")
@@ -746,6 +752,10 @@ final class GeminiProvider: LLMProvider {
         }
 
         if http.statusCode == 429 {
+            let bodyStr = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                throw RetryRuntime.httpError(statusCode: 429, message: "Gemini API error 429: \(bodyStr.prefix(200))", retryAfter: retryAfter)
+            }
             throw LLMError.rateLimited
         }
 
@@ -763,6 +773,9 @@ final class GeminiProvider: LLMProvider {
             #endif
             let transientStatusCodes: Set<Int> = [500, 502, 503, 504, 529]
             if transientStatusCodes.contains(http.statusCode) {
+                if let retryAfter = RetryAfterHeader.seconds(from: http) {
+                    throw RetryRuntime.httpError(statusCode: http.statusCode, message: "Gemini API error \(http.statusCode): \(body.prefix(200))", retryAfter: retryAfter)
+                }
                 throw LLMError.transientError(message: "Gemini API error \(http.statusCode): \(body.prefix(200))", statusCode: http.statusCode)
             }
             throw LLMError.providerError(message: "Gemini API error \(http.statusCode): \(body.prefix(200))")

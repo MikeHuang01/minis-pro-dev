@@ -35,7 +35,12 @@ extension AIChatView {
     }
 
     var canEnqueue: Bool {
-        vm.isProcessing && (!vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || voiceOwesText)
+        let hasText = !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // A still-loading photo has no file yet; queue only after it settles,
+        // matching canSend so the busy button never silently drops the draft.
+        let hasReadyAttachment = vm.attachments.contains { $0.loadState == .ready }
+        return vm.isProcessing && !vm.hasLoadingAttachments
+            && (hasText || hasReadyAttachment || voiceOwesText)
     }
 
     /// [T-voice-send-waits-for-asr] Voice mode has captured speech that is not

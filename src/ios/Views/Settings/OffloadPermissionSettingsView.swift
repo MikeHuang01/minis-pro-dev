@@ -316,7 +316,7 @@ struct LinuxDeviceCapabilities: View {
     let refreshSupport: () -> Void
     @ObservedObject private var device = PermissionDeviceCapabilities.shared
     @AppStorage(DeviceRootExecution.enabledKey) private var runAsRoot: Bool = true
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var refreshToken = 0
 
     @ViewBuilder private func detailRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Divider()
@@ -365,6 +365,8 @@ struct LinuxDeviceCapabilities: View {
                 }
                 Divider()
                 Button {
+                    guard !device.isProbing else { return }
+                    refreshToken &+= 1
                     device.probe()
                     refreshSupport()
                 } label: {
@@ -372,7 +374,7 @@ struct LinuxDeviceCapabilities: View {
                         Text(device.isProbing ? AppLocalized("Checking…") : AppLocalized("Probe Again"))
                             .foregroundStyle(.tint)
                         Spacer(minLength: 0)
-                        LinuxRowAccessory(symbol: "arrow.clockwise", busy: device.isProbing)
+                        LinuxRefreshGlyph(token: refreshToken)
                     }
                 }
                 .buttonStyle(LinuxActionStyle())
@@ -392,9 +394,6 @@ struct LinuxDeviceCapabilities: View {
                 .foregroundColor(.secondary)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.isProbing)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.isJailbroken)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device.rootExecution)
     }
 
     private func entitlementLine(_ name: String, _ present: Bool) -> some View {

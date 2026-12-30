@@ -400,34 +400,30 @@ check("JIT support reads run away from UI and obsolete mode results cannot reque
       && supportProbe.contains("ISHKernel.jitSelfMapAvailable()")
       && supportProbe.contains("guard !Task.isCancelled, revision == jitSupportRevision")
       && supportProbe.contains("if accelMode == LinuxAcceleration.jit, !jitReady"))
-// [T-capabilities-feedback] The disclosure keeps one stable header Button and
-// animates with a single eased withAnimation; only the Reduce Motion branch
-// uses the all-animations-off transaction. The chevron rotates one glyph.
+// [T-capabilities-feedback] The disclosure uses an immediate Form-layout
+// transaction; only its fixed-size chevron animates, avoiding UIKit row bounce.
 let disclosureAnimation = between(disclosure, "private func setExpanded(", "var body: some View {")
-let easedBranch = between(disclosure, "} else {", "var body: some View {")
 check("the final Form cell never swaps its corner mask or selects its entire expanded surface",
       disclosure.contains("VStack(alignment: .leading, spacing: 0)")
       && disclosure.contains(".buttonStyle(LinuxActionStyle())")
       && disclosure.contains(".listRowInsets(LinuxActionStyle.insets)")
-      && !disclosure.contains(".buttonStyle(.automatic)")
-      && disclosure.contains("DisclosureGroup(isExpanded: expansion)")
-      && disclosure.contains("withTransaction(transaction) { showDeviceCapabilities = expanded }")
-      && disclosure.contains("transaction.disablesAnimations = true")
-      && disclosure.contains("if reduceMotion {")
-      && disclosure.contains("LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)")
+       && !disclosure.contains(".buttonStyle(.automatic)")
+       && disclosure.contains("DisclosureGroup(isExpanded: expansion)")
+       && disclosure.contains("withTransaction(transaction) { showDeviceCapabilities = expanded }")
+       && disclosure.contains("LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)")
       && !disclosure.contains("showDeviceCapabilities ? \"chevron.down\"")
       && !disclosure.contains("showDeviceCapabilities ? \"chevron.forward\"")
       && disclosure.contains(".rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))")
       && disclosure.contains("accessibilityReduceMotion")
       && disclosure.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
-check("the disclosure's smooth branch is one eased disclosure, not a snap",
-      disclosure.contains("withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }")
-      && disclosure.contains("private static let revealAnimation: Animation = .easeInOut(duration: 0.24)")
-      && !disclosureAnimation.isEmpty
-      && easedBranch.contains("withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }")
-      && !easedBranch.contains("disablesAnimations")
-      && !easedBranch.contains("Transaction(")
-      && disclosure.contains(".buttonStyle(LinuxActionStyle())")
+check("the disclosure leaves Form row geometry immediate and animates only its chevron",
+       disclosure.contains("private static let chevronAnimation: Animation = .easeOut(duration: 0.16)")
+        && !disclosureAnimation.isEmpty
+        && !disclosureAnimation.contains("disablesAnimations")
+       && disclosure.contains(".animation(reduceMotion ? nil : Self.chevronAnimation, value: showDeviceCapabilities)")
+       && disclosure.contains("Do not animate the Form row's height")
+       && !disclosure.contains(".transition(.opacity)")
+       && disclosure.contains(".buttonStyle(LinuxActionStyle())")
       && !disclosure.contains(".buttonStyle(.plain)")
       && !disclosure.contains("onTapGesture")
       && !disclosure.contains(".equatable()")
@@ -438,8 +434,8 @@ check("the disclosure's own state changes through one guarded entry point",
       && disclosure.contains("setExpanded(!showDeviceCapabilities)")
       && !disclosure.contains("showDeviceCapabilities.toggle()")
       && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 2)
-// [T-capabilities-feedback] Device capabilities rows that land asynchronously
-// fade/resize with the same ease and respect Reduce Motion.
+// [T-capabilities-feedback] Probe-driven details preserve the existing rows and
+// Reduce Motion handling; refresh feedback uses the shared fixed-size glyph.
 let permissionsMotion = between(source("Views/Settings/OffloadPermissionSettingsView.swift"),
                                "struct LinuxDeviceCapabilities: View {", "private func entitlementLine")
 let deviceEase = ".animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: device."
@@ -470,22 +466,22 @@ check("disclosure and refresh actions share the accessory column, with checking 
       && regionMeter.contains("refreshToken &+= 1")
       && regionMeter.contains("guard !isRefreshing else { return }")
       && regionMeter.contains(".accessibilityValue(Text(status))")
-      && section.contains(".opacity(configuration.isPressed ? 0.45 : 1)")
+       && section.contains(".opacity(configuration.isPressed ? 0.45 : 1)")
       && section.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred()")
-      && section.contains("guard pressed, !wasPressed, isEnabled else { return }")
-      && section.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.16)")
-      && section.contains(".onDisappear { wasPressed = false }")
-      && section.contains("angle += 360")
-      && section.contains(".animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: seenToken)")
-      && section.contains(".animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: pulsing)")
-      && section.contains("if reduced { pulsing = false; pulseGeneration &+= 1 }")
-      && permissions.contains("LinuxRowAccessory(symbol: \"arrow.clockwise\", busy: device.isProbing)")
+       && section.contains("guard pressed, !wasPressed, isEnabled else { return }")
+       && section.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.16)")
+       && section.contains(".onDisappear { wasPressed = false }")
+       && section.contains("angle += 360")
+       && section.contains(".animation(reduceMotion ? nil : .easeOut(duration: 0.42), value: seenToken)")
+       && !section.contains("pulsing") && !section.contains("pulseGeneration")
+       && permissions.contains("LinuxRefreshGlyph(token: refreshToken)")
+       && permissions.contains("refreshToken &+= 1")
       && permissions.contains("Text(device.isProbing ? AppLocalized(\"Checking…\") : AppLocalized(\"Probe Again\"))")
       && permissions.contains(".buttonStyle(LinuxActionStyle())")
       && permissions.contains("device.isProbing && !device.isJailbroken")
       && permissions.contains(".disabled(device.isProbing)")
       && permissions.contains("device.probe()") && permissions.contains("refreshSupport()")
-      && between(permissions, "Button {\n                    device.probe()", ".disabled(device.isProbing)").contains(".buttonStyle(LinuxActionStyle())"))
+       && between(permissions, "Button {\n                    guard !device.isProbing else { return }", ".disabled(device.isProbing)").contains(".buttonStyle(LinuxActionStyle())"))
 let aojitSource = source("Views/Rootfs/AOJITSettingsView.swift")
 let aojitModel = between(aojitSource, "final class AOJITSettingsModel: ObservableObject {", "func setEnabled(_ on: Bool)")
 let aojitRefresh = between(aojitSource, "func refreshRuntime() {", "/// Install the build the image was recorded from")

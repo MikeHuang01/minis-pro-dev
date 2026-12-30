@@ -24,6 +24,25 @@ func section(_ text: String, _ start: String, _ end: String) -> String {
 
 let view = source("Views/Chat/SessionMemoryView.swift")
 check("SessionMemoryView.swift readable", !view.isEmpty)
+let vmSource = source("Agent/Chat/AIChatViewModel.swift")
+let persistenceSource = source("Agent/Chat/AIChatViewModel+Persistence.swift")
+let memoryReady = section(vmSource, "var memoryPreferenceReady: Bool {", "var memoryEnabled: Bool {")
+check("existing sessions become ready only when the loaded owner matches; drafts/private leases have explicit readiness",
+      memoryReady.contains("sessionId == memoryPreferenceOwner")
+      && memoryReady.contains("sessionId == nil && r20Domain == .persistent")
+      && memoryReady.contains("r20Domain == .ephemeral && r20EphemeralStore != nil && r20BurnRecord != nil"))
+let preferenceLoad = section(persistenceSource, "// Load the raw preference before any downstream prompt/UI consumers.", "// Clear stale compact/pending state from previous lifecycle")
+check("session load uses checked preference query and atomically claims matching owner without guarded setter",
+       preferenceLoad.contains("getSessionMemoryPreferenceChecked(id: sessionId)")
+       && preferenceLoad.contains("guard self.sessionId == sessionId else { return }")
+      && preferenceLoad.contains("preferenceRevision == memoryPreferenceRevision")
+      && preferenceLoad.contains("sessionMemoryEnabled = storedMemory")
+      && preferenceLoad.contains("memoryPreferenceOwner = sessionId")
+      && !preferenceLoad.contains("memoryEnabled = storedMemory"))
+check("preference query failure is explicit and cannot leave UI loading",
+      vmSource.contains("@Published var memoryPreferenceLoadFailed = false")
+      && preferenceLoad.contains("memoryPreferenceLoadFailed = preferenceLoadFailed")
+      && view.contains("if vm.memoryPreferenceLoadFailed {"))
 
 // [1] No footer reset control; the original reset is reachable only from the
 // navigation-bar ellipsis when this session has exclusions and is not a helper.
@@ -36,7 +55,7 @@ check("the session footer contains only status, with no standalone reset button"
 check("the session toggle keeps its effective getter, scoped setter and guards",
       firstSection.contains("get: { masterEnabled && vm.memoryEnabled }")
       && firstSection.contains("set: { vm.setSessionMemoryEnabled($0) }")
-      && firstSection.contains(".disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)"))
+      && firstSection.contains(".disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.memoryPreferenceLoadFailed || vm.isHelper)"))
 
 let status = section(view, "private var sessionStatusText: String {", "private var hasSessionFileOverrides: Bool {")
 check("helper and loading states do not masquerade as a saved off preference",
@@ -45,7 +64,16 @@ check("helper and loading states do not masquerade as a saved off preference",
 check("the master switch masks the toggle but still reports its saved preference",
       status.contains("if !masterEnabled {\n            return AppLocalized(\"memory_global_off\")"))
 check("session-only off state has its own status",
-      status.contains("if !vm.sessionMemoryEnabled {\n            return AppLocalized(\"memory_session_off\")"))
+       status.contains("if !vm.sessionMemoryEnabled {\n            return AppLocalized(\"memory_session_off\")"))
+check("burn suppression and read-only private access are disclosed truthfully",
+       status.contains("case .disabled(.burnSuppression)")
+       && status.contains("vm.r20MemoryPolicy.readOnlyDisclosure != nil"))
+check("private memory rows use only the shared device policy and cannot write session overrides",
+      view.contains("policySessionID: vm.r20MemoryScopeForOverrides")
+      && view.contains("sessionId: request.policySessionID")
+      && view.contains("!vm.r20WillUsePrivateStorage")
+      && view.contains("vm.r20MemoryPolicy.mode != .recallAndWrite")
+      && !section(view, "private func injectionBinding(for item: AutoItem)", "nonisolated private static func loadRows(").contains("sessionId: scopeID)"))
 check("active session retains the scoped explanation",
       status.contains("return AppLocalized(\"memory_session_scope\")"))
 

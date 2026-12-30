@@ -75,20 +75,30 @@ private struct R20BlankSessionCards: View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 0) {
                 Toggle(isOn: Binding(get: { vm.r20BurnEnabled }, set: setBurn)) {
-                    Label(R20UIStrings.burnTitle, systemImage: burn ? "flame.fill" : "flame")
-                        .foregroundColor(burn ? .orange : .secondary)
-                }.tint(.orange)
+                    Label {
+                        Text(R20UIStrings.burnTitle)
+                            .foregroundColor(burn ? R20BurnCardPalette.warmTitle : R20BurnCardPalette.neutralTitle)
+                    } icon: {
+                        Image(systemName: burn ? "flame.fill" : "flame")
+                            .foregroundColor(burn ? R20BurnCardPalette.warmFlame : R20BurnCardPalette.neutralSecondary)
+                    }
+                }.tint(R20BurnCardPalette.warmToggle)
                     .frame(minHeight: 44)
                 if burn {
                     Text(R20UIStrings.text("停止对话 \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) 后焚毁", "Burn after \(R20UIStrings.duration(vm.r20BurnDurationSeconds)) of inactivity"))
-                        .font(.footnote).foregroundColor(.secondary)
+                        .font(.footnote).foregroundColor(R20BurnCardPalette.warmSubtitle)
                         .padding(.leading, 28).padding(.bottom, 10)
                 }
                 if burn {
-                    Divider()
+                    Divider().overlay(R20BurnCardPalette.warmDivider)
                     HStack(spacing: 8) {
-                        Label(R20UIStrings.text("时长", "Duration"), systemImage: "clock")
-                            .foregroundColor(.primary)
+                        Label {
+                            Text(R20UIStrings.text("时长", "Duration"))
+                                .foregroundColor(R20BurnCardPalette.warmTitle)
+                        } icon: {
+                            Image(systemName: "clock")
+                                .foregroundColor(R20BurnCardPalette.warmAccent)
+                        }
                         Spacer()
                         Menu {
                             ForEach(BurnPreferences.presetDurations, id: \.self) { duration in
@@ -100,8 +110,8 @@ private struct R20BlankSessionCards: View {
                             }
                         } label: {
                             HStack(spacing: 5) {
-                                Text(R20UIStrings.duration(vm.r20BurnDurationSeconds)).foregroundColor(.orange)
-                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.orange)
+                                Text(R20UIStrings.duration(vm.r20BurnDurationSeconds)).foregroundColor(R20BurnCardPalette.warmAccent)
+                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(R20BurnCardPalette.warmAccent)
                             }.contentShape(Rectangle())
                         }
                     }
@@ -109,21 +119,40 @@ private struct R20BlankSessionCards: View {
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(burn ? LinearGradient(colors: [Color.orange.opacity(0.16), Color.yellow.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing) : LinearGradient(colors: [Color(uiColor: .secondarySystemGroupedBackground)], startPoint: .top, endPoint: .bottom))
+            .background(
+                LinearGradient(
+                    colors: burn
+                        ? [R20BurnCardPalette.warmSurfaceTop, R20BurnCardPalette.warmSurfaceBottom]
+                        : [R20BurnCardPalette.neutralSurface, R20BurnCardPalette.neutralSurface],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+            )
             .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(burn ? Color.orange.opacity(0.30) : .clear, lineWidth: 1))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(
+                        LinearGradient(
+                            colors: burn
+                                ? [R20BurnCardPalette.warmBorderTop, R20BurnCardPalette.warmBorderBottom]
+                                : [Color.clear, Color.clear],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            )
 
             VStack(spacing: 0) {
                 toolRow(R20UIStrings.text("技能", "Skills"), image: "puzzlepiece.extension", count: skillCount, action: onSkills)
-                Divider()
+                Divider().overlay(R20BurnCardPalette.neutralDivider)
                 toolRow("MCP", image: "wrench.and.screwdriver", count: mcpCount, action: onMCPs)
-                Divider()
+                Divider().overlay(R20BurnCardPalette.neutralDivider)
                 HStack(spacing: 8) {
                     Button(action: onMemory) {
                         VStack(alignment: .leading, spacing: 2) {
                             Label(R20UIStrings.text("记忆", "Memory"), systemImage: "brain.head.profile")
+                                .foregroundColor(R20BurnCardPalette.neutralTitle)
                             if let disclosure = policy.r20DisplayDisclosure {
-                                Text(disclosure).font(.footnote).foregroundColor(.secondary)
+                                Text(disclosure).font(.footnote).foregroundColor(R20BurnCardPalette.neutralSecondary)
                             }
                         }
                     }
@@ -139,10 +168,10 @@ private struct R20BlankSessionCards: View {
                 .frame(minHeight: 44)
             }
             .padding(.horizontal, 14).padding(.vertical, 4)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .background(R20BurnCardPalette.neutralSurface)
             .clipShape(RoundedRectangle(cornerRadius: 16))
             Text(R20UIStrings.text("只影响这个会话，之后可在“…”菜单更改。", "Only affects this chat. Change it later from the “…” menu."))
-                .font(.footnote).foregroundColor(.secondary)
+                .font(.footnote).foregroundColor(R20BurnCardPalette.neutralSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 4)
         }
@@ -165,10 +194,11 @@ private struct R20BlankSessionCards: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Label(title, systemImage: CompatSymbol.resolve(image))
+                    .foregroundColor(R20BurnCardPalette.neutralTitle)
                 Spacer(minLength: 4)
                 Text(R20UIStrings.text("\(count) 个开启", "\(count) enabled"))
-                    .font(.subheadline).foregroundColor(.secondary)
-                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                    .font(.subheadline).foregroundColor(R20BurnCardPalette.neutralSecondary)
+                Image(systemName: "chevron.right").font(.caption2).foregroundColor(R20BurnCardPalette.neutralSecondary)
             }
             .frame(minHeight: 44)
             .contentShape(Rectangle())

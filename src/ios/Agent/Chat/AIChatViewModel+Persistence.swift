@@ -471,11 +471,50 @@ extension AIChatViewModel {
         // Loop detector state is per-runtime; reload of a session clears it.
         toolLoopDetector.reset()
 
+        // Load the raw preference before any downstream prompt/UI consumers.
+        // Do not route this read through `memoryEnabled`'s guarded setter: on
+        // session switches its owner is intentionally cleared, so that setter
+        // would silently reject the very value that makes the preference ready.
         let preferenceRevision = memoryPreferenceRevision
         await memorySaveTask?.value
-        let storedMemory = await ChatStore.shared.getMemoryEnabled(sessionId: sessionId)
+        let storedMemory: Bool?
+        let preferenceLoadFailed: Bool
+        do {
+            guard let value = try await ChatStore.shared.getSessionMemoryPreferenceChecked(id: sessionId) else {
+                throw R20StorageError.notFound
+            }
+            storedMemory = value
+            preferenceLoadFailed = false
+        } catch {
+            // A missing session row or SQLite error is not a saved "off" value.
+            // Resolve the UI state to an explicit failure and keep the safe raw
+            // default, rather than leaving it on Loading forever.
+            storedMemory = nil
+            preferenceLoadFailed = true
+            logger.error("[SessionLoad] memory preference unavailable sid=\(sessionId.prefix(8)): \(error.localizedDescription)")
+        }
+        // Cancellation does not make this small preference read unsafe. If the
+        // same session still owns the VM, finish its readiness transition; a
+        // session switch is the only stale-result boundary that matters here.
         guard self.sessionId == sessionId else { return }
-        if preferenceRevision == memoryPreferenceRevision { memoryEnabled = storedMemory }
+        let wasReady = memoryPreferenceReady
+        if preferenceRevision == memoryPreferenceRevision {
+            if let storedMemory {
+                let didChange = sessionMemoryEnabled != storedMemory
+                sessionMemoryEnabled = storedMemory
+                // `loadSession` is also used for sync refreshes while an agent
+                // is running; don't cancel that authorized turn.
+                if didChange && wasReady { r20InvalidateFrozenPromptForPolicy() }
+            } else if !wasReady {
+                // First load failed: keep memory closed until it can be read.
+                sessionMemoryEnabled = false
+            }
+        }
+        // Completion/read-error ownership is independent of applying the
+        // fetched value: even if a newer local preference write won the race,
+        // this generation must stop reporting Loading and preserve that write.
+        memoryPreferenceLoadFailed = preferenceLoadFailed && preferenceRevision == memoryPreferenceRevision
+        memoryPreferenceOwner = sessionId
 
         // Clear stale compact/pending state from previous lifecycle
         skipCompactCheck = false
@@ -1935,6 +1974,7 @@ extension AIChatViewModel {
             for: self, sessionId: session.id, generation: DisplayHistoryLoadTracker.shared.current(for: self)
         )
         memoryPreferenceOwner = session.id
+        memoryPreferenceLoadFailed = false
         if sessionMemoryEnabled != initialMemory {
             await ChatStore.shared.setMemoryEnabled(sessionId: session.id, enabled: sessionMemoryEnabled)
         }

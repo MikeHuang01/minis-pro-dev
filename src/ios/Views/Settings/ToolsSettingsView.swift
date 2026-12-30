@@ -471,16 +471,11 @@ struct ContextManagementView: View {
 /// after a pressed last row made Form replace its bottom mask and animate
 /// its footer independently of the probe result on iOS 16.
 ///
-/// [T-capabilities-feedback] Tapping this row used to flicker and then snap
-/// open: the expansion ran through a transaction with every animation
-/// disabled; the chevron swapped glyphs; and the first expansion triggered a
-/// background probe whose rows popped in with no transition. The header is
-/// now always the same Button in the same VStack (only the details are
-/// conditional), the chevron keeps one glyph and rotates 90°, and the reveal
-/// is a single eased `withAnimation` (details fade in; same curve on the
-/// chevron). Reduce Motion falls back to the plain no-animation transaction.
-/// The details stay lazy: nothing probes until the first expansion, and
-/// LinuxDeviceCapabilities eases rows that arrive from that background probe.
+/// [T-capabilities-feedback] Keep Form's cell geometry stable while toggling
+/// the details. UIKit Form can independently animate row-height changes and
+/// produce a bounce/ghosted label, so expansion is immediate and only the
+/// chevron gets a short rotation/fade. The details stay lazy: nothing probes
+/// until the first expansion. Reduce Motion keeps the glyph static.
 private struct LinuxCapabilitiesDisclosure: View {
     let jitSupport: String
     let refreshSupport: () -> Void
@@ -488,24 +483,17 @@ private struct LinuxCapabilitiesDisclosure: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// A plain Binding: the accessibility representation below drives it and
-    /// every user path goes through `setExpanded(_:)` to share one animation.
+    /// every user path goes through `setExpanded(_:)` for the same transaction.
     private var expansion: Binding<Bool> {
         Binding(get: { showDeviceCapabilities }, set: { setExpanded($0) })
     }
 
-    /// One curve for the disclosure's own changes (header, spinner
-    /// removals, the row growing). Never a repeating or bouncing animation.
-    private static let revealAnimation: Animation = .easeInOut(duration: 0.24)
+    private static let chevronAnimation: Animation = .easeOut(duration: 0.16)
 
     private func setExpanded(_ expanded: Bool) {
         guard expanded != showDeviceCapabilities else { return }
-        if reduceMotion {
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { showDeviceCapabilities = expanded }
-        } else {
-            withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }
-        }
+        let transaction = Transaction(animation: nil)
+        withTransaction(transaction) { showDeviceCapabilities = expanded }
     }
 
     var body: some View {
@@ -520,10 +508,11 @@ private struct LinuxCapabilitiesDisclosure: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.tint)
                         .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
+                        .opacity(showDeviceCapabilities ? 0.82 : 1)
                         .frame(width: 24)
                         .accessibilityHidden(true)
+                        .animation(reduceMotion ? nil : Self.chevronAnimation, value: showDeviceCapabilities)
                 }
-                .animation(reduceMotion ? nil : Self.revealAnimation, value: showDeviceCapabilities)
             }
             .buttonStyle(LinuxActionStyle())
             .accessibilityRepresentation {
@@ -533,14 +522,11 @@ private struct LinuxCapabilitiesDisclosure: View {
                     Text(AppLocalized("Device Capabilities"))
                 }
             }
-            // The expanded details are a fade-only layer in the same cell:
-            // no move/slide, so the row's height is driven by the single
-            // eased layout while opacity follows the same curve. VoiceOver's
-            // accessibility representation above also goes through
-            // `setExpanded(_:)` via `expansion`, so it gets that same curve.
+            // Do not animate the Form row's height: UIKit owns that geometry.
+            // Keeping the details in-place avoids competing layout
+            // transactions and preserves the user's current scroll position.
             if showDeviceCapabilities {
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
-                    .transition(.opacity)
             }
         }
         .listRowInsets(LinuxActionStyle.insets)
@@ -1640,6 +1626,7 @@ struct JITSetupSheet: View {
     @Binding var attached: Bool?
     @Environment(\.presentationMode) private var presentationMode
     @State private var message: String?
+    @State private var checkAgainToken = 0
 
     /// Where an uninstalled StikDebug can be fetched. Opening this is the only
     /// thing the app can do when the URL scheme is not registered: a sideloaded
@@ -1759,6 +1746,7 @@ struct JITSetupSheet: View {
                     .buttonStyle(SettingsRowButtonStyle())
                     .listRowInsets(EdgeInsets())
                     Button {
+                        checkAgainToken &+= 1
                         attached = JITBootstrap.debuggerAttached
                         // [T-jit-husk-parity] Take the region while it is there.
                         if attached == true { JITBootstrap.claimIfPossible() }
@@ -1766,9 +1754,13 @@ struct JITSetupSheet: View {
                             ? AppLocalized("Debugger attached — JIT will install on the next boot.")
                             : AppLocalized("No debugger is attached yet.")
                     } label: {
-                        Label(LKey("Check Again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
+                        HStack {
+                            Text(LKey("Check Again"))
+                            Spacer()
+                            LinuxRefreshGlyph(token: checkAgainToken)
+                        }
                     }
-                    .buttonStyle(SettingsRowButtonStyle())
+                    .buttonStyle(LinuxActionStyle())
                     .listRowInsets(EdgeInsets())
                 } footer: {
                     if let message { Text(message) }

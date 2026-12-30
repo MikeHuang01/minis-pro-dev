@@ -1441,6 +1441,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     // Raw preference and effective access are deliberately separate. A VM
     // assigned an existing id must not inject before its row has loaded.
     @Published var sessionMemoryEnabled = true
+    @Published var memoryPreferenceLoadFailed = false
     var memoryPreferenceOwner: String?
     var memoryPreferenceRevision: UInt = 0
     var memorySaveTask: Task<Void, Never>?
@@ -1466,7 +1467,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     private let fallbackMemoryDraftID = UUID().uuidString
     var draftMemoryScope: String { "draft:" + (draftId.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackMemoryDraftID) }
     var memoryScopeID: String { helperConfig?.parentSessionId ?? sessionId ?? draftMemoryScope }
-    var memoryPreferenceReady: Bool { sessionId == memoryPreferenceOwner }
+    var memoryPreferenceReady: Bool {
+        sessionId == memoryPreferenceOwner ||
+        (sessionId == nil && r20Domain == .persistent) ||
+        (r20Domain == .ephemeral && r20EphemeralStore != nil && r20BurnRecord != nil)
+    }
     var memoryEnabled: Bool {
         get { memoryPolicySnapshot.recallEnabled }
         set {

@@ -18,14 +18,19 @@ struct SessionMemoryView: View {
 
     private struct FileRequest: Equatable, Sendable {
         let scope: String
+        /// Only persistent sessions may read/write per-session UserDefaults
+        /// exclusions. Private UUIDs always use device-level policy only.
+        let policySessionID: String?
         let memory: Bool
         let soul: Bool
         let revision: Int
     }
     @State private var snapshot: (request: FileRequest, rows: [AutoItem])?
     private var fileRequest: FileRequest {
-        FileRequest(scope: vm.memoryScopeID, memory: masterEnabled && vm.memoryEnabled,
-                    soul: !vm.isHelper && vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt(),
+        FileRequest(scope: vm.memoryScopeID,
+                    policySessionID: vm.r20MemoryScopeForOverrides,
+                    memory: masterEnabled && vm.memoryEnabled,
+                    soul: !vm.isHelper && !vm.r20WillUsePrivateStorage && vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt(),
                     revision: refreshToken)
     }
 
@@ -34,7 +39,9 @@ struct SessionMemoryView: View {
         let activity = toolMemories
         // Keep the same rows mounted across file-only refreshes. Never show
         // another session's snapshot or a row hidden by a gate change.
-        let reusable = snapshot?.request.scope == request.scope && snapshot?.request.memory == request.memory && snapshot?.request.soul == request.soul
+        let reusable = snapshot?.request.scope == request.scope
+            && snapshot?.request.policySessionID == request.policySessionID
+            && snapshot?.request.memory == request.memory && snapshot?.request.soul == request.soul
         let rows = reusable ? (snapshot?.rows ?? []) : []
         return CompatNavigationStack {
             List {
@@ -43,7 +50,7 @@ struct SessionMemoryView: View {
                         get: { masterEnabled && vm.memoryEnabled },
                         set: { vm.setSessionMemoryEnabled($0) }
                     ))
-                    .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)
+                    .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.memoryPreferenceLoadFailed || vm.isHelper)
                 } footer: {
                     Text(sessionStatusText)
                 }
@@ -61,7 +68,9 @@ struct SessionMemoryView: View {
                             Toggle(AppLocalized("Inject into system prompt"), isOn: injectionBinding(for: item))
                                 .labelsHidden()
                                 .fixedSize()
-                                .disabled(!item.hasContent || !deviceAllows(item))
+                                .disabled(!item.hasContent || !deviceAllows(item)
+                                          || vm.r20WillUsePrivateStorage
+                                          || vm.r20MemoryPolicy.mode != .recallAndWrite)
                                 .accessibilityLabel(Text(item.fileName))
                         }
                     }
@@ -155,11 +164,20 @@ struct SessionMemoryView: View {
         if !vm.memoryPreferenceReady {
             return AppLocalized("Loading…")
         }
+        if vm.memoryPreferenceLoadFailed {
+            return AppLocalized("Could not load memory preference. Try reopening this session.")
+        }
         if !masterEnabled {
             return AppLocalized("memory_global_off")
         }
         if !vm.sessionMemoryEnabled {
             return AppLocalized("memory_session_off")
+        }
+        if case .disabled(.burnSuppression) = vm.r20MemoryPolicy.mode {
+            return R20UIStrings.text("已随阅后即焚关闭", "Turned off by Burn After Reading")
+        }
+        if vm.r20MemoryPolicy.readOnlyDisclosure != nil {
+            return R20UIStrings.text("只参考已有记忆，不保存本次内容", "Reads existing memory only. No new memories are saved.")
         }
         return AppLocalized("memory_session_scope")
     }
@@ -238,9 +256,12 @@ struct SessionMemoryView: View {
 
     private func injectionBinding(for item: AutoItem) -> Binding<Bool> {
         let scopeID = vm.memoryScopeID
+        let policySessionID = vm.r20MemoryScopeForOverrides
         return Binding(get: { item.isEnabled }, set: { on in
-            guard vm.memoryScopeID == scopeID, deviceAllows(item) else { return }
-            MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName, sessionId: scopeID)
+            guard vm.memoryScopeID == scopeID, !vm.r20WillUsePrivateStorage,
+                  vm.r20MemoryPolicy.mode == .recallAndWrite, deviceAllows(item) else { return }
+            MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName,
+                                                      sessionId: policySessionID)
             vm.resetFrozenDynamicPrompt()
         })
     }
@@ -290,7 +311,7 @@ struct SessionMemoryView: View {
         // GLOBAL.md
         guard request.memory, !Task.isCancelled else { return items }
         let globalURL = memDir.appendingPathComponent("GLOBAL.md")
-        let globalEnabled = MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: request.scope)
+        let globalEnabled = MemoryInjectionPolicy.isInjectionEnabled(MemoryInjectionPolicy.globalFileName, sessionId: request.policySessionID)
         if fm.fileExists(atPath: globalURL.path),
            let content = try? String(contentsOf: globalURL, encoding: .utf8),
            !content.isEmpty {
@@ -322,7 +343,7 @@ struct SessionMemoryView: View {
         // on). `isInjected` comes from the same policy the prompt loader uses:
         // the first 3 ENABLED logs are injected, the rest are visible but
         // marked as over the limit.
-        for candidate in MemoryInjectionPolicy.dailyLogCandidates(sessionId: request.scope) {
+        for candidate in MemoryInjectionPolicy.dailyLogCandidates(sessionId: request.policySessionID) {
             let detail: String
             if !candidate.isEnabled {
                 detail = offDetail

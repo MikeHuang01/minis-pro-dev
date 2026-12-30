@@ -63,6 +63,7 @@ for name in \
   RuntimeJITCapabilityTests \
   ChatMenuGeometryPolicyTests \
   R20StreamingDisplayWiringTests \
+  R20BurnCardStyleTests \
   ResumeRecoveryTests \
   RetryRecoveryFailureTests \
   SessionMemoryViewLayoutTests \

@@ -113,25 +113,17 @@ struct LinuxActionStyle: ButtonStyle {
     }
 }
 
-/// Clockwise refresh glyph for the in-place refresh controls (JIT runtime row
-/// and the AOJIT "awaiting first translation" row).
-///
-/// [T-refresh-feedback] The glyph stays on screen and answers every accepted
-/// refresh (`token` increments once per accepted start, not per tap) with a
-/// single clockwise, eased full turn and a short scale pulse. Because the
-/// turn is driven by the token rather than by the busy flag, a status read
-/// that lands within a frame still visibly answers the tap, and the
-/// animation always settles — it can never spin forever if a result is
-/// dropped. Reduce Motion keeps the glyph still; the pressed dim and the
-/// touch-down haptic from LinuxActionStyle still confirm the tap.
+/// Shared refresh glyph for settings probes and status refresh actions.
+/// [T-refresh-feedback] A fixed geometry and one short, eased clockwise turn
+/// answer accepted refreshes without a perpetual spinner or scale bounce.
+/// Reduce Motion leaves the glyph static; button press feedback remains owned
+/// by LinuxActionStyle, and busy controls keep their existing disabled state.
 struct LinuxRefreshGlyph: View {
     /// Incremented once per accepted refresh start.
     let token: Int
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var slot: CGFloat = 24
     @State private var angle: Double = 0
-    @State private var pulsing = false
-    @State private var pulseGeneration = 0
     @State private var seenToken: Int?
 
     var body: some View {
@@ -139,14 +131,7 @@ struct LinuxRefreshGlyph: View {
             .font(.body)
             .foregroundStyle(.tint)
             .rotationEffect(.degrees(reduceMotion ? 0 : angle))
-            .scaleEffect(!reduceMotion && pulsing ? 1.12 : 1)
-            // Both animation values below (`seenToken`, `pulsing`) are set
-            // in the same onChange transaction as `angle`, so SwiftUI eases
-            // each turn and pulse. Using the token (not the angle) as the
-            // rotation trigger means adding 360° always reads as one new
-            // clockwise revolution, even after several quick refreshes.
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: seenToken)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: pulsing)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.42), value: seenToken)
             .frame(width: max(24, slot))
             .accessibilityHidden(true)
             .onAppear { seenToken = token }
@@ -154,20 +139,8 @@ struct LinuxRefreshGlyph: View {
                 guard newToken != seenToken else { return }
                 if !reduceMotion { angle += 360 }
                 seenToken = newToken
-                guard !reduceMotion else { return }
-                pulsing = true
-                pulseGeneration &+= 1
-                let generation = pulseGeneration
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    guard generation == pulseGeneration else { return }
-                    pulsing = false
-                }
             }
-            .onChange(of: reduceMotion) { reduced in
-                // Switching Reduce Motion on mid-pulse returns the glyph to
-                // its resting scale immediately.
-                if reduced { pulsing = false; pulseGeneration &+= 1 }
-            }
+            .onChange(of: reduceMotion) { reduced in if reduced { angle = 0 } }
     }
 }
 
@@ -190,10 +163,9 @@ struct RuntimeJITRegionUsageView: View {
                         Text(status)
                     }
                 }
-                // [T-refresh-feedback] Keep the refresh glyph in place and
-                // show progress as motion (spin + a quick pulse) rather than
-                // swapping it for a spinner, so a fast probe reads as the tap
-                // being answered instead of an icon blinking.
+                // [T-refresh-feedback] Keep the glyph in place and answer an
+                // accepted manual refresh with the same short turn as AOJIT
+                // and device capability probes. Automatic samples stay silent.
                 LinuxRefreshGlyph(token: refreshToken)
             }
         }

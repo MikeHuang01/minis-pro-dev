@@ -7,6 +7,7 @@ tables as the Swift standalone harness. Run with `python R20SystemContractTests.
 """
 import json
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -286,6 +287,134 @@ class ObjCExecutorContract(unittest.TestCase):
         consumer = src.split("func nextReadySlice() -> Data {", 1)[1].split("func nextSlice() -> Data {", 1)[0]
         self.assertNotIn("readFailed = false", consumer)
         self.assertNotIn("writeFailed = false", consumer)
+
+
+class BurnCardStyleContract(unittest.TestCase):
+    """The blank cards have native adaptive roles, not literal light-only tints.
+
+    This mirrors the R20BurnCardStyleTests ratio table. It is a source contract:
+    no SwiftUI/UIKit snapshot or device rendering is measured in this runner.
+    """
+    @staticmethod
+    def rgb(hex_value):
+        return [int(hex_value[i:i + 2], 16) for i in (1, 3, 5)]
+
+    @classmethod
+    def contrast(cls, a, b):
+        def luminance(h):
+            linear = [v / 255 / 12.92 if v / 255 <= 0.04045 else ((v / 255 + 0.055) / 1.055) ** 2.4 for v in cls.rgb(h)]
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def roles(self):
+        palette = (IOS / "R20UI" / "R20BurnCardPalette.swift").read_text(encoding="utf-8")
+        declared = palette.split("enum R20BurnCardPalette {", 1)[1].split("\n}\n", 1)[0]
+        pairs = {name: (light, dark) for name, light, dark in re.findall(r"static let (\w+) = adaptive\(light: 0x([0-9A-F]{6}), dark: 0x([0-9A-F]{6})\)", declared)}
+        # Re-key as light/dark hex colors so ratios operate on rendered RGB.
+        return {name: {"light": "#" + light, "dark": "#" + dark} for name, (light, dark) in pairs.items()}
+
+    def test_roles_are_opaque_trait_resolved_and_not_the_old_wash(self):
+        palette = (IOS / "R20UI" / "R20BurnCardPalette.swift").read_text(encoding="utf-8")
+        roles = self.roles()
+        self.assertEqual(len(roles), 14)
+        self.assertTrue(all(roles[name]["light"] != roles[name]["dark"] for name in roles))
+        self.assertIn("let value = traits.userInterfaceStyle == .dark ? dark : light", palette)
+        self.assertIn("alpha: 1", palette)
+        self.assertNotIn("Color.orange.opacity(0.16)", palette)
+        self.assertNotIn("Color.yellow.opacity", palette)
+        self.assertNotIn("Color(UIColor.secondarySystemGroupedBackground)", palette)
+        card = (IOS / "Views/Chat/AIChatView/AIChatView+Burn.swift").read_text(encoding="utf-8")
+        self.assertNotIn("Color.orange.opacity", card)
+        self.assertNotIn("Color.yellow", card)
+        self.assertNotIn(".foregroundColor(burn ? .orange : .secondary)", card)
+        self.assertIn("R20BurnCardPalette.warmFlame", card)
+        self.assertIn("R20BurnCardPalette.warmTitle", card)
+        self.assertIn("R20BurnCardPalette.warmToggle", card)
+
+    def test_both_appearances_have_legible_peach_cards_and_neutral_grays(self):
+        roles = self.roles()
+        for scheme, page in (("light", "#FFFFFF"), ("dark", "#000000")):
+            card_bg = [roles["warmSurfaceTop"][scheme], roles["warmSurfaceBottom"][scheme]]
+            # Warm peach/orange, visibly graded rather than the old flat yellow wash.
+            self.assertGreaterEqual(self.contrast(*card_bg), 1.08, scheme)
+            for stop in card_bg:
+                rgb = self.rgb(stop)
+                self.assertGreater(rgb[0], rgb[1], (scheme, stop))
+                self.assertGreater(rgb[1], rgb[2], (scheme, stop))
+                self.assertGreaterEqual((max(rgb) - min(rgb)) / max(rgb), 0.08 if scheme == "light" else 0.35, (scheme, stop))
+            for role, minimum in [("warmTitle", 7.0), ("warmSubtitle", 4.5), ("warmFlame", 4.5), ("warmAccent", 4.5)]:
+                for stop in card_bg:
+                    self.assertGreaterEqual(self.contrast(roles[role][scheme], stop), minimum, (scheme, role, stop))
+            for role in ("warmFlame", "warmAccent", "warmToggle"):
+                r, g, b = self.rgb(roles[role][scheme])
+                self.assertTrue(r > g > b, (scheme, role))
+            self.assertGreaterEqual(self.contrast(roles["warmBorderBottom"][scheme], page), 1.6, scheme)
+            self.assertGreaterEqual(self.contrast(roles["warmBorderTop"][scheme], card_bg[0]), 1.4, scheme)
+            tools = roles["neutralSurface"][scheme]
+            r, g, b = self.rgb(tools)
+            self.assertLessEqual(max(r, g, b) - min(r, g, b), 4, scheme)
+            self.assertGreaterEqual(self.contrast(tools, page), 1.15, scheme)
+            for role in ("neutralTitle", "neutralSecondary"):
+                self.assertGreaterEqual(self.contrast(roles[role][scheme], tools), 4.5, (scheme, role))
+            self.assertGreaterEqual(self.contrast(roles["neutralDivider"][scheme], tools), 1.2, scheme)
+
+    def test_light_anchor_to_bot_and_dark_not_yellow_or_black(self):
+        roles = self.roles()
+        for i, anchor in ((1, "FC"), (3, "ED"), (5, "E6")):  # Bot frame 008 dominant peach #FCEDE6
+            self.assertLessEqual(abs(int(roles["warmSurfaceTop"]["light"][i:i + 2], 16) - int(anchor, 16)), 2)
+        # The r20c capture's yellow wash was G>=0xF1 and blue much closer to green; warmed peach has G<240 and deeper chroma.
+        self.assertLess(int(roles["warmSurfaceTop"]["light"][3:5], 16), 240)
+        self.assertGreaterEqual(self.contrast(roles["warmBorderBottom"]["light"], "#FFFFFF"), 2.0)
+        dark = self.rgb(roles["warmSurfaceTop"]["dark"])
+        self.assertGreater(dark[0], dark[1])
+        self.assertGreaterEqual(dark[1], dark[2])
+        self.assertGreaterEqual((max(dark) - min(dark)) / max(dark), 0.20)
+        self.assertGreater(self.contrast(roles["neutralSurface"]["dark"], roles["warmSurfaceBottom"]["dark"]), 1.0)
+        self.assertGreaterEqual(self.contrast(roles["warmToggle"]["dark"], "#FFFFFF"), 3.0)
+        self.assertGreaterEqual(self.contrast(roles["warmToggle"]["light"], "#FFFFFF"), 3.0)
+        self.assertGreaterEqual(self.contrast(roles["warmBorderTop"]["dark"], "#000000"), 3.0)
+
+    def test_card_wiring_uses_roles_and_keeps_openable_rows_plus_disabled_memory(self):
+        card = (IOS / "Views/Chat/AIChatView/AIChatView+Burn.swift").read_text(encoding="utf-8")
+        cards = card.split("private struct R20BlankSessionCards: View {", 1)[1].split("private struct R20BurnOptionsView: View {", 1)[0]
+        # ON-only warm styling and adaptive neutral groups: all actual usage, not just palette declarations.
+        self.assertIn("? [R20BurnCardPalette.warmSurfaceTop, R20BurnCardPalette.warmSurfaceBottom]", cards)
+        self.assertIn("[R20BurnCardPalette.neutralSurface, R20BurnCardPalette.neutralSurface]", cards)
+        self.assertIn("? [R20BurnCardPalette.warmBorderTop, R20BurnCardPalette.warmBorderBottom]", cards)
+        self.assertIn("RoundedRectangle(cornerRadius: 16)\n                    .stroke(", cards)
+        self.assertIn("lineWidth: 1", cards)
+        self.assertEqual(cards.count("LinearGradient("), 2)
+        self.assertEqual(cards.count(".tint(R20BurnCardPalette.warmToggle)"), 1)
+        self.assertEqual(cards.count("R20BurnCardPalette.warmAccent"), 3)
+        self.assertIn("Text(R20UIStrings.burnTitle)", cards)
+        self.assertIn("Image(systemName: burn ? \"flame.fill\" : \"flame\")", cards)
+        self.assertIn("Divider().overlay(R20BurnCardPalette.warmDivider)", cards)
+        self.assertIn(".background(R20BurnCardPalette.neutralSurface)", cards)
+        self.assertEqual(cards.count("Divider().overlay(R20BurnCardPalette.neutralDivider)"), 2)
+        self.assertNotIn("Color(uiColor: .secondarySystemGroupedBackground)", cards)
+        self.assertEqual(cards.count("R20BurnCardPalette.neutralSecondary"), 5)
+        # Existing layout footprint is intentionally preserved (not a redesign).
+        self.assertIn(".frame(maxWidth: 380)", cards)
+        self.assertIn(".padding(.horizontal, 14).padding(.vertical, 8)", cards)
+        self.assertIn(".padding(.horizontal, 14).padding(.vertical, 4)", cards)
+        self.assertEqual(cards.count(".frame(minHeight: 44)"), 4)
+        self.assertNotIn(".animation(", cards)
+        self.assertNotIn(".transition(", cards)
+        # 7-feedback: every row stays openable; only the memory switch is gated.
+        self.assertIn("onSkills: { showSessionSkills = true }, onMCPs: { showSessionMCPs = true }", card)
+        self.assertIn("onMemory: { showSessionMemory = true }", card)
+        self.assertEqual(cards.count("Button(action: onMemory)"), 1)
+        self.assertIn(".buttonStyle(.plain)", cards)
+        self.assertIn('.disabled(!vm.r20MemoryPolicy.r20CanChangePreference)', cards)
+        self.assertNotIn(".disabled(usesPrivateUI", cards)
+        self.assertNotIn(".allowsHitTesting", cards)
+        for row in ("toolRow(R20UIStrings.text(\"技能\", \"Skills\"), image: \"puzzlepiece.extension\", count: skillCount, action: onSkills)",
+                    "toolRow(\"MCP\", image: \"wrench.and.screwdriver\", count: mcpCount, action: onMCPs)"):
+            self.assertEqual(cards.count(row), 1)
+        self.assertIn("已随阅后即焚关闭", card)
+        self.assertIn("Turned off by Burn After Reading", card)
+        self.assertIn("guard globalMemoryEnabled, !(isBurnEnabled && suppressMemoryForBurn) else { return false }", card)
 
 
 if __name__ == "__main__":

@@ -320,8 +320,10 @@ actor R20EphemeralStore {
         recovered.updatedAt = time
         let lifecycle = SessionHandle(domain: .ephemeral, id: handle.id, generation: root.lifecycleGeneration)
         let stored = try await authority.persistInterruptedRecovery(recovered, for: lifecycle, at: time)
-        let store = root.lease.store
-        try await store.setPrivateDeadline(deadline, for: handle)
+        try await withStore(for: handle, at: time) { store, _ in
+            try await store.setPrivateDeadline(deadline, for: handle)
+            return true
+        }
         guard var current = active[handle.id], current.writeHandle == handle,
               current.lifecycleGeneration == root.lifecycleGeneration,
               current.interruptedRun, !current.closing else {

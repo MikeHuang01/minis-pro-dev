@@ -656,9 +656,27 @@ extension AIChatViewModel {
     @discardableResult
     func ensureModelHistoryLoaded(reason: String = "ensure") async -> Bool {
         guard let sessionId else { return true }
-        if r20Domain == .ephemeral { return isModelHistoryLoaded }
         let registry = LazyModelHistoryRegistry.shared
         let currentGeneration = DisplayHistoryLoadTracker.shared.current(for: self)
+        if r20Domain == .ephemeral || r20HasUnleasedPrivateRoot {
+            if isModelHistoryLoaded { return true }
+            if let state = registry.state(for: self), state.sessionId == sessionId,
+               state.generation == currentGeneration, let task = state.loadTask {
+                return await task.value
+            }
+            guard !isLoadingSession, !isProcessing, !isCompacting else { return false }
+            registry.reset(for: self, sessionId: sessionId, generation: currentGeneration, window: nil)
+            let task = Task<Bool, Never> { @MainActor [weak self] in
+                guard let self else { return false }
+                guard await self.r20RecoverAndLoadPrivateSession() else {
+                    registry.finish(for: self, sessionId: sessionId, generation: currentGeneration, ok: false)
+                    return false
+                }
+                return self.isModelHistoryLoaded
+            }
+            registry.state(for: self)?.loadTask = task
+            return await task.value
+        }
         if let state = registry.state(for: self), state.sessionId == sessionId,
            state.generation == currentGeneration, state.loaded {
             registry.drainPending(for: self, sessionId: sessionId, ok: true)

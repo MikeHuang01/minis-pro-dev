@@ -542,7 +542,11 @@ final class R20StorageTests: XCTestCase {
         XCTAssertFalse(reopened === first, "test must construct a new VM rather than reuse the live cache")
         await reopened.loadSession(privateStore: reopenedService)
         XCTAssertEqual(reopened.r20Domain, .ephemeral)
-        XCTAssertEqual(reopened.r20LeasedEphemeralStore?.dbURL, first.r20LeasedEphemeralStore?.dbURL)
+        let reopenedDB = try XCTUnwrap(reopened.r20LeasedEphemeralStore)
+        let firstDB = try XCTUnwrap(first.r20LeasedEphemeralStore)
+        let reopenedURL = await reopenedDB.dbURL
+        let firstURL = await firstDB.dbURL
+        XCTAssertEqual(reopenedURL, firstURL)
         XCTAssertEqual(reopened.messages.map(\.content), ["persisted private line"])
         XCTAssertEqual(reopened.agentHistory.count, 1)
         XCTAssertEqual(reopened.agentHistory.first?.dbMessageId, rowID)

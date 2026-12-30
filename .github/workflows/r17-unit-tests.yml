@@ -131,7 +131,9 @@ jobs:
         id: simulator
         run: |
           set -e
-          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; xs=[x for rt,run in d.items() if "SimRuntime.iOS-" in rt for x in run if x.get("isAvailable") and "iPhone" in x.get("name","")]; xs.sort(key=lambda x: x["name"]); print(xs[0]["udid"] if xs else "")')
+          # Match Xcode 26's WebKit Swift overlay. Alphabetical choice picked iOS 18.5,
+          # which failed to load Minis.debug.dylib before running any tests.
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys,re; d=json.load(sys.stdin)["devices"]; xs=[(tuple(map(int,re.findall(r"\d+",rt.split("SimRuntime.iOS-")[-1]))),x["name"],x["udid"]) for rt,run in d.items() if "SimRuntime.iOS-26-" in rt for x in run if x.get("isAvailable") and "iPhone" in x.get("name","")]; print(max(xs)[2] if xs else "")')
           test -n "$UDID"
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
           xcrun simctl list devices | grep -F "$UDID" || true

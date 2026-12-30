@@ -261,10 +261,13 @@ final class R20StorageTests: XCTestCase {
         let privateRoot = R20StoragePaths.defaultEphemeralBase()
             .appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
             .appendingPathComponent(id, isDirectory: true)
+        let store = ChatStore(baseURL: root.appendingPathComponent("write-guard-ordinary", isDirectory: true))
+        // Seed the ordinary row before a private root claims the UUID; the
+        // conflict under test is a previously persisted ordinary row that must
+        // no longer be mutated through ordinary APIs once the root exists.
+        _ = try await store.createSessionChecked(modelId: "m", fixedID: id)
         try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: privateRoot) }
-        let store = ChatStore(baseURL: root.appendingPathComponent("write-guard-ordinary", isDirectory: true))
-        _ = try await store.createSessionChecked(modelId: "m", fixedID: id)
         await store.updateSessionTitle(id, title: "must remain unchanged")
         await store.setFolder("folder", forSessions: [id])
         let marker = CompactMarker(id: "guard-marker", sessionId: id, summary: "private", firstKeptSortOrder: 0,

@@ -442,6 +442,64 @@ final class R20StorageTests: XCTestCase {
     }
 
     @MainActor
+    func testTemporaryModelPickThenFirstSendPublishesCommittedChatBeforeInference() async {
+        let vm = AIChatViewModel()
+        // Send persists the user turn before checking the kernel. Never boot iSH
+        // or reach a provider, even if the home-list notification regresses.
+        vm.kernelStatus = .failed("offline test")
+        vm.skipCompactCheck = true
+        XCTAssertTrue(vm.r20SetBurnEnabled(true))
+        let id = vm.r20DraftIdentity
+        vm.draftId = "__new__" + id
+        let pickerID = await vm.ensureSessionReturningId()
+        XCTAssertEqual(pickerID, id)
+        XCTAssertNil(vm.sessionId)
+        guard pickerID == id, vm.sessionId == nil else { return }
+        let store = ProviderConfigStore.shared
+        let binding = SessionModelBinding(sessionId: pickerID, primarySource: .directEntry(modelEntryId: "offline-test"))
+        store.setBinding(binding, for: pickerID)
+        XCTAssertEqual(vm.modelSelectionSessionId, id)
+        XCTAssertNil(store.config.sessionBindings[id])
+        XCTAssertNil(ViewModelCache.shared.committedTemporaryChat(for: "__new__" + id))
+        defer {
+            store.forgetPrivateRoute(pickerID)
+            ViewModelCache.shared.remove(sessionId: id)
+        }
+        let created = expectation(description: "Home receives the first durable temporary turn")
+        let observer = NotificationCenter.default.addObserver(
+            forName: .r22TemporarySessionCreated, object: nil, queue: .main
+        ) { note in
+            guard let sender = note.object as? AIChatViewModel, sender === vm else { return }
+            MainActor.assumeIsolated {
+                XCTAssertEqual(sender.sessionId, id)
+                XCTAssertTrue(sender.r20CanCommit(sender.r20SessionHandle))
+                XCTAssertNotNil(sender.agentHistory.first?.dbMessageId)
+                XCTAssertNil(sender.errorMessage)
+                created.fulfill()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        vm.inputText = "hi"
+        XCTAssertTrue(vm.r20PrepareForSend())
+        vm.send()
+        XCTAssertTrue(vm.inputText.isEmpty)
+        XCTAssertEqual(vm.messages.count, 1)
+        await vm.currentTask?.value
+        await fulfillment(of: [created], timeout: 2)
+        XCTAssertEqual(vm.r20Domain, .ephemeral)
+        XCTAssertEqual(vm.sessionId, id)
+        XCTAssertEqual(store.binding(for: id), binding)
+        XCTAssertTrue(ViewModelCache.shared.committedTemporaryChat(for: "__new__" + id) === vm)
+        let ordinary = await ChatStore.shared.getSession(id)
+        XCTAssertNil(ordinary)
+        let ordinaryRows = await ChatStore.shared.loadMessages(sessionId: id)
+        XCTAssertTrue(ordinaryRows.isEmpty)
+        let purged = await vm.r20BurnNow()
+        XCTAssertTrue(purged)
+    }
+
+    @MainActor
     func testPrivateVMFirstSendPersistsAndCanSendAgain() async throws {
         let service = R20EphemeralStore(baseURL: root.appendingPathComponent("vm-vault", isDirectory: true))
         let vm = AIChatViewModel()

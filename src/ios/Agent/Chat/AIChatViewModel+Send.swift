@@ -672,7 +672,9 @@ extension AIChatViewModel {
             }
             if r20CommittedEphemeralRun {
                 guard !Task.isCancelled, self.sessionId == sid, self.r20CanCommit(self.r20SessionHandle) else { return }
-                if privateSend?.previousRecord == nil {
+                // A failed first write can leave an authorized but empty lease.
+                // Publish its first successful retry too, never a failed row.
+                if privateSend?.previousRecord == nil || userHistoryIndex == 0 {
                     ViewModelCache.shared.cacheDraft(self, sessionId: sid)
                     NotificationCenter.default.post(name: .r22TemporarySessionCreated, object: self)
                 }

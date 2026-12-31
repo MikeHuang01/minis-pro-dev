@@ -195,7 +195,7 @@ enum SessionModelBinder {
             object: nil,
             userInfo: ["groupId": group.id, "sessionId": sid]
         )
-        if let entry = store.entry(for: resolvedEntryId) {
+        if !store.isPrivateRoute(sid), let entry = store.entry(for: resolvedEntryId) {
             await ChatStore.shared.updateSessionModelId(sid, modelId: entry.model.id)
         }
     }
@@ -217,7 +217,7 @@ enum SessionModelBinder {
         store.setBinding(binding, for: sid)
         // Update only after an actual session selection, never on a canceled
         // non-text confirmation or selection in the separate voice picker.
-        ModelOptimizationSettings.activeModelID = entry.model.id
+        if !store.isPrivateRoute(sid) { ModelOptimizationSettings.activeModelID = entry.model.id }
         if let group, let thinkLevel = group.defaultThinkingLevel {
             var cfg = store.inferenceConfig(for: sid) ?? SessionInferenceConfig()
             cfg.thinkingLevel = thinkLevel
@@ -230,7 +230,9 @@ enum SessionModelBinder {
             object: nil,
             userInfo: info
         )
-        await ChatStore.shared.updateSessionModelId(sid, modelId: entry.model.id)
+        if !store.isPrivateRoute(sid) {
+            await ChatStore.shared.updateSessionModelId(sid, modelId: entry.model.id)
+        }
     }
 }
 

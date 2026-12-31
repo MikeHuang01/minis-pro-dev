@@ -122,6 +122,7 @@ extension ContentView {
     /// drop it immediately and leave the conversation if it is on screen.
     func handleR20PrivatePurged(_ note: Notification) {
         guard let id = note.object as? String else { return }
+        ProviderConfigStore.shared.forgetPrivateRoute(id)
         privateListRevision &+= 1
         if sessionToDelete?.id == id, sessionToDelete?.source == "r20Ephemeral" { sessionToDelete = nil }
         let watching = isViewingTemporarySession(id)

@@ -2605,16 +2605,55 @@ final class ProviderConfigStore: ObservableObject {
 
     // MARK: - Session Bindings
 
+    // A private selection must not enter the ordinary provider config, its
+    // compatibility mirror or cloud sync. A draft can be abandoned without
+    // sending; prune those weak owners on the next registration.
+    private struct PrivateRoute {
+        weak var draft: AIChatViewModel?
+        var committed = false
+        var binding: SessionModelBinding?
+        var inference: SessionInferenceConfig?
+    }
+    private var privateRoutes: [String: PrivateRoute] = [:]
+
+    func registerPrivateRoute(_ id: String, draft: AIChatViewModel? = nil) {
+        privateRoutes = privateRoutes.filter { $0.value.committed || $0.value.draft != nil }
+        if privateRoutes[id] == nil { privateRoutes[id] = PrivateRoute(draft: draft) }
+        if draft == nil { privateRoutes[id]?.committed = true }
+    }
+
+    func isPrivateRoute(_ id: String) -> Bool { privateRoutes[id] != nil }
+
+    func forgetPrivateRoute(_ id: String) {
+        if privateRoutes.removeValue(forKey: id) != nil { configRevision &+= 1 }
+    }
+
+    private func publishPrivateRouteChange() {
+        configRevision &+= 1
+        objectWillChange.send()
+    }
+
     func binding(for sessionId: String) -> SessionModelBinding? {
-        config.sessionBindings[sessionId]
+        if let route = privateRoutes[sessionId] { return route.binding }
+        return config.sessionBindings[sessionId]
     }
 
     func setBinding(_ binding: SessionModelBinding, for sessionId: String) {
+        if isPrivateRoute(sessionId) {
+            privateRoutes[sessionId]?.binding = binding
+            publishPrivateRouteChange()
+            return
+        }
         config.sessionBindings[sessionId] = binding
         save()
     }
 
     func removeBinding(for sessionId: String) {
+        if isPrivateRoute(sessionId) {
+            privateRoutes[sessionId]?.binding = nil
+            publishPrivateRouteChange()
+            return
+        }
         config.sessionBindings.removeValue(forKey: sessionId)
         save()
     }
@@ -2622,15 +2661,26 @@ final class ProviderConfigStore: ObservableObject {
     // MARK: - Session Inference Config
 
     func inferenceConfig(for sessionId: String) -> SessionInferenceConfig? {
-        config.sessionInferenceConfigs[sessionId]
+        if let route = privateRoutes[sessionId] { return route.inference }
+        return config.sessionInferenceConfigs[sessionId]
     }
 
     func setInferenceConfig(_ cfg: SessionInferenceConfig, for sessionId: String) {
+        if isPrivateRoute(sessionId) {
+            privateRoutes[sessionId]?.inference = cfg
+            publishPrivateRouteChange()
+            return
+        }
         config.sessionInferenceConfigs[sessionId] = cfg
         save()
     }
 
     func removeInferenceConfig(for sessionId: String) {
+        if isPrivateRoute(sessionId) {
+            privateRoutes[sessionId]?.inference = nil
+            publishPrivateRouteChange()
+            return
+        }
         config.sessionInferenceConfigs.removeValue(forKey: sessionId)
         save()
     }

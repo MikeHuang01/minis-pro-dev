@@ -22,10 +22,14 @@ struct SessionMemoryView: View {
         let enabled: Bool
         let revision: Int
     }
-    private struct PrivateFile: Identifiable, Sendable {
+    struct PrivateFile: Identifiable, Sendable {
         let id: String
         let hasContent: Bool
         var global: Bool { id == MemoryInjectionPolicy.globalFileName }
+
+        func selectable(deviceAllowed: Bool) -> Bool {
+            deviceAllowed && (global || hasContent)
+        }
     }
     @State private var privateListing: (owner: SessionHandle, files: [PrivateFile])?
 
@@ -115,17 +119,18 @@ struct SessionMemoryView: View {
     private func privateFileRow(_ file: PrivateFile, owner: SessionHandle, selected: Bool, injected: Bool) -> some View {
         let allowed = MemoryInjectionPolicy.isInjectionEnabled(file.id)
         let detail: String
-        if !file.hasContent { detail = AppLocalized("Empty") }
-        else if !allowed { detail = R20UIStrings.text("已在设备上停用", "Disabled on this device") }
+        let selectable = file.selectable(deviceAllowed: allowed)
+        if !allowed { detail = R20UIStrings.text("已在设备上停用", "Disabled on this device") }
         else if !selected { detail = AppLocalized("Off — not injected") }
+        else if !file.hasContent { detail = AppLocalized("Empty") }
         else if !injected { detail = AppLocalized("On — over the 3-log limit, not injected") }
         else { detail = R20UIStrings.text("下次回答只读参考", "Read-only for the next reply") }
-        return Toggle(isOn: Binding(get: { file.hasContent && allowed && selected }, set: { value in
+        return Toggle(isOn: Binding(get: { selectable && selected }, set: { value in
             vm.r22SetPrivateFile(file.id, enabled: value, owner: owner)
         })) {
             row(name: file.id, detail: detail, icon: file.global ? "star.fill" : "doc.text", dimmed: !selected || !injected)
         }
-        .disabled(!file.hasContent || !allowed || vm.isProcessing || vm.r20IsSending)
+        .disabled(!selectable || vm.isProcessing || vm.r20IsSending)
     }
 
     // Read only metadata. The private sheet never retains a copy of the user's

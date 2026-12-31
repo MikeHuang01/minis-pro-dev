@@ -503,8 +503,7 @@ private struct SettingsChoiceMark: View {
     }
 }
 
-/// The disclosure already has a moving chevron. Keep the title at full
-/// opacity on touch down and release, unlike a momentary refresh action.
+/// Keep the title at full opacity on touch down and release.
 private struct CapabilityHeaderStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
@@ -520,57 +519,21 @@ private struct CapabilityHeaderStyle: ButtonStyle {
     }
 }
 
-/// Animate only the clipping region, never the size or position of a label.
-/// Leave space for the trailing switch shadow without a full-row alpha mask.
-private struct CapabilityReveal: ViewModifier, Animatable {
-    var fraction: CGFloat
-    var animatableData: CGFloat {
-        get { fraction }
-        set { fraction = newValue }
-    }
-
-    private struct RevealRect: Shape {
-        let fraction: CGFloat
-        func path(in rect: CGRect) -> Path {
-            var visible = rect.insetBy(dx: -8, dy: 0)
-            visible.size.height = rect.height * min(1, max(0, fraction))
-            return Path(visible)
-        }
-    }
-
-    func body(content: Content) -> some View {
-        content.clipShape(RevealRect(fraction: fraction))
-    }
-}
-
-/// Keep the last Form cell's identity (and its rounded bottom corners) stable.
-/// The natural-height stack is pinned to the top of the animated cell bounds;
-/// the header never shares out spare height with the details.
+/// Keep the header and lazy details in one top-aligned Form row.
 private struct LinuxCapabilitiesDisclosure: View {
     let jitSupport: String
     let refreshSupport: () -> Void
     @State private var showDeviceCapabilities = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// A plain Binding: the accessibility representation below drives it and
-    /// every user path goes through `setExpanded(_:)` to share one animation.
     private var expansion: Binding<Bool> {
         Binding(get: { showDeviceCapabilities }, set: { setExpanded($0) })
     }
 
-    /// One curve for the disclosure's own changes (header, spinner
-    /// removals, the row growing). Never a repeating or bouncing animation.
-    private static let revealAnimation: Animation = .timingCurve(0.25, 0.1, 0.25, 1, duration: 0.40)
-
     private func setExpanded(_ expanded: Bool) {
         guard expanded != showDeviceCapabilities else { return }
-        if reduceMotion {
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { showDeviceCapabilities = expanded }
-        } else {
-            withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }
-        }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { showDeviceCapabilities = expanded }
     }
 
     var body: some View {
@@ -586,7 +549,6 @@ private struct LinuxCapabilitiesDisclosure: View {
                         .font(.body.weight(.semibold))
                         .foregroundColor(.accentColor)
                         .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
-                        .animation(reduceMotion ? nil : Self.revealAnimation, value: showDeviceCapabilities)
                         .frame(width: 24)
                         .accessibilityHidden(true)
                 }
@@ -603,18 +565,11 @@ private struct LinuxCapabilitiesDisclosure: View {
                 Divider().transition(.identity)
                 LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)
                     .fixedSize(horizontal: false, vertical: true)
-                    .transaction { $0.animation = nil }
-                    .transition(reduceMotion ? .identity : .modifier(
-                        active: CapabilityReveal(fraction: 0), identity: CapabilityReveal(fraction: 1)
-                    ))
+                    .transition(.identity)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // Clip only the reveal, not the switch thumb/shadow at the trailing edge.
-        .padding(.horizontal, 8)
-        .clipped()
-        .padding(.horizontal, -8)
         .listRowInsets(LinuxActionStyle.insets)
     }
 }

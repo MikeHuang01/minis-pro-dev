@@ -11,6 +11,27 @@ final class R20InteractionTests: XCTestCase {
     private func t(_ seconds: TimeInterval) -> Date { t0.addingTimeInterval(seconds) }
 
     #if DEBUG && os(iOS)
+    @MainActor
+    func testPrivateGlobalSelectionWithoutFileRequiresConsent() async {
+        let global = MemoryInjectionPolicy.globalFileName
+        let daily = "2026-01-01.md"
+        let emptyGlobal = SessionMemoryView.PrivateFile(id: global, hasContent: false)
+        XCTAssertTrue(emptyGlobal.selectable(deviceAllowed: true))
+        XCTAssertFalse(emptyGlobal.selectable(deviceAllowed: false))
+        XCTAssertFalse(SessionMemoryView.PrivateFile(id: daily, hasContent: false).selectable(deviceAllowed: true))
+        var excluded: Set<String> = [daily]
+        for consent: Bool? in [nil, false] {
+            AIChatViewModel.r23SetPrivateSelection(global, enabled: false, consent: consent, excluded: &excluded)
+            XCTAssertEqual(excluded, [daily])
+        }
+        AIChatViewModel.r23SetPrivateSelection(global, enabled: false, consent: true, excluded: &excluded)
+        XCTAssertEqual(excluded, [daily, global])
+        AIChatViewModel.r23SetPrivateSelection(global, enabled: true, consent: false, excluded: &excluded)
+        XCTAssertTrue(excluded.contains(global))
+        AIChatViewModel.r23SetPrivateSelection(global, enabled: true, consent: true, excluded: &excluded)
+        XCTAssertEqual(excluded, [daily])
+    }
+
     func testKeepPrivateHistoryIsAtomicAndOneShot() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

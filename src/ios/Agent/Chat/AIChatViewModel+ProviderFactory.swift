@@ -183,7 +183,7 @@ extension AIChatViewModel {
     func resolveCurrentEntry() -> ModelEntry? {
         let store = ProviderConfigStore.shared
         let key = ResolveCacheKey(
-            sessionId: sessionId ?? "",
+            sessionId: modelSelectionSessionId ?? "",
             cachedModelId: cachedSessionModelId,
             defaultGroupId: store.defaultPrimaryGroupId ?? "",
             configRevision: store.configRevision,
@@ -205,7 +205,7 @@ extension AIChatViewModel {
         let store = ProviderConfigStore.shared
 
         // 1. Try session binding
-        if let sid = sessionId, let binding = store.binding(for: sid) {
+        if let sid = modelSelectionSessionId, let binding = store.binding(for: sid) {
             switch binding.primarySource {
             case .directEntry(let entryId, _):
                 if let entry = store.entry(for: entryId) {

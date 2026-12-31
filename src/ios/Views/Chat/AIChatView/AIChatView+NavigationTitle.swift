@@ -190,7 +190,7 @@ extension AIChatView {
     var activeModelSupportsUltrafast: Bool {
         guard activeModelSupportsFastMode else { return false }
         let display = SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId)
-        guard let (instance, modelId) = display.resolvedInstanceAndModel(for: vm.sessionId),
+        guard let (instance, modelId) = display.resolvedInstanceAndModel(for: vm.modelSelectionSessionId),
               instance.providerType != .xAI else { return false }
         return SpeedTierSettings.supportsUltrafast(modelId: modelId)
     }
@@ -207,7 +207,7 @@ extension AIChatView {
 
     var activeModelSupportsFastMode: Bool {
         let display = SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId)
-        guard let (instance, modelId) = display.resolvedInstanceAndModel(for: vm.sessionId) else { return false }
+        guard let (instance, modelId) = display.resolvedInstanceAndModel(for: vm.modelSelectionSessionId) else { return false }
         // [T-xai-priority-processing] xAI Priority Processing is the same
         // user-facing feature (pay more, go faster) reached through the same
         // "…" menu switch, so xAI models offer it too. Checked BEFORE the
@@ -232,18 +232,18 @@ extension AIChatView {
         NavbarEvalStats.toolbarPass += 1
         #endif
         let display = SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId)
-        let resolved = display.resolvedDetail(for: vm.sessionId)
+        let resolved = display.resolvedDetail(for: vm.modelSelectionSessionId)
         let sessionTitle: String? = (titlePillSession?.title?.trimmingCharacters(in: .whitespacesAndNewlines))
             .flatMap { $0.isEmpty ? nil : $0 }
         return NavTitleKey(
             sessionTitle: sessionTitle,
             canEditTitle: titlePillSession != nil,
             soulName: soulName,
-            modelName: display.displayName(for: vm.sessionId),
-            isGroupBound: display.isGroupBound(for: vm.sessionId),
+            modelName: display.displayName(for: vm.modelSelectionSessionId),
+            isGroupBound: display.isGroupBound(for: vm.modelSelectionSessionId),
             speedBadge: displayedSpeedTier,
             resolvedText: resolved.map { "\($0.providerLabel) · \($0.modelName)" },
-            hasBinding: vm.sessionId != nil && configStore.binding(for: vm.sessionId!) != nil,
+            hasBinding: vm.modelSelectionSessionId.flatMap { configStore.binding(for: $0) } != nil,
             hasProviders: !configStore.instances.isEmpty,
             // The toolbar key still carries these legacy fields; thinking is
             // now shown/changed only in the composer, so it cannot invalidate
@@ -259,10 +259,10 @@ extension AIChatView {
 
     private var titleView: some View {
         let display = SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId)
-        let modelName = display.displayName(for: vm.sessionId)
-        let isGroupBound = display.isGroupBound(for: vm.sessionId)
-        let resolved = display.resolvedDetail(for: vm.sessionId)
-        let hasBinding = vm.sessionId != nil && configStore.binding(for: vm.sessionId!) != nil
+        let modelName = display.displayName(for: vm.modelSelectionSessionId)
+        let isGroupBound = display.isGroupBound(for: vm.modelSelectionSessionId)
+        let resolved = display.resolvedDetail(for: vm.modelSelectionSessionId)
+        let hasBinding = vm.modelSelectionSessionId.flatMap { configStore.binding(for: $0) } != nil
         let hasProviders = !configStore.instances.isEmpty
 
         let isAuthed = hasBinding || hasProviders

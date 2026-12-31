@@ -252,7 +252,9 @@ check("one main button plus a separate quick test in each model row",
       && unified.contains(".buttonStyle(.borderless)") && unified.contains("config.chooseEntry(entry, inGroup: group,"))
 
 check("setBinding persists through save()",
-      store.contains("func setBinding(_ binding: SessionModelBinding, for sessionId: String) {\n        config.sessionBindings[sessionId] = binding\n        save()"))
+      body(of: "func setBinding(", in: store)?.contains("config.sessionBindings[sessionId] = binding\n        save()") == true)
+check("private binding is process-only",
+      body(of: "func setBinding(", in: store)?.contains("privateRoutes[sessionId]?.binding = binding\n            publishPrivateRouteChange()\n            return") == true)
 check("save() bumps configRevision", store.contains("configRevision &+= 1"))
 check("resolve cache key includes configRevision",
       factory.contains("configRevision: store.configRevision"))

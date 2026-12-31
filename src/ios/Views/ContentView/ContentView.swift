@@ -1581,6 +1581,11 @@ struct ContentView: View {
             // head-of-line-blocked loadSession on the ChatStore actor. Delayed
             // so it never races the incoming load's actor hops.
             if navigationPath.isEmpty {
+                if let route = outgoingStackId,
+                   let vm = ViewModelCache.shared.committedTemporaryChat(for: route),
+                   let id = vm.sessionId, !sessions.contains(where: { $0.id == id && $0.source == "r20Ephemeral" }) {
+                    handleTemporarySessionCreated(Notification(name: .r22TemporarySessionCreated, object: vm))
+                }
                 scheduleOutgoingPreviewRefresh()
             }
             fetchAlarmsIfNeeded()

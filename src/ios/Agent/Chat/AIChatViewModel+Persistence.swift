@@ -1977,9 +1977,22 @@ extension AIChatViewModel {
         await ensureSessionReturningId()
     }
 
-    /// Creates a session if needed and returns its ID.
+    /// Model presentation can follow a private selection without treating
+    /// the unsent draft as a persisted session or losing draft defaults.
+    var modelSelectionSessionId: String? {
+        if let sessionId { return sessionId }
+        guard r20BurnEnabled, ProviderConfigStore.shared.binding(for: r20DraftIdentity) != nil else { return nil }
+        return r20DraftIdentity
+    }
+
+    /// Returns the private routing key or creates an ordinary session.
     @discardableResult
     func ensureSessionReturningId() async -> String {
+        if r20WillUsePrivateStorage {
+            let id = sessionId ?? r20DraftIdentity
+            ProviderConfigStore.shared.registerPrivateRoute(id, draft: sessionId == nil ? self : nil)
+            return id
+        }
         if let sid = sessionId {
             logger.info("🔑DRAFT [vm=\(self.vmInstanceId)] ensureSession already has sessionId=\(sid)")
             return sid

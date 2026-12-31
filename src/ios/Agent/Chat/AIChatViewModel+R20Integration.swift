@@ -133,6 +133,7 @@ extension AIChatViewModel {
         record.expiresAt = begun.expiresAt
         r20BurnRecord = record
         r20EphemeralRunGeneration = begun.runGeneration
+        ProviderConfigStore.shared.registerPrivateRoute(record.rootID)
         if sessionId == nil { sessionId = record.rootID }
         r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
         r20InvalidateFrozenPromptForPolicy()
@@ -178,6 +179,7 @@ extension AIChatViewModel {
                                 privateStore: R20EphemeralStore = .shared) {
         guard lease.handle.domain == .ephemeral, lease.handle.id == sessionId,
               lease.handle.generation == SessionGenerationStore.shared.current(domain: .ephemeral, id: lease.handle.id).generation else { return }
+        ProviderConfigStore.shared.registerPrivateRoute(lease.handle.id)
         r20EphemeralStore = privateStore
         r20LeasedEphemeralStore = lease.store
         r20BurnRecord = record

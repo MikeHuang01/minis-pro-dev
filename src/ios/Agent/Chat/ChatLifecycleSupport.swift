@@ -971,6 +971,16 @@ final class ViewModelCache {
         parkedNewChats.remove(vm, now: parkedDraftClock())
     }
 
+    /// A pop can race SwiftUI notification delivery. Only return a cached
+    /// private VM with a durable user row, never an optimistic draft bubble.
+    func committedTemporaryChat(for route: String) -> AIChatViewModel? {
+        cache.first { id, vm in
+            vm.r20Domain == .ephemeral && vm.sessionId == id &&
+            (id == route || vm.draftId == route) &&
+            vm.agentHistory.first?.dbMessageId != nil && vm.r20CanCommit(vm.r20SessionHandle)
+        }?.value
+    }
+
     /// Move a draft ViewModel into the cache once its session ID is assigned.
     func cacheDraft(_ vm: AIChatViewModel, sessionId: String) {
         cache[sessionId] = vm

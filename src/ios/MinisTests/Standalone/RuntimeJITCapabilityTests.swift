@@ -398,39 +398,23 @@ check("JIT support reads run away from UI and obsolete mode results cannot reque
       && supportProbe.contains("ISHKernel.jitSelfMapAvailable()")
       && supportProbe.contains("guard !Task.isCancelled, revision == jitSupportRevision")
       && supportProbe.contains("if accelMode == LinuxAcceleration.jit, !jitReady"))
-// [T-capabilities-feedback] The disclosure keeps one stable header Button and
-// animates with a single eased withAnimation; only the Reduce Motion branch
-// uses the all-animations-off transaction. The chevron rotates one glyph.
-let disclosureAnimation = between(disclosure, "private func setExpanded(", "var body: some View {")
-let easedBranch = between(disclosure, "} else {", "var body: some View {")
+// Touch and accessibility use the same nonanimated state change.
 check("one stable rounded cell pins its header above the natural-height reveal without fading through the footer",
       disclosure.contains("VStack(alignment: .leading, spacing: 0) {\n            Button {")
       && !disclosure.contains("Group {\n            Button {")
       && disclosure.contains(".fixedSize(horizontal: false, vertical: true)\n        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)")
-      && disclosure.contains(".padding(.horizontal, 8)\n        .clipped()\n        .padding(.horizontal, -8)")
-      && disclosure.contains("Divider().transition(.identity)") && !disclosure.contains(".transition(.opacity)")
+      && disclosure.contains(".transition(.identity)")
       && disclosure.contains(".buttonStyle(CapabilityHeaderStyle())")
       && disclosure.contains(".listRowInsets(LinuxActionStyle.insets)")
       && !disclosure.contains(".buttonStyle(.automatic)")
       && disclosure.contains("DisclosureGroup(isExpanded: expansion)")
       && disclosure.contains("withTransaction(transaction) { showDeviceCapabilities = expanded }")
       && disclosure.contains("transaction.disablesAnimations = true")
-      && disclosure.contains("if reduceMotion {")
       && disclosure.contains("LinuxDeviceCapabilities(jitSupport: jitSupport, refreshSupport: refreshSupport)")
-      && !disclosure.contains("showDeviceCapabilities ? \"chevron.down\"")
-      && !disclosure.contains("showDeviceCapabilities ? \"chevron.forward\"")
-      && disclosure.contains(".rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))")
-      && disclosure.contains("accessibilityReduceMotion")
-      && disclosure.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
-check("the disclosure's smooth branch is one eased disclosure, not a snap",
-      disclosure.contains("withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }")
-      && disclosure.contains("private static let revealAnimation: Animation = .timingCurve(0.25, 0.1, 0.25, 1, duration: 0.40)")
-      && !disclosureAnimation.isEmpty
-      && easedBranch.contains("withAnimation(Self.revealAnimation) { showDeviceCapabilities = expanded }")
-      && !easedBranch.contains("disablesAnimations")
-      && !easedBranch.contains("Transaction(")
-      && disclosure.contains(".buttonStyle(CapabilityHeaderStyle())")
-      && !disclosure.contains(".buttonStyle(.plain)")
+      && disclosure.contains("Binding(get: { showDeviceCapabilities }, set: { setExpanded($0) })"))
+check("the disclosure does not animate or layer its contents",
+      !settingsTools.contains("CapabilityReveal")
+      && !["withAnimation", ".animation(", ".offset(", ".overlay", "ZStack", ".clip", ".mask", ".transition(.modifier", ".transition(.opacity"].contains { disclosure.contains($0) }
       && !disclosure.contains("onTapGesture")
       && !disclosure.contains(".equatable()")
       && !disclosure.contains(".id(")
@@ -439,7 +423,7 @@ check("the disclosure's own state changes through one guarded entry point",
       disclosure.contains("guard expanded != showDeviceCapabilities else { return }")
       && disclosure.contains("setExpanded(!showDeviceCapabilities)")
       && !disclosure.contains("showDeviceCapabilities.toggle()")
-      && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 2)
+      && disclosure.components(separatedBy: "showDeviceCapabilities = expanded").count - 1 == 1)
 // [T-capabilities-feedback] Reserve inert placeholders on supported devices;
 // do not consult the signing cache on main while it is still warming.
 let permissionsMotion = between(source("Views/Settings/OffloadPermissionSettingsView.swift"),
@@ -463,14 +447,10 @@ check("mirror detection and category rows share the same icon slot, text gap and
       mirrorRows.components(separatedBy: "HStack(spacing: 10)").count == 3
       && mirrorRows.components(separatedBy: ".frame(width: 25, height: 25)").count == 3
       && mirrorRows.components(separatedBy: ".alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 35 }").count == 3)
-let headerStyle = between(settingsTools, "private struct CapabilityHeaderStyle: ButtonStyle {", "private struct CapabilityReveal:")
-check("the title stays opaque while the detail mask reveals from the top; feedback is still tactile",
+let headerStyle = between(settingsTools, "private struct CapabilityHeaderStyle: ButtonStyle {", "private struct LinuxCapabilitiesDisclosure:")
+check("the header stays opaque and retains tactile feedback",
       !headerStyle.contains(".opacity(") && !headerStyle.contains(".scaleEffect(")
-      && headerStyle.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred()")
-      && disclosure.contains(".transition(reduceMotion ? .identity : .modifier(")
-      && disclosure.contains("active: CapabilityReveal(fraction: 0), identity: CapabilityReveal(fraction: 1)")
-      && settingsTools.contains("content.clipShape(RevealRect(fraction: fraction))")
-      && settingsTools.contains("visible.size.height = rect.height * min(1, max(0, fraction))"))
+      && headerStyle.contains("UIImpactFeedbackGenerator(style: .light).impactOccurred()"))
 let engineChoice = between(settingsTools, "private func modeChoice(", "private var toolLoadingSection:")
 let loadingChoice = between(settingsTools, "private var toolLoadingSection:", "private var jitReady:")
 let choiceMark = between(settingsTools, "private struct SettingsChoiceMark: View {", "private struct CapabilityHeaderStyle:")

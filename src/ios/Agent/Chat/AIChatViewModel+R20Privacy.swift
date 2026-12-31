@@ -138,6 +138,13 @@ extension AIChatViewModel {
         R22PrivateMemorySelections.shared.save(choice, for: handle, vm: self)
     }
 
+    // An exclusion is a session preference, independent of file existence.
+    static func r23SetPrivateSelection(_ name: String, enabled: Bool, consent: Bool?,
+                                       excluded: inout Set<String>) {
+        guard consent == true else { return }
+        if enabled { excluded.remove(name) } else { excluded.insert(name) }
+    }
+
     func r22SetPrivateFile(_ name: String, enabled: Bool, owner: SessionHandle) {
         guard owner == r20SessionHandle, r20WillUsePrivateStorage, r20BurnEnabled,
               !isProcessing, !r20IsSending, !isHelper, r20MemoryPolicy.mode == .recallOnly,
@@ -146,8 +153,8 @@ extension AIChatViewModel {
               name == MemoryInjectionPolicy.globalFileName || name.range(of: #"^\d{4}-\d{2}-\d{2}\.md$"#, options: .regularExpression) != nil,
               MemoryInjectionPolicy.isInjectionEnabled(name) else { return }
         let selections = R22PrivateMemorySelections.shared
-        var choice = selections.read(record.handle, vm: self) ?? .init()
-        if enabled { choice.excluded.remove(name) } else { choice.excluded.insert(name) }
+        guard var choice = selections.read(record.handle, vm: self) else { return }
+        Self.r23SetPrivateSelection(name, enabled: enabled, consent: choice.consent, excluded: &choice.excluded)
         selections.save(choice, for: record.handle, vm: self)
         r20PolicyDidChange()
     }

@@ -323,7 +323,7 @@ extension AIChatView {
     /// thinking level; a tap opens the quick model sheet.
     private var modelCapsuleButton: some View {
         let display = SessionModelDisplay(store: configStore, draftGroupId: vm.initialGroupId)
-        let name = display.resolvedDetail(for: vm.sessionId)?.modelName ?? display.displayName(for: vm.sessionId)
+        let name = display.resolvedDetail(for: vm.modelSelectionSessionId)?.modelName ?? display.displayName(for: vm.modelSelectionSessionId)
         let levels = vm.availableThinkingLevels
         return Button {
             showComposerModelSheet = true
@@ -363,7 +363,7 @@ extension AIChatView {
             .frame(width: 0, height: 0)
             .sheet(isPresented: $showComposerModelSheet) {
                 ComposerModelSheet(
-                    sessionId: vm.sessionId,
+                    sessionId: vm.modelSelectionSessionId,
                     draftGroupId: vm.initialGroupId,
                     ensureSessionId: { await vm.ensureSessionReturningId() },
                     currentLevel: vm.currentThinkingLevel,

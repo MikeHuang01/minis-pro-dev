@@ -14,7 +14,10 @@ extension AIChatViewModel {
               messages.isEmpty, r20EphemeralStore == nil else { return }
         guard let duration = BurnPreferences.validatedDuration(defaults.durationSeconds) else { return }
         let previousEnabled = r20BurnEnabled
-        if previousEnabled && !defaults.enabled { r22ForgetPrivateMemory(r20DraftIdentity) }
+        if previousEnabled && !defaults.enabled {
+            r22ForgetPrivateMemory(r20DraftIdentity)
+            ProviderConfigStore.shared.forgetPrivateRoute(r20DraftIdentity)
+        }
         r20BurnEnabled = defaults.enabled
         r20BurnDurationSeconds = duration
         r20BurnDeadline = nil
@@ -183,6 +186,7 @@ extension AIChatViewModel {
                 r20Domain = .persistent
                 if ownsEmptyRoot {
                     r22ForgetPrivateMemory(handle.id)
+                    ProviderConfigStore.shared.forgetPrivateRoute(handle.id)
                     r20DraftIdentity = UUID().uuidString.lowercased()
                 }
                 if sessionId == handle.id { sessionId = nil }
@@ -252,6 +256,7 @@ extension AIChatViewModel {
         }
         guard !Task.isCancelled, sessionGeneration == generation, sessionId == originalID,
               SessionGenerationStore.shared.isCurrent(lease.handle) else { return }
+        ProviderConfigStore.shared.registerPrivateRoute(lease.handle.id)
         r20DraftIdentity = lease.handle.id
         r20LeasedEphemeralStore = lease.store
         r20EphemeralStore = service
@@ -318,6 +323,7 @@ extension AIChatViewModel {
             r20DeadlineWatcher?.cancel()
             r20ScheduleBurnReminder(record: nil)
             r22ForgetPrivateMemory(owner.id)
+        ProviderConfigStore.shared.forgetPrivateRoute(owner.id)
             r20BurnRecord?.state = .closing
             r20BurnDeadline = nil
             _ = SessionGenerationStore.shared.advance(domain: .ephemeral, id: owner.id)
@@ -348,6 +354,7 @@ extension AIChatViewModel {
         guard handle.isEphemeral else { return false }
         r21PurgeInProgress = true
         r22ForgetPrivateMemory(handle.id)
+        ProviderConfigStore.shared.forgetPrivateRoute(handle.id)
         defer { r21PurgeInProgress = false }
         let animate = UIApplication.shared.applicationState == .active && !UIAccessibility.isReduceMotionEnabled
         let started = ProcessInfo.processInfo.systemUptime

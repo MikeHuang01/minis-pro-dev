@@ -1222,7 +1222,7 @@ struct AIChatView: View {
         }
         .sheet(isPresented: $showModelPicker) {
             CompatNavigationStack {
-                SessionModelPicker(sessionId: vm.sessionId) {
+                SessionModelPicker(sessionId: vm.modelSelectionSessionId) {
                     await vm.ensureSessionReturningId()
                 }
             }

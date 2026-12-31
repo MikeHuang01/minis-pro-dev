@@ -58,19 +58,33 @@ final class ConfigAuditLog: ObservableObject {
                 caption       TEXT
             )
         """)
-        // Idempotent migration for databases created before `caption`
-        // existed. SQLite has no `ADD COLUMN IF NOT EXISTS`; the second
-        // run errors with "duplicate column name", which `exec` swallows
-        // by logging — that's the desired no-op.
-        exec("ALTER TABLE config_audit ADD COLUMN caption TEXT")
-        // [T-config-readable] Same idempotent pattern. Nullable, no DEFAULT:
-        // NULL means "written before readable descriptions existed". Older
-        // builds name their columns explicitly in SELECT / INSERT, so they
-        // ignore this column and a downgrade stays safe.
-        exec("ALTER TABLE config_audit ADD COLUMN readable TEXT")
+        // Inspect the actual schema once. A failed PRAGMA is an error, not
+        // evidence that either column is missing. Finalize before ALTER.
+        guard let columns = auditColumns() else {
+            auditLogger.error("Could not inspect config_audit schema")
+            return
+        }
+        if !columns.contains("caption") { exec("ALTER TABLE config_audit ADD COLUMN caption TEXT") }
+        if !columns.contains("readable") { exec("ALTER TABLE config_audit ADD COLUMN readable TEXT") }
         exec("CREATE INDEX IF NOT EXISTS idx_audit_at ON config_audit(at DESC)")
         exec("CREATE INDEX IF NOT EXISTS idx_audit_scope ON config_audit(scope, at DESC)")
         exec("CREATE INDEX IF NOT EXISTS idx_audit_revert_of ON config_audit(revert_of)")
+    }
+
+    private func auditColumns() -> Set<String>? {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(config_audit)", -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        var names = Set<String>()
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let name = sqlite3_column_text(statement, 1) else { return nil }
+                names.insert(String(cString: name).lowercased())
+            case SQLITE_DONE: return names.isEmpty ? nil : names
+            default: return nil
+            }
+        }
     }
 
     private func exec(_ sql: String) {

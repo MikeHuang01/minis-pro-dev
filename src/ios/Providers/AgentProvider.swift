@@ -524,8 +524,12 @@ extension AgentProvider {
             logger.info("[StreamRequest] headers/open complete id=\(requestID) elapsed=\(String(format: "%.2f", Date().timeIntervalSince(startedAt)))s")
             return streamWithRequestTrace(stream, requestID: requestID)
         } catch {
-            let cancelled = Task.isCancelled
-            logger.error("[StreamRequest] open failed id=\(requestID) elapsed=\(String(format: "%.2f", Date().timeIntervalSince(startedAt)))s cancelled=\(cancelled) errorType=\(String(describing: type(of: error)))")
+            let cancelled = Task.isCancelled || error is CancellationError
+            if cancelled {
+                logger.info("[StreamRequest] open cancelled id=\(requestID)")
+            } else {
+                logger.error("[StreamRequest] open failed id=\(requestID) elapsed=\(String(format: "%.2f", Date().timeIntervalSince(startedAt)))s cancelled=\(cancelled) errorType=\(String(describing: type(of: error)))")
+            }
             throw error
         }
     }

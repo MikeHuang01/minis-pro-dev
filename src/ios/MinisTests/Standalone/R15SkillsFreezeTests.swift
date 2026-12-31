@@ -209,7 +209,10 @@ check("diagnostics never log file content, only hashes and counts",
       && !fileEditor.contains("detail: loaded"))
 check("detail inherits the native Back button; only confirmed deletion explicitly dismisses it",
       !detail.contains("onDone") && !detail.contains(".navigationBarBackButtonHidden")
-      && detail.contains("store.deleteSkill(skillId)\n                presentationMode.wrappedValue.dismiss()"))
+      && detail.contains("pendingDelete = skill")
+      && detail.contains("presenting: pendingDelete")
+      && detail.contains("try store.deleteSkill(target)\n                    presentationMode.wrappedValue.dismiss()\n                } catch {")
+      && detail.contains("updateError = error.localizedDescription"))
 check("localized detail labels do not rely on CompatLabeledContent translating strings",
       ["Version", "Last Modified", "Source"].allSatisfy { detail.contains("CompatLabeledContent(AppLocalized(\"\($0)\")") })
 let sourceBadge = section(skills, from: "private func sourceBadge(", to: "enum DisplayOrigin") ?? ""

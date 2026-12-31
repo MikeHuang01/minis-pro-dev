@@ -120,6 +120,20 @@ final class R20ReadOnlyDatabase: @unchecked Sendable {
 
     fileprivate func release(_ stmt: OpaquePointer) { finish(stmt) }
 
+    /// Project only the existing, transactionally maintained preview. Never
+    /// decode tool arguments, reasoning, attachments or a conversation page.
+    func sidebarLine(sessionID: String) throws -> String? {
+        try withSnapshot { tx -> String? in
+            let sql = "SELECT substr(preview_text,1,128) FROM sessions WHERE id = ? AND preview_sort_order IS NOT NULL LIMIT 1"
+            let stmt = try tx.prepare(sql)
+            defer { tx.release(stmt) }
+            guard r20BindText(stmt, 1, sessionID) == SQLITE_OK, try tx.next(stmt),
+                  let text = r20ColumnText(stmt, 0) else { return nil }
+            let line = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            return line.isEmpty ? nil : line
+        }
+    }
+
     /// Prove a first row committed without decoding any transcript bytes.
     func hasCommittedMessage(sessionID: String) throws -> Bool {
         try withSnapshot { tx in

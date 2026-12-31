@@ -295,7 +295,7 @@ extension AIChatViewModel {
         CommandTaskRegistry.shared.finish(key,
             state: Task.isCancelled ? .cancelled : .completed, exitCode: result.exitCode)
         syncRunningCommandSlot()
-        logger.info("[BuiltinShell] done exit=\(result.exitCode) cmd=\(command.prefix(160))")
+        logger.info("[BuiltinShell] done exit=\(result.exitCode) commandBytes=\(command.utf8.count) outputBytes=\(result.output.utf8.count)")
         return CommandResult(output: output, exitCode: result.exitCode)
     }
 
@@ -1760,8 +1760,8 @@ extension AIChatViewModel {
         }
         output = Self.clampToolOutput(output)
         logger.info("[DeviceShell] done exit=\(result.exitCode) timedOut=\(result.timedOut) "
-            + "ms=\(Int(Date().timeIntervalSince(started) * 1000)) shell=\(DeviceShellExecutor.shellPath) "
-            + "cmd=\(command.prefix(160))")
+            + "ms=\(Int(Date().timeIntervalSince(started) * 1000)) "
+            + "commandBytes=\(command.utf8.count) outputBytes=\(result.output.utf8.count)")
         return CommandResult(output: output, exitCode: result.exitCode)
     }
 
@@ -1833,17 +1833,24 @@ extension AIChatViewModel {
     /// Shared head+tail clamp for tool output. Extracted from `runRaw` so the
     /// device route reports truncation in exactly the same words.
     static func clampToolOutput(_ output: String) -> String {
-        guard output.count > Self.kMaxToolResultChars else { return output }
+        let limit = Self.kMaxToolResultChars
         let totalChars = output.count
-        let totalLines = output.components(separatedBy: "\n").count
-        let halfLen = Self.kMaxToolResultChars / 2
-        let head = String(output.prefix(halfLen))
-        let tail = String(output.suffix(halfLen))
-        return head
-            + "\n\n...\n\n"
-            + tail
-            + "\n\n[OUTPUT TRUNCATED] Showing first & last \(halfLen) of \(totalChars) chars (\(totalLines) lines total)."
-            + "\nUse file_read tool to read specific sections."
+        guard totalChars > limit else { return output }
+
+        // Count LF bytes (including CRLF and trailing LF) without allocating lines.
+        var totalLines = 1
+        for byte in output.utf8 where byte == 0x0A { totalLines += 1 }
+        let separator = "\n\n...\n\n"
+        let notice = "\n\n[OUTPUT TRUNCATED] Middle omitted (\(totalChars) chars, \(totalLines) lines total)."
+            + "\nIf the source file is known, use file_read for the missing section."
+            + " Do not repeat commands with side effects."
+
+        // Leave room for route/fallback labels added after this clamp.
+        let labelReserve = 256
+        let budget = limit - labelReserve - separator.count - notice.count
+        let head = output.prefix(budget / 2)
+        let tail = output.suffix(budget - budget / 2)
+        return String(head) + separator + String(tail) + notice
     }
 }
 

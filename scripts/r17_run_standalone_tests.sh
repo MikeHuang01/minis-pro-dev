@@ -57,6 +57,9 @@ for name in \
   R16UIFixesTests \
   R16SkillsStabilityTests \
   R16DiagnosticsExportTests \
+  BrowserUserAgentPerTabTests \
+  ConfigReadableTests \
+  JitCrashHandlerTLVTests \
   BackupRestoreLocalizationTests \
   R198ScheduleManagerTests \
   UsageViewResponsivenessTests \
@@ -87,6 +90,8 @@ for name in \
 do
   run_swift "$name"
 done
+
+run_cmd JITRecoveryOffsetsTests bash -c 'cd src/ios/MinisTests/Standalone && swift JITRecoveryOffsetsTests.swift'
 
 run_cmd DelimitedTextTests bash -c '
   set -eu

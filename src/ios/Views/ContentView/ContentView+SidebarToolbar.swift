@@ -353,7 +353,7 @@ extension ContentView {
                     // show hide→show 167 ms apart, after which footprint climbs
                     // ~30 MB/s until jetsam kills the process.
                     DispatchQueue.main.async {
-                        guard SettingsSheet.beginPresentation() else { return }
+                        guard activeToolSheet == nil, SettingsSheet.beginGearPresentation() else { return }
                         activeToolSheet = .settings
                     }
                 } label: {

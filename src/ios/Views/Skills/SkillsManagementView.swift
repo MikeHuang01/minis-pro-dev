@@ -35,6 +35,7 @@ struct SkillsManagementView: View {
     @State private var searchQuery = ""
     /// Top toast shared by "Force iCloud Sync All" and "Copy Source URL".
     @State private var toastMessage: String?
+    @State private var pendingDelete: Skill?
     /// Bumped per toast so an older toast's timer cannot clear a newer one.
     @State private var toastToken = 0
     /// [R16-skills-list-refresh] One refresh per appearance of this screen.
@@ -71,6 +72,8 @@ struct SkillsManagementView: View {
     }
 
     var body: some View {
+        // Resolve offsets against exactly the rows rendered by this List.
+        let filteredSkills = self.filteredSkills
         List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
@@ -160,10 +163,21 @@ struct SkillsManagementView: View {
                     })
                 }
                 .onDelete { offsets in
-                    let ids = offsets.map { filteredSkills[$0].id }
-                    for id in ids { store.deleteSkill(id) }
+                    guard offsets.count == 1, let index = offsets.first,
+                          filteredSkills.indices.contains(index) else { return }
+                    pendingDelete = filteredSkills[index]
                 }
             }
+        }
+        .compatAlert(AppLocalized("Delete Skill"),
+            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            presenting: pendingDelete,
+            message: { "\($0.name) (\($0.id))\n" + AppLocalized("Are you sure you want to delete this skill? This action cannot be undone.") }) { target in
+            CompatAlertAction(AppLocalized("Delete"), role: .destructive) {
+                do { try store.deleteSkill(target) }
+                catch { showToast(error.localizedDescription) }
+            }
+            CompatAlertAction(AppLocalized("Cancel"), role: .cancel) { }
         }
         .compatInsetGroupedList()
         .navigationTitle(LKey("Skills"))
@@ -635,7 +649,7 @@ struct SkillDetailView: View {
     @State private var showRescanDone = false
     @State private var showForceSyncDone = false
     @State private var showSourceURLCopied = false
-    @State private var showDeleteConfirm = false
+    @State private var pendingDelete: Skill?
     // [T-skill-detail-freeze] Everything the detail body shows that comes from
     // disk / the store is snapshotted here once on appearance (and refreshed
     // after each mutating action) instead of being recomputed inside `body`:
@@ -878,7 +892,7 @@ struct SkillDetailView: View {
                 // ── Delete ───────────────────────────────────────────
                 Section {
                     CompatRoleButton(.destructive) {
-                        showDeleteConfirm = true
+                        pendingDelete = skill
                     } label: {
                         HStack {
                             Spacer()
@@ -940,17 +954,19 @@ struct SkillDetailView: View {
                 reloadDetailSnapshot()
             }
         }
-        .compatAlert(AppLocalized("Delete Skill"), isPresented: $showDeleteConfirm,
-            message: AppLocalized("Are you sure you want to delete this skill? This action cannot be undone.")) {
-
+        .compatAlert(AppLocalized("Delete Skill"),
+            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            presenting: pendingDelete,
+            message: { "\($0.name) (\($0.id))\n" + AppLocalized("Are you sure you want to delete this skill? This action cannot be undone.") }) { target in
             CompatAlertAction(AppLocalized("Delete"), role: .destructive) {
-                store.deleteSkill(skillId)
-                presentationMode.wrappedValue.dismiss()
-
+                do {
+                    try store.deleteSkill(target)
+                    presentationMode.wrappedValue.dismiss()
+                } catch {
+                    updateError = error.localizedDescription
+                }
             }
-            CompatAlertAction(AppLocalized("Cancel"), role: .cancel) {
-
-            }
+            CompatAlertAction(AppLocalized("Cancel"), role: .cancel) { }
         }
     }
 

@@ -75,9 +75,13 @@ struct TokenUsageSheet: View {
                         $0.model.id == active.model.id && $0.providerInstanceId != active.providerInstanceId
                     }
                 } ?? true
+                // Child totals include evicted runs from the ledger. The parent
+                // transcript alone cannot establish their provider or price.
+                let hasChildUsage = s.input != vm.sessionInputTokens || s.output != vm.sessionOutputTokens
+                    || s.cacheRead != vm.sessionCacheReadTokens || s.cacheWrite != vm.sessionCacheWriteTokens
                 let modelAttributionIsSafe = sessionHasNoConflictingModelAttribution
                     && allUsageMessagesHaveModelId && attributedModelIds.count == 1
-                    && currentInstance != nil && !ambiguousProvider
+                    && currentInstance != nil && !ambiguousProvider && !hasChildUsage
                 let resolvedPrice: ResolvedPriceQuote? = modelAttributionIsSafe
                     ? priceStore.resolvePrice(modelId: sessionModelId, instance: currentInstance)
                     : nil
@@ -134,9 +138,14 @@ struct TokenUsageSheet: View {
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
-                    priceNote(resolved: resolvedPrice,
-                              modelAttributionIsSafe: modelAttributionIsSafe,
-                            sessionHasNoConflictingModelAttribution: sessionHasNoConflictingModelAttribution)
+                    if hasChildUsage {
+                        Text(R20UIStrings.text("含子任务用量，无法按当前模型单价估算总费用。",
+                                               "Includes child runs. The current model rate cannot price the total."))
+                            .font(.caption).foregroundColor(.secondary)
+                    } else {
+                        priceNote(resolved: resolvedPrice, modelAttributionIsSafe: modelAttributionIsSafe,
+                                  sessionHasNoConflictingModelAttribution: sessionHasNoConflictingModelAttribution)
+                    }
                     if let searchAttribution {
                         StatRow(label: LKey("Independent searches"),
                                 value: AppLocalized("\(searchAttribution.independentRequests) · budget \(searchAttribution.independentBudget) results"),

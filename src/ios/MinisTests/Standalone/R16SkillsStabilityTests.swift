@@ -237,7 +237,38 @@ check("file rows route by path; the detail refreshes when popping back after edi
       && !body.contains("readSkillFile("))
 check("the pushed detail uses native Back instead of a duplicate Done button",
       !detail.contains("onDone") && !detail.contains(".navigationBarBackButtonHidden")
-      && detail.contains("store.deleteSkill(skillId)\n                presentationMode.wrappedValue.dismiss()"))
+      && detail.contains("pendingDelete = skill")
+      && detail.contains("presenting: pendingDelete")
+      && detail.contains("try store.deleteSkill(target)\n                    presentationMode.wrappedValue.dismiss()\n                } catch {")
+      && detail.contains("updateError = error.localizedDescription"))
+
+let swipe = between(list, ".onDelete { offsets in", ".compatAlert(AppLocalized(\"Delete Skill\")")
+check("a swipe captures the displayed skill and only confirmation deletes it",
+      list.contains("let filteredSkills = self.filteredSkills")
+      && swipe.contains("filteredSkills.indices.contains(index)")
+      && swipe.contains("pendingDelete = filteredSkills[index]") && !swipe.contains("deleteSkill(")
+      && list.contains("presenting: pendingDelete") && list.contains("try store.deleteSkill(target)"))
+let deletion = between(store, "func deleteSkill(_ target: Skill) throws", "func applyRemoteDeletion(")
+let beforeCommit = between(deletion, "let skillId = target.id", "sqlite3_exec(db, \"COMMIT\"")
+let afterCommit = between(deletion, "listGeneration &+= 1", "operation: \"delete\"")
+check("stale or failed skill deletion cannot publish or enqueue a tombstone",
+      beforeCommit.contains("skills.first(where: { $0.id == skillId }) == target")
+      && beforeCommit.contains("guard dbDeleteSkill(id: skillId)")
+      && beforeCommit.contains("try fm.moveItem(at: directory, to: held)")
+      && !beforeCommit.contains("removeItem(at:")
+      && deletion.contains("try fm.moveItem(at: item.held, to: item.original)")
+      && !beforeCommit.contains("skills.removeAll") && !beforeCommit.contains("markDirty(")
+      && deletion.contains("sqlite3_exec(db, \"ROLLBACK\", nil, nil, nil)\n            for item in staged.reversed()")
+      && afterCommit.contains("skills.removeAll") && afterCommit.contains("markDirty("))
+let memory = readIOS("Views/Settings/MemoryManagementView.swift")
+let memorySwipe = between(memory, ".onDelete { offsets in", ".alert(")
+check("memory swipe preserves global protection and checks the confirmed file again",
+      memorySwipe.contains("let file = displayedFiles[index]") && memorySwipe.contains("guard file.canDelete")
+      && memorySwipe.contains("pendingDelete = file") && !memorySwipe.contains("deleteFile(")
+      && memory.contains("presenting: pendingDelete") && memory.contains("!isGlobal && revision != nil")
+      && memory.contains("name.caseInsensitiveCompare(\"GLOBAL.md\") != .orderedSame")
+      && memory.contains("$0.name == name && $0.canDelete && $0.revision == revision")
+      && memory.contains("guard MemoryFileItem.Revision(info) == revision else { return false }"))
 
 print("\n[6] Circuit breaker predicate")
 func tripped(_ storageReady: Bool, _ total: Int, _ missing: Int) -> Bool {

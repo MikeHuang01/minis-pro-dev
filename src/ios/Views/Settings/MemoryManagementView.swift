@@ -11,6 +11,7 @@ struct MemoryManagementView: View {
     @State private var memoryFiles: [MemoryFileItem] = []
     @State private var refresh = 0
     @State private var deleting: Set<String> = []
+    @State private var pendingDelete: MemoryFileItem?
     @State private var deletionError: String?
     @State private var forceSyncToast: String?
     @AppStorage("cloudSync.v2.enabled") private var iCloudSyncEnabled: Bool = false
@@ -19,6 +20,7 @@ struct MemoryManagementView: View {
     @State private var excludedFiles = MemoryInjectionPolicy.disabledFileNames()
 
     var body: some View {
+        let displayedFiles = memoryFiles
         List {
             Section {
                 Toggle(AppLocalized("settings_memory_global_enabled"), isOn: $memoryGlobalEnabled)
@@ -26,7 +28,7 @@ struct MemoryManagementView: View {
                 Text(AppLocalized("settings_memory_global_enabled_footer"))
             }
 
-            ForEach(memoryFiles) { file in
+            ForEach(displayedFiles) { file in
                 HStack(spacing: 8) {
                     NavigationLink {
                         MemoryFileEditView(fileName: file.name, isGlobal: file.isGlobal)
@@ -52,7 +54,7 @@ struct MemoryManagementView: View {
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
-                .deleteDisabled(file.isGlobal || deleting.contains(file.name))
+                .deleteDisabled(!file.canDelete || deleting.contains(file.name))
                 .task(id: refresh) {
                     let revision = refresh
                     let name = file.name
@@ -64,8 +66,20 @@ struct MemoryManagementView: View {
                 }
             }
             .onDelete { offsets in
-                deleteFiles(at: offsets)
+                guard offsets.count == 1, let index = offsets.first,
+                      displayedFiles.indices.contains(index) else { return }
+                let file = displayedFiles[index]
+                guard file.canDelete, !deleting.contains(file.name) else { return }
+                pendingDelete = file
             }
+        }
+        .alert(R20UIStrings.text("删除记忆文件？", "Delete memory file?"),
+               isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+               presenting: pendingDelete) { file in
+            Button(AppLocalized("Delete"), role: .destructive) { deleteFile(file) }
+            Button(AppLocalized("Cancel"), role: .cancel) { }
+        } message: { file in
+            Text(file.name + "\n" + R20UIStrings.text("此操作无法撤销。", "This action cannot be undone."))
         }
         .compatInsetGroupedList()
         .navigationTitle(LKey("Memory"))
@@ -194,7 +208,7 @@ struct MemoryManagementView: View {
         let globalURL = memDir.appendingPathComponent("GLOBAL.md")
         var items: [MemoryFileItem] = []
 
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
+        let keys = MemoryFileItem.resourceKeys
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         func row(_ url: URL, global: Bool) -> MemoryFileItem? {
@@ -206,6 +220,7 @@ struct MemoryManagementView: View {
             let modified = info?.contentModificationDate ?? (attributes?[.modificationDate] as? Date)
             let bytes = info?.fileSize ?? (attributes?[.size] as? NSNumber)?.intValue
             return MemoryFileItem(name: url.lastPathComponent, isGlobal: global,
+                                  revision: info.flatMap(MemoryFileItem.Revision.init),
                                   missing: global && attributes == nil && info == nil && !fm.fileExists(atPath: fresh.path),
                                   modifiedDate: modified.map { formatter.string(from: $0) },
                                   fileSize: bytes.map { formatFileSize($0) } ?? "—", preview: "")
@@ -215,7 +230,7 @@ struct MemoryManagementView: View {
         // Daily logs sorted by name descending
         if let files = try? fm.contentsOfDirectory(at: memDir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) {
             let dailyFiles = files
-                .filter { $0.pathExtension == "md" && $0.lastPathComponent != "GLOBAL.md" }
+                .filter { $0.pathExtension == "md" && $0.lastPathComponent.caseInsensitiveCompare("GLOBAL.md") != .orderedSame }
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
 
             for url in dailyFiles {
@@ -227,29 +242,38 @@ struct MemoryManagementView: View {
         return items
     }
 
-    private func deleteFiles(at offsets: IndexSet) {
-        let names = offsets.compactMap { index -> String? in
-            guard memoryFiles.indices.contains(index) else { return nil }
-            let item = memoryFiles[index]
-            return item.isGlobal || deleting.contains(item.name) ? nil : item.name
+    private func deleteFile(_ file: MemoryFileItem) {
+        let name = file.name
+        let staleMessage = R20UIStrings.text("文件已变化，请重新确认。", "File changed. Please confirm again.")
+        guard file.canDelete, let revision = file.revision,
+              memoryFiles.contains(where: { $0.name == name && $0.canDelete && $0.revision == revision }) else {
+            deletionError = staleMessage
+            return
         }
-        deleting.formUnion(names)
+        guard deleting.insert(name).inserted else { return }
         Task {
-            for name in names {
-                do {
-                    try await Task.detached(priority: .utility) {
-                        let url = AIChatViewModel.minisMemoryPersistentDir.appendingPathComponent(name)
-                        try FileManager.default.removeItem(at: url)
-                    }.value
-                    let stem = (name as NSString).deletingPathExtension
-                    _ = await ChatStore.shared.markDirty(recordType: "MemoryDailyV2", recordId: stem, operation: "delete")
-                    memoryFiles.removeAll { $0.name == name }
+            defer { deleting.remove(name) }
+            do {
+                let removed = try await Task.detached(priority: .utility) {
+                    let url = AIChatViewModel.minisMemoryPersistentDir.appendingPathComponent(name)
+                    let info = try url.resourceValues(forKeys: MemoryFileItem.resourceKeys)
+                    guard MemoryFileItem.Revision(info) == revision else { return false }
+                    try FileManager.default.removeItem(at: url)
+                    return true
+                }.value
+                guard removed else {
+                    deletionError = staleMessage
                     refresh &+= 1
-                    NotificationCenter.default.post(name: .memoryFilesDidChange, object: nil)
-                } catch {
-                    deletionError = "\(name): \(error.localizedDescription)"
+                    return
                 }
-                deleting.remove(name)
+                let stem = (name as NSString).deletingPathExtension
+                _ = await ChatStore.shared.markDirty(recordType: "MemoryDailyV2", recordId: stem, operation: "delete")
+                memoryFiles.removeAll { $0.name == name && $0.revision == revision }
+                refresh &+= 1
+                NotificationCenter.default.post(name: .memoryFilesDidChange, object: nil)
+            } catch {
+                deletionError = "\(name): \(error.localizedDescription)"
+                refresh &+= 1
             }
         }
     }
@@ -280,8 +304,32 @@ struct MemoryManagementView: View {
 // MARK: - Data Model
 
 private struct MemoryFileItem: Identifiable, Equatable, Sendable {
+    static let resourceKeys: Set<URLResourceKey> = [
+        .creationDateKey, .contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey
+    ]
+
+    // Previews may arrive during confirmation; compare disk metadata, not preview text.
+    struct Revision: Equatable, Sendable {
+        let created: Date
+        let modified: Date
+        let size: Int
+
+        init?(_ info: URLResourceValues) {
+            guard info.isRegularFile == true, info.isSymbolicLink == false,
+                  let created = info.creationDate, let modified = info.contentModificationDate,
+                  let size = info.fileSize else { return nil }
+            self.created = created
+            self.modified = modified
+            self.size = size
+        }
+    }
+
     let name: String
     let isGlobal: Bool
+    let revision: Revision?
+    var canDelete: Bool {
+        !isGlobal && revision != nil && name.caseInsensitiveCompare("GLOBAL.md") != .orderedSame
+    }
     let missing: Bool
     let modifiedDate: String?
     let fileSize: String

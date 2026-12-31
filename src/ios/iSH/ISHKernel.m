@@ -1605,7 +1605,7 @@ static void handle_process_exit(struct task *task, int code) {
     BOOL on = [self isAOJITEnabled];
     const char *cmd = on ? "on" : "off";
     int rc = jit_control(cmd, strlen(cmd));
-    NSLog(@"ISHKernel: [AOJIT] rc=%d", rc);
+    NSLog(@"ISHKernel: [AOJIT] rc=%d requested=%s", rc, cmd);
 }
 
 + (NSString *)jitRuntimeStatusReport {
@@ -1807,8 +1807,7 @@ static void handle_process_exit(struct task *task, int code) {
         NSLog(@"ISHKernel: realpath(_dataPath) failed (errno=%d), bind-mount cycle guard disabled", errno);
     }
 
-    // [T-ios-aojit] Before any guest code runs: the runtime starts with AOT
-    // installs ON, and AOJIT must default to off.
+    // Apply the saved AOJIT choice before any guest code runs (default on).
     [ISHKernel applyAOJIT];
 
     // 2. Become init process (PID 1)

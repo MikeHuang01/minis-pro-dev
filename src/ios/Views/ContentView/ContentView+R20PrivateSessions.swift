@@ -2,9 +2,9 @@ import SwiftUI
 
 extension ContentView {
     private func temporaryRow(id: String, created: Date, updated: Date) -> ChatSession {
-        ChatSession(id: id, title: R20UIStrings.text("临时会话", "Temporary chat"),
+        ChatSession(id: id, title: AppLocalized("New Chat"),
                     category: nil, modelId: "", createdAt: created, updatedAt: updated,
-                    lastMessage: R20UIStrings.text("到期自动删除 · 仅本机", "Deletes on expiry · This device only"),
+                    lastMessage: nil,
                     source: "r20Ephemeral")
     }
 
@@ -60,22 +60,15 @@ extension ContentView {
     }
 
     func temporaryDeleteSheet(_ session: ChatSession) -> some View {
-        VStack(spacing: 18) {
-            Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
-            Text(R20UIStrings.text("删除临时会话？", "Delete temporary chat?"))
-                .font(.headline)
-            Text(R20UIStrings.text("将停止正在进行的任务，并删除本机上的临时会话和附件。此操作无法撤销。",
-                                   "This stops any running tasks and deletes the temporary chat and its attachments from this device. This cannot be undone."))
-                .foregroundColor(.secondary).multilineTextAlignment(.center)
-            Button {
-                sessionToDelete = nil
-                deleteSession(session)
-            } label: {
-                Text(AppLocalized("Delete")).font(.headline).foregroundColor(.white)
-                    .frame(maxWidth: .infinity).padding().background(Color.red).cornerRadius(12)
-            }
-            Button(AppLocalized("Cancel")) { sessionToDelete = nil }
-        }.padding(24).compatDetents([.medium])
+        TemporaryDeleteConfirmation(id: session.id) { confirmed in
+            guard session.source == "r20Ephemeral",
+                  sessionToDelete?.source == session.source,
+                  sessionToDelete?.id == session.id else { return }
+            sessionToDelete = nil
+            if confirmed { deleteSession(session) }
+        }
+        .id(session.id)
+        .compatDetents([.medium])
     }
 
     @MainActor
@@ -140,5 +133,100 @@ extension ContentView {
             if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
             return lhs.id < rhs.id
         }
+    }
+}
+
+private struct TemporaryDeleteConfirmation: View {
+    let id: String
+    let finish: (Bool) -> Void
+    @State private var size: String?
+    @State private var measuring = true
+
+    var body: some View {
+        CompatNavigationStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(R20UIStrings.text("会话", "Session")).bold()
+                            Label(AppLocalized("New Chat"), systemImage: "bubble.left")
+                                .font(.subheadline.weight(.medium))
+                            Text(R20UIStrings.text(
+                                "将停止正在进行的任务，并永久删除此临时会话中的所有消息和附件。",
+                                "Running tasks will stop. All messages and attachments in this temporary chat will be permanently deleted."
+                            )).foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(R20UIStrings.text("释放空间", "Releases Storage")).bold()
+                            if measuring {
+                                ProgressView(R20UIStrings.text("正在计算…", "Calculating…"))
+                            } else {
+                                Text(size ?? R20UIStrings.text("无法计算", "Unavailable"))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .font(.subheadline)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Divider()
+                VStack(spacing: 10) {
+                    CompatRoleButton(.destructive) { finish(true) } label: {
+                        Text(size.map { R20UIStrings.text("删除（\($0)）", "Delete (\($0))") } ?? AppLocalized("Delete"))
+                            .font(.body.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(Compat14BorderedProminentButtonStyle())
+                    .compatTint(.red)
+                    .disabled(measuring)
+                    Button { finish(false) } label: {
+                        Text(AppLocalized("Cancel"))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(Compat14BorderedButtonStyle())
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+            }
+            .navigationTitle(R20UIStrings.text("确认删除", "Confirm Deletion"))
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .task(id: id) {
+            let bytes = await withTaskGroup(of: Int64?.self) { group -> Int64? in
+                group.addTask(priority: .utility) { [id] in Self.measure(id) }
+                return await group.next() ?? nil
+            }
+            guard !Task.isCancelled else { return }
+            size = bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+            measuring = false
+        }
+    }
+
+    // Only file metadata under this private root. No lease, database or ordinary-store lookup.
+    private nonisolated static func measure(_ id: String) -> Int64? {
+        guard R20StoragePaths.canonicalID(id) != nil else { return nil }
+        let base = R20EphemeralStore.shared.baseURL
+        let roots = base.appendingPathComponent(R20StoragePaths.rootsFolderName, isDirectory: true)
+        let root = roots.appendingPathComponent(id, isDirectory: true)
+        guard !R20StoragePaths.isSymbolicLink(base), !R20StoragePaths.isSymbolicLink(roots),
+              !R20StoragePaths.isSymbolicLink(root), R20StoragePaths.isDescendant(root, of: roots),
+              (try? root.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { return nil }
+
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var failed = false
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+            errorHandler: { _, _ in failed = true; return false }) else { return nil }
+        var total: Int64 = 0
+        for case let url as URL in files {
+            guard !Task.isCancelled, let values = try? url.resourceValues(forKeys: keys) else { return nil }
+            if values.isSymbolicLink == true { files.skipDescendants(); continue }
+            guard values.isRegularFile == true else { continue }
+            guard let bytes = values.fileSize else { return nil }
+            total += Int64(bytes)
+        }
+        return failed ? nil : total
     }
 }

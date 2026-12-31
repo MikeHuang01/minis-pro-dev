@@ -220,6 +220,7 @@ extension AIChatViewModel {
                     await store.r20ClearMessagesChecked(sessionId: handle.id, handle: fenced)
                 }
                 guard committed, r20SessionHandle.id == handle.id, r20SessionHandle.domain == handle.domain else { return false }
+                NotificationCenter.default.post(name: .r24PrivateLineChanged, object: handle.id)
                 r20ResetVolatilePresentation()
                 r20InvalidateFrozenPromptForPolicy()
                 return true

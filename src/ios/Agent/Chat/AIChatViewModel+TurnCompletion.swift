@@ -294,6 +294,14 @@ extension AIChatViewModel {
             if !hasNonEmptyText, !hasAnyToolUse, prevCommittedBlockCount == 0 {
                 logger.info("⏹️[StopDiag] Case0 REMOVING thinking-only placeholder at idx=\(candidateIdx) blocks=\(last.blocks.count) (no text, no tool_use, prevCommitted=0)")
                 messages.remove(at: candidateIdx)
+                // Explicit Continue only. Do not duplicate the user turn,
+                // replay queued/tool work or bypass private write leases.
+                if candidateIdx == messages.count, messages.last?.role == .user,
+                   r20CanUseGenericTools, !isHelper, remoteDeviceId == nil,
+                   promptQueue.isEmpty, let tail = agentHistory.last,
+                   tail.dbMessageId != nil, Self.isUserBubbleEntry(tail) {
+                    canResume = true
+                }
                 dumpCandidateState("cleanup-EXIT-case0")
                 return
             }

@@ -6,6 +6,41 @@ import XCTest
 /// R20 storage contracts against real SQLite and real temporary directories.
 /// Faults are injected through real constraints/hooks, not a mocked database.
 final class R20StorageTests: XCTestCase {
+    @MainActor
+    func testStopBeforeFirstTokenLeavesOrdinaryUserTurnResumable() {
+        let vm = AIChatViewModel()
+        vm.messages = [ChatMessage(role: .user, content: "question"), ChatMessage(role: .assistant, content: "")]
+        var user = AgentMessage(role: .user, parts: [.text("question")])
+        user.dbMessageId = "committed-row"
+        vm.agentHistory = [user]
+        vm.userDidCancel = true
+        vm.handleUserCancelledCleanup()
+        XCTAssertTrue(vm.canResume)
+        XCTAssertEqual(vm.messages.count, 1)
+        XCTAssertEqual(vm.agentHistory.count, 1)
+        XCTAssertFalse(vm.isProcessing)
+    }
+
+    @MainActor
+    func testShellClampPreservesUnicodeAndCountsCRLF() {
+        XCTAssertEqual(AIChatViewModel.clampToolOutput("中文\r\n"), "中文\r\n")
+        let text = "头" + String(repeating: "🚀\r\n", count: 10000) + "尾"
+        let shown = AIChatViewModel.clampToolOutput(text)
+        XCTAssertLessThanOrEqual(shown.count, 15000)
+        XCTAssertTrue(shown.hasPrefix("头"))
+        XCTAssertTrue(shown.contains("尾\n\n[OUTPUT TRUNCATED]"))
+        XCTAssertTrue(shown.contains("10001 lines total"))
+    }
+
+    func testLogsCleanupReportsOnlyNetBytesFreed() {
+        let before: Int64 = 100 + 20
+        for (after, expected): (Int64, Int64) in [(10 + 60, 50), (10 + 110, 0), (10 + 130, 0)] {
+            let result = LogsCleanupResult(beforeBytes: before, afterBytes: after,
+                                           failedLogs: 0, failedCacheDirs: 0, errorDetail: nil)
+            XCTAssertEqual(result.freedBytes, expected)
+        }
+    }
+
     private var root: URL!
     private let fm = FileManager.default
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -462,6 +497,8 @@ final class R20StorageTests: XCTestCase {
         XCTAssertTrue(opened)
         let empty = await service.activeSessionMetadata()
         XCTAssertTrue(empty.isEmpty)
+        let missingLine = await service.authority.sidebarPreview(id: id)
+        XCTAssertNil(missingLine)
         vm.r20AbortSendPreparation()
         vm.messages.removeAll()
         let retry = vm.r20DraftIdentity
@@ -547,6 +584,8 @@ final class R20StorageTests: XCTestCase {
         XCTAssertTrue(ordinaryRows.isEmpty)
         let purged = await vm.r20BurnNow()
         XCTAssertTrue(purged)
+        let erasedLine = await R20EphemeralStore.shared.authority.sidebarPreview(id: id)
+        XCTAssertNil(erasedLine)
         let stale = await resolve()
         XCTAssertNil(stale)
     }
@@ -584,6 +623,9 @@ final class R20StorageTests: XCTestCase {
             let page = try await service.loadMessages(for: handle, page: .init(limit: 10, direction: .forward))
             XCTAssertEqual(page.messages.count, turn)
             XCTAssertEqual(page.messages.last?.id, rowID)
+            let line = await service.authority.sidebarPreview(id: id)
+            XCTAssertEqual(line?.line, text)
+            XCTAssertEqual(line?.owner, handle)
             await vm.r20SettleEphemeralAfterTurn()
             let metadata = await service.activeSessionMetadata()
             XCTAssertEqual(metadata.first(where: { $0.rootID == id })?.state, .idle)

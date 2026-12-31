@@ -74,6 +74,7 @@ extension AIChatViewModel {
                 guard let self, self.r20BurnRecord?.handle == handle,
                       self.isProcessing == false, let authoritative = stored.expiresAt else { return }
                 self.r20BurnDeadline = authoritative
+                NotificationCenter.default.post(name: .r24PrivateLineChanged, object: handle.id)
                 self.r20BurnRecord?.expiresAt = authoritative
                 self.r20BurnRecord?.state = .idle
                 self.r20BurnRecord?.idleSince = updated.idleSince
@@ -364,6 +365,7 @@ extension AIChatViewModel {
         r20BurnDeadline = nil
         r20PolicyNotice = AppLocalized("This conversation is being deleted from this device.")
         let next = SessionGenerationStore.shared.advance(domain: .ephemeral, id: handle.id)
+        NotificationCenter.default.post(name: .r24PrivateLineChanged, object: handle.id)
         resetStreamingDisplayState(reason: "burn", sessionHandle: handle)
         idleSummaryTask?.cancel()
         compactTask?.cancel()
@@ -477,6 +479,7 @@ extension AIChatViewModel {
             guard self.r20SessionHandle == handle, let deadline = settled.expiresAt else { return }
             guard self.r20BurnRecord?.handle == handle else { return }
             self.r20BurnDeadline = deadline
+            NotificationCenter.default.post(name: .r24PrivateLineChanged, object: handle.id)
             self.r20BurnRecord?.expiresAt = deadline
             self.r20BurnRecord?.state = .idle
             self.r20BurnRecord?.idleSince = now
@@ -489,6 +492,7 @@ extension AIChatViewModel {
 }
 
 extension Notification.Name {
+    static let r24PrivateLineChanged = Notification.Name("com.openminis.privateLineChanged")
     static let r22TemporarySessionCreated = Notification.Name("com.openminis.r22.temporaryCreated")
     static let r22DidKeepChat = Notification.Name("com.openminis.r22.didKeepChat")
     static let r20EphemeralSessionDidPurge = Notification.Name("com.openminis.r20.ephemeralPurged")

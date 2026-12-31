@@ -271,11 +271,15 @@ func selectRows(_ sql: String) -> [[String?]] {
 
 // A database as the previous build left it: CREATE + the caption ALTER only.
 exec(createSQL)
-exec("ALTER TABLE config_audit ADD COLUMN caption TEXT")
 check("legacy row inserted by the OLD insert", insert(oldInsert, id: "legacy", readable: nil))
-// This build's migration, twice (the second run must be a harmless no-op).
-for sql in alterSQL { exec(sql) }
-for sql in alterSQL { exec(sql) }
+check("migration inspects schema before altering", auditSrc.contains("PRAGMA table_info(config_audit)")
+      && auditSrc.contains("if !columns.contains(\"caption\")") && auditSrc.contains("if !columns.contains(\"readable\")"))
+for pass in 0...1 {
+    let names = Set(selectRows("PRAGMA table_info(config_audit)").compactMap { $0[1] })
+    let missing = alterSQL.filter { !names.contains(String($0.split(separator: " ").dropLast().last!)) }
+    check("only add missing audit columns", missing.count == (pass == 0 ? 1 : 0))
+    for sql in missing { check("migration succeeded", exec(sql)) }
+}
 let afterMigrate = selectRows(selectSQL)
 check("after migrating, the legacy row is still there", afterMigrate.count == 1 && afterMigrate.first?.first == "legacy")
 check("…with readable = NULL (UI shows raw diff + 'predates' note)", afterMigrate.first?.last.flatMap { $0 } == nil)

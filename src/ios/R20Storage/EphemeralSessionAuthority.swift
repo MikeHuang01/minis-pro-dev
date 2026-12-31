@@ -657,6 +657,33 @@ actor EphemeralSessionAuthority {
     // A first write can still fail after the deadline index has been created.
     private var visibleRoots: [String: Date] = [:]
 
+    struct SidebarPreview: Sendable {
+        let id: String
+        let line: String
+        let deadline: Date
+        let owner: SessionHandle
+    }
+
+    /// Actor-serialized with expiry/deletion; no lease creation, deadline
+    /// change, ordinary database access or plaintext cache.
+    func sidebarPreview(id: String) -> SidebarPreview? {
+        guard !Task.isCancelled, R20StoragePaths.canonicalID(id) != nil,
+              let record = try? readRecord(id), record.phase == .active,
+              record.state != .closing, record.state != .purged,
+              let deadline = record.expiresAt, deadline > now() else { return nil }
+        let lifecycle = SessionHandle(domain: .ephemeral, id: id, generation: record.generation)
+        let owner = SessionGenerationStore.shared.current(domain: .ephemeral, id: id)
+        guard owner.generation <= record.writeGeneration,
+              let root = try? authorize(lifecycle).rootURL, !R20StoragePaths.isSymbolicLink(root) else { return nil }
+        let url = root.appendingPathComponent("minis.db")
+        guard !R20StoragePaths.isSymbolicLink(url), R20StoragePaths.isDescendant(url, of: root),
+              let db = try? R20ReadOnlyDatabase(fileURL: url) else { return nil }
+        defer { db.close() }
+        guard let line = try? db.sidebarLine(sessionID: id), !Task.isCancelled,
+              deadline > now(), SessionGenerationStore.shared.isCurrent(owner) else { return nil }
+        return SidebarPreview(id: id, line: line, deadline: deadline, owner: owner)
+    }
+
     func sidebarRecords(at suppliedNow: Date? = nil) throws -> [R20EphemeralRecord] {
         let records = try activeRecords(at: suppliedNow)
         var confirmed: [String: Date] = [:]

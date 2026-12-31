@@ -215,7 +215,7 @@ enum SkillSnapshotWorker {
             for entry in entries.prefix(maxOrphanScan) {
                 guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
                 let id = entry.lastPathComponent
-                if knownIds.contains(id) { continue }
+                if id.hasPrefix(".pending-removal-") || knownIds.contains(id) { continue }
                 guard let content = SkillStore.readSkillContent(in: entry), !content.isEmpty else { continue }
                 orphans.append(SkillOrphanCandidate(id: id, content: content))
             }
@@ -475,21 +475,19 @@ final class SkillStore: ObservableObject {
         sqlite3_step(stmt)
     }
 
-    private func dbDeleteSkill(id: String) {
-        let sql = "DELETE FROM skills WHERE id = ?"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, Self.SQLITE_TRANSIENT_DB)
-        sqlite3_step(stmt)
-
-        // Also clean session overrides
-        let sql2 = "DELETE FROM session_skill_overrides WHERE skill_id = ?"
-        var stmt2: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql2, -1, &stmt2, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt2) }
-        sqlite3_bind_text(stmt2, 1, (id as NSString).utf8String, -1, Self.SQLITE_TRANSIENT_DB)
-        sqlite3_step(stmt2)
+    @discardableResult
+    private func dbDeleteSkill(id: String) -> Bool {
+        guard let db else { return false }
+        func execute(_ sql: String) -> Bool {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
+            return sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, Self.SQLITE_TRANSIENT_DB) == SQLITE_OK
+                && sqlite3_step(stmt) == SQLITE_DONE
+        }
+        guard execute("DELETE FROM skills WHERE id = ?") else { return false }
+        let deleted = sqlite3_changes(db) == 1
+        return execute("DELETE FROM session_skill_overrides WHERE skill_id = ?") && deleted
     }
 
     private func dbSetSessionOverride(sessionId: String, skillId: String, enabled: Bool) {
@@ -1428,15 +1426,54 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         }
     }
 
-    func deleteSkill(_ skillId: String) {
+    func deleteSkill(_ target: Skill) throws {
+        let skillId = target.id
+        guard !skillId.isEmpty, skillId != ".", skillId != "..",
+              !skillId.contains("/"), !skillId.contains("\0"),
+              skills.first(where: { $0.id == skillId }) == target else {
+            throw SkillError.staleDeletion
+        }
+
+        // Detect SQL failures before touching disk. Keep the persistent copy
+        // until the (optional) rootfs mirror has been removed successfully.
+        guard let db, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            throw SkillError.deleteFailed
+        }
+        var staged: [(original: URL, held: URL)] = []
+        do {
+            guard dbDeleteSkill(id: skillId) else { throw SkillError.deleteFailed }
+            for root in [rootfsSkillsDir, skillsDir] {
+                let directory = root.appendingPathComponent(skillId)
+                do {
+                    _ = try fm.attributesOfItem(atPath: directory.path)
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    continue
+                }
+                let held = root.appendingPathComponent(".pending-removal-" + UUID().uuidString)
+                try fm.moveItem(at: directory, to: held)
+                staged.append((directory, held))
+            }
+            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+                throw SkillError.deleteFailed
+            }
+        } catch {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            for item in staged.reversed() {
+                try fm.moveItem(at: item.held, to: item.original)
+            }
+            throw error
+        }
+        // Recursive removal must not block a settings transition. The unique
+        // holding name cannot refer to a newly reinstalled skill.
+        let discarded = staged.map(\.held)
+        Task.detached(priority: .utility) {
+            for url in discarded {
+                do { try FileManager.default.removeItem(at: url) }
+                catch { NSLog("[Skills] Could not reclaim a retired directory") }
+            }
+        }
+        listGeneration &+= 1 // Discard any pre-delete snapshot still in flight.
         skills.removeAll { $0.id == skillId }
-        dbDeleteSkill(id: skillId)
-
-        let skillDir = skillsDir.appendingPathComponent(skillId)
-        try? fm.removeItem(at: skillDir)
-
-        let rootfsDir = rootfsSkillsDir.appendingPathComponent(skillId)
-        try? fm.removeItem(at: rootfsDir)
 
         // Propagate the deletion to peer devices. Earlier builds
         // intentionally suppressed this so accidental local removals
@@ -2534,6 +2571,8 @@ enum SkillError: LocalizedError {
     case invalidContent
     case noSkillMDInArchive
     case invalidArchive
+    case staleDeletion
+    case deleteFailed
 
     var errorDescription: String? {
         switch self {
@@ -2542,6 +2581,8 @@ enum SkillError: LocalizedError {
         case .invalidContent: return "The downloaded file is empty or not valid text."
         case .noSkillMDInArchive: return "No SKILL.md found in the archive."
         case .invalidArchive: return "Could not read the archive file."
+        case .staleDeletion: return R20UIStrings.text("技能已变化，请重新确认。", "Skill changed. Please confirm again.")
+        case .deleteFailed: return R20UIStrings.text("无法删除技能。", "Could not delete skill.")
         }
     }
 }

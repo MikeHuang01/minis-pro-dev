@@ -29,6 +29,15 @@ struct BrowserManagementView: View {
             .sorted { $0.domain < $1.domain }
     }
 
+    private var clearWebsiteDataTitle: String {
+        R20UIStrings.text("清除 Cookie 和网站数据", "Clear cookies and website data")
+    }
+
+    private var clearWebsiteDataMessage: String {
+        AppLocalized("This will remove all cookies and website data from the Minis Pro browser.")
+            + " " + AppLocalized("Clearing cookies will sign you out of all websites in the Minis Pro browser.")
+    }
+
     var body: some View {
         List {
             userAgentSection
@@ -45,11 +54,11 @@ struct BrowserManagementView: View {
                 Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
             }
         }
-        .compatConfirmationDialog(AppLocalized("Clear All Cookies?"), isPresented: $showClearConfirm, titleVisibility: .visible,
-            message: AppLocalized("This will remove all cookies and website data from the Minis Pro browser.")) {
+        .compatConfirmationDialog(clearWebsiteDataTitle, isPresented: $showClearConfirm, titleVisibility: .visible,
+            message: clearWebsiteDataMessage) {
 
             CompatAlertAction(AppLocalized("Clear All"), role: .destructive) {
-                clearAllCookies()
+                clearAllWebsiteData()
 
             }
         }
@@ -406,17 +415,17 @@ struct BrowserManagementView: View {
                     .foregroundColor(.secondary)
             }
 
+            // WebKit can retain local storage and caches without any cookies.
             Button {
                 showClearConfirm = true
             } label: {
-                Label(LKey("Clear All Cookies"), systemImage: CompatSymbol.resolve("trash"))
+                Label(clearWebsiteDataTitle, systemImage: CompatSymbol.resolve("trash"))
             }
             .foregroundColor(.red)
-            .disabled(cookieCount == 0)
         } header: {
             Text(AppLocalized("Cookies & Data"))
         } footer: {
-            Text(AppLocalized("Clearing cookies will sign you out of all websites in the Minis Pro browser."))
+            Text(clearWebsiteDataMessage)
         }
     }
 
@@ -468,7 +477,7 @@ struct BrowserManagementView: View {
         cookieCount = all.count
     }
 
-    private func clearAllCookies() {
+    private func clearAllWebsiteData() {
         let dataStore = WKWebsiteDataStore.default()
         let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
         dataStore.removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {

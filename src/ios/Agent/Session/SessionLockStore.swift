@@ -122,6 +122,12 @@ final class SessionLockStore: ObservableObject {
         lockedSessionIds.contains(sessionId)
     }
 
+    /// One-shot expiry for a visible private preview; never extends the unlock.
+    func previewUnlockDeadline(_ id: String) -> Date? {
+        guard isLocked(id), idleTimeoutSeconds > 0 else { return nil }
+        return unlockedAt[id]?.addingTimeInterval(TimeInterval(idleTimeoutSeconds))
+    }
+
     /// True when the user has unlocked this session AND the idle timeout
     /// has not yet elapsed. A locked session that has never been unlocked
     /// in this app run reports `false`. Used by the chat screen to decide

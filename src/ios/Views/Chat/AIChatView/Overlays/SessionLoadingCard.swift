@@ -14,7 +14,6 @@ import Combine
 import GameController
 import PhotosUI
 import QuickLook
-import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -29,6 +28,8 @@ import WebKit
 struct LoadingDotsView: View {
     var dotSize: CGFloat = 10
     var color: Color = .accentColor
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var animating = false
 
     var body: some View {
@@ -39,13 +40,16 @@ struct LoadingDotsView: View {
                     .frame(width: dotSize, height: dotSize)
                     .scaleEffect(animating ? 1.0 : 0.55)
                     .opacity(animating ? 0.95 : 0.3)
-                    .animation(.easeInOut(duration: 0.5)
+                    .animation(animating ? .easeInOut(duration: 0.5)
                             .repeatForever(autoreverses: true)
-                            .delay(Double(i) * 0.16),
+                            .delay(Double(i) * 0.16) : nil,
                             value: animating)
             }
         }
-        .onAppear { animating = true }
+        .onAppear { animating = phase == .active && !reduceMotion }
+        .onChange(of: phase) { animating = $0 == .active && !reduceMotion }
+        .onChange(of: reduceMotion) { animating = phase == .active && !$0 }
+        .onDisappear { animating = false }
     }
 }
 

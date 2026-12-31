@@ -137,6 +137,7 @@ struct SessionSplitRow: View {
             matchSnippet: matchSnippet
         )
         .equatable()
+        .environment(\.privateRowID, session.source == "r20Ephemeral" ? menuSid : nil)
         .compatDraggableText(session.id)
         .compatOverlay {
             if isRegeneratingTitle {

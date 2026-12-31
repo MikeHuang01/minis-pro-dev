@@ -103,6 +103,77 @@ struct FolderComposedIcon: View {
     }
 }
 
+private struct PrivateRowIDKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+extension EnvironmentValues {
+    var privateRowID: String? {
+        get { self[PrivateRowIDKey.self] }
+        set { self[PrivateRowIDKey.self] = newValue }
+    }
+}
+
+/// Plaintext lives only in this visible row, never in the shared list,
+/// search snippets, ordinary storage, notifications or drag payloads.
+private struct PrivateSidebarLine: View {
+    let id: String
+    let updated: Date
+    let busy: Bool
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var lock = SessionLockStore.shared
+    @State private var snapshot: EphemeralSessionAuthority.SidebarPreview?
+    @State private var revision: UInt64 = 0
+
+    private struct Request: Equatable {
+        let id: String
+        let updated: Date
+        let busy: Bool
+        let revision: UInt64
+        let unlockEnd: Date?
+    }
+
+    private var allowed: Bool {
+        phase == .active && !lock.appIsLocked && !lock.showPrivacyScreen && lock.isCurrentlyUnlocked(id)
+    }
+
+    private var subtitle: String {
+        if allowed, let snapshot, snapshot.id == id, snapshot.deadline > Date(),
+           SessionGenerationStore.shared.isCurrent(snapshot.owner) { return snapshot.line }
+        return R20UIStrings.text("临时会话", "Temporary chat")
+    }
+
+    var body: some View {
+        let key = allowed ? Request(id: id, updated: updated, busy: busy, revision: revision,
+                                    unlockEnd: lock.previewUnlockDeadline(id)) : nil
+        Text(verbatim: subtitle)
+            .privacySensitive()
+            .task(id: key) { @MainActor in
+                guard let key else { snapshot = nil; return }
+                let result = await R20EphemeralStore.shared.authority.sidebarPreview(id: key.id)
+                guard !Task.isCancelled, allowed, revision == key.revision else { return }
+                snapshot = result
+                guard let result else { return }
+                let end = min(key.unlockEnd ?? result.deadline, result.deadline)
+                let seconds = max(0, min(31_536_000, end.timeIntervalSinceNow))
+                do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) } catch { return }
+                guard !Task.isCancelled else { return }
+                snapshot = nil
+                revision &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .r24PrivateLineChanged)) { note in
+                if note.object as? String == id { snapshot = nil; revision &+= 1 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                snapshot = nil
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                snapshot = nil; revision &+= 1
+            }
+            .onDisappear { snapshot = nil }
+    }
+}
+
 struct SessionRow: View, Equatable {
     // [T-ios-session-list-equatable-jank] Custom Equatable so `.equatable()` at
     // the call site gates parent-driven re-evaluation on a CHEAP compare of just
@@ -145,6 +216,7 @@ struct SessionRow: View, Equatable {
     /// ForEach identity — no cell rebuild / scroll jump). When nil (e.g. the
     /// bare `SessionRow(session:)` call site) we fall back to reading the
     /// observed trackers directly. [T-ios-ipad-sidebar-running-indicator-stale]
+    @Environment(\.privateRowID) private var realPrivateID
     var isActiveOverride: Bool? = nil
     var isSuspendedOverride: Bool? = nil
     @ObservedObject private var activityTracker = SessionActivityTracker.shared
@@ -279,7 +351,14 @@ struct SessionRow: View, Equatable {
                 )
                 .lineLimit(1)
 
-                if session.source != "r20Ephemeral", let snippet = matchSnippet, !snippet.isEmpty {
+                if session.source == "r20Ephemeral" {
+                    if highlightQuery == nil && !isVisuallyLocked {
+                        PrivateSidebarLine(id: realPrivateID ?? session.id, updated: session.updatedAt, busy: isActive)
+                            .font(.system(size: fontSettings.scaledApp(14)))
+                            .foregroundColor(Color(UIColor.secondaryLabel))
+                            .lineLimit(1)
+                    }
+                } else if let snippet = matchSnippet, !snippet.isEmpty {
                     // During active search, prefer the body-match snippet over
                     // the generic lastMessage preview so the user can see WHY
                     // this session matched. Mirrors Android SessionListScreen
@@ -326,6 +405,13 @@ struct SessionRow: View, Equatable {
                     Image(systemName: CompatSymbol.resolve("lock.fill"))
                         .font(.system(size: 10))
                         .foregroundColor(Color(UIColor.tertiaryLabel))
+                } else if session.source == "r20Ephemeral" {
+                    Image(systemName: "flame.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 15, height: 15)
+                        .background(Circle().fill(LinearGradient(colors: [.orange, .red], startPoint: .topLeading, endPoint: .bottomTrailing)))
+                        .accessibilityLabel(Text(R20UIStrings.burnTitle))
                 } else if session.isPinned {
                     Image(systemName: CompatSymbol.resolve("pin.fill"))
                         .font(.system(size: 10))
@@ -435,7 +521,8 @@ struct SessionRow: View, Equatable {
 
 
     private var categoryIcon: (systemName: String, color: Color) {
-        sessionCategoryIcon(for: session.category)
+        if session.source == "r20Ephemeral" { return ("bubble.left.fill", .blue) }
+        return sessionCategoryIcon(for: session.category)
     }
 
     @ViewBuilder

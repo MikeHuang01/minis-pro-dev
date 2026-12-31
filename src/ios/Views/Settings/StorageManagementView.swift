@@ -67,7 +67,7 @@ struct StorageCleanupPreview: Equatable {
 struct LogsCleanupResult: Equatable {
     var beforeBytes: Int64
     var afterBytes: Int64
-    var freedBytes: Int64
+    var freedBytes: Int64 { max(0, beforeBytes - afterBytes) }
     var failedLogs: Int
     var failedCacheDirs: Int
     var errorDetail: String?
@@ -551,7 +551,7 @@ class StorageManagementViewModel: ObservableObject {
     @discardableResult
     func clearLogsAndCaches() async -> LogsCleanupResult {
         guard !isClearingLogsAndCaches else {
-            return LogsCleanupResult(beforeBytes: 0, afterBytes: 0, freedBytes: 0,
+            return LogsCleanupResult(beforeBytes: 0, afterBytes: 0,
                                      failedLogs: 0, failedCacheDirs: 0, errorDetail: nil)
         }
         isClearingLogsAndCaches = true
@@ -584,16 +584,13 @@ class StorageManagementViewModel: ObservableObject {
         let failedLogs = logTargets.reduce(0) { partial, url in
             FileManager.default.fileExists(atPath: url.path) ? partial + 1 : partial
         }
-        let logsFreed = max(0, before.logs - after.logs)
-        let cachesFreed = max(0, before.caches - after.caches)
         let result = LogsCleanupResult(
             beforeBytes: before.logs + before.caches,
             afterBytes: after.logs + after.caches,
-            freedBytes: logsFreed + cachesFreed,
             failedLogs: failedLogs,
             failedCacheDirs: cacheOutcome.failed,
             errorDetail: cacheOutcome.errorDetail)
-        storageLogger.info("📦 [Storage] logs & caches clean-up: freed \(logsFreed) log + \(cachesFreed) cache bytes (before \(result.beforeBytes), after \(result.afterBytes)), failed logs \(failedLogs), failed cache dirs \(cacheOutcome.failed)")
+        storageLogger.info("📦 [Storage] logs & caches clean-up: freed \(result.freedBytes) net bytes (before \(result.beforeBytes), after \(result.afterBytes)), failed logs \(failedLogs), failed cache dirs \(cacheOutcome.failed)")
         load()
         return result
     }

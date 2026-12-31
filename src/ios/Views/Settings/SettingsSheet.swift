@@ -81,6 +81,13 @@ final class SettingsTapSource: ObservableObject {
     var measuredFirstAppearance = false
     enum Repair: Equatable { case ignore, rebind, replace }
 
+    // initiallyInteractive stays true after the finger lifts. UIKit may
+    // refuse a late completion registration while retiring the coordinator.
+    static func needsLateInteractionCheck(registered: Bool, initiallyInteractive: Bool,
+                                          isInteractive: Bool, cancelled: Bool) -> Bool {
+        !registered && initiallyInteractive && !isInteractive && !cancelled
+    }
+
     @MainActor private var navigationController: UINavigationController? {
         var responder: UIResponder? = marker
         while let current = responder {
@@ -224,6 +231,18 @@ struct SettingsSheet: View {
     /// must not wedge Settings shut forever; past this window the flag is
     /// treated as stale and the next open is allowed through.
     nonisolated(unsafe) private static var presentationArmedAt: TimeInterval = 0
+    nonisolated(unsafe) private static var lastDismissal: TimeInterval = -.infinity
+
+    // The home gear can receive the tail of a dismissing gesture. Only
+    // suppress that echo, never an explicit deep link or language restore.
+    static func acceptsGearTap(elapsedSinceDismissal: TimeInterval) -> Bool {
+        elapsedSinceDismissal >= 0.22
+    }
+
+    static func beginGearPresentation() -> Bool {
+        guard acceptsGearTap(elapsedSinceDismissal: ProcessInfo.processInfo.systemUptime - lastDismissal) else { return false }
+        return beginPresentation()
+    }
 
     /// Ask for Settings without cycling an already-presented sheet.
     ///
@@ -249,6 +268,7 @@ struct SettingsSheet: View {
     /// and a quick reopen racing the dismissal transition.
     static func endPresentation() {
         presentationInFlight = false
+        if visibleOwner != nil || presentationArmedAt > 0 { lastDismissal = ProcessInfo.processInfo.systemUptime }
         visibleOwner?.tapGeneration &+= 1
         visibleOwner = nil
         presentationArmedAt = 0
@@ -530,7 +550,24 @@ struct SettingsSheet: View {
                             source: SettingsTapSource) {
         let owner = rootSource
         owner.tapGeneration &+= 1
-        guard !hasPendingSettingsRoute else { return }
+        // A legacy route can arrive while the root is already visible.
+        // Consume it here as well as onAppear; a stale flag must not block
+        // every subsequent row until the sheet is recreated.
+        if hasPendingSettingsRoute {
+            guard source.confirmsVisiblePage(path) else { return }
+            if deepLink.pendingSettingsTarget != nil { applyPendingDeepLink(); return }
+            if deepLink.showEnvironmentVariables {
+                deepLink.showEnvironmentVariables = false
+                appendSettingsDestination(.environments)
+                return
+            }
+            if deepLink.showPermissions {
+                deepLink.showPermissions = false
+                appendSettingsDestination(.permissions)
+                return
+            }
+            UserDefaults.standard.removeObject(forKey: "pendingSettingsReopen")
+        }
         guard let coordinator = source.transition, let marker = source.marker else {
             commitTap(destination, from: path, source: source)
             return
@@ -555,8 +592,13 @@ struct SettingsSheet: View {
             // UIKit clears transitionCoordinator after the completion returns.
             DispatchQueue.main.async { finish() }
         }
-        if !registered && !coordinator.initiallyInteractive && !coordinator.isCancelled {
-            // A completed noninteractive transition may reject registration.
+        let missedAnimation = !registered && !coordinator.initiallyInteractive && !coordinator.isCancelled
+        if missedAnimation || SettingsTapSource.needsLateInteractionCheck(
+            registered: registered, initiallyInteractive: coordinator.initiallyInteractive,
+            isInteractive: coordinator.isInteractive, cancelled: coordinator.isCancelled
+        ) {
+            // A completed transition may reject registration. In the settling
+            // phase finish() still requires the coordinator to have cleared.
             // Recheck once; neither poll nor force-pop a covered page.
             DispatchQueue.main.async { finish() }
         }

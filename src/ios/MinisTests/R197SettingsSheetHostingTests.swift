@@ -59,6 +59,24 @@ final class R197SettingsSheetHostingTests: XCTestCase {
         XCTAssertFalse(slot.handoff())
     }
 
+    func testGearDoesNotReopenDuringDismissalEcho() {
+        XCTAssertFalse(SettingsSheet.acceptsGearTap(elapsedSinceDismissal: 0.010))
+        XCTAssertTrue(SettingsSheet.acceptsGearTap(elapsedSinceDismissal: 0.3))
+        XCTAssertTrue(SettingsSheet.acceptsGearTap(elapsedSinceDismissal: .infinity))
+    }
+
+    func testLateInteractiveTapOnlyRechecksAfterReleaseWithoutCancellation() {
+        func recheck(registered: Bool = false, dragging: Bool = false, cancelled: Bool = false) -> Bool {
+            SettingsTapSource.needsLateInteractionCheck(
+                registered: registered, initiallyInteractive: true,
+                isInteractive: dragging, cancelled: cancelled)
+        }
+        XCTAssertTrue(recheck())
+        XCTAssertFalse(recheck(registered: true))
+        XCTAssertFalse(recheck(dragging: true))
+        XCTAssertFalse(recheck(cancelled: true))
+    }
+
     func testSettingsStalePathRecoveryRequiresAnIdleVisibleSource() {
         final class RouteBackedPage: UIViewController {
             let route: SettingsDestination?

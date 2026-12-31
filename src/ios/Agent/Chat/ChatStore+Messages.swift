@@ -196,6 +196,12 @@ extension ChatStore {
             for sessionId in outcome.notifySessions {
                 NotificationCenter.default.post(name: .sessionDidUpdate, object: sessionId)
             }
+        } else {
+            for id in outcome.changedSessions {
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: .r24PrivateLineChanged, object: id)
+                }
+            }
         }
     }
 

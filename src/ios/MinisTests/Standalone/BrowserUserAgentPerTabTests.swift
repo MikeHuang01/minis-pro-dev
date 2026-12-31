@@ -64,6 +64,13 @@ let actions = source("Agent/BrowserUse/BrowserUseActions.swift")
 let manager = source("Agent/BrowserUse/BrowserUseManager.swift")
 let sheet = source("Agent/BrowserUse/BrowserSheetView.swift")
 let settingsView = source("Agent/BrowserUse/BrowserManagementView.swift")
+check("Browser settings: website data can be cleared even without cookies",
+      !settingsView.contains(".disabled(cookieCount") && settingsView.contains("showClearConfirm = true")
+      && settingsView.contains("Label(clearWebsiteDataTitle,")
+      && settingsView.contains(".compatConfirmationDialog(clearWebsiteDataTitle,")
+      && settingsView.contains("role: .destructive) {\n                clearAllWebsiteData()")
+      && settingsView.contains("WKWebsiteDataStore.allWebsiteDataTypes()")
+      && settingsView.contains("CookieBackupStore.shared.forgetAll()"))
 let config = source("Shared/Config/ConfigRegistry+Builtins.swift")
 
 // MARK: - 1. Run the shipping code

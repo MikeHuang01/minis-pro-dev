@@ -213,6 +213,14 @@ struct TokenUsageSheet: View {
                             icon: "timer")
                 }
 
+                if vm.r20CanUseGenericTools, let id = vm.sessionId, !id.isEmpty {
+                    Section {
+                        R25SessionBudgetRow(sessionID: id)
+                        if let hint = vm.r25LimitHint, hint.sessionID == id, hint.entryID == currentEntry?.id {
+                            R25LimitPrompt(hint: hint) { vm.r25LimitHint = nil }
+                        }
+                    }
+                }
                 Section(header: Text(LKey("Agent Loop"))) {
                     StatRow(label: LKey("Estimated interactions"), value: "\(s.loopCount)", icon: "repeat")
                     Text(LKey("Estimate based on assistant messages and tool blocks; not provider request count."))

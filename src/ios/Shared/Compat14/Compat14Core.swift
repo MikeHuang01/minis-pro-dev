@@ -506,6 +506,15 @@ final class Compat14BytesLoader: NSObject, URLSessionDataDelegate, @unchecked Se
 
     // MARK: URLSessionDataDelegate
 
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest next: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        // Never forward a subscription credential or conversation across a redirect.
+        let host = request.url?.host?.lowercased()
+        let pinned = host == "copilot.tencent.com" || host == "www.workbuddy.ai"
+        completionHandler(pinned ? nil : next)
+    }
+
     func urlSession(_ session: URLSession,
                     dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,

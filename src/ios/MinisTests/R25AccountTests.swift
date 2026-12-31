@@ -1,0 +1,172 @@
+import Security
+import XCTest
+@testable import Minis
+
+final class R25AccountTests: XCTestCase {
+    func testStableIdentitySeparatesRegionsAndNormalizesUID() {
+        let composed = R25Account(region: .cn, uid: "ué", label: "Personal", accessToken: "synthetic-cn-token", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        let decomposed = R25Account(region: .cn, uid: "ué", label: "Personal", accessToken: "different", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        let global = R25Account(region: .global, uid: "ué", label: "Personal", accessToken: "synthetic-global-token", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        XCTAssertEqual(composed.id, decomposed.id)
+        XCTAssertNotEqual(composed.id, global.id)
+        XCTAssertFalse(composed.id.contains(composed.uid))
+    }
+
+    func testMigrationShapesPreserveRegionAndMillisecondsAndDeduplicate() throws {
+        let data = Data("""
+        { "accounts": [
+          {"uid":"fictional-7","nickname":"Fake User","domain":"www.codebuddy.cn","access_token":"synthetic-first","refresh_token":"synthetic-refresh","expiresAt":1893456000000,"refreshExpiresAt":1893542400000},
+          {"uid":"fictional-7","nickname":"Updated Fake","domain":"www.codebuddy.cn","access_token":"synthetic-updated","expiresAt":1893459600000},
+          {"uid":"fictional-7","nickname":"Other Region","domain":"codebuddy.ai","access_token":"synthetic-global"},
+          {"uid":"no-token","domain":"workbuddy.ai"},
+          {"uid":"unknown-host","domain":"not-a-workbuddy.example","access_token":"synthetic-other"}
+        ] }
+        """.utf8)
+        let inspected = try R25Transfer.inspectImport(data)
+        XCTAssertEqual(inspected.accounts.count, 2)
+        XCTAssertEqual(inspected.duplicates, 1)
+        XCTAssertEqual(inspected.skipped, 2)
+        XCTAssertEqual(inspected.accounts[0].region, .cn)
+        XCTAssertEqual(inspected.accounts[1].region, .global)
+        let accounts = try R25Transfer.decode(data)
+        XCTAssertEqual(accounts[0].accessToken, "synthetic-updated")
+        XCTAssertEqual(accounts[0].expiresAt, Date(timeIntervalSince1970: 1_893_459_600))
+        XCTAssertEqual(accounts[0].transferDomain, "www.codebuddy.cn")
+        XCTAssertEqual(accounts[0].transferRefreshExpiresAt, nil)
+        XCTAssertFalse(inspected.accounts[0].label.contains("fictional-7"))
+        XCTAssertFalse(inspected.accounts[0].label.contains("synthetic"))
+    }
+
+    func testNestedRecordsAndDisabledPrivateFieldsAreNotRead() throws {
+        let bytes = Data("""
+        {"result":{"records":[
+          {"uid":"nested","domain":"workbuddy.ai","access_token":"synthetic-nested","auth_raw":{"auth":{"accessToken":"must-not-use","refreshToken":"must-not-use"},"account":{"uin":"fictional-billing-id"}}},
+          {"uid":"unwanted-key","domain":"workbuddy.ai","access_token":"synthetic-key","api_key":"must-not-leak"},
+          {"uid":"raw-only","domain":"workbuddy.ai","auth_raw":{"auth":{"accessToken":"must-not-use"}}}
+        ]}}
+        """.utf8)
+        let accounts = try R25Transfer.decode(bytes)
+        XCTAssertEqual(accounts.count, 1)
+        XCTAssertEqual(accounts.first?.accessToken, "synthetic-nested")
+        XCTAssertEqual(accounts.first?.refreshToken, nil)
+        XCTAssertEqual(accounts.first?.transferUIN, "fictional-billing-id")
+        let exported = try R25Transfer.encode(accounts)
+        XCTAssertEqual(try R25Transfer.decode(exported).first?.transferUIN, "fictional-billing-id")
+        XCTAssertFalse(String(decoding: exported, as: UTF8.self).contains("must-not-use"))
+    }
+
+    func testPreviewNeverReturnsUIDOrTokenAndMarksExistingAccount() {
+        var candidate = R25Account(region: .global, uid: "private-identity", label: "private-identity", accessToken: "sensitive-synthetic-value", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        candidate.transferDomain = "workbuddy.ai"
+        let existing = R25Account(region: .global, uid: "private-identity", label: "Old", accessToken: "another-synthetic", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        let item = R25Transfer.preview(accounts: [candidate], existing: [existing])[0]
+        XCTAssertTrue(item.replacesExisting)
+        XCTAssertFalse(item.label.contains(candidate.uid))
+        XCTAssertFalse(item.label.contains(candidate.accessToken))
+        XCTAssertFalse(String(describing: candidate).contains(candidate.accessToken))
+        XCTAssertFalse(String(reflecting: candidate).contains(candidate.accessToken))
+        candidate.label = "Copied token: " + candidate.accessToken
+        XCTAssertFalse(R25Transfer.preview(accounts: [candidate])[0].label.contains(candidate.accessToken))
+    }
+
+    func testExportRequiresExplicitSelectionAndSkipsAPIKeysAndRoundTripsIssuer() throws {
+        var oauth = R25Account(region: .global, uid: "fictional-export", label: "Fake Export", accessToken: "synthetic-export-token", refreshToken: "synthetic-export-refresh", expiresAt: Date(timeIntervalSince1970: 1_893_456_000), isAPIKey: false)
+        oauth.transferDomain = "codebuddy.ai"
+        var apiKey = R25Account(region: .global, uid: "synthetic-api-key", label: "Fake API", accessToken: "synthetic-secret-key", refreshToken: nil, expiresAt: nil, isAPIKey: true)
+        apiKey.transferDomain = nil
+        let encoded = try R25Transfer.encode([oauth, apiKey])
+        let text = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(text.contains("codebuddy.ai"))
+        XCTAssertTrue(text.contains("1893456000000"))
+        XCTAssertFalse(text.contains("synthetic-secret-key"))
+        XCTAssertEqual(try R25Transfer.decode(encoded).first?.transferDomain, "codebuddy.ai")
+        XCTAssertThrowsError(try R25Transfer.encode([apiKey]))
+    }
+
+    func testUnknownRegionAndOversizedFileAreRejectedWithoutEchoingInput() {
+        let invalid = Data(#"[{"uid":"private","domain":"workbuddy.ai.evil.example","access_token":"synthetic"}]"#.utf8)
+        XCTAssertThrowsError(try R25Transfer.decode(invalid)) { error in
+            XCTAssertEqual(error as? R25Transfer.Failure, .noImportableAccounts)
+            XCTAssertFalse(error.localizedDescription.contains("evil.example"))
+        }
+        XCTAssertThrowsError(try R25Transfer.decode(Data(repeating: 0x20, count: R25Transfer.maximumFileBytes + 1))) { error in
+            XCTAssertEqual(error as? R25Transfer.Failure, .fileTooLarge)
+        }
+    }
+
+    func testVaultUpsertInsertOnlyAndLockedReadRecoveryUsingSyntheticStorage() async throws {
+        let storage = R25MemoryStorage()
+        let vault = R25Vault(storage: storage)
+        let initial = R25Account(region: .cn, uid: "fictional-store", label: "Fake Store", accessToken: "synthetic-before", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        let refreshed = R25Account(region: .cn, uid: "fictional-store", label: "Fake Store", accessToken: "synthetic-after", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        let inserted = try await vault.insertNew([initial])
+        let duplicates = try await vault.insertNew([refreshed])
+        let original = try await vault.accounts()
+        XCTAssertEqual(inserted, 1)
+        XCTAssertEqual(duplicates, 0)
+        XCTAssertEqual(original.first?.accessToken, "synthetic-before")
+        try await vault.save([refreshed])
+        let updated = try await vault.accounts()
+        XCTAssertEqual(updated.first?.accessToken, "synthetic-after")
+        storage.setReadable(false)
+        do {
+            try await vault.save([initial])
+            XCTFail("An unreadable Keychain item must not look empty.")
+        } catch { XCTAssertEqual(error as? R25Vault.Failure, .keychain(errSecInteractionNotAllowed)) }
+        storage.setReadable(true)
+        let recovered = try await vault.accounts()
+        XCTAssertEqual(recovered.first?.accessToken, "synthetic-after")
+        try await vault.remove(id: initial.id)
+        let removed = try await vault.accounts()
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    func testFailedKeychainWriteLeavesSnapshotAndAllowsRetry() async throws {
+        let storage = R25MemoryStorage()
+        let vault = R25Vault(storage: storage)
+        let cn = R25Account(region: .cn, uid: "fictional", label: "Same", accessToken: "synthetic-cn", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        let global = R25Account(region: .global, uid: "fictional", label: "Same", accessToken: "synthetic-global", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        try await vault.save([cn])
+        storage.setWritable(false)
+        do {
+            try await vault.save([global])
+            XCTFail("A failed write must be reported.")
+        } catch { XCTAssertEqual(error as? R25Vault.Failure, .keychain(errSecNotAvailable)) }
+        let beforeRetry = try await vault.accounts()
+        XCTAssertEqual(beforeRetry.map { $0.id }, [cn.id])
+        storage.setWritable(true)
+        try await vault.save([global])
+        let afterRetry = try await vault.accounts()
+        XCTAssertEqual(afterRetry.map { $0.id }, [cn.id, global.id])
+    }
+}
+
+/// Synthetic lock-backed storage; no Keychain access and no genuine credential data.
+private final class R25MemoryStorage: R25VaultStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Data?
+    private var readable = true
+    private var writable = true
+
+    func read() throws -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        guard readable else { throw R25Vault.Failure.keychain(errSecInteractionNotAllowed) }
+        return value
+    }
+
+    func write(_ data: Data) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard writable else { throw R25Vault.Failure.keychain(errSecNotAvailable) }
+        value = data
+    }
+
+    func setReadable(_ isReadable: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        readable = isReadable
+    }
+
+    func setWritable(_ isWritable: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        writable = isWritable
+    }
+}

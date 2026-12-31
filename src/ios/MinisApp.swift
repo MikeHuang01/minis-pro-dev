@@ -379,6 +379,7 @@ struct MinisApp: App {
                     // Populate ConfigRegistry once. Idempotent — every
                     // appearance after the first is a no-op.
                     ConfigRegistry.shared.registerBuiltinsIfNeeded()
+                    Task { @MainActor in R25GatewayController.shared.bootstrap() }
                     // Start the App Group chat-widget snapshot pipeline once;
                     // it observes session changes, protected-data unlock and
                     // foreground return, and defaults to privacy ON.

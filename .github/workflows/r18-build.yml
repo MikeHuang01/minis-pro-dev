@@ -110,8 +110,8 @@ jobs:
           test -f src/ios/iSH/KernelBootThread.swift
           cat ci-inputs/aojit-images.zip.part-* > out/aojit-images.zip
           python3 scripts/r17_prepare_aot.py out/aojit-images.zip deps/aot | tee out/aojit-input.json
-          grep -q 'CURRENT_PROJECT_VERSION = 36;' src/ios/Minis.xcodeproj/project.pbxproj
-          grep -q 'MARKETING_VERSION = 1.10.11;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'CURRENT_PROJECT_VERSION = 37;' src/ios/Minis.xcodeproj/project.pbxproj
+          grep -q 'MARKETING_VERSION = 1.10.12;' src/ios/Minis.xcodeproj/project.pbxproj
           echo "source and pinned AOT inputs OK"
 
       - name: Normalise script modes
@@ -553,11 +553,31 @@ jobs:
           TIPA="out/${{ inputs.app_name }}-TrollStore.tipa"
           test -f "$TIPA"
           python3 scripts/r17_package_audit.py "$TIPA" \
-            --expected-version 1.10.11 --expected-build 36 --expected-min-ios 16.0 \
+            --expected-version 1.10.12 --expected-build 37 --expected-min-ios 16.0 \
             --min-aot-bytes 100000000 --json-out out/package-audit.json
           python3 tools/r17/package_report.py "$TIPA" > out/package-report.json
+          python3 - "$TIPA" <<'PY'
+          import sys, zipfile, io, json, pathlib, hashlib, plistlib, struct
+          path = pathlib.Path(sys.argv[1])
+          report = json.loads(pathlib.Path("out/package-audit.json").read_bytes())
+          assert hashlib.sha256(path.read_bytes()).hexdigest() == report["sha256"]
+          assert path.stat().st_size == report["bytes"]
+          with zipfile.ZipFile(path) as z:
+              assert z.testzip() is None and len(set(z.namelist())) == len(z.namelist())
+              with zipfile.ZipFile(io.BytesIO(z.read(report["rootfs"]))) as r:
+                  assert r.testzip() is None and any(n.endswith("meta.db") for n in r.namelist())
+                  print("Rootfs CRC OK:", len(r.namelist()))
+              bundles = [n for n in z.namelist() if n.endswith((".app/Info.plist", ".appex/Info.plist"))]
+              assert len(bundles) == 4, bundles
+              for name in bundles:
+                  info = plistlib.loads(z.read(name))
+                  assert (info["CFBundleShortVersionString"], info["CFBundleVersion"]) == ("1.10.12", "37")
+                  with z.open(name[:-10] + info["CFBundleExecutable"]) as executable:
+                      assert struct.unpack("<II", executable.read(8)) == (0xfeedfacf, 0x100000c)
+              print("TIPA CRC and all four ARM64 bundles OK:", len(z.namelist()))
+          PY
           {
-            echo '### Minis Pro R24 1.10.11 (36) candidate'
+            echo '### Minis Pro R25 1.10.12 (37) candidate'
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -569,10 +589,22 @@ jobs:
             echo '[Download the packages artifact](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts)'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload the verified TIPA without a ZIP wrapper
+        id: mobile_direct
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/${{ inputs.app_name }}-TrollStore.tipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Link mobile download
+        run: echo "[Download TIPA directly](${{ steps.mobile_direct.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload audited TIPA alone for mobile download
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-1.10.11-36-${{ github.run_id }}-mobile
+          name: MinisPro-1.10.12-37-${{ github.run_id }}-mobile
           path: out/${{ inputs.app_name }}-TrollStore.tipa
           compression-level: 0
           if-no-files-found: error
@@ -605,7 +637,7 @@ jobs:
           import json, os, platform, subprocess
           from pathlib import Path
           meta = {
-              'version': '1.10.11', 'build': '36', 'source_sha': os.environ.get('GITHUB_SHA'),
+              'version': '1.10.12', 'build': '37', 'source_sha': os.environ.get('GITHUB_SHA'),
               'repository': os.environ.get('GITHUB_REPOSITORY'), 'run_id': os.environ.get('GITHUB_RUN_ID'),
               'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'), 'ref': os.environ.get('GITHUB_REF'),
               'workflow_ref': os.environ.get('GITHUB_WORKFLOW_REF'),

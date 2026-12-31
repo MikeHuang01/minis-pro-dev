@@ -546,7 +546,9 @@ extension AIChatViewModel {
     }
 
     /// Compact then send the pending message.
-    func compactAndSend() {
+    func compactAndSend() { compactAndSend(continuityEntryID: nil) }
+
+    func compactAndSend(continuityEntryID: String?) {
         guard r20CanUseGenericTools else {
             r20PolicyNotice = AppLocalized("Automatic compaction is not available in temporary chats yet. Your message remains in the composer.")
             cancelCompactBeforeSend()
@@ -554,7 +556,9 @@ extension AIChatViewModel {
         }
         // R19.5 P2: target selection + compaction need the complete history;
         // defer the whole flow (including its queued bubble) until it is ready.
-        if deferUntilModelHistoryReady({ [weak self] in self?.compactAndSend() }) { return }
+        if continuityEntryID == nil {
+            if deferUntilModelHistoryReady({ [weak self] in self?.compactAndSend() }) { return }
+        } else if deferUntilModelHistoryReady({ [weak self] in self?.compactAndSend(continuityEntryID: continuityEntryID) }) { return }
         showCompactBeforeSendPrompt = false
         let text = pendingSendText ?? ""
         let atts = pendingSendAttachments
@@ -631,7 +635,7 @@ extension AIChatViewModel {
 
         let target = lastActive
         startCompactTask(origin: .beforeSend) { [self] in
-            await compactBefore(target.id)
+            await compactBefore(target.id, continuityEntryID: continuityEntryID)
             // Drain the queued prompt(s) through the SAME path normal
             // streaming uses (drainQueuedPrompts clears `isQueued` on every
             // matching placeholder and runs the agent loop) — see
@@ -1140,7 +1144,8 @@ extension AIChatViewModel {
     ///   effectiveAgentHistory() on its next API call — so no special resume
     ///   handoff is needed.
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
-                        allowDuringProcessing: Bool = false, idle: IdleSummaryPlan? = nil) async {
+                        allowDuringProcessing: Bool = false, idle: IdleSummaryPlan? = nil,
+                        continuityEntryID: String? = nil) async {
         guard r20CanUseGenericTools else {
             r20PolicyNotice = AppLocalized("Compaction is not available in temporary chats yet because summaries could outlive the private conversation.")
             return
@@ -1417,6 +1422,17 @@ extension AIChatViewModel {
             try Task.checkCancellation()
             if let prepared {
                 summary = prepared
+            } else if let continuityEntryID {
+                guard self.sessionId == sessionId, let entry = resolveCurrentEntry(), entry.id == continuityEntryID else {
+                    statusMsg.content = "Compaction cancelled."
+                    statusMsg.isCompactLoading = false
+                    return
+                }
+                var text = buildConversationTextForSummary(toCompact)
+                if let previousSummaryText {
+                    text = "Previous context summary:\n\(previousSummaryText)\n\nNew conversation to merge:\n\(text)"
+                }
+                summary = try await generateCompactSummaryOnce(conversationText: text, entry: entry, overallStartedAt: Date())
             } else {
                 summary = try await generateCompactSummaryWithSplitting(
                     messages: toCompact,

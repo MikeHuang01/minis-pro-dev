@@ -163,7 +163,28 @@ extension AIChatViewModel {
             replanTrim(site: "pre-send", allowCollapse: !contextPolicyAllowsAutoCompact())
             switch checkContextBeforeSend() {
             case .ok:
-                break
+                if usingComposer, editingMessageIndex == nil, !reviewedAskRetryDraft,
+                   r20CanUseGenericTools, !r20WillUsePrivateStorage, !isHelper,
+                   sessionSource != "shortcut", let sid = sessionId,
+                   let entry = resolveCurrentEntry(),
+                   let budget = R25ContinuityPolicy.resolve(sessionID: sid, entryID: entry.id, providerID: entry.providerInstanceId),
+                   R25ContinuityPolicy.shouldCompact(
+                       measuredTokens: budget.tokenLimit == nil ? 0 : measureOutboundContextTokens()
+                           + ContextSizeMeter.calibrated(ContextSizeMeter.estimateTokens(text), ratio: contextCalibrationRatio(for: entry.model.id)),
+                       realUserRoundsAfterMarker: budget.userRoundLimit == nil ? 0 :
+                           R25ContinuityPolicy.realUserRoundsAfterMarker(agentHistory, marker: cachedLatestMarker),
+                       budget: budget),
+                   let gain = Self.simulatedSummaryGain(history: agentHistory, current: cachedLatestMarker,
+                       warmUpDrop: warmUpDropByMarker, summaryTokens: ContextTrimPlanner.simulatedSummaryTokens), gain > 0 {
+                    pendingSendText = text
+                    pendingSendAttachments = pendingAttachments
+                    pendingSendIsFromComposer = true
+                    r20AbortSendPreparation()
+                    inputText = ""
+                    attachments = []
+                    compactAndSend(continuityEntryID: entry.id)
+                    return
+                }
             case .needsCompact:
                 guard r20CanUseGenericTools else {
                     // Compaction reads and writes shared rows/markers. Never

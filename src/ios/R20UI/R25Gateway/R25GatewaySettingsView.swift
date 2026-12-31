@@ -1,0 +1,134 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+@MainActor struct R25GatewaySettingsView: View {
+    @StateObject private var controller = R25GatewayController.shared
+    @ObservedObject private var store = ProviderConfigStore.shared
+    @State private var portText = "8765"
+    @State private var confirmLAN = false
+    @State private var confirmReset = false
+    @State private var notice: String?
+
+    private var baseURL: String {
+        if controller.lan {
+            guard let address = controller.boundHost else { return "—" }
+            return "http://\(address):\(controller.port)/v1"
+        }
+        return "http://127.0.0.1:\(controller.port)/v1"
+    }
+
+    var body: some View {
+        let eligibleIDs = R25Bridge.eligibleModelIDs()
+        let publishableEntries = store.modelEntries.filter { eligibleIDs.contains($0.id) }
+        Form {
+            Section {
+                Toggle(R20UIStrings.text("启用本机网关", "Enable local gateway"), isOn: Binding(get: { controller.enabled }, set: { controller.setEnabled($0) }))
+                Picker(R20UIStrings.text("运行模式", "Run mode"), selection: Binding(get: { controller.mode }, set: { controller.setMode($0) })) {
+                    Text(R20UIStrings.text("手动", "Manual")).tag(R25GatewayController.Mode.manual)
+                    Text(R20UIStrings.text("启动时", "On launch")).tag(R25GatewayController.Mode.launch)
+                    Text(R20UIStrings.text("后台尽力", "Best effort in background")).tag(R25GatewayController.Mode.background)
+                    Text(R20UIStrings.text("节能", "Economy")).tag(R25GatewayController.Mode.economy)
+                }
+                HStack {
+                    Circle().fill(controller.running ? Color.green : Color.secondary).frame(width: 8, height: 8)
+                    Text(controller.running ? R20UIStrings.text("监听中", "Listening") : (controller.starting ? R20UIStrings.text("正在启动…", "Starting…") : R20UIStrings.text("未监听", "Not listening")))
+                    Spacer()
+                    if controller.mode == .manual {
+                        Button(controller.running || controller.starting ? R20UIStrings.text("停止", "Stop") : R20UIStrings.text("启动", "Start")) {
+                            if controller.running || controller.starting { controller.stop() } else { controller.start() }
+                        }.disabled(!controller.enabled)
+                    }
+                }
+                if let problem = controller.problem {
+                    Text(problem == "token" ? R20UIStrings.text("无法安全读取或保存本机令牌。", "Could not securely read or save the local token.") : R20UIStrings.text("无法启动监听器；请检查端口是否被占用。", "Could not start listening. Check whether the port is in use."))
+                        .font(.footnote).foregroundStyle(.red)
+                }
+            } footer: {
+                Text(R20UIStrings.text("手动模式不会自动启动。后台尽力模式只在已有请求时使用系统有限后台时间，不会空转保活；系统随时可能终止请求。", "Manual mode never starts automatically. Best-effort background mode requests limited system background time only for an active request; it never stays alive idly and the system may end a request."))
+            }
+
+            Section(R20UIStrings.text("连接", "Connection")) {
+                HStack {
+                    Text(R20UIStrings.text("端口", "Port")); Spacer()
+                    TextField("8765", text: $portText).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 76)
+                        .onChange(of: portText) { value in
+                            let digits = String(value.filter { $0.isNumber }.prefix(5))
+                            if digits != value { portText = digits }
+                        }
+                    Button(R20UIStrings.text("应用", "Apply")) { applyPort() }
+                        .disabled(UInt16(portText).map { $0 == 0 || $0 == controller.port } ?? true)
+                }
+                Button { if controller.lan { controller.setLAN(false) } else { confirmLAN = true } } label: {
+                    Label(controller.lan ? R20UIStrings.text("关闭局域网访问", "Turn off LAN access") : R20UIStrings.text("允许局域网访问…", "Allow LAN access…"), systemImage: controller.lan ? "network.slash" : "network")
+                }
+                LabeledContent(R20UIStrings.text("Base URL", "Base URL")) {
+                    Text(baseURL).font(.footnote.monospaced()).textSelection(.enabled)
+                }
+                Button { UIPasteboard.general.setItems([[UTType.plainText.identifier: baseURL]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); notice = R20UIStrings.text("Base URL 已复制。", "Base URL copied.") } label: {
+                    Label(R20UIStrings.text("复制 Base URL", "Copy Base URL"), systemImage: "doc.on.doc")
+                }
+                .disabled(controller.lan && controller.boundHost == nil)
+                Text(R20UIStrings.text("仅接受 Bearer 或 x-api-key 鉴权。", "Bearer or x-api-key authentication is required."))
+                    .font(.footnote).foregroundStyle(.secondary)
+            } footer: {
+                Text(R20UIStrings.text("局域网 HTTP 不加密，令牌与对话内容可能被同一网络上的设备读取。每次启动应用都会关闭局域网访问；如需再次开启，必须重新确认。", "LAN HTTP is unencrypted: devices on the same network may read the token and conversation contents. LAN access is off on every app launch and must be explicitly confirmed again."))
+            }
+
+            Section(R20UIStrings.text("本机访问令牌", "Local access token")) {
+                Button { notice = controller.copyToken() ? R20UIStrings.text("令牌已复制（剪贴板两分钟后过期）。", "Token copied (clipboard expires in two minutes).") : R20UIStrings.text("无法读取或创建本机令牌。", "Could not read or create the local token.") } label: {
+                    Label(R20UIStrings.text("复制令牌", "Copy token"), systemImage: "doc.on.doc")
+                }
+                Button(role: .destructive) { confirmReset = true } label: { Label(R20UIStrings.text("重置令牌…", "Reset token…"), systemImage: "arrow.clockwise") }
+                Text(R20UIStrings.text("令牌仅保存在此设备的 Keychain，不经 iCloud 同步；客户端请使用 Authorization: Bearer <token> 或 x-api-key。重置会立即使旧令牌失效。", "The token is stored only in this device Keychain and is not synced via iCloud. Clients may send Authorization: Bearer <token> or x-api-key. Reset immediately invalidates the previous token."))
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            Section {
+                if publishableEntries.isEmpty {
+                    Text(R20UIStrings.text("当前没有可发布模型。空选择不会发布任何模型。", "No eligible models are available. An empty selection publishes no models.")).foregroundStyle(.secondary)
+                } else {
+                    ForEach(publishableEntries) { entry in
+                        Toggle(isOn: Binding(get: { controller.allowed.contains(entry.id) }, set: { controller.setAllowed(entry.id, $0) })) {
+                            VStack(alignment: .leading, spacing: 2) { Text(entry.model.displayName); Text(entry.id).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                        }
+                    }
+                }
+            } header: { Text(R20UIStrings.text("共享模型", "Shared models")) } footer: {
+                Text(R20UIStrings.text("仅共享你在此手动勾选的模型；空选择不会发布任何模型。取消选择会立即撤销访问。", "Only models you manually select here are shared; an empty selection publishes no models. Deselecting a model immediately revokes access."))
+            }
+
+            Section(R20UIStrings.text("API 路由", "API routes")) {
+                LabeledContent("GET", "/v1/models")
+                LabeledContent("POST", "/v1/chat/completions")
+                LabeledContent("POST", "/v1/messages")
+                LabeledContent("POST", "/v1/responses")
+            }
+        }
+        .navigationTitle(R20UIStrings.text("本机网关", "Local gateway"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { portText = String(controller.port) }
+        .onChange(of: controller.port) { portText = String($0) }
+        .confirmationDialog(R20UIStrings.text("允许局域网明文访问？", "Allow unencrypted LAN access?"), isPresented: $confirmLAN, titleVisibility: .visible) {
+            Button(R20UIStrings.text("我了解风险，允许局域网访问", "I understand the risk; allow LAN access"), role: .destructive) { controller.setLAN(true) }
+            Button(R20UIStrings.text("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(R20UIStrings.text("局域网连接没有 TLS。网络中的其他设备可能截获访问令牌及请求内容。仅允许 RFC1918 IPv4 私网；应用下次启动时会自动关闭。", "LAN connections have no TLS. Other devices on the network may intercept the access token and request contents. Access is limited to RFC1918 IPv4 private networks and is automatically disabled at the next app launch."))
+        }
+        .confirmationDialog(R20UIStrings.text("重置本机令牌？", "Reset local token?"), isPresented: $confirmReset, titleVisibility: .visible) {
+            Button(R20UIStrings.text("重置并使旧令牌失效", "Reset and invalidate old token"), role: .destructive) {
+                controller.resetToken()
+                notice = controller.problem == nil ? R20UIStrings.text("本机令牌已重置。", "Local token reset.") : R20UIStrings.text("无法安全重置令牌。", "Could not securely reset the token.")
+            }
+            Button(R20UIStrings.text("取消", "Cancel"), role: .cancel) {}
+        } message: { Text(R20UIStrings.text("使用旧令牌的客户端将无法继续连接。", "Clients using the old token will no longer be able to connect.")) }
+        .alert(R20UIStrings.text("本机网关", "Local gateway"), isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+            Button(R20UIStrings.text("好", "OK"), role: .cancel) { notice = nil }
+        } message: { Text(notice ?? "") }
+    }
+
+    private func applyPort() {
+        guard let port = UInt16(portText), port > 0 else { return }
+        controller.setPort(port)
+    }
+}

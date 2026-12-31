@@ -230,6 +230,11 @@ struct ContextManagementView: View {
             trigger
             if selected == .seamless { idleSummary }
             preview
+            Section {
+                NavigationLink(value: SettingsDestination.continuityOptions) {
+                    Label(AppLocalized("Smart Continuity"), systemImage: "arrow.triangle.2.circlepath")
+                }
+            }
         }
         .navigationTitle(AppLocalized("Context Management"))
         .navigationBarTitleDisplayMode(.inline)
@@ -546,14 +551,17 @@ private struct LinuxCapabilitiesDisclosure: View {
                         .transaction { $0.animation = nil }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.forward")
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(.accentColor)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.secondary)
                         .rotationEffect(.degrees(showDeviceCapabilities ? 90 : 0))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                         .frame(width: 24)
                         .accessibilityHidden(true)
                 }
             }
             .buttonStyle(CapabilityHeaderStyle())
+            // Match navigation rows without changing the expanded details' insets.
+            .padding(.trailing, 16 - LinuxActionStyle.insets.trailing)
             .accessibilityRepresentation {
                 DisclosureGroup(isExpanded: expansion) {
                     EmptyView()

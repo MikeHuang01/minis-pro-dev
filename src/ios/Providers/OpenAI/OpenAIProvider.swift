@@ -271,6 +271,7 @@ final class OpenAIProvider: LLMProvider {
     /// outside the instance factory (title-gen references, tests) — those simply resolve
     /// against the built-in registry, which is the pre-Phase-2 behaviour.
     var providerInstanceId: String?
+    private var subscriptionAccount: String? { providerInstanceId.flatMap(R25Buddy.accountID) }
     /// When true, always use the Responses API format (/v1/responses) regardless of auth mode.
     /// Used by the "Responses API" provider type for third-party Responses-compatible endpoints.
     var forceResponsesAPI: Bool = false
@@ -644,7 +645,7 @@ final class OpenAIProvider: LLMProvider {
         // exact prose stream the same as a streamMessage caller would
         // see.
         let isCodexOAuthBackend = !useChat && !forceResponsesAPI && isOAuth && customBaseURL == nil
-        if isCodexOAuthBackend {
+        if isCodexOAuthBackend || subscriptionAccount != nil {
             return try await sendMessageViaStream(
                 messages: messages,
                 systemPrompt: systemPrompt,
@@ -743,7 +744,7 @@ final class OpenAIProvider: LLMProvider {
     ) async throws -> AsyncThrowingStream<LLMStreamChunk, Error> {
         let useChat = usesChatCompletionsAPI
         let serialized = messages.map { useChat ? Self.openAIMessageDict($0) : Self.responsesAPIMessageDict($0) }
-        let request = try await buildRequest(
+        var request = try await buildRequest(
             systemPrompt: systemPrompt,
             messages: serialized,
             tools: nil,
@@ -751,10 +752,13 @@ final class OpenAIProvider: LLMProvider {
             stream: true
         )
 
+        if let id = subscriptionAccount {
+            request = try await R25Buddy.request(accountID: id, body: request.httpBody ?? Data())
+        }
         // [R19.7 BOT-OFFICIAL] Same self-answered definition path as
         // sendMessage, exposed as the existing stream chunk enum so the Agent
         // loop receives produced text/finish/usage without any network call.
-        if let providerId = providerInstanceId,
+        if subscriptionAccount == nil, let providerId = providerInstanceId,
            let custom = try ProviderDefinitionRuntime.shared.sendViaDefinition(
                providerId: providerId, request: request, model: model.id) {
             guard useChat, custom.format == "openai-chat" else {
@@ -789,6 +793,11 @@ final class OpenAIProvider: LLMProvider {
             // teardown on that path too; otherwise this one-shot stream's
             // session survives until URLSession's internal timeout.
             defer { session.finishTasksAndInvalidate() }
+            if subscriptionAccount != nil {
+                byteStream.cancel()
+                if statusCode == 401 || statusCode == 403 { throw R25Buddy.Failure.rejected }
+                throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
+            }
             let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
@@ -797,9 +806,9 @@ final class OpenAIProvider: LLMProvider {
         // definition declares onStreamEvent, so the normal path is unchanged.
         let definitionStream: ProviderDefinitionRuntime.StreamSession?
         do {
-            definitionStream = try ProviderDefinitionRuntime.shared.makeStreamSession(
+            definitionStream = subscriptionAccount == nil ? try ProviderDefinitionRuntime.shared.makeStreamSession(
                 providerId: providerInstanceId, request: request, statusCode: statusCode,
-                headers: ProviderDefinitionRuntime.httpHeaders(from: response))
+                headers: ProviderDefinitionRuntime.httpHeaders(from: response)) : nil
         } catch {
             byteStream.cancel()
             session.finishTasksAndInvalidate()
@@ -1110,35 +1119,42 @@ final class OpenAIProvider: LLMProvider {
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         #if DEBUG
-        // Capture the actual on-wire body bytes for debug.llmRequests, so parity
-        // checks can compare exactly what DeepSeek received (byte-for-byte).
-        //
-        // Skip the capture on very large bodies: this makes a full second copy of
-        // the serialized request as a String, so on a long conversation it doubles
-        // the very allocation that D.2 crashes on. Release is unaffected (the whole
-        // block is DEBUG-only), but a debug build should not OOM where the shipped
-        // build would not. Byte-parity checks are done on ordinary-sized requests.
-        if let onWireBody = request.httpBody {
-            if onWireBody.count <= Self.maxDebugCaptureBytes,
-               let bodyStr = String(data: onWireBody, encoding: .utf8) {
-                LastAPIRequestBody.shared.set(bodyStr, provider: "OpenAI")
-            } else {
-                LastAPIRequestBody.shared.set(
-                    "<body omitted: \(onWireBody.count) bytes exceeds the debug capture limit>",
-                    provider: "OpenAI"
-                )
+        if subscriptionAccount == nil {
+            // Capture the actual on-wire body bytes for debug.llmRequests, so parity
+            // checks can compare exactly what DeepSeek received (byte-for-byte).
+            //
+            // Skip the capture on very large bodies: this makes a full second copy of
+            // the serialized request as a String, so on a long conversation it doubles
+            // the very allocation that D.2 crashes on. Release is unaffected (the whole
+            // block is DEBUG-only), but a debug build should not OOM where the shipped
+            // build would not. Byte-parity checks are done on ordinary-sized requests.
+            if let onWireBody = request.httpBody {
+                if onWireBody.count <= Self.maxDebugCaptureBytes,
+                   let bodyStr = String(data: onWireBody, encoding: .utf8) {
+                    LastAPIRequestBody.shared.set(bodyStr, provider: "OpenAI")
+                } else {
+                    LastAPIRequestBody.shared.set(
+                        "<body omitted: \(onWireBody.count) bytes exceeds the debug capture limit>",
+                        provider: "OpenAI"
+                    )
+                }
             }
+            let maskedHeaders: [String: String] = (request.allHTTPHeaderFields ?? [:]).reduce(into: [:]) { acc, pair in
+                acc[pair.key] = pair.key == "Authorization" ? "Bearer ***" : pair.value
+            }
+            LastAPIRequestBody.shared.setRequestMeta(
+                url: url.absoluteString,
+                method: "POST",
+                headers: maskedHeaders
+            )
+            logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)
         }
-        let maskedHeaders: [String: String] = (request.allHTTPHeaderFields ?? [:]).reduce(into: [:]) { acc, pair in
-            acc[pair.key] = pair.key == "Authorization" ? "Bearer ***" : pair.value
-        }
-        LastAPIRequestBody.shared.setRequestMeta(
-            url: url.absoluteString,
-            method: "POST",
-            headers: maskedHeaders
-        )
-        logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)
         #endif
+
+        // Authorize only the fixed subscription endpoint, after diagnostics.
+        if let id = subscriptionAccount {
+            request = try await R25Buddy.request(accountID: id, body: request.httpBody ?? Data())
+        }
 
         // Keep URLSession's own inactivity limit above the app's sliding
         // deadline when the instance setting exceeds its 600 s session default.
@@ -1175,15 +1191,20 @@ final class OpenAIProvider: LLMProvider {
 
         if !(200..<300).contains(statusCode) {
             defer { session.finishTasksAndInvalidate() }
+            if subscriptionAccount != nil {
+                byteStream.cancel()
+                if statusCode == 401 || statusCode == 403 { throw R25Buddy.Failure.rejected }
+                throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
+            }
             let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
         }
 
         let definitionStream: ProviderDefinitionRuntime.StreamSession?
         do {
-            definitionStream = try ProviderDefinitionRuntime.shared.makeStreamSession(
+            definitionStream = subscriptionAccount == nil ? try ProviderDefinitionRuntime.shared.makeStreamSession(
                 providerId: providerInstanceId, request: request, statusCode: statusCode,
-                headers: ProviderDefinitionRuntime.httpHeaders(from: response))
+                headers: ProviderDefinitionRuntime.httpHeaders(from: response)) : nil
         } catch {
             byteStream.cancel()
             session.finishTasksAndInvalidate()
@@ -1263,6 +1284,7 @@ final class OpenAIProvider: LLMProvider {
                 maxTokens: maxTokens,
                 stream: stream
             )
+            if subscriptionAccount != nil { return request }
             return try ProviderDefinitionRuntime.shared.prepare(request, providerId: providerInstanceId)
         } else {
             let request = try await buildResponsesAPIRequest(
@@ -1358,23 +1380,25 @@ final class OpenAIProvider: LLMProvider {
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         #if DEBUG
-        logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)
-        // Capture into LastAPIRequestBody so debug.llmRequests sees the
-        // standard streamMessage / sendMessage path (not just streamRaw).
-        // Compact / title generation go through this build path; without
-        // capture here, those requests never appear in the ring.
-        if let onWireBody = request.httpBody,
-           let bodyStr = String(data: onWireBody, encoding: .utf8) {
-            LastAPIRequestBody.shared.set(bodyStr, provider: "OpenAI")
+        if subscriptionAccount == nil {
+            logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)
+            // Capture into LastAPIRequestBody so debug.llmRequests sees the
+            // standard streamMessage / sendMessage path (not just streamRaw).
+            // Compact / title generation go through this build path; without
+            // capture here, those requests never appear in the ring.
+            if let onWireBody = request.httpBody,
+               let bodyStr = String(data: onWireBody, encoding: .utf8) {
+                LastAPIRequestBody.shared.set(bodyStr, provider: "OpenAI")
+            }
+            let maskedHeaders: [String: String] = (request.allHTTPHeaderFields ?? [:]).reduce(into: [:]) { acc, pair in
+                acc[pair.key] = pair.key == "Authorization" ? "Bearer ***" : pair.value
+            }
+            LastAPIRequestBody.shared.setRequestMeta(
+                url: url.absoluteString,
+                method: "POST",
+                headers: maskedHeaders
+            )
         }
-        let maskedHeaders: [String: String] = (request.allHTTPHeaderFields ?? [:]).reduce(into: [:]) { acc, pair in
-            acc[pair.key] = pair.key == "Authorization" ? "Bearer ***" : pair.value
-        }
-        LastAPIRequestBody.shared.setRequestMeta(
-            url: url.absoluteString,
-            method: "POST",
-            headers: maskedHeaders
-        )
         #endif
 
         return request

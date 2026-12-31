@@ -1,0 +1,82 @@
+import CryptoKit
+import Foundation
+
+enum R25Region: String, Codable, CaseIterable, Sendable {
+    case cn, global
+}
+
+/// Native account. Codable is for the local Keychain payload, not a file transfer.
+struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    let id: String
+    var region: R25Region
+    var uid: String
+    var label: String
+    var accessToken: String
+    var refreshToken: String?
+    var expiresAt: Date?
+    var isAPIKey: Bool
+
+    // Preserve only the public transfer schema fields needed to round-trip an OAuth account.
+    // Global issuers are not interchangeable. Never derive an endpoint from arbitrary input.
+    var transferDomain: String?
+    var transferUIN: String?
+    var transferRefreshExpiresAt: Date?
+
+    init(region: R25Region, uid: String, label: String, accessToken: String, refreshToken: String?, expiresAt: Date?, isAPIKey: Bool) {
+        self.region = region
+        self.uid = Self.normalizedUID(uid)
+        self.id = Self.identifier(region: region, uid: self.uid)
+        self.label = label
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.expiresAt = expiresAt
+        self.isAPIKey = isAPIKey
+    }
+
+    // Derive id again on decode; a document cannot supply or spoof it.
+    private enum CodingKeys: String, CodingKey {
+        case region, uid, label, accessToken, refreshToken, expiresAt, isAPIKey
+        case transferDomain, transferUIN, transferRefreshExpiresAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            region: c.decode(R25Region.self, forKey: .region),
+            uid: c.decode(String.self, forKey: .uid),
+            label: c.decode(String.self, forKey: .label),
+            accessToken: c.decode(String.self, forKey: .accessToken),
+            refreshToken: c.decodeIfPresent(String.self, forKey: .refreshToken),
+            expiresAt: c.decodeIfPresent(Date.self, forKey: .expiresAt),
+            isAPIKey: c.decode(Bool.self, forKey: .isAPIKey)
+        )
+        transferDomain = try c.decodeIfPresent(String.self, forKey: .transferDomain)
+        transferUIN = try c.decodeIfPresent(String.self, forKey: .transferUIN)
+        transferRefreshExpiresAt = try c.decodeIfPresent(Date.self, forKey: .transferRefreshExpiresAt)
+    }
+
+    static func normalizedUID(_ uid: String) -> String {
+        uid.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+    }
+
+    static func identifier(region: R25Region, uid: String) -> String {
+        let input = Data(("minis-r25-account:" + region.rawValue + ":" + normalizedUID(uid)).utf8)
+        return SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Bearer values are deliberately opaque, but cannot contain whitespace or header controls.
+    static func validToken(_ string: String) -> Bool {
+        !string.isEmpty && string.utf8.count <= 16_384 && string.utf8.allSatisfy { (0x21...0x7E).contains($0) }
+    }
+
+    static func validUID(_ string: String) -> Bool {
+        !string.isEmpty && string.utf8.count <= 512 && !string.unicodeScalars.contains {
+            CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
+        }
+    }
+
+    // Do not allow printable/debug summaries to accidentally disclose a copied token or a UID.
+    var description: String { "R25Account(<redacted>)" }
+    var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: EmptyCollection<Mirror.Child>(), displayStyle: .struct) }
+}

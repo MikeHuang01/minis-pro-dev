@@ -27,6 +27,7 @@ enum SettingsDestination: Hashable {
     /// view value on every list render and brought back the R19.4 diagnostic
     /// noise (`definition.init route constructed` every second).
     case providerDefinitions
+    case subscriptionHub, subscriptionAccounts, localGateway, continuityOptions
     case providerDetail(instanceId: String)
     case modelGroups
     case modelGroupDetail(groupId: String)
@@ -451,6 +452,14 @@ struct SettingsSheet: View {
         switch dest {
         case .providers:
             return settingsPage(ProviderInstancesView())
+        case .subscriptionHub:
+            return settingsPage(R25SubscriptionHub())
+        case .subscriptionAccounts:
+            return settingsPage(R25AccountsView())
+        case .localGateway:
+            return settingsPage(R25GatewaySettingsView())
+        case .continuityOptions:
+            return settingsPage(R25ContinuitySettingsView())
         case .providerDefinitions:
             return settingsPage(ProviderDefinitionViews())
         case .providerDetail(let id):
@@ -687,6 +696,9 @@ struct SettingsSheet: View {
                 } else {
                     Label { Text("Manage Providers") } icon: { SettingsRowIcon(symbol: "lock.fill", size: 10.5, color: Color(UIColor.systemIndigo)) }
                 }
+            }
+            settingsNavigationRow(.subscriptionHub, id: "settings.subscriptionHub") {
+                Label { Text(AppLocalized("Subscriptions & Gateway")) } icon: { SettingsRowIcon(symbol: "network", size: 10.5, color: .blue) }
             }
             settingsNavigationRow(.modelGroups, id: "settings.modelGroups") {
                 Label { Text("Model Groups") } icon: { SettingsRowIcon(symbol: "gearshape.fill", size: 10.5, color: .orange) }

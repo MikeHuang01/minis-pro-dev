@@ -1102,6 +1102,12 @@ final class ProviderConfigStore: ObservableObject {
 
     func addInstance(_ instance: ProviderInstance) {
         config.instances.append(instance)
+        // Subscription keys live only in the device vault. Do not query the
+        // generic endpoint or overwrite the explicit selection at creation.
+        if R25Buddy.accountID(instance.id) != nil {
+            save()
+            return
+        }
         if instance.credentialType == .oauth {
             // OAuth instances: pre-populate with static built-in list, enriched with models.dev data.
             let builtIn: [LLMModel]
@@ -1924,6 +1930,22 @@ final class ProviderConfigStore: ObservableObject {
         config.modelEntries.append(e)
         save()
         return true
+    }
+
+    /// One save for a multi-select operation; existing aliases, visibility,
+    /// model groups and session bindings are never replaced by a partial list.
+    func addSubscriptionModels(_ models: [LLMModel], instanceID: String) {
+        guard R25Buddy.accountID(instanceID) != nil, instance(for: instanceID) != nil else { return }
+        var seen = Set(config.modelEntries.lazy.filter { $0.providerInstanceId == instanceID }.map { $0.baseModel.id })
+        let stamp = Date()
+        let added = models.compactMap { model -> ModelEntry? in
+            guard !model.id.isEmpty, seen.insert(model.id).inserted else { return nil }
+            return ModelEntry(providerInstanceId: instanceID, model: model.withInferredModality(),
+                              isCustom: true, userModifiedAt: stamp)
+        }
+        guard !added.isEmpty else { return }
+        config.modelEntries.append(contentsOf: added)
+        save()
     }
 
     func updateEntry(_ entry: ModelEntry) {
@@ -3637,7 +3659,10 @@ final class ProviderConfigStore: ObservableObject {
     /// [FEAT-261021-14] Through the instance's route (Settings > Network), as
     /// its chat requests: where only a proxy reaches the API, so must this.
     static func fetchModelsForInstance(_ instance: ProviderInstance, forceRefresh: Bool = false) async throws -> [LLMModel] {
-        try await NetworkSessionFactory.withProvider(instance.id) {
+        if let id = R25Buddy.accountID(instance.id) {
+            return try await R25Buddy.catalog(for: id)
+        }
+        return try await NetworkSessionFactory.withProvider(instance.id) {
             try await fetchModelsForInstanceUnrouted(instance, forceRefresh: forceRefresh)
         }
     }

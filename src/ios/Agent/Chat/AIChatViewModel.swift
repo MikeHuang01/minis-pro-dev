@@ -859,6 +859,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// [T-ctx-overflow-attribute-dispatch] Model id and window of the request
     /// in flight, so a rejection is attributed to the model that received it.
     var lastDispatchModelId: String?
+    var r25DispatchEntryID: String?
+    @Published var r25LimitHint: R25LimitHint?
     var lastDispatchWindow = 0
     /// The ratio and calibrated size used for the request in flight, so its
     /// response can be scored against the prediction ([CtxMeter] actual).

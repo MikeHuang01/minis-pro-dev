@@ -136,6 +136,7 @@ extension AIChatViewModel {
             // exactly as before.
             let text = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             noteContextOverflow(errorText: text, modelId: nil)
+            r25ConsiderLimit(text)
             throw error
         }
     }
@@ -145,6 +146,7 @@ extension AIChatViewModel {
         // BEGIN/END marker so the user can grep `ROUND \d+` to slice the log
         // by attempt. A "round" = one runAgentLoop invocation, which is
         // triggered by a new user message send or a retry.
+        r25DispatchEntryID = nil
         let _diagRound = Self.bumpDiagRound()
         let toolRunID = UUID().uuidString
         AppLogger(category: "RoundMarker").warning("══════════════ ROUND BEGIN \(_diagRound) ══════════════ vm=\(self.vmInstanceId) session=\(self.sessionId ?? "nil") history=\(self.agentHistory.count) resuming=\(existingMsgIdx != nil)")
@@ -1120,6 +1122,7 @@ extension AIChatViewModel {
                 if !tools.isEmpty { tools = makeAgentTools(searchEntryId: activeEntryId) }
                 contextFixedTokens = ContextSizeMeter.estimateFixedTokens(systemPrompt: userSystemPrompt, tools: tools)
             }
+            r25DispatchEntryID = activeEntryId
             let dispatchInputTokens = recordContextDispatch(history: contextHistory, model: activeModel)
             logger.info("[CtxMeter] dispatch model=\(activeModel.id) estimate=\(self.lastDispatchEstimate) ratio=\(String(format: "%.3f", self.lastDispatchRatio)) predicted=\(dispatchInputTokens) maxTokens=\(self.dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens))")
             contextHistory = applyRequestImageBudget(contextHistory)

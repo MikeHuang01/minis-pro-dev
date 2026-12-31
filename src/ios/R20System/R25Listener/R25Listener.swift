@@ -46,13 +46,13 @@ final class R25Listener {
             binding = .loopback
         }
 
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let parameters = NWParameters(tls: nil, tcp: tcp)
-        // Specify both the address and the port on the bind endpoint, not an any-address listener.
+        // Match the app’s PeerBridge setup. The listener is bound to exactly one
+        // address (never a wildcard); admission also validates the numeric peer.
+        // Do not request an extra NECP local-only policy: on Simulator this can
+        // reset even a connection made by our own process before delivery.
+        let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(binding.address), port: nwPort)
-        parameters.acceptLocalOnly = !lan
-        parameters.includePeerToPeer = false
+        parameters.allowLocalEndpointReuse = true
         let newListener = try NWListener(using: parameters)
         let id = UUID()
         let authorities = binding.authorities(port: port)

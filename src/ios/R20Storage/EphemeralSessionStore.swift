@@ -572,7 +572,7 @@ actor R20EphemeralStore {
     /// Content-free lifecycle metadata for the private sidebar entries. Never
     /// includes message text, title, model binding, uploads or paths.
     func activeSessionMetadata(at suppliedNow: Date? = nil) async -> [R20EphemeralRecord] {
-        (try? await authority.activeRecords(at: suppliedNow)) ?? []
+        (try? await authority.sidebarRecords(at: suppliedNow)) ?? []
     }
 
     // MARK: - Turn and deadline state machine

@@ -365,7 +365,7 @@ extension AIChatView {
                 ComposerModelSheet(
                     sessionId: vm.modelSelectionSessionId,
                     draftGroupId: vm.initialGroupId,
-                    ensureSessionId: { await vm.ensureSessionReturningId() },
+                    ensureSessionId: vm.modelPickerResolver(),
                     currentLevel: vm.currentThinkingLevel,
                     availableLevels: vm.availableThinkingLevels,
                     onSelectLevel: { vm.setThinkingLevel($0) },

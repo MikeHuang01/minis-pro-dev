@@ -671,13 +671,18 @@ extension AIChatViewModel {
                 return
             }
             if r20CommittedEphemeralRun {
-                guard !Task.isCancelled, self.sessionId == sid, self.r20CanCommit(self.r20SessionHandle) else { return }
+                // Stop can arrive after SQLite commits but before the await returns.
+                // Publish that durable row without starting a model request.
+                guard let persistedId, let owner = privateSend?.handle, self.sessionId == sid,
+                      self.r20CanCommit(owner) else { return }
                 // A failed first write can leave an authorized but empty lease.
                 // Publish its first successful retry too, never a failed row.
-                if privateSend?.previousRecord == nil || userHistoryIndex == 0 {
+                if (privateSend?.previousRecord == nil || userHistoryIndex == 0),
+                   self.agentHistory.first?.dbMessageId == persistedId {
                     ViewModelCache.shared.cacheDraft(self, sessionId: sid)
                     NotificationCenter.default.post(name: .r22TemporarySessionCreated, object: self)
                 }
+                guard !Task.isCancelled else { return }
             }
 
             // Wait for kernel to finish booting

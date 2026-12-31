@@ -2624,6 +2624,20 @@ final class ProviderConfigStore: ObservableObject {
 
     func isPrivateRoute(_ id: String) -> Bool { privateRoutes[id] != nil }
 
+    /// A failed first turn can retire an empty root. Only the model choice
+    /// follows its owner to the retry; never transfer memory consent.
+    func retryPrivateRoute(from old: String, to id: String, draft: AIChatViewModel) {
+        guard var route = privateRoutes.removeValue(forKey: old) else { return }
+        route.draft = draft
+        route.committed = false
+        if let choice = route.binding {
+            route.binding = SessionModelBinding(sessionId: id, primarySource: choice.primarySource,
+                                                subModelSource: choice.subModelSource)
+        }
+        privateRoutes[id] = route
+        configRevision &+= 1
+    }
+
     func forgetPrivateRoute(_ id: String) {
         if privateRoutes.removeValue(forKey: id) != nil { configRevision &+= 1 }
     }

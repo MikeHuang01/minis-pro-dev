@@ -135,6 +135,7 @@ extension AIChatViewModel {
         r20EphemeralRunGeneration = begun.runGeneration
         ProviderConfigStore.shared.registerPrivateRoute(record.rootID)
         if sessionId == nil { sessionId = record.rootID }
+        if pending.previousRecord == nil { flushPendingThinkingLevel() }
         r20BurnDeadline = begun.expiresAt ?? lease.expiresAt
         r20InvalidateFrozenPromptForPolicy()
         r20EnsureDeadlineWatcher()

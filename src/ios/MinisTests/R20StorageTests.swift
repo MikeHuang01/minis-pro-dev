@@ -442,6 +442,42 @@ final class R20StorageTests: XCTestCase {
     }
 
     @MainActor
+    func testPrivateModelRetryKeepsRouteAndRejectsStalePicker() async throws {
+        let vm = AIChatViewModel()
+        XCTAssertTrue(vm.r20SetBurnEnabled(true))
+        let resolve = vm.modelPickerResolver()
+        let picked = await resolve()
+        let id = try XCTUnwrap(picked)
+        let store = ProviderConfigStore.shared
+        let choice = SessionModelBinding(sessionId: id, primarySource: .directEntry(modelEntryId: "local-fixture"))
+        store.setBinding(choice, for: id)
+        vm.setThinkingLevel(.off)
+        XCTAssertNil(store.config.sessionInferenceConfigs[id])
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("retry-vault"))
+        XCTAssertTrue(vm.r20ReservePreparedSend(privateStore: service))
+        let bubble = ChatMessage(role: .user, content: "retry")
+        bubble.awaitingHistoryEntry = true
+        vm.messages.append(bubble)
+        let opened = try await vm.r20OpenPreparedSession(pendingBubbleID: bubble.id)
+        XCTAssertTrue(opened)
+        let empty = await service.activeSessionMetadata()
+        XCTAssertTrue(empty.isEmpty)
+        vm.r20AbortSendPreparation()
+        vm.messages.removeAll()
+        let retry = vm.r20DraftIdentity
+        XCTAssertNotEqual(id, retry)
+        XCTAssertEqual(store.binding(for: retry)?.sessionId, retry)
+        XCTAssertEqual(store.binding(for: retry)?.primarySource, choice.primarySource)
+        XCTAssertEqual(store.inferenceConfig(for: retry)?.thinkingLevel, ThinkingLevel.off)
+        XCTAssertNil(store.binding(for: id))
+        let stale = await resolve()
+        XCTAssertNil(stale)
+        XCTAssertTrue(vm.r20SetBurnEnabled(false))
+        XCTAssertFalse(store.isPrivateRoute(retry))
+        XCTAssertNil(store.config.sessionBindings[retry])
+    }
+
+    @MainActor
     func testTemporaryModelPickThenFirstSendPublishesCommittedChatBeforeInference() async {
         let vm = AIChatViewModel()
         // Send persists the user turn before checking the kernel. Never boot iSH
@@ -451,7 +487,8 @@ final class R20StorageTests: XCTestCase {
         XCTAssertTrue(vm.r20SetBurnEnabled(true))
         let id = vm.r20DraftIdentity
         vm.draftId = "__new__" + id
-        let pickerID = await vm.ensureSessionReturningId()
+        let resolve = vm.modelPickerResolver()
+        guard let pickerID = await resolve() else { return XCTFail("Expected a live private draft") }
         XCTAssertEqual(pickerID, id)
         XCTAssertNil(vm.sessionId)
         guard pickerID == id, vm.sessionId == nil else { return }
@@ -497,6 +534,8 @@ final class R20StorageTests: XCTestCase {
         XCTAssertTrue(ordinaryRows.isEmpty)
         let purged = await vm.r20BurnNow()
         XCTAssertTrue(purged)
+        let stale = await resolve()
+        XCTAssertNil(stale)
     }
 
     @MainActor

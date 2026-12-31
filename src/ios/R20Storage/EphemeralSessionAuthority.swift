@@ -653,6 +653,27 @@ actor EphemeralSessionAuthority {
 
     /// Content-free active records, newest first. Used only for explicit
     /// same-domain aggregation, never copied into ordinary previews.
+    // Cache only positive evidence for this lifetime of a private root.
+    // A first write can still fail after the deadline index has been created.
+    private var visibleRoots: [String: Date] = [:]
+
+    func sidebarRecords(at suppliedNow: Date? = nil) throws -> [R20EphemeralRecord] {
+        let records = try activeRecords(at: suppliedNow)
+        var confirmed: [String: Date] = [:]
+        for record in records {
+            let id = record.rootID
+            if visibleRoots[id] == record.createdAt { confirmed[id] = record.createdAt; continue }
+            guard let root = try? normalizedRoot(id), !R20StoragePaths.isSymbolicLink(root) else { continue }
+            let url = root.appendingPathComponent("minis.db")
+            guard !R20StoragePaths.isSymbolicLink(url), R20StoragePaths.isDescendant(url, of: root),
+                  let db = try? R20ReadOnlyDatabase(fileURL: url) else { continue }
+            defer { db.close() }
+            if (try? db.hasCommittedMessage(sessionID: id)) == true { confirmed[id] = record.createdAt }
+        }
+        visibleRoots = confirmed
+        return records.filter { confirmed[$0.rootID] == $0.createdAt }
+    }
+
     func activeRecords(at suppliedNow: Date? = nil) throws -> [R20EphemeralRecord] {
         try ensureLayout()
         let time = suppliedNow ?? now()

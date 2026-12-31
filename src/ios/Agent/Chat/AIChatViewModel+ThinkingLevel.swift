@@ -38,7 +38,9 @@ extension AIChatViewModel {
         }
         let maxLevel = resolveCurrentEntry()?.effectiveMaxThinkingLevel ?? .xhigh
         let clamped = level == .off ? level : min(level, maxLevel)
-        if let sid = sessionId {
+        if let sid = modelSelectionSessionId {
+            if r20WillUsePrivateStorage && !ProviderConfigStore.shared.isPrivateRoute(sid) { return }
+            pendingThinkingLevel = nil
             var cfg = ProviderConfigStore.shared.inferenceConfig(for: sid) ?? SessionInferenceConfig()
             cfg.thinkingLevel = clamped
             ProviderConfigStore.shared.setInferenceConfig(cfg, for: sid)
@@ -73,7 +75,8 @@ extension AIChatViewModel {
     /// path re-clamps per-model too — AgentProvider: min(level, catalogMax)).
     var currentThinkingLevel: ThinkingLevel {
         let stored: ThinkingLevel = {
-            if let sid = sessionId, let cfg = ProviderConfigStore.shared.inferenceConfig(for: sid) {
+            if r20BurnEnabled, let pendingThinkingLevel { return pendingThinkingLevel }
+            if let sid = modelSelectionSessionId, let cfg = ProviderConfigStore.shared.inferenceConfig(for: sid) {
                 return cfg.thinkingLevel
             }
             return pendingThinkingLevel ?? defaultGroupThinkingLevel

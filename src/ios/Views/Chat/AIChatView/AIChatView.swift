@@ -1222,9 +1222,7 @@ struct AIChatView: View {
         }
         .sheet(isPresented: $showModelPicker) {
             CompatNavigationStack {
-                SessionModelPicker(sessionId: vm.modelSelectionSessionId) {
-                    await vm.ensureSessionReturningId()
-                }
+                SessionModelPicker(sessionId: vm.modelSelectionSessionId, ensureSessionId: vm.modelPickerResolver())
             }
             .compatDetents([.large])
         }
@@ -1928,30 +1926,93 @@ private struct R21PrivateExit: ViewModifier {
 }
 
 struct R22BurnCover: View {
+    // Allow the confirmation sheet to slide off before the first embers.
+    static let duration: TimeInterval = 1.90
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var progress: CGFloat = 0
+
     var body: some View {
         ZStack {
-            Color(uiColor: .systemBackground).ignoresSafeArea()
+            Color(uiColor: .systemBackground)
             if reduceMotion {
                 Image(systemName: "flame.fill").font(.largeTitle).foregroundColor(.orange)
-            } else { R22Embers() }
-        }.accessibilityElement(children: .ignore)
-         .accessibilityLabel(Text(AppLocalized("This conversation is being deleted from this device.")))
+            } else {
+                R23AshFront(progress: progress)
+                    .onAppear { withAnimation(.linear(duration: Self.duration)) { progress = 1 } }
+            }
+        }
+        .ignoresSafeArea()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(AppLocalized("This conversation is being deleted from this device.")))
     }
 }
 
-private struct R22Embers: View {
-    @State private var progress: CGFloat = 0
-    var body: some View {
-        R22AshFront(progress: progress)
-            .onAppear { withAnimation(.linear(duration: 0.88)) { progress = 1 } }
-            .accessibilityHidden(true)
+/// Each sample is the time at which the paper at that point burns. Unlike a
+/// single sine curve, the contour can split into islands, holes and tongues.
+/// No view snapshot, transcript, per-particle views or recurring timer.
+private enum R23BurnField {
+    static let columns = 128
+    static let rows = 260
+
+    static func random(_ x: Int, _ y: Int) -> CGFloat {
+        var v = UInt32(truncatingIfNeeded: x &* 73856093 ^ y &* 19349663)
+        v = (v ^ (v >> 16)) &* 0x7feb352d
+        v = (v ^ (v >> 15)) &* 0x846ca68b
+        return CGFloat((v ^ (v >> 16)) & 0xffff) / 65535
+    }
+
+    static func noise(_ x: Int, _ y: Int, _ period: Int) -> CGFloat {
+        let i = x / period, j = y / period
+        let u = CGFloat(x % period) / CGFloat(period)
+        let v = CGFloat(y % period) / CGFloat(period)
+        let a = random(i, j) * (1 - u) + random(i + 1, j) * u
+        let b = random(i, j + 1) * (1 - u) + random(i + 1, j + 1) * u
+        return a * (1 - v) + b * v - 0.5
+    }
+
+    static let samples: [CGFloat] = {
+        var field = [CGFloat]()
+        field.reserveCapacity((columns + 1) * (rows + 1))
+        for y in 0...rows {
+            for x in 0...columns {
+                let broad = 30 * noise(x, y, 30) + 16 * noise(x, y, 11)
+                let fine = 7 * noise(x, y, 5) + 3 * noise(x, y, 2)
+                field.append(CGFloat(y) + broad + fine + random(x, y) - 0.5)
+            }
+        }
+        return field
+    }()
+
+    static func front(_ level: CGFloat, size: CGSize) -> Path {
+        let dx = size.width / CGFloat(columns), dy = size.height / CGFloat(rows)
+        let first = max(0, Int(level) - 31), last = min(rows, Int(level) + 32)
+        var path = Path()
+        guard first < last else { return path }
+        for y in first..<last {
+            for x in 0..<columns {
+                let k = y * (columns + 1) + x
+                let a = samples[k], b = samples[k + 1]
+                let c = samples[k + columns + 2], d = samples[k + columns + 1]
+                if min(a,b,c,d) > level || max(a,b,c,d) <= level { continue }
+                let left = CGFloat(x) * dx, bottom = size.height - CGFloat(y) * dy
+                var start: CGPoint?
+                func cross(_ p: CGFloat, _ q: CGFloat, _ u: CGFloat, _ v: CGFloat, _ du: CGFloat, _ dv: CGFloat) {
+                    guard (p > level) != (q > level) else { return }
+                    let fraction = (level - p) / (q - p)
+                    let point = CGPoint(x: left + dx * (u + fraction * du), y: bottom - dy * (v + fraction * dv))
+                    if let origin = start {
+                        path.move(to: origin); path.addLine(to: point); start = nil
+                    } else { start = point }
+                }
+                cross(a,b,0,0,1,0); cross(b,c,1,0,0,1)
+                cross(c,d,1,1,-1,0); cross(d,a,0,1,0,-1)
+            }
+        }
+        return path
     }
 }
 
-/// One short, deterministic draw pass, with no snapshot of the transcript,
-/// no timer or particle views and no callback into deletion or navigation.
-private struct R22AshFront: View, Animatable {
+private struct R23AshFront: View, Animatable {
     var progress: CGFloat
     var animatableData: CGFloat {
         get { progress }
@@ -1961,39 +2022,40 @@ private struct R22AshFront: View, Animatable {
     var body: some View {
         let t = progress
         return Canvas { context, size in
-            guard t < 1, size.width > 0, size.height > 0 else { return }
-            let y = size.height * (1.06 - 1.26 * t)
-            let fade = Double(min(1, (1 - t) * 5))
-            func edge(_ x: CGFloat) -> CGFloat {
-                let wave = 18 * sin(x * 0.045 + 7 * t) + 8 * cos(x * 0.13 - 10 * t)
-                return y + wave + 4 * sin(x * 0.44 + 21 * t)
+            guard t > 0, t < 1, size.width > 0, size.height > 0 else { return }
+            let level = (t - 0.18) * 476
+            let fade = min(1.0, Double(1 - t) * 5)
+            let front = R23BurnField.front(level, size: size)
+            let char = Color(red: 0.23, green: 0.11, blue: 0.065)
+            let copper = Color(red: 0.83, green: 0.32, blue: 0.09)
+            let honey = Color(red: 1, green: 0.76, blue: 0.32)
+            let layers: [(CGFloat, Color)] = [(19, char.opacity(0.06)), (12, char.opacity(0.15)),
+                (7, char.opacity(0.38)), (3.6, char.opacity(0.92)), (1.7, copper), (0.8, honey)]
+            for (width, color) in layers {
+                context.stroke(front, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
             }
-            var front = Path()
-            front.move(to: CGPoint(x: 0, y: edge(0)))
-            for point in 1...200 {
-                let x = size.width * CGFloat(point) / 200
-                front.addLine(to: CGPoint(x: x, y: edge(x)))
+            // Fixed seeds: particles are born along the actual contour, then
+            // lift and cool. Batch the entire tail into six fills per frame.
+            var dust = [Path](repeating: Path(), count: 6)
+            let stride = R23BurnField.columns + 1
+            for i in 0..<7200 {
+                let u = R23BurnField.random(i, 71), v = R23BurnField.random(i, 83)
+                let k = Int(v * 260) * stride + Int(u * 128)
+                let age = (level - R23BurnField.samples[k]) / 140
+                guard age >= 0, age < 1 else { continue }
+                let seed = R23BurnField.random(i, 241)
+                let drift = (seed - 0.5) * 44 + 9 * sin(t * 11 + v * 13)
+                let x = u * size.width + age * drift
+                let y = (1 - v) * size.height - age * (16 + 52 * seed)
+                let width = (0.65 + 2.6 * seed * seed) * (1 - age * 0.68)
+                let rect = CGRect(x: x, y: y, width: width, height: width * (i % 2 == 0 ? 1.4 : 0.8))
+                dust[Int(age * 3) * 2 + i % 2].addRect(rect)
             }
-            context.stroke(front, with: .color(.orange.opacity(0.14 * fade)), lineWidth: 15)
-            context.stroke(front, with: .color(.brown.opacity(0.86 * fade)), lineWidth: 4)
-            context.stroke(front, with: .color(.orange.opacity(fade)), lineWidth: 2)
-            context.stroke(front, with: .color(.yellow.opacity(fade)), lineWidth: 0.8)
-            var sparks = Path(), ash = Path(), flecks = Path()
-            for i in 0..<640 {
-                let u = CGFloat((i * 337) % 641) / 641
-                let distance = CGFloat((i * 173) % 647) / 647
-                let shift = distance * 19 * sin(CGFloat(i) + t * 9)
-                let x = u * size.width + shift
-                let height = edge(x) + size.height * (0.57 * distance * distance - 0.012)
-                let diameter = 0.7 + CGFloat(i % 7) * 0.27
-                let rect = CGRect(x: x, y: height, width: diameter, height: diameter)
-                if i.isMultiple(of: 3) { ash.addRect(rect) }
-                else if i.isMultiple(of: 2) { sparks.addEllipse(in: rect) }
-                else { flecks.addRect(rect) }
+            let colors = [copper, honey, char, copper, Color.gray, copper]
+            let opacity = [0.88, 0.82, 0.42, 0.56, 0.23, 0.24]
+            for i in dust.indices {
+                context.fill(dust[i], with: .color(colors[i].opacity(opacity[i] * fade)))
             }
-            context.fill(ash, with: .color(.gray.opacity(0.48 * fade)))
-            context.fill(sparks, with: .color(.orange.opacity(0.86 * fade)))
-            context.fill(flecks, with: .color(.brown.opacity(0.59 * fade)))
         }
     }
 }

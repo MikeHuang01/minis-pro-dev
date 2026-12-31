@@ -120,6 +120,18 @@ final class R20ReadOnlyDatabase: @unchecked Sendable {
 
     fileprivate func release(_ stmt: OpaquePointer) { finish(stmt) }
 
+    /// Prove a first row committed without decoding any transcript bytes.
+    func hasCommittedMessage(sessionID: String) throws -> Bool {
+        try withSnapshot { tx in
+            let stmt = try tx.prepare("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1")
+            defer { tx.release(stmt) }
+            guard r20BindText(stmt, 1, sessionID) == SQLITE_OK else {
+                throw R20StorageError.database("bind private sidebar session")
+            }
+            return try tx.next(stmt)
+        }
+    }
+
     /// Keyset-paginated raw rows. The comparison uses the exact persisted REAL
     /// timestamp, not a rounded display time, and never uses OFFSET.
     func messagePage(sessionId: String, request: R20MessagePageRequest) throws -> R20MessagePage {

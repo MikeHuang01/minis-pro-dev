@@ -243,7 +243,7 @@ private struct R20BurnOptionsView: View {
                 }
             }
         }
-        .overlay { if vm.r21PurgeInProgress { R22BurnCover() } }
+        .overlay { if vm.r21PurgeInProgress && !isDeleting { Color(uiColor: .systemBackground).ignoresSafeArea() } }
         .interactiveDismissDisabled(isDeleting || vm.r21PurgeInProgress || vm.r22KeepingChat)
         .onReceive(NotificationCenter.default.publisher(for: .r20EphemeralSessionDidPurge)) { event in
             if !isDeleting, (event.object as? String) == owner.id { dismiss() }

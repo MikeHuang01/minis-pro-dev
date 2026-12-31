@@ -622,7 +622,10 @@ struct MinisApp: App {
                 // Reclaim any expired or interrupted private roots before the
                 // foreground UI resumes. The store excludes live unexpired
                 // leases and never inspects ordinary chat/media storage.
-                _ = await R20EphemeralStore.shared.sweep()
+                let sweep = await R20EphemeralStore.shared.sweep()
+                for id in Set(sweep.deniedExpired + sweep.finalized) {
+                    ProviderConfigStore.shared.forgetPrivateRoute(id)
+                }
 
                 // E2: background status timers are only valid while an OS
                 // background grant is active. Cancel all cached VMs on return.
@@ -785,7 +788,10 @@ struct MinisApp: App {
         case .background:
             backgroundEntryDate = Date()
             Task { @MainActor in
-                _ = await R20EphemeralStore.shared.sweep()
+                let sweep = await R20EphemeralStore.shared.sweep()
+                for id in Set(sweep.deniedExpired + sweep.finalized) {
+                    ProviderConfigStore.shared.forgetPrivateRoute(id)
+                }
             }
             let remaining = UIApplication.shared.backgroundTimeRemaining
             lifecycleLog.info("[Lifecycle] → Background (remaining: \(Self.formatTimeRemaining(remaining)))")

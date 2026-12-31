@@ -1985,6 +1985,27 @@ extension AIChatViewModel {
         return r20DraftIdentity
     }
 
+    /// Capture the owner when presenting a picker. An old sheet must not
+    /// bind a retired UUID, a replacement draft or a newly ordinary chat.
+    func modelPickerResolver() -> @MainActor () async -> String? {
+        let owner = r20BurnRecord?.handle
+        let wasPrivate = r20WillUsePrivateStorage
+        let generation = sessionGeneration
+        return { [weak self] in
+            guard let self, !Task.isCancelled, self.sessionGeneration == generation,
+                  self.r20WillUsePrivateStorage == wasPrivate else { return nil }
+            if wasPrivate {
+                guard let owner, self.r20BurnRecord?.handle == owner,
+                      SessionGenerationStore.shared.isCurrent(owner),
+                      self.r20BurnRecord?.isExpired(at: Date()) == false,
+                      !self.r21PurgeInProgress, !self.r22KeepingChat,
+                      self.r20Domain == .ephemeral ? self.r20CanCommit(owner) : self.r20DraftIdentity == owner.id
+                else { return nil }
+            }
+            return await self.ensureSessionReturningId()
+        }
+    }
+
     /// Returns the private routing key or creates an ordinary session.
     @discardableResult
     func ensureSessionReturningId() async -> String {

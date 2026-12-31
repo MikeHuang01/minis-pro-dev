@@ -124,7 +124,7 @@ struct SessionMemoryView: View {
         else if !selected { detail = AppLocalized("Off — not injected") }
         else if !file.hasContent { detail = AppLocalized("Empty") }
         else if !injected { detail = AppLocalized("On — over the 3-log limit, not injected") }
-        else { detail = R20UIStrings.text("下次回答只读参考", "Read-only for the next reply") }
+        else { detail = R20UIStrings.text("下次回答预计只读参考", "Eligible for read-only recall on the next reply") }
         return Toggle(isOn: Binding(get: { selectable && selected }, set: { value in
             vm.r22SetPrivateFile(file.id, enabled: value, owner: owner)
         })) {

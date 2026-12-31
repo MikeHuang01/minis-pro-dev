@@ -27,7 +27,7 @@ extension ProviderConfigStore {
 /// session binding logic and the non-text-output confirmation alert.
 struct SessionModelPicker: View {
     let sessionId: String?
-    var ensureSessionId: (() async -> String)?
+    var ensureSessionId: (@MainActor () async -> String?)?
     @ObservedObject private var store = ProviderConfigStore.shared
     @Environment(\.presentationMode) private var presentationMode
     @State private var pendingNonTextOutput: PendingSelection?
@@ -41,7 +41,7 @@ struct SessionModelPicker: View {
         let isGroupBind: Bool
     }
 
-    init(sessionId: String?, ensureSessionId: (() async -> String)? = nil) {
+    init(sessionId: String?, ensureSessionId: (@MainActor () async -> String?)? = nil) {
         self.sessionId = sessionId
         self.ensureSessionId = ensureSessionId
     }
@@ -143,8 +143,8 @@ struct SessionModelPicker: View {
     // MARK: - Session Binding
 
     private func resolveSessionId() async -> String? {
-        if let sid = sessionId { return sid }
-        return await ensureSessionId?()
+        if let ensureSessionId { return await ensureSessionId() }
+        return sessionId
     }
 
     private func bindToGroup(_ group: ModelGroup) {
@@ -373,7 +373,7 @@ struct SessionModelDisplay {
 struct ComposerModelSheet: View {
     let sessionId: String?
     let draftGroupId: String?
-    let ensureSessionId: () async -> String
+    let ensureSessionId: @MainActor () async -> String?
     let currentLevel: ThinkingLevel
     let availableLevels: [ThinkingLevel]
     let onSelectLevel: (ThinkingLevel) -> Void
@@ -550,8 +550,7 @@ struct ComposerModelSheet: View {
 
     private func select(_ group: ModelGroup) {
         Task { @MainActor in
-            let sid: String
-            if let sessionId { sid = sessionId } else { sid = await ensureSessionId() }
+            guard let sid = await ensureSessionId() else { return }
             await SessionModelBinder.bind(group: group, sessionId: sid)
             onClose()
         }

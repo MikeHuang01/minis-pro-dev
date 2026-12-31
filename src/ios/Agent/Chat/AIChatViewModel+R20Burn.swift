@@ -186,8 +186,8 @@ extension AIChatViewModel {
                 r20Domain = .persistent
                 if ownsEmptyRoot {
                     r22ForgetPrivateMemory(handle.id)
-                    ProviderConfigStore.shared.forgetPrivateRoute(handle.id)
                     r20DraftIdentity = UUID().uuidString.lowercased()
+                    ProviderConfigStore.shared.retryPrivateRoute(from: handle.id, to: r20DraftIdentity, draft: self)
                 }
                 if sessionId == handle.id { sessionId = nil }
                 r20DeadlineWatcher?.cancel()
@@ -323,7 +323,7 @@ extension AIChatViewModel {
             r20DeadlineWatcher?.cancel()
             r20ScheduleBurnReminder(record: nil)
             r22ForgetPrivateMemory(owner.id)
-        ProviderConfigStore.shared.forgetPrivateRoute(owner.id)
+            ProviderConfigStore.shared.forgetPrivateRoute(owner.id)
             r20BurnRecord?.state = .closing
             r20BurnDeadline = nil
             _ = SessionGenerationStore.shared.advance(domain: .ephemeral, id: owner.id)
@@ -388,7 +388,7 @@ extension AIChatViewModel {
         do {
             _ = try await store.requestDeletion(handle, reason: .deleted)
             // The data is fenced and purged first. Never animate a cached transcript.
-            let remaining = 0.94 - (ProcessInfo.processInfo.systemUptime - started)
+            let remaining = R22BurnCover.duration + 0.06 - (ProcessInfo.processInfo.systemUptime - started)
             if animate && remaining > 0 {
                 await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                     DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { c.resume() }

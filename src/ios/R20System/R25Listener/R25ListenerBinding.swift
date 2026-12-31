@@ -22,9 +22,25 @@ struct R25ListenerBinding: Sendable {
     }
 
     func admits(_ endpoint: NWEndpoint) -> Bool {
-        guard case let .hostPort(host: .ipv4(peer), port: _) = endpoint else { return false }
-        guard let subnet else { return peer == address }
-        guard let value = Self.value(peer.rawValue) else { return false }
+        guard case let .hostPort(host, _) = endpoint else { return false }
+        // A peer delivered by NWListener may carry an interface scope (lo0),
+        // whereas the literal bind address does not. Compare network bytes,
+        // not the scoped NWEndpoint or its debug description.
+        let bytes: Data
+        switch host {
+        case .ipv4(let peer): bytes = peer.rawValue
+        case .ipv6(let peer):
+            let raw = peer.rawValue
+            guard raw.count == 16, raw.prefix(12).elementsEqual([UInt8](repeating: 0, count: 10) + [255, 255]) else { return false }
+            bytes = Data(raw.suffix(4))
+        case .name(let literal, _):
+            // Never resolve a hostname supplied by a client.
+            guard let peer = IPv4Address(literal) else { return false }
+            bytes = peer.rawValue
+        @unknown default: return false
+        }
+        guard let subnet else { return bytes == address.rawValue }
+        guard let value = Self.value(bytes) else { return false }
         return Self.admitsLANPeer(value, address: subnet.address, mask: subnet.mask)
     }
 

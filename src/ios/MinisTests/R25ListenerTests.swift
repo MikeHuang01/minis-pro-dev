@@ -71,6 +71,10 @@ final class R25ListenerTests: XCTestCase {
         let binding = R25ListenerBinding.loopback
         XCTAssertTrue(binding.admits(.hostPort(host: .ipv4(.loopback), port: 12345)))
         XCTAssertFalse(binding.admits(.hostPort(host: .ipv6(.loopback), port: 12345)))
+        XCTAssertTrue(binding.admits(.hostPort(host: .name("127.0.0.1", nil), port: 12345)))
+        XCTAssertTrue(binding.admits(.hostPort(host: "::ffff:127.0.0.1", port: 12345)))
+        XCTAssertFalse(binding.admits(.hostPort(host: "::ffff:192.168.1.2", port: 12345)))
+        XCTAssertFalse(binding.admits(.hostPort(host: .name("localhost", nil), port: 12345)))
         XCTAssertFalse(binding.admits(.hostPort(host: "192.168.1.2", port: 12345)))
         let allowed: [UInt32] = [0x0A000001, 0xAC100001, 0xAC1F0001, 0xC0A80101]
         let denied: [UInt32] = [0x7F000001, 0xA9FE0101, 0xAC0F0001, 0xAC200001, 0x08080808]
@@ -108,8 +112,8 @@ final class R25ListenerTests: XCTestCase {
         let listener = R25Listener()
         defer { listener.stop() }
         let ready = expectation(description: "listener reports ready")
-        let started = expectation(description: "request handler entered")
-        let cancelled = expectation(description: "request handler cancelled by stop")
+        let started = XCTestExpectation(description: "request handler entered")
+        let cancelled = XCTestExpectation(description: "request handler cancelled by stop")
         let port = UInt16.random(in: 49152...65535)
         listener.onReady = { ready.fulfill() }
         listener.onFailure = { XCTFail($0) }

@@ -134,10 +134,60 @@ struct AIDataSharingConsentView: View {
     }
 }
 
+/// Preselected configurations for the subscription hub. No credentials travel in the shortcut.
+enum R26ProviderShortcut: String, CaseIterable, Identifiable {
+    case codex, gemini, kimi, claude, glm
+
+    var id: Self { self }
+
+    var providerType: ProviderType {
+        switch self {
+        case .codex, .glm: return .openAI
+        case .gemini: return .gemini
+        case .kimi: return .kimiCode
+        case .claude: return .anthropic
+        }
+    }
+
+    var credential: ProviderCredential {
+        switch self {
+        case .codex, .kimi, .claude: return .oauth
+        case .gemini, .glm: return .apiKey
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .codex: return "ChatGPT / Codex"
+        case .gemini: return "Gemini"
+        case .kimi: return "Kimi Code"
+        case .claude: return "Claude Code"
+        case .glm: return R20UIStrings.text("智谱 GLM", "Zhipu GLM")
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .codex, .kimi, .claude:
+            return R20UIStrings.text("账号授权", "Account authorization")
+        case .gemini:
+            return R20UIStrings.text("API Key · Google AI Studio", "API Key · Google AI Studio")
+        case .glm:
+            return R20UIStrings.text("API Key · 智谱开放平台", "API Key · Zhipu Open Platform")
+        }
+    }
+
+    // GLM uses Chat Completions with the versioned base verbatim.
+    var fixedBaseURL: String? {
+        self == .glm ? "https://open.bigmodel.cn/api/paas/v4" : nil
+    }
+}
+
 /// Flow to add a new provider instance: pick type → credential → enter key/OAuth → done.
 struct AddProviderView: View {
     @ObservedObject private var store = ProviderConfigStore.shared
     @Environment(\.presentationMode) private var presentationMode
+    private let shortcut: R26ProviderShortcut?
 
     @State private var selectedType: ProviderType?
     @State private var selectedCredential: ProviderCredential?
@@ -188,6 +238,17 @@ struct AddProviderView: View {
     @State private var importSucceeded = false
     // [T-add-provider-unsaved-exit-confirm]
     @State private var showUnsavedExitDialog = false
+    @State private var isAuthorizing = false
+
+    init(shortcut: R26ProviderShortcut? = nil) {
+        self.shortcut = shortcut
+        _selectedType = State(initialValue: shortcut?.providerType)
+        _selectedCredential = State(initialValue: shortcut?.credential)
+        _configuringVendorName = State(initialValue: shortcut?.title)
+        _labelInput = State(initialValue: shortcut?.title ?? "")
+        _customBaseURLInput = State(initialValue: shortcut?.fixedBaseURL ?? "")
+        _appendV1SuffixInput = State(initialValue: shortcut?.fixedBaseURL == nil)
+    }
 
     /// Whether the data-sharing consent has been accepted (persisted in UserDefaults).
     private var consentAccepted: Bool {
@@ -228,7 +289,7 @@ struct AddProviderView: View {
         if !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if !manualOAuthTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if labelEdited && !labelInput.trimmingCharacters(in: .whitespaces).isEmpty { return true }
-        if !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if shortcut?.fixedBaseURL == nil, !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return false
     }
 
@@ -241,7 +302,7 @@ struct AddProviderView: View {
     /// relays commonly need no key. Mirrors ProviderInstance.allowsEmptyAPIKey —
     /// OAuth flows and official endpoints keep requiring a credential.
     private var emptyKeyAllowedForCurrentInput: Bool {
-        guard selectedCredential == .apiKey,
+        guard selectedCredential == .apiKey, shortcut == nil,
               !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let type = selectedType else { return false }
         switch type {
@@ -273,6 +334,7 @@ struct AddProviderView: View {
 
     /// Exit intent chokepoint: confirm when input would be lost, else leave.
     private func requestExit() {
+        guard !isAuthorizing else { return }
         if hasUnsavedInput {
             showUnsavedExitDialog = true
         } else {
@@ -290,10 +352,12 @@ struct AddProviderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .compatTopBarLeading) {
-                if selectedType != nil {
-                    Button(AppLocalized("Back")) { goBack() }
-                } else {
+                if shortcut != nil || selectedType == nil {
                     Button(AppLocalized("Cancel")) { requestExit() }
+                        .disabled(isAuthorizing)
+                } else {
+                    Button(AppLocalized("Back")) { goBack() }
+                        .disabled(isAuthorizing)
                 }
             }
             // [T-add-provider-unsaved-exit-confirm] Explicit close affordance
@@ -303,19 +367,20 @@ struct AddProviderView: View {
             // is the visible path to the save/discard choice — the same
             // pattern as Mail's compose sheet.
             ToolbarItem(placement: .compatTopBarTrailing) {
-                if selectedType != nil {
+                if selectedType != nil && shortcut == nil {
                     Button {
                         requestExit()
                     } label: {
                         Image(systemName: CompatSymbol.resolve("xmark"))
                     }
                     .accessibilityLabel(Text(AppLocalized("Cancel")))
+                    .disabled(isAuthorizing)
                 }
             }
         }
         // Block the interactive pull-down while input would be lost; exits
         // then go through requestExit()'s confirmation.
-        .compat14InteractiveDismissDisabled(hasUnsavedInput)
+        .compat14InteractiveDismissDisabled(hasUnsavedInput || isAuthorizing)
         .compatConfirmationDialog(
             AppLocalized("You have unsaved provider settings."),
             isPresented: $showUnsavedExitDialog,
@@ -382,7 +447,7 @@ struct AddProviderView: View {
             }
         }
         .onAppear {
-            if !consentAccepted && store.instances.isEmpty {
+            if !consentAccepted && (shortcut != nil || store.instances.isEmpty) {
                 showDataSharingConsent = true
             }
         }
@@ -858,12 +923,16 @@ struct AddProviderView: View {
                     Text(AppLocalized("Your key is stored securely in the iOS Keychain and never leaves the device."))
                 }
 
-            if selectedType != .antigravity {
+            if let fixedBaseURL = shortcut?.fixedBaseURL {
+                Section {
+                    LabeledContent(R20UIStrings.text("API 地址", "API Endpoint"), value: fixedBaseURL)
+                }
+            } else if selectedType != .antigravity {
                 customBaseURLSection
             }
 
-            // API Format picker for OpenAI provider (hidden for voice-only templates)
-            if !enteredViaVoiceTemplate, selectedType == .openAI || selectedType == .openAIResponses {
+            // API Format picker for OpenAI provider (hidden for fixed and voice-only endpoints).
+            if shortcut == nil, !enteredViaVoiceTemplate, selectedType == .openAI || selectedType == .openAIResponses {
                 Section {
                     Picker(AppLocalized("API Format"), selection: $useResponsesAPI) {
                         Text(AppLocalized("Chat Completions")).tag(false)
@@ -947,14 +1016,16 @@ struct AddProviderView: View {
                 } label: {
                     HStack {
                         Spacer()
+                        if isAuthorizing { ProgressView() }
                         Text(oauthSignInLabel)
                             .font(.body.weight(.semibold))
                         Spacer()
                     }
                 }
+                .disabled(isAuthorizing)
             }
         } header: {
-            Text(AppLocalized("OAuth"))
+            Text(shortcut == nil ? AppLocalized("OAuth") : R20UIStrings.text("账号授权", "Account Authorization"))
         }
 
         // Manual OAuth entry — available for all providers (supports proxy services, Coding Plan tokens, etc.)
@@ -967,7 +1038,7 @@ struct AddProviderView: View {
         // stored, shown as a configured credential, and then ignored on every
         // request. There is also no token a user could paste: the credential is
         // minted from a GitHub OAuth token and lives ~25 minutes.
-        if selectedType != .antigravity && selectedType != .githubCopilot && !pendingOAuthDone {
+        if shortcut == nil, selectedType != .antigravity, selectedType != .githubCopilot, !pendingOAuthDone, !isAuthorizing {
             Section {
                 TextField(defaultBaseURL, text: $customBaseURLInput)
                     .font(.system(.body, design: .monospaced))
@@ -1146,7 +1217,9 @@ struct AddProviderView: View {
 
     @MainActor
     private func startOAuth() async {
-        guard let type = selectedType else { return }
+        guard !isAuthorizing, let type = selectedType else { return }
+        isAuthorizing = true
+        defer { isAuthorizing = false }
         errorMessage = nil
         do {
             switch type {
@@ -1281,6 +1354,7 @@ struct AddProviderView: View {
     }
 
     private var keyPlaceholder: String {
+        if shortcut == .glm { return "API Key" }
         guard let type = selectedType else { return "API Key" }
         switch type {
         case .anthropic: return "sk-ant-..."

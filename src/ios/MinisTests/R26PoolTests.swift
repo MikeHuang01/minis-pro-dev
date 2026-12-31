@@ -1,0 +1,279 @@
+import XCTest
+@testable import Minis
+
+final class R26PoolTests: XCTestCase {
+    private let a = String(repeating: "a", count: 64)
+    private let b = String(repeating: "b", count: 64)
+    private let c = String(repeating: "c", count: 64)
+    private let model = "synthetic-model"
+
+    func testRegionalIDsDoNotCaptureLegacyOrCustomProviders() {
+        XCTAssertEqual(R26Pool.instanceID(.cn), "r26-workbuddy-cn")
+        XCTAssertEqual(R26Pool.instanceID(.global), "r26-workbuddy-global")
+        XCTAssertEqual(R26Pool.region("r26-workbuddy-cn"), .cn)
+        XCTAssertEqual(R26Pool.region("r26-workbuddy-global"), .global)
+        XCTAssertNil(R26Pool.region("r25-workbuddy-" + a))
+        XCTAssertNil(R26Pool.region("r26-workbuddy-cn-extra"))
+    }
+
+    @MainActor
+    func testRequiresExplicitMembershipAndExactCatalogInRegion() async throws {
+        let state = R26Pool.State(defaults: nil)
+        state.recordCatalog([model], accountID: a)
+        await assertFailure(.noMembers) {
+            try await state.select(.cn, modelID: model, sessionID: "cn-1") {
+                XCTFail("No local inventory read before pool authorization")
+                return [a]
+            }
+        }
+        state.update(.cn) { $0.members = [a, b] }
+        state.recordCatalog(["another-model"], accountID: b)
+        state.recordCatalog([model], accountID: c)
+        await assertFailure(.noEligibleAccount) {
+            try await state.select(.cn, modelID: model, sessionID: "cn-1") { [b, c] }
+        }
+        XCTAssertNil(state.current(.cn, sessionID: "cn-1"))
+        let selected = try await state.select(.cn, modelID: model, sessionID: "cn-1") { [a, b, c] }
+        XCTAssertEqual(selected, a)
+        state.update(.global) { $0.members = [c] }
+        let otherRegion = try await state.select(.global, modelID: model, sessionID: "cn-1") { [c] }
+        XCTAssertEqual(otherRegion, c)
+        XCTAssertEqual(state.current(.cn, sessionID: "cn-1"), a)
+    }
+
+    @MainActor
+    func testRoundRobinAllocatesOnlyNewConversationsAndIgnoresBalances() async throws {
+        let state = configured()
+        state.recordBalance(0.0 as Double, accountID: a)
+        state.recordBalance(10_000.0 as Double, accountID: b)
+        let first = try await state.select(.cn, modelID: model, sessionID: "s1") { [a, b] }
+        XCTAssertEqual(first, a)
+        let same = try await state.select(.cn, modelID: model, sessionID: "s1") {
+            XCTFail("A new inventory read is not needed for an existing binding")
+            return []
+        }
+        XCTAssertEqual(same, a)
+        let second = try await state.select(.cn, modelID: model, sessionID: "s2") { [a, b] }
+        XCTAssertEqual(second, b)
+        let third = try await state.select(.cn, modelID: model, sessionID: "s3") { [a, b] }
+        XCTAssertEqual(third, a)
+    }
+
+    @MainActor
+    func testSmartUsesPreferenceThenLocalAssignmentRecencyOnly() async throws {
+        let state = configured()
+        state.update(.cn) {
+            $0.policy = .smart
+            $0.preferred = b
+        }
+        state.recordBalance(100.0 as Double, accountID: a)
+        state.recordBalance(0.0 as Double, accountID: b)
+        let preferred = try await state.select(.cn, modelID: model, sessionID: "s1") { [a, b] }
+        XCTAssertEqual(preferred, b)
+        state.update(.cn) { $0.preferred = nil }
+        let next = try await state.select(.cn, modelID: model, sessionID: "s2") { [a, b] }
+        XCTAssertEqual(next, a)
+        let leastRecent = try await state.select(.cn, modelID: model, sessionID: "s3") { [a, b] }
+        XCTAssertEqual(leastRecent, b)
+    }
+
+    @MainActor
+    func testManualFailsClosedAndPolicyChangesDoNotRebind() async throws {
+        let state = configured()
+        state.update(.cn) { $0.policy = .manual }
+        await assertFailure(.manualUnavailable) {
+            try await state.select(.cn, modelID: model, sessionID: "manual") { [a, b] }
+        }
+        state.update(.cn) { $0.preferred = b }
+        await assertFailure(.manualUnavailable) {
+            try await state.select(.cn, modelID: model, sessionID: "manual") { [a] }
+        }
+        let chosen = try await state.select(.cn, modelID: model, sessionID: "manual") { [a, b] }
+        XCTAssertEqual(chosen, b)
+        state.update(.cn) { $0.preferred = a }
+        let unchanged = try await state.select(.cn, modelID: model, sessionID: "manual") { [a] }
+        XCTAssertEqual(unchanged, b)
+        XCTAssertFalse(state.clearRevokedBinding(.cn, sessionID: "manual"))
+    }
+
+    @MainActor
+    func testUnavailableModelAndRevocationCannotSilentlySwitch() async throws {
+        let state = configured()
+        state.recordCatalog([model, "another-model"], accountID: a)
+        let selected = try await state.select(.cn, modelID: model, sessionID: "existing") { [a, b] }
+        XCTAssertEqual(selected, a)
+        let sameAccount = try await state.select(.cn, modelID: "another-model", sessionID: "existing") { [a, b] }
+        XCTAssertEqual(sameAccount, a)
+        state.recordCatalog(["another-model"], accountID: a)
+        await assertFailure(.boundModelUnavailable) {
+            try await state.select(.cn, modelID: model, sessionID: "existing") { [a, b] }
+        }
+        XCTAssertFalse(state.clearRevokedBinding(.cn, sessionID: "existing"))
+        state.update(.cn) { $0.members = [b] }
+        await assertFailure(.boundAccountRevoked) {
+            try await state.select(.cn, modelID: model, sessionID: "existing") { [b] }
+        }
+        XCTAssertEqual(state.current(.cn, sessionID: "existing"), a)
+        XCTAssertTrue(state.clearRevokedBinding(.cn, sessionID: "existing"))
+        let nextSend = try await state.select(.cn, modelID: model, sessionID: "existing") { [b] }
+        XCTAssertEqual(nextSend, b)
+    }
+
+    @MainActor
+    func testConcurrentSelectionRechecksAnEstablishedBinding() async throws {
+        let state = configured()
+        let selected = try await state.select(.cn, modelID: model, sessionID: "shared") {
+            let firstFinished = try await state.select(.cn, modelID: model, sessionID: "shared") { [b] }
+            XCTAssertEqual(firstFinished, b)
+            return [a]
+        }
+        XCTAssertEqual(selected, b)
+        XCTAssertEqual(state.current(.cn, sessionID: "shared"), b)
+    }
+
+    @MainActor
+    func testMembershipChangeDuringReadIsRespected() async throws {
+        let state = configured()
+        await assertFailure(.noMembers) {
+            try await state.select(.cn, modelID: model, sessionID: "revoked-during-read") {
+                state.update(.cn) { $0.members = [] }
+                return [a, b]
+            }
+        }
+        XCTAssertNil(state.current(.cn, sessionID: "revoked-during-read"))
+    }
+
+    @MainActor
+    func testMissingSessionAndCapacityNeverEvictOrReassign() async throws {
+        let state = configured(bindingLimit: 1)
+        await assertFailure(.missingSession) {
+            try await state.select(.cn, modelID: model, sessionID: nil) { [a, b] }
+        }
+        let first = try await state.select(.cn, modelID: model, sessionID: "s1") { [a, b] }
+        XCTAssertEqual(first, a)
+        await assertFailure(.capacityReached) {
+            try await state.select(.cn, modelID: model, sessionID: "s2") { [a, b] }
+        }
+        XCTAssertEqual(state.current(.cn, sessionID: "s1"), a)
+    }
+
+    @MainActor
+    func testPersistsSeparateRegionSettingsAndCatalogButNeverSessionOrBalance() async throws {
+        let suite = "R26PoolTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let firstState = R26Pool.State(defaults: defaults)
+        firstState.update(.cn) {
+            $0.members = [a]
+            $0.policy = .manual
+            $0.preferred = a
+        }
+        firstState.update(.global) { $0.members = [b] }
+        firstState.recordBalance(42.0 as Double, accountID: a)
+        firstState.recordCatalog([model], accountID: a)
+        let selected = try await firstState.select(.cn, modelID: model, sessionID: "synthetic-private-session") { [a] }
+        XCTAssertEqual(selected, a)
+        let persisted = try XCTUnwrap(defaults.persistentDomain(forName: suite))
+        XCTAssertEqual(persisted.keys.sorted(), ["r26.workbuddy.catalog.v1", "r26.workbuddy.pool.cn.v1", "r26.workbuddy.pool.global.v1"])
+        let data = try XCTUnwrap(persisted["r26.workbuddy.pool.cn.v1"] as? Data)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(fields.keys.sorted(), ["members", "policy", "preferred"])
+        let cached = try XCTUnwrap(persisted["r26.workbuddy.catalog.v1"] as? Data)
+        XCTAssertEqual(try JSONDecoder().decode([String: Set<String>].self, from: cached), [a: [model]])
+        let freshState = R26Pool.State(defaults: defaults)
+        XCTAssertEqual(freshState.settings(.cn), firstState.settings(.cn))
+        XCTAssertEqual(freshState.settings(.global).members, [b])
+        XCTAssertNil(freshState.current(.cn, sessionID: "synthetic-private-session"))
+        XCTAssertNil(freshState.balance(a))
+        let restored = try await freshState.select(.cn, modelID: model, sessionID: "fresh") { [a] }
+        XCTAssertEqual(restored, a)
+        freshState.invalidateAccountMetadata(a)
+        let afterInvalidation = R26Pool.State(defaults: defaults)
+        await assertFailure(.manualUnavailable) {
+            try await afterInvalidation.select(.cn, modelID: model, sessionID: "not-cached") { [a] }
+        }
+    }
+
+    @MainActor
+    func testManualModelStaysSeparateFromConfirmedCatalog() async throws {
+        let suite = "R26PoolTests.manual." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = R26Pool.State(defaults: defaults)
+        state.update(.cn) { $0.members = [a] }
+        state.recordCatalog([model], accountID: a)
+        XCTAssertTrue(state.addManualModel("explicit-model", accountID: a))
+        XCTAssertTrue(state.addManualModel("explicit-model", accountID: a))
+        XCTAssertFalse(state.addManualModel("https://example.invalid/private", accountID: a))
+        state.recordCatalog(["new-confirmed-model"], accountID: a)
+        let fresh = R26Pool.State(defaults: defaults)
+        let confirmed = try XCTUnwrap(defaults.data(forKey: "r26.workbuddy.catalog.v1"))
+        XCTAssertEqual(try JSONDecoder().decode([String: Set<String>].self, from: confirmed), [a: ["new-confirmed-model"]])
+        let actual = try await fresh.select(.cn, modelID: "explicit-model", sessionID: "manual-model") { [a] }
+        XCTAssertEqual(actual, a)
+        XCTAssertTrue(fresh.addManualModel("explicit-model", accountID: b))
+        await assertFailure(.noEligibleAccount) {
+            try await fresh.select(.cn, modelID: "explicit-model", sessionID: "not-authorized") { [b] }
+        }
+        fresh.invalidateAccountMetadata(a)
+        await assertFailure(.boundModelUnavailable) {
+            try await fresh.select(.cn, modelID: "explicit-model", sessionID: "manual-model") { [a] }
+        }
+    }
+
+    @MainActor
+    func testExplicitManualPinCannotReplaceAuthorizedBinding() async throws {
+        let state = configured(bindingLimit: 1)
+        try await state.bindManually(b, region: .cn, modelID: model, sessionID: "chosen") { [a, b] }
+        let selected = try await state.select(.cn, modelID: model, sessionID: "chosen") { [a, b] }
+        XCTAssertEqual(selected, b)
+        await assertFailure(.bindingImmutable) {
+            try await state.bindManually(a, region: .cn, modelID: model, sessionID: "chosen") { [a, b] }
+            return a
+        }
+        state.update(.cn) { $0.members = [a] }
+        try await state.bindManually(a, region: .cn, modelID: model, sessionID: "chosen") { [a] }
+        XCTAssertEqual(state.current(.cn, sessionID: "chosen"), a)
+    }
+
+    @MainActor
+    func testLocalEligibilityRejectsExpiredOrWrongIssuerWithoutProbing() {
+        let now = Date(timeIntervalSince1970: 100)
+        let apiKey = R25Account(region: .global, uid: "synthetic", label: "Synthetic",
+                                accessToken: "synthetic-token", refreshToken: nil, expiresAt: nil, isAPIKey: true)
+        XCTAssertTrue(R26Pool.isLocallyUsable(apiKey, region: .global, now: now))
+        XCTAssertFalse(R26Pool.isLocallyUsable(apiKey, region: .cn, now: now))
+        var oauth = R25Account(region: .global, uid: "synthetic", label: "Synthetic",
+                               accessToken: "synthetic-token", refreshToken: nil,
+                               expiresAt: Date(timeIntervalSince1970: 101), isAPIKey: false)
+        oauth.transferDomain = "www.workbuddy.ai"
+        XCTAssertTrue(R26Pool.isLocallyUsable(oauth, region: .global, now: now))
+        oauth.transferDomain = "www.codebuddy.ai"
+        XCTAssertFalse(R26Pool.isLocallyUsable(oauth, region: .global, now: now))
+        oauth.transferDomain = "www.workbuddy.ai.example"
+        XCTAssertFalse(R26Pool.isLocallyUsable(oauth, region: .global, now: now))
+        oauth.transferDomain = "www.workbuddy.ai"
+        oauth.expiresAt = now
+        XCTAssertFalse(R26Pool.isLocallyUsable(oauth, region: .global, now: now))
+    }
+
+    @MainActor
+    private func configured(bindingLimit: Int = 16) -> R26Pool.State {
+        let state = R26Pool.State(defaults: nil, bindingLimit: bindingLimit)
+        state.update(.cn) { $0.members = [a, b] }
+        state.recordCatalog([model], accountID: a)
+        state.recordCatalog([model], accountID: b)
+        return state
+    }
+
+    @MainActor
+    private func assertFailure(_ failure: R26Pool.Failure, file: StaticString = #filePath, line: UInt = #line,
+                               operation: @MainActor () async throws -> String) async {
+        do {
+            _ = try await operation()
+            XCTFail("Expected pool failure", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? R26Pool.Failure, failure, file: file, line: line)
+        }
+    }
+}

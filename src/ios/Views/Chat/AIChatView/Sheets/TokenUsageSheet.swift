@@ -213,9 +213,14 @@ struct TokenUsageSheet: View {
                             icon: "timer")
                 }
 
-                if vm.r20CanUseGenericTools, let id = vm.sessionId, !id.isEmpty {
+                if R25ContinuityPolicy.allowsEarlyCompaction(isPrivate: vm.r20WillUsePrivateStorage, isHelper: vm.isHelper,
+                    isShortcut: vm.sessionSource == "shortcut", isReadOnly: vm.remoteDeviceId != nil),
+                   let id = vm.sessionId, !id.isEmpty {
                     Section {
-                        R25SessionBudgetRow(sessionID: id)
+                        if let entry = currentEntry, let region = R26Pool.region(entry.providerInstanceId) {
+                            R26SessionAccountRow(region: region, modelID: entry.baseModel.id, sessionID: id).id(entry.id)
+                        }
+                        R25SessionBudgetRow(sessionID: id, entry: currentEntry)
                         if let hint = vm.r25LimitHint, hint.sessionID == id, hint.entryID == currentEntry?.id {
                             R25LimitPrompt(hint: hint) { vm.r25LimitHint = nil }
                         }

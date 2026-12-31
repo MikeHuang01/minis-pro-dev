@@ -105,8 +105,10 @@ final class R25AccountTests: XCTestCase {
         XCTAssertEqual(inserted, 1)
         XCTAssertEqual(duplicates, 0)
         XCTAssertEqual(original.first?.accessToken, "synthetic-before")
-        try await vault.save([refreshed])
+        try await vault.replaceExisting(refreshed)
+        try await vault.rename(id: initial.id, label: "Local alias")
         let updated = try await vault.accounts()
+        XCTAssertEqual(updated.first?.label, "Local alias")
         XCTAssertEqual(updated.first?.accessToken, "synthetic-after")
         storage.setReadable(false)
         do {
@@ -117,6 +119,10 @@ final class R25AccountTests: XCTestCase {
         let recovered = try await vault.accounts()
         XCTAssertEqual(recovered.first?.accessToken, "synthetic-after")
         try await vault.remove(id: initial.id)
+        do {
+            try await vault.replaceExisting(refreshed)
+            XCTFail("A stale preview must not restore a deleted account")
+        } catch { XCTAssertEqual(error as? R25Vault.Failure, .invalidAccount) }
         let removed = try await vault.accounts()
         XCTAssertTrue(removed.isEmpty)
     }

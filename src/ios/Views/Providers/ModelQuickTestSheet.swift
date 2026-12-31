@@ -3,14 +3,7 @@ import AVFoundation
 
 private let qtLog = AppLogger(category: "QuickTest")
 
-/// [T-ios-model-quick-test] A lightweight half-sheet that fires modality-matched
-/// smoke tests against one model so the user can confirm "this model + credential
-/// actually works" without leaving the provider screen.
-///
-/// A model can have several modalities (e.g. text output + image generation +
-/// image input). We run up to the top-3 most distinctive applicable tests
-/// CONCURRENTLY and lay their results out side by side (stacked cards), each with
-/// its own running / success / failure state. All prompts are short + Minis-themed.
+/// [T-ios-model-quick-test] Runs one modality-matched smoke test at a time, outside any chat.
 struct ModelQuickTestSheet: View {
     let entry: ModelEntry
     @Environment(\.presentationMode) private var presentationMode
@@ -49,7 +42,9 @@ struct ModelQuickTestSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     header
                     ForEach(model.runs) { run in
-                        TestCard(run: run, onPlay: playAudio)
+                        TestCard(run: run, onPlay: playAudio, isSessionRunning: model.isRunning) {
+                            model.run(run.kind)
+                        }
                     }
                 }
                 .padding()
@@ -62,16 +57,20 @@ struct ModelQuickTestSheet: View {
                     Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
                 }
                 ToolbarItem(placement: .compatTopBarTrailing) {
-                    Button {
-                        model.runAll()
-                    } label: {
-                        Label(LKey("Run again"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
+                    if model.isRunning {
+                        Button(model.isCancelling ? R20UIStrings.text("正在取消…", "Cancelling…")
+                            : R20UIStrings.text("取消测试", "Cancel test")) { model.cancel() }
+                            .disabled(model.isCancelling)
                     }
-                    .disabled(model.isRunning)
                 }
             }
         }
-        .onAppear { model.runAllIfNeeded() }
+        .onAppear { model.runInitialIfNeeded() }
+        .onDisappear {
+            model.cancel()
+            audioPlayer?.stop()
+            audioPlayer = nil
+        }
     }
 
     private var header: some View {
@@ -97,11 +96,10 @@ struct ModelQuickTestSheet: View {
             let player = try AVAudioPlayer(data: data)
             player.volume = 1.0
             player.prepareToPlay()
-            let ok = player.play()
-            audioPlayer = player  // retain — MUST outlive playback
-            qtLog.info("[QuickTest] play bytes=\(data.count) dur=\(String(format: "%.2f", player.duration))s started=\(ok)")
+            player.play()
+            audioPlayer = player  // Retain through playback.
         } catch {
-            qtLog.error("[QuickTest] playback failed: \(error.localizedDescription)")
+            qtLog.error("[QuickTest] audio playback failed")
         }
     }
 }
@@ -111,7 +109,7 @@ struct ModelQuickTestSheet: View {
 @MainActor
 final class TestRun: ObservableObject, Identifiable {
     enum State: Equatable {
-        case running
+        case idle, running, cancelled
         case text(String)
         case image(Data)
         case audio(Data)
@@ -121,8 +119,8 @@ final class TestRun: ObservableObject, Identifiable {
 
     let id: String
     let kind: ModelQuickTestSheet.Kind
-    @Published var state: State = .running
-    @Published var elapsed: Double = 0
+    @Published var state: State = .idle
+    @Published var metrics: QuickTestMetrics?
 
     init(kind: ModelQuickTestSheet.Kind) {
         self.kind = kind
@@ -130,69 +128,208 @@ final class TestRun: ObservableObject, Identifiable {
     }
 }
 
-// MARK: - Concurrent session of up to 3 tests
+struct QuickTestMetrics: Equatable {
+    var total: TimeInterval
+    var firstText: TimeInterval? = nil
+    var charactersPerSecond: Double? = nil
+}
+
+/// Times visible delivery, not server-side generation or billing tokens.
+struct QuickTestTextSample {
+    private(set) var text = ""
+    private var parser = OpenAIAgentProvider.ThinkPrefixStreamParser()
+    private var latestDeltaTime: TimeInterval?
+    private var first: TimeInterval?
+    private var last: TimeInterval?
+    private var firstCharacterCount = 0
+
+    mutating func receive(_ event: LLMStreamChunk, at elapsed: TimeInterval) {
+        guard case .text(let delta) = event, !delta.isEmpty else { return }
+        latestDeltaTime = elapsed
+        // Some Chat Completions relays embed reasoning in an initial <think> block.
+        let visible = parser.consume(delta).visible
+        appendVisible(visible, at: elapsed)
+    }
+
+    mutating func finish() {
+        let tail = parser.finishTurn().visible
+        if let latestDeltaTime, !tail.isEmpty { appendVisible(tail, at: latestDeltaTime) }
+    }
+
+    private mutating func appendVisible(_ delta: String, at elapsed: TimeInterval) {
+        text += delta
+        guard !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if first == nil {
+            first = elapsed
+            firstCharacterCount = text.trimmingCharacters(in: .whitespacesAndNewlines).count
+        }
+        last = elapsed
+    }
+
+    func metrics(total: TimeInterval) -> QuickTestMetrics {
+        var result = QuickTestMetrics(total: total, firstText: first)
+        guard let first, let last else { return result }
+        let window = last - first
+        let count = text.trimmingCharacters(in: .whitespacesAndNewlines).count
+            - firstCharacterCount
+        // Ignore effectively buffered delivery and avoid splitting grapheme clusters per delta.
+        if window >= 0.1, count > 0 { result.charactersPerSecond = Double(count) / window }
+        return result
+    }
+}
 
 @MainActor
 final class TestSession: ObservableObject {
     let entry: ModelEntry
-    @Published private(set) var runs: [TestRun] = []
+    let runs: [TestRun]
+    @Published private(set) var isRunning = false
+    @Published private(set) var isCancelling = false
     private var started = false
+    private var activeTask: Task<Void, Never>?
+    private let operation: @MainActor (ModelQuickTestSheet.Kind, ModelEntry) async throws -> (TestRun.State, QuickTestMetrics)
 
-    var isRunning: Bool { runs.contains { $0.state == .running } }
-
-    init(entry: ModelEntry) {
+    init(entry: ModelEntry,
+         operation: (@MainActor (ModelQuickTestSheet.Kind, ModelEntry) async throws -> (TestRun.State, QuickTestMetrics))? = nil) {
         self.entry = entry
-        self.runs = Self.applicableKinds(for: entry).map { TestRun(kind: $0) }
+        self.operation = operation ?? Self.measure
+        let modalities = entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities
+        self.runs = Self.applicableKinds(for: modalities).map { TestRun(kind: $0) }
     }
 
-    /// Top-3 most distinctive applicable test kinds. A model is testable for a
-    /// kind when its effective modality exposes that capability. Priority:
-    /// image generation > speech output > transcription > text. Text is always
-    /// included as a baseline if the model has text output (almost all do).
-    private static func applicableKinds(for entry: ModelEntry) -> [ModelQuickTestSheet.Kind] {
-        let m = entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities
+    deinit { activeTask?.cancel() }
+
+    static func applicableKinds(for modalities: ModelModality) -> [ModelQuickTestSheet.Kind] {
         var kinds: [ModelQuickTestSheet.Kind] = []
-        if m.contains(.imageOutput) { kinds.append(.imageGen) }
-        if m.contains(.audioOutput) { kinds.append(.speechOut) }
-        if m.contains(.audioInput) { kinds.append(.transcription) }
-        if m.contains(.textOutput) { kinds.append(.text) }
-        if kinds.isEmpty { kinds = [.text] }  // fallback so there's always one test
-        return Array(kinds.prefix(3))
+        if modalities.contains(.textOutput) { kinds.append(.text) }
+        if modalities.contains(.imageOutput) { kinds.append(.imageGen) }
+        if modalities.contains(.audioOutput) { kinds.append(.speechOut) }
+        if modalities.contains(.audioInput) { kinds.append(.transcription) }
+        return kinds.isEmpty ? [.text] : kinds
     }
 
-    func runAllIfNeeded() {
-        guard !started else { return }
+    @discardableResult
+    func runInitialIfNeeded() -> Task<Void, Never>? {
+        guard !started else { return nil }
         started = true
-        runAll()
+        return run(.text)
     }
 
-    func runAll() {
-        for run in runs { run.state = .running; run.elapsed = 0 }
+    @discardableResult
+    func run(_ kind: ModelQuickTestSheet.Kind) -> Task<Void, Never>? {
+        guard activeTask == nil, let run = runs.first(where: { $0.kind == kind }) else { return nil }
+        let operation = self.operation
         let entry = self.entry
-        for run in runs {
-            let kind = run.kind
-            qtLog.info("[QuickTest] start model=\(entry.model.id) kind=\(kind.rawValue)")
-            Task { @MainActor in
-                let start = Date()
-                do {
-                    let state = try await Self.performTest(kind, entry: entry)
-                    run.elapsed = Date().timeIntervalSince(start)
-                    run.state = state
-                    qtLog.info("[QuickTest] OK model=\(entry.model.id) kind=\(kind.rawValue) in \(String(format: "%.1f", run.elapsed))s")
-                } catch {
-                    run.elapsed = Date().timeIntervalSince(start)
-                    run.state = .failure(error.localizedDescription)
-                    qtLog.error("[QuickTest] FAIL model=\(entry.model.id) kind=\(kind.rawValue): \(error.localizedDescription)")
+        let task = Task { [weak self] in
+            let start = ProcessInfo.processInfo.systemUptime
+            defer {
+                self?.activeTask = nil
+                self?.isRunning = false
+                self?.isCancelling = false
+            }
+            do {
+                try Task.checkCancellation()
+                let (state, metrics) = try await operation(kind, entry)
+                try Task.checkCancellation()
+                run.metrics = metrics
+                run.state = state
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    run.state = .cancelled
+                } else {
+                    run.metrics = QuickTestMetrics(total: ProcessInfo.processInfo.systemUptime - start)
+                    run.state = .failure(Self.safeFailure(error))
                 }
             }
         }
+        activeTask = task
+        isRunning = true
+        run.metrics = nil
+        run.state = .running
+        return task
+    }
+
+    func cancel() {
+        guard let activeTask, !isCancelling else { return }
+        isCancelling = true
+        activeTask.cancel()
+    }
+
+    private static func safeFailure(_ error: Error) -> String {
+        // Provider errors may contain raw response bodies, URLs or credentials.
+        (error as? QuickTestError)?.errorDescription
+            ?? R20UIStrings.text("测试未完成。请检查服务商与模型设置。",
+                                 "Test failed. Check the provider and model settings.")
+    }
+
+    private static func measure(_ kind: ModelQuickTestSheet.Kind, entry: ModelEntry) async throws -> (TestRun.State, QuickTestMetrics) {
+        let start = ProcessInfo.processInfo.systemUptime
+        if kind == .text {
+            let provider = try await quickTestProvider(for: entry)
+            try Task.checkCancellation()
+            let messages = [LLMMessage(role: .user,
+                content: "Hi! I'm setting you up in Minis. Say hello in two short, friendly sentences.")]
+            let sample = try await measureText(provider, messages: messages, startedAt: start)
+            let text = sample.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                throw QuickTestError.noOutput(R20UIStrings.text("未收到文本。", "No text was returned."))
+            }
+            return (.text(text), sample.metrics(total: ProcessInfo.processInfo.systemUptime - start))
+        }
+        let state = try await performMediaTest(kind, entry: entry)
+        return (state, QuickTestMetrics(total: ProcessInfo.processInfo.systemUptime - start))
+    }
+
+    private static func measureText(_ provider: any LLMProvider, messages: [LLMMessage],
+                                    startedAt: TimeInterval) async throws -> QuickTestTextSample {
+        var sample = QuickTestTextSample()
+        // Gemini-derived simple streams flatten thought parts into `.text`. Use their
+        // typed streams instead, without declaring tools or enabling extra thinking.
+        let contents: [[String: Any]] = messages.map { ["role": $0.role == .user ? "user" : "model",
+                                                        "parts": [["text": $0.content]]] }
+        let typedStream: AsyncThrowingStream<GeminiStreamEvent, Error>?
+        switch provider {
+        case let gemini as GeminiProvider:
+            typedStream = try await gemini.streamWithTools(contents: contents, systemPrompt: nil,
+                                                          maxTokens: 128, tools: [])
+        case let antigravity as AntigravityProvider:
+            typedStream = try await antigravity.streamWithTools(contents: contents, systemPrompt: nil,
+                                                               maxTokens: 128, tools: [])
+        default:
+            typedStream = nil
+        }
+        if let typedStream {
+            for try await event in typedStream {
+                try Task.checkCancellation()
+                if case .textDelta(let delta) = event {
+                    sample.receive(.text(delta), at: ProcessInfo.processInfo.systemUptime - startedAt)
+                }
+            }
+            try Task.checkCancellation()
+            sample.finish()
+            return sample
+        }
+        let stream = try await provider.streamMessage(messages: messages, systemPrompt: nil,
+                                                      maxTokens: 128, temperature: nil)
+        for try await event in stream {
+            try Task.checkCancellation()
+            sample.receive(event, at: ProcessInfo.processInfo.systemUptime - startedAt)
+        }
+        try Task.checkCancellation()
+        sample.finish()
+        return sample
     }
 
     // MARK: - Per-kind test
 
     /// Exposed as `performTestStatic` for the debug server Quick Test endpoint.
     static func performTestStatic(_ kind: ModelQuickTestSheet.Kind, entry: ModelEntry) async throws -> TestRun.State {
-        try await performTest(kind, entry: entry)
+        do {
+            let (state, _) = try await measure(kind, entry: entry)
+            return state
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            throw QuickTestError.failed(safeFailure(error))
+        }
     }
     /// [T-quicktest-opencode-session] A Quick Test belongs to no chat, so it
     /// used to build its provider with no session id. OpenCode Go routes by
@@ -209,23 +346,16 @@ final class TestSession: ObservableObject {
         try await LLMProviderFactory.makeProvider(for: entry, sessionId: quickTestSessionId())
     }
 
-    private static func performTest(_ kind: ModelQuickTestSheet.Kind, entry: ModelEntry) async throws -> TestRun.State {
+    private static func performMediaTest(_ kind: ModelQuickTestSheet.Kind, entry: ModelEntry) async throws -> TestRun.State {
         switch kind {
         case .text:
-            let provider = try await quickTestProvider(for: entry)
-            let messages = [LLMMessage(
-                role: .user,
-                content: "Hi! I'm setting you up in Minis. Say hello back in one short, friendly sentence.")]
-            let resp = try await provider.sendMessage(
-                messages: messages, systemPrompt: nil, maxTokens: 128, temperature: nil)
-            let text = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .text(text.isEmpty ? AppLocalized("(empty reply)") : text)
-
+            throw QuickTestError.unsupported(R20UIStrings.text("文本测试需要流式接口。", "Text tests require streaming."))
         case .imageGen:
             let provider = try await quickTestProvider(for: entry)
             guard let openAI = provider as? OpenAIProvider else {
                 throw QuickTestError.unsupported(AppLocalized("This model's provider doesn't support image generation via Quick Test."))
             }
+            try Task.checkCancellation()
             let resp = try await openAI.generateImage(
                 prompt: "A friendly cute mascot logo for an app called Minis, minimalist, centered, soft colors",
                 n: 1, size: "1024x1024", quality: nil)
@@ -270,6 +400,7 @@ final class TestSession: ObservableObject {
             }
             let spoken = "Hello from Minis, testing speech to text."
             let wav = try await synthesizeTestWAV(spoken)
+            try Task.checkCancellation()
             // `resolvedModel` is what `VoiceProvider.transcribe` gates
             // chat-based ASR on (`if let model = request.resolvedModel`).
             // Omitting it made that branch unreachable from Quick Test, so
@@ -290,28 +421,26 @@ final class TestSession: ObservableObject {
     /// Synthesize `text` to 16 kHz mono PCM WAV via AVSpeechSynthesizer's
     /// buffer-callback API (iOS 16+). Self-contained — no bundled audio asset.
     private static func synthesizeTestWAV(_ text: String) async throws -> Data {
-        // AVSpeechSynthesizer must be kept alive until the write callback
-        // delivers the end-of-stream sentinel (frameLength == 0). A local
-        // `let synth` inside the continuation closure can be ARC-released
-        // before the callback fires → continuation leaks → Task hangs.
+        try Task.checkCancellation()
+        // Hold the synthesizer through the buffer sentinel, or stop it on cancellation.
         let synth = AVSpeechSynthesizer()
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-            let utterance = AVSpeechUtterance(string: text)
-            utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
-            var pcmChunks: [AVAudioPCMBuffer] = []
-            var resumed = false
+        defer { if Task.isCancelled { synth.stopSpeaking(at: .immediate) } }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        let stream = AsyncStream<AVAudioPCMBuffer> { continuation in
             synth.write(utterance) { buffer in
                 guard let pcm = buffer as? AVAudioPCMBuffer else { return }
-                if pcm.frameLength == 0 {
-                    guard !resumed else { return }
-                    resumed = true
-                    do { cont.resume(returning: try makeWAV(from: pcmChunks)) }
-                    catch { cont.resume(throwing: error) }
-                    return
-                }
-                pcmChunks.append(pcm)
+                if pcm.frameLength == 0 { continuation.finish() }
+                else { continuation.yield(pcm) }
             }
         }
+        var pcmChunks: [AVAudioPCMBuffer] = []
+        for await pcm in stream {
+            try Task.checkCancellation()
+            pcmChunks.append(pcm)
+        }
+        try Task.checkCancellation()
+        return try makeWAV(from: pcmChunks)
     }
 
     private static func makeWAV(from buffers: [AVAudioPCMBuffer]) throws -> Data {
@@ -328,11 +457,13 @@ final class TestSession: ObservableObject {
         }
         let tmpURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("minis-quicktest-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
         do {
             let outFile = try AVAudioFile(forWriting: tmpURL,
                                           settings: dstFormat.settings,
                                           commonFormat: .pcmFormatInt16, interleaved: true)
             for buf in buffers {
+                try Task.checkCancellation()
                 let ratio = dstFormat.sampleRate / srcFormat.sampleRate
                 let capacity = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 1024
                 guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: capacity) else { continue }
@@ -348,18 +479,16 @@ final class TestSession: ObservableObject {
                 if outBuf.frameLength > 0 { try outFile.write(from: outBuf) }
             }
         }
-        let data = try Data(contentsOf: tmpURL)
-        try? FileManager.default.removeItem(at: tmpURL)
-        return data
+        return try Data(contentsOf: tmpURL)
     }
 
     enum QuickTestError: LocalizedError {
         case unsupported(String)
         case noOutput(String)
+        case failed(String)
         var errorDescription: String? {
             switch self {
-            case .unsupported(let s): return s
-            case .noOutput(let s): return s
+            case .unsupported(let s), .noOutput(let s), .failed(let s): return s
             }
         }
     }
@@ -370,6 +499,8 @@ final class TestSession: ObservableObject {
 private struct TestCard: View {
     @ObservedObject var run: TestRun
     let onPlay: (Data) -> Void
+    let isSessionRunning: Bool
+    let onRun: () -> Void
     /// Guards one-shot auto-play so a re-render doesn't replay the clip.
     @State private var autoPlayed = false
 
@@ -382,6 +513,15 @@ private struct TestCard: View {
                 statusBadge
             }
             content
+            if run.state != .running {
+                Button(run.state == .idle ? R20UIStrings.text("开始测试", "Run test")
+                    : R20UIStrings.text("重新测试", "Run again"), action: onRun)
+                    .buttonStyle(.borderless)
+                    .disabled(isSessionRunning)
+            }
+            if let metrics = run.metrics {
+                Text(metricSummary(metrics)).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -412,21 +552,35 @@ private struct TestCard: View {
             ProgressView()
         case .failure:
             Image(systemName: CompatSymbol.resolve("xmark.octagon.fill")).foregroundColor(.red)
+        case .idle, .cancelled:
+            EmptyView()
         default:
-            HStack(spacing: 4) {
-                Image(systemName: CompatSymbol.resolve("checkmark.seal.fill")).foregroundColor(.green)
-                if run.elapsed > 0 {
-                    Text(String(format: "%.1fs", run.elapsed))
-                        .font(.caption2).foregroundColor(Color(UIColor.tertiaryLabel))
-                }
-            }
+            Image(systemName: CompatSymbol.resolve("checkmark.seal.fill")).foregroundColor(.green)
         }
+    }
+
+    private func metricSummary(_ metrics: QuickTestMetrics) -> String {
+        let total = String(format: "%.2f", metrics.total)
+        var parts = [R20UIStrings.text("总耗时 \(total) 秒", "Total \(total) s")]
+        if let first = metrics.firstText {
+            let value = String(format: "%.2f", first)
+            parts.append(R20UIStrings.text("首字 \(value) 秒", "First text \(value) s"))
+        }
+        if let rate = metrics.charactersPerSecond {
+            let value = String(format: "%.1f", rate)
+            parts.append(R20UIStrings.text("\(value) 字符/秒", "\(value) chars/s"))
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder private var content: some View {
         switch run.state {
+        case .idle:
+            EmptyView()
+        case .cancelled:
+            Text(R20UIStrings.text("已取消", "Cancelled")).font(.caption).foregroundColor(.secondary)
         case .running:
-            Text(AppLocalized("Testing…")).font(.caption).foregroundColor(.secondary)
+            Text(R20UIStrings.text("测试中…", "Testing…")).font(.caption).foregroundColor(.secondary)
 
         case .text(let reply):
             Text(reply).font(.subheadline).compatTextSelection(.enabled)

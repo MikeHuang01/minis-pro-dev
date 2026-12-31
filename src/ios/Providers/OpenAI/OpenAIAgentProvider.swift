@@ -239,7 +239,7 @@ final class OpenAIAgentProvider: AgentProvider {
             body["service_tier"] = "priority"
         }
 
-        let isSubscription = provider.providerInstanceId.flatMap(R25Buddy.accountID) != nil
+        let isSubscription = provider.isWorkBuddy
         let (lineStream, _) = try await provider.streamRaw(body: body, isResponsesAPI: false)
 
         return AsyncThrowingStream { continuation in

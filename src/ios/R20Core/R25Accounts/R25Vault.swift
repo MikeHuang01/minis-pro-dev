@@ -73,11 +73,38 @@ actor R25Vault {
         return inserted
     }
 
+    /// Read/modify the latest snapshot so editing an alias cannot roll back a new token.
+    func rename(id: String, label: String) throws {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        var current = try accounts()
+        guard let index = current.firstIndex(where: { $0.id == id }),
+              name.unicodeScalars.count <= 64,
+              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format }),
+              ![current[index].accessToken, current[index].refreshToken].compactMap({ $0 }).contains(where: { name.contains($0) })
+        else { throw Failure.invalidAccount }
+        current[index].label = name
+        try write(current)
+    }
+
+    /// Explicit reauthorization only. Never resurrect a row deleted during preview.
+    func replaceExisting(_ account: R25Account) throws {
+        var current = try accounts()
+        guard let index = current.firstIndex(where: { $0.id == account.id }),
+              current[index].isAPIKey == account.isAPIKey,
+              current[index].region == account.region else { throw Failure.invalidAccount }
+        var replacement = account
+        replacement.label = current[index].label
+        current[index] = replacement
+        try write(current)
+        R26GatewayGrants.revoke(account.id)
+    }
+
     func remove(id: String) throws {
         var current = try accounts()
         guard let index = current.firstIndex(where: { $0.id == id }) else { return }
         current.remove(at: index)
         try write(current)
+        R26GatewayGrants.revoke(id)
     }
 
     private func write(_ accounts: [R25Account]) throws {

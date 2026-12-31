@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import Minis
 
@@ -35,6 +36,145 @@ final class R25BuddyTests: XCTestCase {
         XCTAssertEqual(models.first?.contextWindow, 320000)
         XCTAssertEqual(models.first?.reasoningEffortValues, ["high"])
         XCTAssertTrue(models.first?.modalityOverride?.contains(.imageInput) == true)
+    }
+
+    func testCatalogEnvelopePreservesAllowlistAndFirstValidRecord() throws {
+        let json = #"{"data":{"agents":[{"name":"cli","models":["m","other"]}],"Response":{"agents":[{"name":"cli","models":["m"]}],"models":[null,{"id":"bad\nvalue"},{"id":"other"},{"id":"m","name":"Name","maxInputTokens":"320000","maxOutputTokens":4096,"reasoning":{"effort":"high"}},{"id":"m","name":"Duplicate"}]}}}"#
+        let models = try R25Buddy.decodeCatalog(Data(json.utf8))
+        XCTAssertEqual(models.map { $0.id }, ["m"])
+        XCTAssertEqual(models.first?.displayName, "Name")
+        XCTAssertEqual(models.first?.contextWindow, 320_000)
+        XCTAssertEqual(models.first?.maxOutputTokens, 4096)
+        XCTAssertEqual(models.first?.reasoningEffortValues, ["high"])
+        XCTAssertEqual(models.first?.limitsReportedByEndpoint, true)
+    }
+
+    func testCatalogAcceptsArrayAndListAndDoesNotInventCapabilities() throws {
+        let row = #"{"id":"m","name":"Private\nLabel","maxInputTokens":true,"maxOutputTokens":4096,"supportsImages":1}"#
+        for json in ["[" + row + "]", #"{"object":"list","data":["# + row + "]}"] {
+            let model = try XCTUnwrap(R25Buddy.decodeCatalog(Data(json.utf8)).first)
+            XCTAssertEqual(model.id, "m")
+            XCTAssertEqual(model.displayName, "m")
+            XCTAssertNil(model.contextWindow)
+            XCTAssertEqual(model.maxOutputTokens, 4096)
+            XCTAssertEqual(model.limitsReportedByEndpoint, true)
+            XCTAssertFalse(model.modalityOverride?.contains(.imageInput) == true)
+        }
+    }
+
+    func testDirectoryMakesOneReadOnlyNativeRequestToEachRegion() async throws {
+        let regions: [(R25Region, String)] = [(.cn, "copilot.tencent.com"), (.global, "www.workbuddy.ai")]
+        for (region, host) in regions {
+            var count = 0
+            let models = try await R25Buddy.catalog(fixture(region)) { request in
+                count += 1
+                XCTAssertEqual(request.url?.absoluteString, "https://" + host + "/v3/config")
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+                XCTAssertNil(request.value(forHTTPHeaderField: "User-Agent"))
+                XCTAssertNil(request.httpBody)
+                XCTAssertFalse(request.httpShouldHandleCookies)
+                return (200, Data(#"{"models":[{"id":"fixture-model"}]}"#.utf8))
+            }
+            XCTAssertEqual(count, 1)
+            XCTAssertEqual(models.map { $0.id }, ["fixture-model"])
+        }
+    }
+
+    func testCNDirectoryFallbackIsOnceAndSameOrigin() async throws {
+        for status in [404, 200] {
+            var paths = [String]()
+            let models = try await R25Buddy.catalog(fixture(.cn)) { request in
+                XCTAssertEqual(request.url?.host, "copilot.tencent.com")
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertNil(request.value(forHTTPHeaderField: "User-Agent"))
+                paths.append(request.url?.path ?? "")
+                if paths.count == 1 { return (status, Data("unrecognized-response".utf8)) }
+                return (200, Data(#"{"Response":{"Models":[{"id":"cn-fallback"}]}}"#.utf8))
+            }
+            XCTAssertEqual(paths, ["/v3/config", "/v2/enterprises/personal/models"])
+            XCTAssertEqual(models.map { $0.id }, ["cn-fallback"])
+        }
+        var attempts = 0
+        do {
+            _ = try await R25Buddy.catalog(fixture(.cn)) { _ in
+                attempts += 1
+                return (404, Data())
+            }
+            XCTFail("Expected unavailable directory")
+        } catch {
+            XCTAssertEqual(error as? R25Buddy.Failure, .catalogUnavailable)
+        }
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testDirectoryNeverFallsBackForPermissionRateLimitOrEmpty() async {
+        let cases: [(R25Region, Int, String, R25Buddy.Failure)] = [
+            (.cn, 401, "private-fixture", .unauthorized),
+            (.cn, 403, "private-fixture", .rejected),
+            (.cn, 429, "private-fixture", .rateLimited),
+            (.cn, 302, "private-fixture", .unavailable),
+            (.cn, 503, "private-fixture", .unavailable),
+            (.cn, 200, #"{"models":[]}"#, .noModels),
+            (.cn, 200, #"{"models":[{"id":"hidden"}],"agents":[{"name":"cli","models":[]}]}"#, .noModels),
+            (.cn, 200, #"{"Response":{"Error":{"Code":"Forbidden","Message":"private-fixture"}}}"#, .rejected),
+            (.cn, 200, #"{"data":{"error":{"code":"rate_limit_exceeded","message":"private-fixture"}}}"#, .rateLimited),
+            (.cn, 200, #"{"code":403,"message":"private-fixture"}"#, .rejected),
+            (.cn, 200, #"{"data":null,"Response":{"statusCode":"429","message":"private-fixture"}}"#, .rateLimited),
+            (.global, 404, "private-fixture", .catalogUnavailable),
+            (.global, 200, "private-fixture", .invalidResponse)
+        ]
+        for (region, status, body, expected) in cases {
+            var count = 0
+            do {
+                _ = try await R25Buddy.catalog(fixture(region)) { _ in
+                    count += 1
+                    return (status, Data(body.utf8))
+                }
+                XCTFail("Expected directory failure for " + String(status))
+            } catch {
+                XCTAssertEqual(error as? R25Buddy.Failure, expected)
+                XCTAssertFalse(R25Buddy.userMessage(error).contains("private-fixture"))
+            }
+            XCTAssertEqual(count, 1)
+        }
+    }
+
+    func testNetworkDiagnosticsUseCodeAndHideUnderlyingDetails() async {
+        let error = NSError(domain: NSURLErrorDomain, code: URLError.Code.timedOut.rawValue,
+                            userInfo: [NSLocalizedDescriptionKey: "private-fixture https://example.org/query"])
+        let message = R25Buddy.userMessage(error)
+        XCTAssertEqual(message, R25Buddy.userMessage(R25Buddy.Failure.timedOut))
+        XCTAssertFalse(message.contains("private-fixture"))
+        XCTAssertFalse(message.contains("https://"))
+        XCTAssertEqual(R25Buddy.userMessage(NSError(domain: "private-fixture", code: 401)),
+                       R25Buddy.userMessage(R25Buddy.Failure.unavailable))
+        var attempts = 0
+        do {
+            _ = try await R25Buddy.catalog(fixture(.cn)) { _ in
+                attempts += 1
+                throw error
+            }
+            XCTFail("Expected timeout")
+        } catch {
+            XCTAssertEqual(error as? R25Buddy.Failure, .timedOut)
+            XCTAssertFalse(error.localizedDescription.contains("private-fixture"))
+        }
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testCancelledDirectoryDoesNotFallback() async {
+        var attempts = 0
+        do {
+            _ = try await R25Buddy.catalog(fixture(.cn)) { _ in
+                attempts += 1
+                throw URLError(.cancelled)
+            }
+            XCTFail("Expected cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(attempts, 1)
     }
 
     func testReportedLimitsNeverTreatStatusOrRequestedCountAsCapacity() {

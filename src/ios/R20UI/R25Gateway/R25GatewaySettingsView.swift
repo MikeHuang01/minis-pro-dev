@@ -9,6 +9,44 @@ import UniformTypeIdentifiers
     @State private var confirmLAN = false
     @State private var confirmReset = false
     @State private var notice: String?
+    @State private var choices: [R25Region: [String]] = [:]
+    @State private var accountNames: [String: String] = [:]
+    @State private var grants: [R25Region: String] = [:]
+
+    private var subscriptionAccounts: some View {
+        ForEach(R25Region.allCases, id: \.self) { region in
+            if let ids = choices[region], !ids.isEmpty {
+                Section {
+                    Picker(region == .cn ? R20UIStrings.text("WorkBuddy 国内版", "WorkBuddy China") : R20UIStrings.text("WorkBuddy 国际版", "WorkBuddy Global"),
+                           selection: Binding(get: { grants[region] ?? "" }, set: { id in
+                        guard id.isEmpty || ids.contains(id) else { return }
+                        let next = id.isEmpty ? nil : id
+                        controller.setRegionalAccount(next, region: region)
+                        grants[region] = next
+                    })) {
+                        Text(R20UIStrings.text("不共享", "Not shared")).tag("")
+                        ForEach(ids, id: \.self) { id in
+                            Text(verbatim: accountNames[id] ?? String(id.prefix(8)).uppercased()).tag(id)
+                        }
+                    }
+                } footer: {
+                    Text(R20UIStrings.text("仅供网关使用。请选择账号详情中的编号，再勾选共享模型。更换账号需重新勾选。", "Choose the ID shown in account details, then allow models. Changing the gateway account clears its model selection."))
+                }
+            }
+        }
+    }
+
+    private func loadGrantChoices() async {
+        let regions = Set(store.instances.compactMap { R26Pool.region($0.id) })
+        guard !regions.isEmpty else { return }
+        guard let accounts = try? await R25Vault.shared.accounts(), !Task.isCancelled else { return }
+        accountNames = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, R25AccountsView.accountLabel($0)) })
+        for region in regions {
+            let ids = accounts.filter { R26Pool.isLocallyUsable($0, region: region) }.map(\.id)
+            choices[region] = ids
+            if let id = R26GatewayGrants.selected(region), ids.contains(id) { grants[region] = id }
+        }
+    }
 
     private var baseURL: String {
         if controller.lan {
@@ -84,6 +122,8 @@ import UniformTypeIdentifiers
                     .font(.footnote).foregroundStyle(.secondary)
             }
 
+            subscriptionAccounts
+
             Section {
                 if publishableEntries.isEmpty {
                     Text(R20UIStrings.text("当前没有可发布模型。空选择不会发布任何模型。", "No eligible models are available. An empty selection publishes no models.")).foregroundStyle(.secondary)
@@ -107,6 +147,7 @@ import UniformTypeIdentifiers
         }
         .navigationTitle(R20UIStrings.text("本机网关", "Local gateway"))
         .navigationBarTitleDisplayMode(.inline)
+        .task { await loadGrantChoices() }
         .onAppear { portText = String(controller.port) }
         .onChange(of: controller.port) { portText = String($0) }
         .confirmationDialog(R20UIStrings.text("允许局域网明文访问？", "Allow unencrypted LAN access?"), isPresented: $confirmLAN, titleVisibility: .visible) {

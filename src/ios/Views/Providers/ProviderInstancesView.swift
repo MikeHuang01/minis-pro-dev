@@ -28,17 +28,13 @@ struct ProviderInstancesView: View {
     /// alert — a provider carries API keys and every model entry under it, so
     /// it must never be a one-swipe irreversible act.
     @State private var pendingDeleteInstance: ProviderInstance?
+    @State private var showLegacyBindings = false
 
     var body: some View {
-        List {
-            // [T-mimo-shadow-voice] EVERY instance appears under its providerType
-            // section now (no voice-only exclusion) — a mixed vendor like MiMo
-            // shows its text models here AND a shadow voice row below ("dual
-            // visibility"). Pure-voice vendors (ElevenLabs etc.) still appear here
-            // too; they just have no usable text models, which is expected.
+        let sections = InstanceSections(store.instances)
+        return List {
             ForEach(ProviderType.allCases, id: \.self) { type in
-                let instancesOfType = store.instances.filter { $0.providerType == type }
-                if !instancesOfType.isEmpty {
+                if let instancesOfType = sections.providers[type] {
                     Section(header: Text(type.displayName)) {
                         ForEach(instancesOfType) { instance in
                             NavigationLink {
@@ -68,9 +64,13 @@ struct ProviderInstancesView: View {
                             }
                         }
                         .onMove { source, destination in
-                            moveInstances(in: type, from: source, to: destination)
+                            moveInstances(visibleIDs: instancesOfType.map(\.id), from: source, to: destination)
                         }
                     }
+                }
+                // Anchor to the Responses slot, not to whether it has any rows.
+                if type == .openAIResponses {
+                    subscriptionSection(legacy: sections.legacy)
                 }
             }
             // [T-mimo-shadow-voice] Voice Services = a read-only SHADOW view of any
@@ -78,7 +78,7 @@ struct ProviderInstancesView: View {
             // instances on the same host show one row (shares that instance's
             // credential/endpoint). Tapping opens the shadow detail (voice models
             // + a "disable this voice row" toggle).
-            let shadows = store.shadowVoiceProviders()
+            let shadows = store.shadowVoiceProviders().filter { !sections.subscriptionIDs.contains($0.instanceId) }
             if !shadows.isEmpty {
                 Section(header: Text(LKey("Voice Services"))) {
                     if store.hasFoldedShadowDuplicates() {
@@ -137,7 +137,7 @@ struct ProviderInstancesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .compatTopBarLeading) {
-                if !store.instances.isEmpty {
+                if !sections.providers.isEmpty {
                     EditButton()
                 }
             }
@@ -265,6 +265,50 @@ struct ProviderInstancesView: View {
         }
     }
 
+    private func subscriptionSection(legacy: [ProviderInstance]) -> some View {
+        Section {
+            ForEach(R25Region.allCases, id: \.self) { region in
+                R26SubscriptionRegionLink(region: region)
+            }
+            if !legacy.isEmpty {
+                DisclosureGroup(isExpanded: $showLegacyBindings) {
+                    if showLegacyBindings {
+                        ForEach(legacy) { instance in
+                            NavigationLink(value: SettingsDestination.providerDetail(instanceId: instance.id)) {
+                                Label(instance.label, systemImage: CompatSymbol.resolve("link"))
+                            }
+                        }
+                    }
+                } label: {
+                    Text(R20UIStrings.text("已有模型绑定", "Existing Model Bindings"))
+                }
+                .accessibilityIdentifier("subscriptions.legacyBindings")
+            }
+        } header: {
+            Text(R20UIStrings.text("订阅", "Subscriptions"))
+        }
+    }
+
+    /// Partition in one pass without looking up accounts, credentials, or models.
+    private struct InstanceSections {
+        var providers: [ProviderType: [ProviderInstance]] = [:]
+        var legacy: [ProviderInstance] = []
+        var subscriptionIDs: Set<String> = []
+
+        init(_ instances: [ProviderInstance]) {
+            for instance in instances {
+                if R26Pool.region(instance.id) != nil {
+                    subscriptionIDs.insert(instance.id)
+                } else if R25Buddy.accountID(instance.id) != nil {
+                    subscriptionIDs.insert(instance.id)
+                    legacy.append(instance)
+                } else {
+                    providers[instance.providerType, default: []].append(instance)
+                }
+            }
+        }
+    }
+
     @available(iOS 17.0, *)
     private func forceSyncProviders() async {
         // [T-provider-forcesync-v3] markProvidersDirty now re-marks every v3
@@ -283,33 +327,17 @@ struct ProviderInstancesView: View {
         }
     }
 
-    // Section .onMove hands us section-relative indices. Map them back onto the
-    // global store.instances order so the new order persists to disk and flows
-    // through to SessionModelPicker.
-    private func moveInstances(in type: ProviderType, from source: IndexSet, to destination: Int) {
-        let all = store.instances
-        // [T-ios-provider-reorder] The section's ForEach renders llmInstances
-        // (voice-only providers filtered OUT into their own section), so the
-        // section-relative indices from onMove address THAT list. The filter
-        // here must match exactly — including voice-only instances of the same
-        // providerType shifted every index and made drops land on the wrong
-        // element (item jumps elsewhere / bounces back).
-        // [T-mimo-shadow-voice] All instances of this type are section members
-        // now (voice-only exclusion removed) — the section renders the full list.
-        let isSectionMember: (ProviderInstance) -> Bool = {
-            $0.providerType == type
-        }
-        let sectionIds = all.filter(isSectionMember).map(\.id)
-        var reorderedSectionIds = sectionIds
-        reorderedSectionIds.move(fromOffsets: source, toOffset: destination)
-
-        // Rebuild global order: walk `all`, and whenever we hit a member of
-        // this section, emit the next id from the reordered section list.
-        var sectionIter = reorderedSectionIds.makeIterator()
-        let newGlobalIds: [String] = all.map { inst in
-            isSectionMember(inst) ? (sectionIter.next() ?? inst.id) : inst.id
-        }
-        store.reorderInstances(newGlobalIds)
+    // The move offsets index the rendered rows, never the hidden bindings.
+    private func moveInstances(visibleIDs: [String], from source: IndexSet, to destination: Int) {
+        let allIDs = store.instances.map(\.id)
+        let members = Set(visibleIDs)
+        guard (0...visibleIDs.count).contains(destination), source.allSatisfy(visibleIDs.indices.contains),
+              allIDs.filter(members.contains) == visibleIDs else { return }
+        var reordered = visibleIDs
+        reordered.move(fromOffsets: source, toOffset: destination)
+        guard reordered != visibleIDs else { return }
+        var ordered = reordered.makeIterator()
+        store.reorderInstances(allIDs.map { members.contains($0) ? (ordered.next() ?? $0) : $0 })
     }
 }
 

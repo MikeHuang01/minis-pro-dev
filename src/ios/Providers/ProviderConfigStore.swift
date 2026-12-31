@@ -1104,7 +1104,7 @@ final class ProviderConfigStore: ObservableObject {
         config.instances.append(instance)
         // Subscription keys live only in the device vault. Do not query the
         // generic endpoint or overwrite the explicit selection at creation.
-        if R25Buddy.accountID(instance.id) != nil {
+        if R25Buddy.accountID(instance.id) != nil || R26Pool.region(instance.id) != nil {
             save()
             return
         }
@@ -1930,6 +1930,30 @@ final class ProviderConfigStore: ObservableObject {
         config.modelEntries.append(e)
         save()
         return true
+    }
+
+    /// Regional entries are stable selection targets, not copies of credentials.
+    /// Hiding a row keeps old group membership, overrides and conversation IDs.
+    @discardableResult
+    func setRegionalModel(_ model: LLMModel, region: R25Region, enabled: Bool) -> ModelEntry? {
+        let id = R26Pool.instanceID(region)
+        guard !model.id.isEmpty else { return nil }
+        if let row = config.modelEntries.first(where: { $0.providerInstanceId == id && $0.baseModel.id == model.id }) {
+            _ = setModelEntryHidden(!enabled, entryId: row.id, instanceId: id)
+            return config.modelEntries.first { $0.id == row.id }
+        }
+        guard enabled else { return nil }
+        if instance(for: id) == nil {
+            let title = region == .cn ? R20UIStrings.text("WorkBuddy 国内版", "WorkBuddy China")
+                                      : R20UIStrings.text("WorkBuddy 国际版", "WorkBuddy Global")
+            config.instances.append(ProviderInstance(id: id, label: title, providerType: .openAI,
+                credentialType: .apiKey, customBaseURL: R25Buddy.base(region), appendV1Suffix: false))
+        }
+        let row = ModelEntry(providerInstanceId: id, model: model,
+                             isCustom: false, userModifiedAt: Date())
+        config.modelEntries.append(row)
+        save()
+        return row
     }
 
     /// One save for a multi-select operation; existing aliases, visibility,
@@ -3659,6 +3683,9 @@ final class ProviderConfigStore: ObservableObject {
     /// [FEAT-261021-14] Through the instance's route (Settings > Network), as
     /// its chat requests: where only a proxy reaches the API, so must this.
     static func fetchModelsForInstance(_ instance: ProviderInstance, forceRefresh: Bool = false) async throws -> [LLMModel] {
+        // Region refresh is explicit in the subscription page. Generic discovery
+        // must not replace a merged catalog with the result from a single account.
+        if R26Pool.region(instance.id) != nil { throw R25Buddy.Failure.unsupported }
         if let id = R25Buddy.accountID(instance.id) {
             return try await R25Buddy.catalog(for: id)
         }

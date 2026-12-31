@@ -53,6 +53,7 @@ enum LLMProviderFactory {
         // installs a per-request hook rather than a snapshot header — see
         // `OpenCodeChannel.attach`.
         func finish(_ p: OpenAIProvider) -> OpenAIProvider {
+            if R26Pool.region(instance.id) != nil { p.subscriptionSession = resolveSessionId }
             if instance.isOpenCodeChannel {
                 OpenCodeChannel.attach(to: p, resolveSessionId: resolveSessionId)
             }

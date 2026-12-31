@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Only opaque IDs enter the shared provider configuration. No exported URL,
@@ -35,18 +36,45 @@ enum R25Buddy {
         if store.instance(for: id) != nil { store.removeInstance(id) }
     }
 
-    enum Failure: LocalizedError {
+    enum Failure: LocalizedError, Equatable {
         case missing, expired, rejected, invalid, noModels, unsupported, unavailable
-        var errorDescription: String? {
-            switch self {
-            case .missing: return "WorkBuddy：请先在本机导入或添加账号。"
-            case .expired: return "WorkBuddy：授权已过期，请重新授权或更新账号。"
-            case .rejected: return "WorkBuddy：服务拒绝了请求，请检查授权和套餐权限。"
-            case .invalid: return "WorkBuddy：账号或请求格式无效。"
-            case .noModels: return "WorkBuddy：未获取到模型，请保留现有列表或手动添加模型 ID。"
-            case .unsupported: return "该账号签发区域不支持此服务，请使用对应的官方授权。"
-            case .unavailable: return "WorkBuddy：服务暂不可用。"
-            }
+        case unauthorized, rateLimited, timedOut, network, cancelled, invalidResponse, catalogUnavailable
+        var errorDescription: String? { R25Buddy.userMessage(self) }
+    }
+
+    /// Never forward an underlying error message, response body, or URL to the UI.
+    static func userMessage(_ error: Error) -> String {
+        let copy: (String, String)
+        switch classify(error) {
+        case .missing: copy = ("请先在本机添加 WorkBuddy 账号。", "Add a WorkBuddy account on this device first.")
+        case .expired: copy = ("WorkBuddy 授权已过期，请重新授权。", "WorkBuddy authorization expired. Reauthorize the account.")
+        case .unauthorized: copy = ("WorkBuddy 未接受授权，请检查账号。", "WorkBuddy did not accept the authorization. Check the account.")
+        case .rejected: copy = ("WorkBuddy 拒绝了请求，请检查账号权限和套餐。", "WorkBuddy denied the request. Check the account permissions and plan.")
+        case .invalid: copy = ("WorkBuddy 账号或请求格式无效。", "The WorkBuddy account or request is invalid.")
+        case .noModels: copy = ("WorkBuddy 未返回可用模型。请保留现有列表或手动添加模型 ID。", "WorkBuddy returned no available models. Keep the current list or enter a model ID manually.")
+        case .unsupported: copy = ("此 WorkBuddy 账号的签发区域不受支持。", "The issuing region of this WorkBuddy account is not supported.")
+        case .rateLimited: copy = ("WorkBuddy 请求过于频繁，请稍后再试。", "WorkBuddy rate limit reached. Try again later.")
+        case .timedOut: copy = ("WorkBuddy 请求超时，请稍后再试。", "The WorkBuddy request timed out. Try again later.")
+        case .network: copy = ("无法连接 WorkBuddy，请检查网络连接。", "Could not connect to WorkBuddy. Check the network connection.")
+        case .cancelled: copy = ("已取消 WorkBuddy 请求。", "The WorkBuddy request was cancelled.")
+        case .invalidResponse: copy = ("WorkBuddy 返回了无法识别的响应。现有模型列表不受影响。", "WorkBuddy returned an unrecognized response. The current model list is unchanged.")
+        case .catalogUnavailable: copy = ("WorkBuddy 未提供此账号的模型目录。", "WorkBuddy did not provide a model catalog for this account.")
+        case .unavailable: copy = ("WorkBuddy 服务暂不可用，请稍后再试。", "WorkBuddy is temporarily unavailable. Try again later.")
+        }
+        return R20UIStrings.text(copy.0, copy.1)
+    }
+
+    private static func classify(_ error: Error) -> Failure {
+        if let known = error as? Failure { return known }
+        if error is CancellationError { return .cancelled }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return .unavailable }
+        switch URLError.Code(rawValue: ns.code) {
+        case .cancelled: return .cancelled
+        case .timedOut: return .timedOut
+        case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+            return .network
+        default: return .unavailable
         }
     }
 
@@ -130,14 +158,35 @@ enum R25Buddy {
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     }
 
-    private static func metadata(_ account: R25Account, path: String, post: Bool = false) async throws -> [String: Any] {
+    private static let catalogPath = "/v3/config"
+    private static let cnLegacyCatalogPath = "/v2/enterprises/personal/models"
+
+    private static func metadataRequest(_ account: R25Account, path: String, post: Bool = false) throws -> URLRequest {
         var query = try authorized(account, path: path)
+        query.httpMethod = post ? "POST" : "GET"
         query.setValue("application/json", forHTTPHeaderField: "Accept")
         if post {
-            query.httpMethod = "POST"
             query.setValue("application/json", forHTTPHeaderField: "Content-Type")
             query.httpBody = Data("{}".utf8)
         }
+        return query
+    }
+
+    private static func metadataFailure(status: Int, isCatalog: Bool = false) -> Failure? {
+        switch status {
+        case 200: return nil
+        case 204 where isCatalog: return .noModels
+        case 400, 422: return .invalid
+        case 401: return .unauthorized
+        case 403: return .rejected
+        case 404 where isCatalog: return .catalogUnavailable
+        case 408, 504: return .timedOut
+        case 429: return .rateLimited
+        default: return .unavailable
+        }
+    }
+
+    private static func metadata(_ account: R25Account, query: URLRequest) async throws -> (status: Int, body: Data) {
         let tag = NetworkSessionFactory.tag(forProvider: instanceID(account))
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -145,68 +194,184 @@ enum R25Buddy {
         defer { session.invalidateAndCancel() }
         let (bytes, reply) = try await session.bytes(for: query)
         guard let response = reply as? HTTPURLResponse else { throw Failure.unavailable }
-        switch response.statusCode {
-        case 401, 403: throw Failure.rejected
-        case 200: break
-        default: throw Failure.unavailable
-        }
+        // Never read or forward HTTP error bodies.
+        guard response.statusCode == 200 else { return (response.statusCode, Data()) }
         let cap = 4 * 1024 * 1024
-        guard reply.expectedContentLength <= Int64(cap) else { throw Failure.invalid }
+        guard reply.expectedContentLength <= Int64(cap) else { throw Failure.invalidResponse }
         var data = Data()
         for try await byte in bytes {
-            guard data.count < cap else { throw Failure.invalid }
+            guard data.count < cap else { throw Failure.invalidResponse }
             data.append(byte)
         }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.invalid }
-        return root["data"] as? [String: Any] ?? root["Response"] as? [String: Any] ?? root
+        return (response.statusCode, data)
+    }
+
+    private static func metadataJSON(_ data: Data) throws -> Any {
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { throw Failure.invalidResponse }
+        return json
     }
 
     static func catalog(for id: String) async throws -> [LLMModel] {
-        let account = try await stored(id)
+        let account: R25Account
+        do { account = try await stored(id) }
+        catch {
+            let failure = classify(error)
+            if Task.isCancelled || failure == .cancelled { throw CancellationError() }
+            throw failure
+        }
         return try await catalog(account)
     }
 
     static func catalog(_ account: R25Account) async throws -> [LLMModel] {
-        let payload = try await metadata(account, path: "/v3/config")
-        let models = parseModels(payload)
+        try await catalog(account) { try await metadata(account, query: $0) }
+    }
+
+    // Injection seam for offline tests; production always uses the regional metadata transport.
+    static func catalog(_ account: R25Account,
+                        load: (URLRequest) async throws -> (status: Int, body: Data)) async throws -> [LLMModel] {
+        func fetch(_ path: String) async throws -> (status: Int, body: Data) {
+            try Task.checkCancellation()
+            let reply: (status: Int, body: Data)
+            do { reply = try await load(metadataRequest(account, path: path)) }
+            catch {
+                let failure = classify(error)
+                if Task.isCancelled || failure == .cancelled { throw CancellationError() }
+                throw failure
+            }
+            try Task.checkCancellation()
+            return reply
+        }
+        func decode(_ reply: (status: Int, body: Data)) throws -> [LLMModel] {
+            if let failure = metadataFailure(status: reply.status, isCatalog: true) { throw failure }
+            return try decodeCatalog(reply.body)
+        }
+        let primary = try await fetch(catalogPath)
+        do { return try decode(primary) }
+        catch let failure as Failure where account.region == .cn &&
+            (failure == .catalogUnavailable || failure == .invalidResponse) {
+            return try decode(await fetch(cnLegacyCatalogPath))
+        }
+    }
+
+    static func decodeCatalog(_ data: Data) throws -> [LLMModel] {
+        let models = try catalogModels(metadataJSON(data))
         guard !models.isEmpty else { throw Failure.noModels }
         return models
     }
 
     static func parseModels(_ payload: [String: Any]) -> [LLMModel] {
-        let models = payload["models"] as? [[String: Any]] ?? []
-        let agents = payload["agents"] as? [[String: Any]]
-        let allowed = agents?.first { $0["name"] as? String == "cli" }?["models"] as? [String]
-        let selection = allowed.map { Set($0) }
+        (try? catalogModels(payload)) ?? []
+    }
+
+    private static func validateMetadata(_ payload: [String: Any]) throws {
+        func statusFailure(_ code: Any?) -> Failure? {
+            guard let status = (code as? Int) ?? (code as? String).flatMap({ Int($0) }),
+                  (400...599).contains(status) else { return nil }
+            return metadataFailure(status: status)
+        }
+        // Some 200 responses carry an HTTP-like code in their business envelope.
+        // Never treat those explicit failures as an unrecognized directory shape.
+        for code in [payload["code"], payload["Code"], payload["status"], payload["statusCode"]] {
+            if let failure = statusFailure(code) { throw failure }
+        }
+        let error = [payload["error"], payload["Error"]].compactMap { $0 }.first { !($0 is NSNull) }
+        if let error {
+            let detail = error as? [String: Any]
+            let code = detail?["code"] ?? detail?["Code"] ?? error
+            if let failure = statusFailure(code) { throw failure }
+            switch (code as? String)?.lowercased() {
+            case "invalid_api_key", "unauthorized", "authfailure": throw Failure.unauthorized
+            case "token_expired", "authfailure.tokenexpired": throw Failure.expired
+            case "permission_denied", "forbidden", "unauthorizedoperation": throw Failure.rejected
+            case "rate_limit_exceeded", "requestlimitexceeded": throw Failure.rateLimited
+            default: throw Failure.unavailable
+            }
+        }
+    }
+
+    private static func catalogModels(_ payload: Any) throws -> [LLMModel] {
+        var current: Any = payload
+        // Keep outer restrictions when the directory itself lives inside an envelope.
+        // If multiple levels declare a CLI allowlist, intersect them below.
+        var selection: Set<String>?
+        var rows: [Any]?
+        for _ in 0..<5 {
+            if let list = current as? [Any] { rows = list; break }
+            guard let object = current as? [String: Any] else { throw Failure.invalidResponse }
+            try validateMetadata(object)
+            if let agents = object["agents"] ?? object["Agents"], !(agents is NSNull) {
+                guard let entries = agents as? [[String: Any]] else { throw Failure.noModels }
+                for entry in entries where (entry["name"] as? String ?? entry["Name"] as? String) == "cli" {
+                    guard let ids = (entry["models"] ?? entry["Models"]) as? [String] else { throw Failure.noModels }
+                    let allowlist = Set(ids)
+                    selection = selection?.intersection(allowlist) ?? allowlist
+                }
+            }
+            if let list = object["models"] ?? object["Models"] {
+                rows = list as? [Any]
+                break
+            }
+            guard let nested = [object["data"], object["Response"], object["Data"], object["config"]]
+                .compactMap({ $0 }).first(where: { !($0 is NSNull) }) else { throw Failure.invalidResponse }
+            current = nested
+        }
+        guard let models = rows else { throw Failure.invalidResponse }
         var seen = Set<String>()
         func limit(_ raw: Any?) -> Int? {
-            guard let value = raw as? Int, (1...100_000_000).contains(value) else { return nil }
+            if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            guard let value = (raw as? Int) ?? (raw as? String).flatMap({ Int($0) }),
+                  (1...100_000_000).contains(value) else { return nil }
             return value
         }
+        func safeText(_ raw: Any?, byteLimit: Int) -> String? {
+            guard let text = raw as? String, !text.isEmpty, text.utf8.count <= byteLimit,
+                  !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+                  text == text.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+            return text
+        }
+        func truth(_ raw: Any?) -> Bool? {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            return number.boolValue
+        }
         return models.prefix(2048).compactMap { item -> LLMModel? in
-            guard let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 256,
-                  !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+            guard let item = item as? [String: Any], let id = safeText(item["id"], byteLimit: 256),
                   selection?.contains(id) ?? true, seen.insert(id).inserted else { return nil }
-            var name = item["name"] as? String ?? id
-            if let price = item["credits"] as? String, price.count <= 32, !price.isEmpty {
+            var name = safeText(item["name"], byteLimit: 256) ?? id
+            if let price = safeText(item["credits"], byteLimit: 32) {
                 name += " · " + price
             }
             let reasoning = item["reasoning"] as? [String: Any]
+            let efforts = (reasoning?["supportedEfforts"] as? [Any])?.prefix(16).compactMap { safeText($0, byteLimit: 32) }
+                ?? safeText(reasoning?["effort"], byteLimit: 32).map { [$0] }
             var mode: ModelModality = [.textInput, .textOutput]
-            if item["supportsImages"] as? Bool == true { mode.insert(.imageInput) }
+            if truth(item["supportsImages"]) == true { mode.insert(.imageInput) }
             var model = LLMModel(id: id, displayName: name, provider: "OpenAI", modalityOverride: mode,
                 contextWindow: limit(item["maxInputTokens"]), maxOutputTokens: limit(item["maxOutputTokens"]),
-                supportsReasoning: item["supportsReasoning"] as? Bool,
-                reasoningEffortValues: reasoning?["supportedEfforts"] as? [String])
-            if model.contextWindow != nil { model.limitsReportedByEndpoint = true }
+                supportsReasoning: truth(item["supportsReasoning"]), reasoningEffortValues: efforts)
+            if model.contextWindow != nil || model.maxOutputTokens != nil { model.limitsReportedByEndpoint = true }
             return model
         }
     }
 
     static func balance(_ account: R25Account) async throws -> String {
         guard !account.isAPIKey else { return "—" }
-        let payload = try await metadata(account, path: "/billing/meter/get-user-resource-summary", post: true)
-        return remaining(payload) ?? "—"
+        do {
+            let query = try metadataRequest(account, path: "/billing/meter/get-user-resource-summary", post: true)
+            let reply = try await metadata(account, query: query)
+            try Task.checkCancellation()
+            if let failure = metadataFailure(status: reply.status) { throw failure }
+            guard let root = try metadataJSON(reply.body) as? [String: Any] else { throw Failure.invalidResponse }
+            try validateMetadata(root)
+            if let payload = root["data"] as? [String: Any] ?? root["Response"] as? [String: Any] {
+                try validateMetadata(payload)
+                return remaining(payload) ?? "—"
+            }
+            return remaining(root) ?? "—"
+        } catch {
+            let failure = classify(error)
+            if Task.isCancelled || failure == .cancelled { throw CancellationError() }
+            throw failure
+        }
     }
 
     static func remaining(_ payload: [String: Any]) -> String? {

@@ -1775,6 +1775,7 @@ struct ModelEntryDetailSheet: View {
     @State private var maxTokensText: String = ""
     /// [T-ios-model-quick-test] Presents the modality-matched Quick Test sheet.
     @State private var showQuickTest: Bool = false
+    @State private var effortCeiling: ThinkingLevel?
     @State private var showForceThinkingAlert: Bool = false
     @State private var showResetAlert: Bool = false
 
@@ -1893,6 +1894,20 @@ struct ModelEntryDetailSheet: View {
                         Text(AppLocalized("Capabilities"))
                     } footer: {
                         Text(AppLocalized("Leave Context Window empty to use auto-detected value. Leave Max Output Tokens empty to follow the provider default."))
+                    }
+                }
+
+                if R26Pool.region(entry.providerInstanceId) != nil, supportsThinking,
+                   !entry.baseModel.selectableThinkingLevels.isEmpty {
+                    Section {
+                        Picker(R20UIStrings.text("推理强度上限", "Maximum reasoning effort"), selection: $effortCeiling) {
+                            Text(AppLocalized("Default")).tag(Optional<ThinkingLevel>.none)
+                            ForEach(entry.baseModel.selectableThinkingLevels, id: \.self) { level in
+                                Text(level.displayName).tag(Optional(level))
+                            }
+                        }
+                    } footer: {
+                        Text(R20UIStrings.text("限制聊天中可选的推理档位，不会自动打开深度思考。", "Limits the available effort levels without enabling thinking automatically."))
                     }
                 }
 
@@ -2101,6 +2116,7 @@ struct ModelEntryDetailSheet: View {
         // with any existing displayName override.
         displayName = entry.model.displayName
         modelId = entry.baseModel.id
+        effortCeiling = entry.overrides.maxThinkingLevel
         isHidden = entry.isHidden
         // Use `entry.model` (overrides overlaid on baseModel) so the sheet shows the user's
         // last-saved values for every editable field — modality, contextWindow, supportsReasoning.
@@ -2132,6 +2148,7 @@ struct ModelEntryDetailSheet: View {
     private func resetToDefault() {
         var cleared = entry
         cleared.overrides = ModelOverrides()
+        effortCeiling = nil
         store.updateEntry(cleared)
 
         let base = entry.baseModel
@@ -2186,7 +2203,7 @@ struct ModelEntryDetailSheet: View {
         let trimmedContextWindow = contextWindowText.trimmingCharacters(in: .whitespaces)
         let typedContextWindow: Int? = trimmedContextWindow.isEmpty ? nil : Int(trimmedContextWindow)
 
-        let updatedBaseModel = LLMModel(
+        let updatedBaseModel = finalId == entry.baseModel.id ? entry.baseModel : LLMModel(
             id: finalId,
             displayName: entry.baseModel.displayName,
             provider: entry.baseModel.provider,
@@ -2215,7 +2232,10 @@ struct ModelEntryDetailSheet: View {
         // auto-detected value" — so EMPTY is the way back to auto, and a filled field
         // is a choice that must persist. baseModel stays API truth either way (see the
         // comment above): overrides is the only place a refresh preserves verbatim.
-        var newOverrides = ModelOverrides()
+        // Preserve the advanced settings outside this form.
+        var newOverrides = ModelOverrides(maxThinkingLevel: effortCeiling,
+            temperature: entry.overrides.temperature, topP: entry.overrides.topP,
+            customHeaders: entry.overrides.customHeaders, extraBodyParams: entry.overrides.extraBodyParams)
 
         let effectiveTypedName = trimmedName.isEmpty ? updatedBaseModel.displayName : trimmedName
         if effectiveTypedName != updatedBaseModel.displayName {

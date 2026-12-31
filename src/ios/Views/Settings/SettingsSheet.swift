@@ -27,7 +27,8 @@ enum SettingsDestination: Hashable {
     /// view value on every list render and brought back the R19.4 diagnostic
     /// noise (`definition.init route constructed` every second).
     case providerDefinitions
-    case subscriptionHub, subscriptionAccounts, localGateway, continuityOptions
+    case subscriptionHub, localGateway, continuityOptions
+    case regionalSubscription(region: R25Region, start: R26SubscriptionStart)
     case providerDetail(instanceId: String)
     case modelGroups
     case modelGroupDetail(groupId: String)
@@ -453,9 +454,13 @@ struct SettingsSheet: View {
         case .providers:
             return settingsPage(ProviderInstancesView())
         case .subscriptionHub:
-            return settingsPage(R25SubscriptionHub())
-        case .subscriptionAccounts:
-            return settingsPage(R25AccountsView())
+            return settingsPage(R25SubscriptionHub { region, start in
+                // A native menu selects the region before the value is pushed.
+                guard navPath == [.subscriptionHub], !hasPendingSettingsRoute else { return }
+                appendSettingsDestination(.regionalSubscription(region: region, start: start), animated: true)
+            })
+        case let .regionalSubscription(region, start):
+            return settingsPage(R25AccountsView(region: region, start: start.rawValue))
         case .localGateway:
             return settingsPage(R25GatewaySettingsView())
         case .continuityOptions:
@@ -698,7 +703,9 @@ struct SettingsSheet: View {
                 }
             }
             settingsNavigationRow(.subscriptionHub, id: "settings.subscriptionHub") {
-                Label { Text(AppLocalized("Subscriptions & Gateway")) } icon: { SettingsRowIcon(symbol: "network", size: 10.5, color: .blue) }
+                Label { Text(R20UIStrings.text("订阅与网关", "Subscriptions & Gateway")) } icon: {
+                    SettingsRowIcon(symbol: "network", size: 10.5, color: .blue)
+                }
             }
             settingsNavigationRow(.modelGroups, id: "settings.modelGroups") {
                 Label { Text("Model Groups") } icon: { SettingsRowIcon(symbol: "gearshape.fill", size: 10.5, color: .orange) }

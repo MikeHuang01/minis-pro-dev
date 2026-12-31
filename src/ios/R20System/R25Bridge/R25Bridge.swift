@@ -1,6 +1,23 @@
 import Foundation
 import CoreFoundation
 
+/// A regional gateway never uses a conversation binding. Only a local opaque
+/// ID is retained, and no account is implicitly shared when a model is enabled.
+enum R26GatewayGrants {
+    private static func key(_ region: R25Region) -> String { "R26.gateway.account." + region.rawValue }
+    static func selected(_ region: R25Region, defaults: UserDefaults = .standard) -> String? {
+        defaults.string(forKey: key(region))
+    }
+    static func set(_ id: String?, region: R25Region, defaults: UserDefaults = .standard) {
+        defaults.set(id, forKey: key(region))
+    }
+    static func revoke(_ id: String, defaults: UserDefaults = .standard) {
+        for region in R25Region.allCases where selected(region, defaults: defaults) == id {
+            defaults.removeObject(forKey: key(region))
+        }
+    }
+}
+
 enum R25Bridge {
     enum RPC: String, Sendable {
         case chat = "/v1/chat/completions"
@@ -64,7 +81,11 @@ enum R25Bridge {
         return store.instances.filter(\.isEnabled).flatMap { instance -> [Route] in
             let rpc: RPC
             let target: Target
-            if let accountID = R25Buddy.accountID(instance.id) {
+            if let region = R26Pool.region(instance.id) {
+                guard let id = R26GatewayGrants.selected(region) else { return [] }
+                rpc = .chat
+                target = .buddy(id)
+            } else if let accountID = R25Buddy.accountID(instance.id) {
                 rpc = .chat
                 target = .buddy(accountID)
             } else {
@@ -177,8 +198,13 @@ enum R25Bridge {
             let request: URLRequest
             switch route.target {
             case .buddy(let accountID):
+                // Check the grant again after resolving the local credential.
                 do { request = try await R25Buddy.request(accountID: accountID, body: payload) }
                 catch { throw Failure.unavailable }
+                guard await routes(allowed: [route.publicID]).contains(where: { current in
+                    guard case .buddy(let currentID) = current.target else { return false }
+                    return currentID == accountID && current.upstreamModel == route.upstreamModel
+                }) else { throw Failure.missingModel }
                 guard let url = request.url, httpsParts(url) != nil, request.httpMethod == "POST",
                       R25Region.allCases.contains(where: { url.absoluteString == R25Buddy.base($0) + "/chat/completions" })
                 else { throw Failure.unavailable }

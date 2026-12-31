@@ -32,6 +32,12 @@ extension AIChatViewModel {
     ///   the text here keeps a background turn from reading, overwriting, or
     ///   emptying whatever the user is typing at that moment.
     func send(overrideText: String? = nil) {
+        send(overrideText: overrideText, replayingComposer: false)
+    }
+
+    /// A deferred composer send uses captured text but still qualifies for R25.
+    /// It never treats the current composer as the captured draft.
+    func send(overrideText: String?, replayingComposer: Bool) {
         guard !r22KeepingChat else { return }
         // The prepared text is never a programmatic prompt. It may only leave
         // through the reviewed composer, with the same session and tool claim.
@@ -163,24 +169,33 @@ extension AIChatViewModel {
             replanTrim(site: "pre-send", allowCollapse: !contextPolicyAllowsAutoCompact())
             switch checkContextBeforeSend() {
             case .ok:
-                if usingComposer, editingMessageIndex == nil, !reviewedAskRetryDraft,
-                   r20CanUseGenericTools, !r20WillUsePrivateStorage, !isHelper,
-                   sessionSource != "shortcut", let sid = sessionId,
+                if usingComposer || (replayingComposer && inputText.isEmpty),
+                   editingMessageIndex == nil, !reviewedAskRetryDraft,
+                   R25ContinuityPolicy.allowsEarlyCompaction(isPrivate: r20WillUsePrivateStorage, isHelper: isHelper,
+                       isShortcut: sessionSource == "shortcut", isReadOnly: remoteDeviceId != nil),
+                   let sid = sessionId,
                    let entry = resolveCurrentEntry(),
                    let budget = R25ContinuityPolicy.resolve(sessionID: sid, entryID: entry.id, providerID: entry.providerInstanceId),
                    R25ContinuityPolicy.shouldCompact(
-                       measuredTokens: budget.tokenLimit == nil ? 0 : measureOutboundContextTokens()
+                       measuredTokens: measureOutboundContextTokens()
                            + ContextSizeMeter.calibrated(ContextSizeMeter.estimateTokens(text), ratio: contextCalibrationRatio(for: entry.model.id)),
-                       realUserRoundsAfterMarker: budget.userRoundLimit == nil ? 0 :
-                           R25ContinuityPolicy.realUserRoundsAfterMarker(agentHistory, marker: cachedLatestMarker),
+                       realUserRoundsAfterMarker: R25ContinuityPolicy.realUserRoundsAfterMarker(agentHistory,
+                           marker: cachedLatestMarker, limit: budget.countLimit ?? 0),
+                       estimatedModelRequestsAfterMarker: R25ContinuityPolicy.estimatedModelRequestsAfterMarker(agentHistory,
+                           marker: cachedLatestMarker, limit: budget.countLimit ?? 0),
                        budget: budget),
+                   // Early cleanup queues the draft. If it cannot enter the ordinary
+                   // outbox, let the normal direct send handle the draft instead.
+                   canOpenComposerOutbox, pastedTexts.isEmpty || !text.contains("[Pasted#"),
+                   pendingAttachments.allSatisfy({ ComposerOutbox.Attachment($0) != nil }),
+                   AgentCallback.parse(text) == nil,
                    let gain = Self.simulatedSummaryGain(history: agentHistory, current: cachedLatestMarker,
                        warmUpDrop: warmUpDropByMarker, summaryTokens: ContextTrimPlanner.simulatedSummaryTokens), gain > 0 {
                     pendingSendText = text
                     pendingSendAttachments = pendingAttachments
                     pendingSendIsFromComposer = true
                     r20AbortSendPreparation()
-                    inputText = ""
+                    if usingComposer { inputText = "" }
                     attachments = []
                     compactAndSend(continuityEntryID: entry.id)
                     return

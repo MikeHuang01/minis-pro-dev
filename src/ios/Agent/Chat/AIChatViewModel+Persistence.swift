@@ -802,7 +802,7 @@ extension AIChatViewModel {
                 guard let self else { return }
                 if ok {
                     self.attachments = capturedAttachments
-                    self.send(overrideText: capturedText)
+                    self.send(overrideText: capturedText, replayingComposer: usingComposer)
                 } else if usingComposer {
                     if self.inputText.isEmpty { self.inputText = capturedText }
                     self.attachments = capturedAttachments

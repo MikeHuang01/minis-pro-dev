@@ -103,6 +103,7 @@ extension AIChatViewModel {
         // The channel installs a PER-REQUEST hook, so the session id is read
         // when each request is built rather than captured here.
         func wrap(_ p: OpenAIProvider) -> OpenAIProvider {
+            if R26Pool.region(instance.id) != nil { p.subscriptionSession = resolveSessionId }
             if instance.isOpenCodeChannel {
                 OpenCodeChannel.attach(to: p, resolveSessionId: resolveSessionId)
             }

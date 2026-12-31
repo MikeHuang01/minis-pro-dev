@@ -80,6 +80,16 @@ import UniformTypeIdentifiers
         reconcile()
     }
 
+    func setRegionalAccount(_ id: String?, region: R25Region) {
+        guard R26GatewayGrants.selected(region) != id else { return }
+        stopListener()
+        let entries = ProviderConfigStore.shared.entries(for: R26Pool.instanceID(region))
+        allowed.subtract(entries.map(\.id))
+        defaults.set(allowed.sorted(), forKey: prefix + "allowed")
+        R26GatewayGrants.set(id, region: region)
+        reconcile()
+    }
+
     func setAllowed(_ id: String, _ publish: Bool) {
         if publish {
             guard R25Bridge.eligibleModelIDs().contains(id) else { return }

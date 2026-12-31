@@ -12,21 +12,58 @@ final class R25ContinuityTests: XCTestCase {
         func resolve() -> Policy.Budget? {
             Policy.resolve(sessionID: "chat", entryID: "service/model", providerID: "service", defaults: defaults)
         }
+        func source() -> Policy.Scope? {
+            Policy.effective(sessionID: "chat", entryID: "service/model", providerID: "service", defaults: defaults)?.scope
+        }
         XCTAssertNil(resolve())
+        XCTAssertNil(source())
         Policy.write(.init(tokenLimit: 320_000), scope: .global, defaults: defaults)
         XCTAssertEqual(resolve()?.tokenLimit, 320_000)
+        XCTAssertEqual(source(), .global)
         Policy.write(.init(userRoundLimit: 100), scope: .provider(instanceID: "service"), defaults: defaults)
         XCTAssertEqual(resolve()?.userRoundLimit, 100)
         XCTAssertNil(resolve()?.tokenLimit)
+        XCTAssertEqual(source(), .provider(instanceID: "service"))
         Policy.write(.init(tokenLimit: 200_000, preference: .quality), scope: .model(entryID: "service/model"), defaults: defaults)
         XCTAssertEqual(resolve()?.tokenLimit, 200_000)
         XCTAssertEqual(resolve()?.preference, .quality)
+        XCTAssertEqual(source(), .model(entryID: "service/model"))
         Policy.write(.init(), scope: .session(sessionID: "chat"), defaults: defaults)
         XCTAssertEqual(resolve(), .init())
+        XCTAssertEqual(source(), .session(sessionID: "chat"))
         XCTAssertFalse(Policy.shouldCompact(measuredTokens: 900_000, realUserRoundsAfterMarker: 300, budget: resolve()))
         Policy.write(nil, scope: .session(sessionID: "chat"), defaults: defaults)
         XCTAssertEqual(resolve()?.tokenLimit, 200_000)
         XCTAssertEqual(Policy.resolve(sessionID: nil, entryID: "other/model", providerID: "other", defaults: defaults)?.tokenLimit, 320_000)
+    }
+
+    func testLegacyKeysReadUnchangedAndNewCountChoicesClearObsoleteKeys() throws {
+        let suite = "R25ContinuityTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let scope = Policy.Scope.model(entryID: "service/model")
+        let prefix = "r25.continuity.model.service/model."
+        defaults.set(320_000, forKey: prefix + "tokens")
+        defaults.set(18, forKey: prefix + "rounds")
+        defaults.set("quality", forKey: prefix + "preference")
+        XCTAssertEqual(Policy.read(scope, defaults: defaults), .init(tokenLimit: 320_000, userRoundLimit: 18, preference: .quality))
+        XCTAssertEqual(Policy.read(scope, defaults: defaults)?.countBasis, .userRounds)
+        XCTAssertNil(defaults.object(forKey: prefix + "estimatedRequests"))
+
+        Policy.write(.init(estimatedModelRequestLimit: 22), scope: scope, defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: prefix + "rounds"))
+        XCTAssertNil(defaults.object(forKey: prefix + "tokens"))
+        XCTAssertEqual(Policy.read(scope, defaults: defaults)?.countBasis, .estimatedModelRequests)
+        XCTAssertEqual(Policy.read(scope, defaults: defaults)?.countLimit, 22)
+
+        Policy.write(.init(userRoundLimit: 19), scope: scope, defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: prefix + "estimatedRequests"))
+        Policy.write(.init(), scope: scope, defaults: defaults)
+        XCTAssertEqual(Policy.read(scope, defaults: defaults)?.isOff, true)
+        Policy.write(nil, scope: scope, defaults: defaults)
+        XCTAssertNil(Policy.read(scope, defaults: defaults))
+        XCTAssertNil(Policy.Budget(estimatedModelRequestLimit: 1).countLimit)
+        XCTAssertNil(Policy.Budget(estimatedModelRequestLimit: 100_001).countLimit)
     }
 
     func testThresholdsUseSeparateTokenPreferenceAndNextUserTurn() {
@@ -42,6 +79,28 @@ final class R25ContinuityTests: XCTestCase {
         XCTAssertNil(Policy.Budget(tokenLimit: 1_023, userRoundLimit: 1).userRoundLimit)
     }
 
+    func testRequestsCountRecordedResponsesWithoutPredictingTheNextRequest() {
+        let budget = Policy.Budget(estimatedModelRequestLimit: 5)
+        func unused() -> Int { XCTFail("Inactive threshold must not measure history"); return 999 }
+        XCTAssertFalse(Policy.shouldCompact(measuredTokens: unused(), realUserRoundsAfterMarker: unused(),
+            estimatedModelRequestsAfterMarker: 4, budget: budget))
+        XCTAssertTrue(Policy.shouldCompact(measuredTokens: unused(), realUserRoundsAfterMarker: unused(),
+            estimatedModelRequestsAfterMarker: 5, budget: budget))
+        XCTAssertFalse(Policy.shouldCompact(measuredTokens: unused(), realUserRoundsAfterMarker: unused(),
+            estimatedModelRequestsAfterMarker: unused(), budget: .init()))
+    }
+
+    func testOrdinaryChatGateRejectsPrivateHelperShortcutAndReadOnly() {
+        func eligible(_ privateStorage: Bool = false, _ helper: Bool = false, _ shortcut: Bool = false, _ readOnly: Bool = false) -> Bool {
+            Policy.allowsEarlyCompaction(isPrivate: privateStorage, isHelper: helper, isShortcut: shortcut, isReadOnly: readOnly)
+        }
+        XCTAssertTrue(eligible())
+        XCTAssertFalse(eligible(true))
+        XCTAssertFalse(eligible(false, true))
+        XCTAssertFalse(eligible(false, false, true))
+        XCTAssertFalse(eligible(false, false, false, true))
+    }
+
     @MainActor
     func testRoundsUseRawHistoryAfterMarkerAndExcludeSyntheticRows() {
         func message(_ id: String, _ parts: [AgentContentPart], role: AgentMessage.Role = .user) -> AgentMessage {
@@ -52,9 +111,14 @@ final class R25ContinuityTests: XCTestCase {
         let history = [
             message("u1", [.text("First user turn")]),
             message("a1", [.text("Reply")], role: .assistant),
+            message("tool-call", [.toolUse(id: "call", name: "test", input: [:]),
+                                 .toolUse(id: "second", name: "test", input: [:])], role: .assistant),
             message("tool", [.toolResult(id: "call", name: "test", content: "done", isError: false)]),
             message("note", [.text("<system-reminder> background notice </system-reminder>")]),
+            message("callback", [.text("<agent_callback kind=scheduled> background callback</agent_callback>")]),
+            message("legacy-bridge", [.text(RawMessage.internalBridgeText)], role: .assistant),
             message("u2", [.text("Second user turn")]),
+            message("empty", [], role: .assistant),
         ]
         func marker(last: String?, first: String? = nil, version: Int = 2) -> CompactMarker {
             .init(id: "marker", sessionId: "chat", summary: "Summary", firstKeptSortOrder: 0,
@@ -66,5 +130,14 @@ final class R25ContinuityTests: XCTestCase {
         XCTAssertEqual(Policy.realUserRoundsAfterMarker(history, marker: marker(last: "u2")), 0)
         XCTAssertEqual(Policy.realUserRoundsAfterMarker(history, marker: marker(last: nil, first: "u2", version: 1)), 1)
         XCTAssertEqual(Policy.realUserRoundsAfterMarker(history, marker: marker(last: "missing")), 0)
+        XCTAssertEqual(Policy.realUserRoundsAfterMarker(history, marker: nil, limit: 1), 1)
+        XCTAssertEqual(Policy.realUserRoundsAfterMarker(history + [
+            message("photo", [.imageData(data: Data([1]), mimeType: "image/jpeg")])], marker: nil), 3)
+        XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: nil), 2)
+        XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: marker(last: "a1")), 1)
+        XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: marker(last: nil, first: "tool-call", version: 1)), 1)
+        XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: marker(last: "empty")), 0)
+        XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: marker(last: "missing")), 0)
+        XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: nil, limit: 1), 1)
     }
 }

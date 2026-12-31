@@ -270,8 +270,35 @@ final class OpenAIProvider: LLMProvider {
     /// thinking resolver can load user-authored rules for it. nil for providers built
     /// outside the instance factory (title-gen references, tests) — those simply resolve
     /// against the built-in registry, which is the pre-Phase-2 behaviour.
-    var providerInstanceId: String?
-    private var subscriptionAccount: String? { providerInstanceId.flatMap(R25Buddy.accountID) }
+    var providerInstanceId: String? {
+        didSet {
+            if let id = providerInstanceId, R26Pool.region(id) != nil, oneOffSubscriptionID == nil {
+                oneOffSubscriptionID = UUID().uuidString
+            }
+        }
+    }
+    var subscriptionSession: (@Sendable () -> String?)?
+    private var oneOffSubscriptionID: String?
+    var isWorkBuddy: Bool {
+        guard let id = providerInstanceId else { return false }
+        return R25Buddy.accountID(id) != nil || R26Pool.region(id) != nil
+    }
+
+    // Resolve at send time, after a draft has a real conversation identity.
+    // Never fall back to a generic API key or reissue a failed tool request.
+    private func subscriptionRequest(_ request: URLRequest) async throws -> URLRequest {
+        guard let instance = providerInstanceId, let data = request.httpBody else { throw R25Buddy.Failure.invalid }
+        try Task.checkCancellation()
+        let account: String
+        if let region = R26Pool.region(instance) {
+            let session = subscriptionSession?() ?? oneOffSubscriptionID
+            account = try await R26Pool.select(region, modelID: model.id, sessionID: session)
+        } else if let id = R25Buddy.accountID(instance) {
+            account = id
+        } else { throw R25Buddy.Failure.missing }
+        try Task.checkCancellation()
+        return try await R25Buddy.request(accountID: account, body: data)
+    }
     /// When true, always use the Responses API format (/v1/responses) regardless of auth mode.
     /// Used by the "Responses API" provider type for third-party Responses-compatible endpoints.
     var forceResponsesAPI: Bool = false
@@ -645,7 +672,7 @@ final class OpenAIProvider: LLMProvider {
         // exact prose stream the same as a streamMessage caller would
         // see.
         let isCodexOAuthBackend = !useChat && !forceResponsesAPI && isOAuth && customBaseURL == nil
-        if isCodexOAuthBackend || subscriptionAccount != nil {
+        if isCodexOAuthBackend || isWorkBuddy {
             return try await sendMessageViaStream(
                 messages: messages,
                 systemPrompt: systemPrompt,
@@ -752,13 +779,11 @@ final class OpenAIProvider: LLMProvider {
             stream: true
         )
 
-        if let id = subscriptionAccount {
-            request = try await R25Buddy.request(accountID: id, body: request.httpBody ?? Data())
-        }
+        if isWorkBuddy { request = try await subscriptionRequest(request) }
         // [R19.7 BOT-OFFICIAL] Same self-answered definition path as
         // sendMessage, exposed as the existing stream chunk enum so the Agent
         // loop receives produced text/finish/usage without any network call.
-        if subscriptionAccount == nil, let providerId = providerInstanceId,
+        if !isWorkBuddy, let providerId = providerInstanceId,
            let custom = try ProviderDefinitionRuntime.shared.sendViaDefinition(
                providerId: providerId, request: request, model: model.id) {
             guard useChat, custom.format == "openai-chat" else {
@@ -793,9 +818,11 @@ final class OpenAIProvider: LLMProvider {
             // teardown on that path too; otherwise this one-shot stream's
             // session survives until URLSession's internal timeout.
             defer { session.finishTasksAndInvalidate() }
-            if subscriptionAccount != nil {
+            if isWorkBuddy {
                 byteStream.cancel()
-                if statusCode == 401 || statusCode == 403 { throw R25Buddy.Failure.rejected }
+                if statusCode == 401 { throw R25Buddy.Failure.unauthorized }
+                if statusCode == 403 { throw R25Buddy.Failure.rejected }
+                if statusCode == 429 { throw R25Buddy.Failure.rateLimited }
                 throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
             }
             let body = try await Self.readStreamError(byteStream)
@@ -806,7 +833,7 @@ final class OpenAIProvider: LLMProvider {
         // definition declares onStreamEvent, so the normal path is unchanged.
         let definitionStream: ProviderDefinitionRuntime.StreamSession?
         do {
-            definitionStream = subscriptionAccount == nil ? try ProviderDefinitionRuntime.shared.makeStreamSession(
+            definitionStream = !isWorkBuddy ? try ProviderDefinitionRuntime.shared.makeStreamSession(
                 providerId: providerInstanceId, request: request, statusCode: statusCode,
                 headers: ProviderDefinitionRuntime.httpHeaders(from: response)) : nil
         } catch {
@@ -834,7 +861,7 @@ final class OpenAIProvider: LLMProvider {
                         guard let eventData = payload.data(using: .utf8),
                               let event = try? JSONSerialization.jsonObject(with: eventData) as? [String: Any] else { continue }
 
-                        if self.subscriptionAccount != nil { try R25Buddy.validateEvent(event) }
+                        if self.isWorkBuddy { try R25Buddy.validateEvent(event) }
                         if self.usesChatCompletionsAPI {
                             if let choices = event["choices"] as? [[String: Any]],
                                let delta = choices.first?["delta"] as? [String: Any],
@@ -1120,7 +1147,7 @@ final class OpenAIProvider: LLMProvider {
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         #if DEBUG
-        if subscriptionAccount == nil {
+        if !isWorkBuddy {
             // Capture the actual on-wire body bytes for debug.llmRequests, so parity
             // checks can compare exactly what DeepSeek received (byte-for-byte).
             //
@@ -1153,9 +1180,7 @@ final class OpenAIProvider: LLMProvider {
         #endif
 
         // Authorize only the fixed subscription endpoint, after diagnostics.
-        if let id = subscriptionAccount {
-            request = try await R25Buddy.request(accountID: id, body: request.httpBody ?? Data())
-        }
+        if isWorkBuddy { request = try await subscriptionRequest(request) }
 
         // Keep URLSession's own inactivity limit above the app's sliding
         // deadline when the instance setting exceeds its 600 s session default.
@@ -1192,9 +1217,11 @@ final class OpenAIProvider: LLMProvider {
 
         if !(200..<300).contains(statusCode) {
             defer { session.finishTasksAndInvalidate() }
-            if subscriptionAccount != nil {
+            if isWorkBuddy {
                 byteStream.cancel()
-                if statusCode == 401 || statusCode == 403 { throw R25Buddy.Failure.rejected }
+                if statusCode == 401 { throw R25Buddy.Failure.unauthorized }
+                if statusCode == 403 { throw R25Buddy.Failure.rejected }
+                if statusCode == 429 { throw R25Buddy.Failure.rateLimited }
                 throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
             }
             let body = try await Self.readStreamError(byteStream)
@@ -1203,7 +1230,7 @@ final class OpenAIProvider: LLMProvider {
 
         let definitionStream: ProviderDefinitionRuntime.StreamSession?
         do {
-            definitionStream = subscriptionAccount == nil ? try ProviderDefinitionRuntime.shared.makeStreamSession(
+            definitionStream = !isWorkBuddy ? try ProviderDefinitionRuntime.shared.makeStreamSession(
                 providerId: providerInstanceId, request: request, statusCode: statusCode,
                 headers: ProviderDefinitionRuntime.httpHeaders(from: response)) : nil
         } catch {
@@ -1285,7 +1312,7 @@ final class OpenAIProvider: LLMProvider {
                 maxTokens: maxTokens,
                 stream: stream
             )
-            if subscriptionAccount != nil { return request }
+            if isWorkBuddy { return request }
             return try ProviderDefinitionRuntime.shared.prepare(request, providerId: providerInstanceId)
         } else {
             let request = try await buildResponsesAPIRequest(
@@ -1381,7 +1408,7 @@ final class OpenAIProvider: LLMProvider {
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         #if DEBUG
-        if subscriptionAccount == nil {
+        if !isWorkBuddy {
             logOutgoingRequest(url: url, headers: request.allHTTPHeaderFields, body: body)
             // Capture into LastAPIRequestBody so debug.llmRequests sees the
             // standard streamMessage / sendMessage path (not just streamRaw).

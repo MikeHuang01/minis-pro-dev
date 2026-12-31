@@ -6,71 +6,146 @@ enum R25ContinuityPolicy {
         case provider(instanceID: String)
         case model(entryID: String)
         case session(sessionID: String)
+
         fileprivate var key: String {
-            switch self { case .global: return "global"; case .provider(let id): return "provider.\(id)"; case .model(let id): return "model.\(id)"; case .session(let id): return "session.\(id)" }
+            switch self {
+            case .global: return "global"
+            case .provider(let id): return "provider.\(id)"
+            case .model(let id): return "model.\(id)"
+            case .session(let id): return "session.\(id)"
+            }
         }
     }
+
     enum Preference: String, CaseIterable { case quality, cost, balanced }
+    enum CountBasis: Hashable { case userRounds, estimatedModelRequests }
+    static let tokenRange = 1_024...100_000_000
+    static let countRange = 2...100_000
+
     struct Budget: Equatable {
-        var tokenLimit: Int?
-        var userRoundLimit: Int?
-        var preference: Preference
-        init(tokenLimit: Int? = nil, userRoundLimit: Int? = nil, preference: Preference = .balanced) {
-            self.tokenLimit = Self.valid(tokenLimit, range: 1_024...100_000_000)
-            self.userRoundLimit = Self.valid(userRoundLimit, range: 2...100_000)
+        let tokenLimit: Int?
+        let userRoundLimit: Int?
+        let estimatedModelRequestLimit: Int?
+        let preference: Preference
+
+        init(tokenLimit: Int? = nil, userRoundLimit: Int? = nil, estimatedModelRequestLimit: Int? = nil,
+             preference: Preference = .balanced) {
+            self.tokenLimit = tokenLimit.flatMap { R25ContinuityPolicy.tokenRange.contains($0) ? $0 : nil }
+            let range = R25ContinuityPolicy.countRange
+            let rounds = userRoundLimit.flatMap { range.contains($0) ? $0 : nil }
+            self.userRoundLimit = rounds
+            // An old rounds value always retains its meaning, even if both keys exist.
+            self.estimatedModelRequestLimit = rounds == nil
+                ? estimatedModelRequestLimit.flatMap { range.contains($0) ? $0 : nil } : nil
             self.preference = preference
         }
-        private static func valid(_ value: Int?, range: ClosedRange<Int>) -> Int? { guard let value, range.contains(value) else { return nil }; return value }
+
+        var countBasis: CountBasis { estimatedModelRequestLimit == nil ? .userRounds : .estimatedModelRequests }
+        var countLimit: Int? { userRoundLimit ?? estimatedModelRequestLimit }
+        var isOff: Bool { tokenLimit == nil && countLimit == nil }
     }
+
+    struct Resolution: Equatable {
+        let scope: Scope
+        let budget: Budget
+    }
+
     private static let prefix = "r25.continuity."
     private static func key(_ scope: Scope, _ field: String) -> String { prefix + scope.key + "." + field }
+
     static func read(_ scope: Scope, defaults: UserDefaults = .standard) -> Budget? {
-        let tk = key(scope, "tokens"), rk = key(scope, "rounds"), pk = key(scope, "preference")
-        guard defaults.object(forKey: tk) != nil || defaults.object(forKey: rk) != nil || defaults.object(forKey: pk) != nil else { return nil }
-        let preference = defaults.string(forKey: pk).flatMap(Preference.init(rawValue:)) ?? .balanced
-        return Budget(tokenLimit: defaults.object(forKey: tk) == nil ? nil : defaults.integer(forKey: tk),
-                      userRoundLimit: defaults.object(forKey: rk) == nil ? nil : defaults.integer(forKey: rk), preference: preference)
+        let tokens = key(scope, "tokens"), rounds = key(scope, "rounds")
+        let requests = key(scope, "estimatedRequests"), preference = key(scope, "preference")
+        guard defaults.object(forKey: preference) != nil || defaults.object(forKey: tokens) != nil
+                || defaults.object(forKey: rounds) != nil || defaults.object(forKey: requests) != nil else { return nil }
+        return Budget(tokenLimit: defaults.integer(forKey: tokens), userRoundLimit: defaults.integer(forKey: rounds),
+                      estimatedModelRequestLimit: defaults.integer(forKey: requests),
+                      preference: defaults.string(forKey: preference).flatMap(Preference.init(rawValue:)) ?? .balanced)
     }
+
     static func write(_ value: Budget?, scope: Scope, defaults: UserDefaults = .standard) {
-        let tk = key(scope, "tokens"), rk = key(scope, "rounds"), pk = key(scope, "preference")
-        guard let value else { defaults.removeObject(forKey: tk); defaults.removeObject(forKey: rk); defaults.removeObject(forKey: pk); return }
-        if let n = value.tokenLimit { defaults.set(n, forKey: tk) } else { defaults.removeObject(forKey: tk) }
-        if let n = value.userRoundLimit { defaults.set(n, forKey: rk) } else { defaults.removeObject(forKey: rk) }
-        defaults.set(value.preference.rawValue, forKey: pk)
+        func store(_ number: Int?, field: String) {
+            let storageKey = key(scope, field)
+            if let number { defaults.set(number, forKey: storageKey) } else { defaults.removeObject(forKey: storageKey) }
+        }
+        store(value?.tokenLimit, field: "tokens")
+        store(value?.userRoundLimit, field: "rounds")
+        store(value?.estimatedModelRequestLimit, field: "estimatedRequests")
+        let preference = key(scope, "preference")
+        if let value { defaults.set(value.preference.rawValue, forKey: preference) }
+        else { defaults.removeObject(forKey: preference) }
     }
-    static func resolve(sessionID: String?, entryID: String, providerID: String, defaults: UserDefaults = .standard) -> Budget? {
-        let scopes: [Scope] = (sessionID.map { [Scope.session(sessionID: $0)] } ?? []) + [.model(entryID: entryID), .provider(instanceID: providerID), .global]
-        for scope in scopes { if let value = read(scope, defaults: defaults) { return value } }
+
+    static func effective(sessionID: String? = nil, entryID: String? = nil, providerID: String? = nil,
+                          defaults: UserDefaults = .standard) -> Resolution? {
+        let scopes: [Scope?] = [sessionID.map { .session(sessionID: $0) }, entryID.map { .model(entryID: $0) },
+                                providerID.map { .provider(instanceID: $0) }, .global]
+        for case let scope? in scopes {
+            if let budget = read(scope, defaults: defaults) { return Resolution(scope: scope, budget: budget) }
+        }
         return nil
     }
+
+    // Keep the legacy limit-hint caller on the same resolution path.
+    static func resolve(sessionID: String?, entryID: String, providerID: String, defaults: UserDefaults = .standard) -> Budget? {
+        effective(sessionID: sessionID, entryID: entryID, providerID: providerID, defaults: defaults)?.budget
+    }
+
+    static func allowsEarlyCompaction(isPrivate: Bool, isHelper: Bool, isShortcut: Bool, isReadOnly: Bool) -> Bool {
+        !isPrivate && !isHelper && !isShortcut && !isReadOnly
+    }
+
     static func triggerRatio(_ preference: Preference) -> Double {
         switch preference { case .cost: return 0.70; case .balanced: return 0.85; case .quality: return 0.95 }
     }
-    static func shouldCompact(measuredTokens: Int, realUserRoundsAfterMarker: Int, budget: Budget?) -> Bool {
+
+    static func shouldCompact(measuredTokens: @autoclosure () -> Int,
+                              realUserRoundsAfterMarker: @autoclosure () -> Int,
+                              estimatedModelRequestsAfterMarker: @autoclosure () -> Int = 0,
+                              budget: Budget?) -> Bool {
         guard let budget else { return false }
-        if let limit = budget.tokenLimit, Double(measuredTokens) >= Double(limit) * triggerRatio(budget.preference) { return true }
-        if let limit = budget.userRoundLimit, realUserRoundsAfterMarker + 1 >= limit { return true }
+        if let limit = budget.tokenLimit, Double(measuredTokens()) >= Double(limit) * triggerRatio(budget.preference) { return true }
+        if let limit = budget.userRoundLimit, realUserRoundsAfterMarker() >= limit - 1 { return true }
+        if let limit = budget.estimatedModelRequestLimit, estimatedModelRequestsAfterMarker() >= limit { return true }
         return false
     }
-    @MainActor static func realUserRoundsAfterMarker(_ history: [AgentMessage], marker: CompactMarker?) -> Int {
-        let start: Int
-        if let marker {
-            if marker.version < 2, let firstKept = marker.firstKeptMessageId ?? marker.boundaryMessageId,
-               let index = history.firstIndex(where: { $0.dbMessageId == firstKept }) {
-                start = index
-            } else if let anchor = marker.lastCompactedMessageId,
-                      let index = history.lastIndex(where: { $0.dbMessageId == anchor }) {
-                start = index + 1
-            } else {
-                // A missing/deleted anchor cannot establish how many turns are fresh.
-                return 0
-            }
-        } else {
-            start = 0
+
+    private static func startAfterMarker(_ history: [AgentMessage], marker: CompactMarker?) -> Int? {
+        guard let marker else { return 0 }
+        if marker.version < 2, let firstKept = marker.firstKeptMessageId ?? marker.boundaryMessageId,
+           let index = history.firstIndex(where: { $0.dbMessageId == firstKept }) { return index }
+        if let anchor = marker.lastCompactedMessageId,
+           let index = history.lastIndex(where: { $0.dbMessageId == anchor }) { return index + 1 }
+        // A missing/deleted anchor cannot establish how many fresh rows exist.
+        return nil
+    }
+
+    private static func countAfterMarker(_ history: [AgentMessage], marker: CompactMarker?, limit: Int,
+                                         matching: (AgentMessage) -> Bool) -> Int {
+        guard limit > 0, let start = startAfterMarker(history, marker: marker) else { return 0 }
+        var count = 0
+        for message in history[start...] where matching(message) {
+            count += 1
+            if count == limit { break }
         }
-        guard start < history.count else { return 0 }
-        return history[start...].reduce(into: 0) { count, message in
-            if AIChatViewModel.isRealUserText(message) { count += 1 }
+        return count
+    }
+
+    @MainActor static func realUserRoundsAfterMarker(_ history: [AgentMessage], marker: CompactMarker?, limit: Int = .max) -> Int {
+        countAfterMarker(history, marker: marker, limit: limit) { message in
+            message.role == .user && (AIChatViewModel.isRealUserText(message) || message.parts.contains {
+                if case .imageData = $0 { return true }
+                return false
+            })
+        }
+    }
+
+    /// One recorded assistant response approximates one request, regardless of tool count.
+    /// Retries without a row and summary calls are missed; a synthetic reply can count.
+    /// This is not a provider API or billing counter.
+    static func estimatedModelRequestsAfterMarker(_ history: [AgentMessage], marker: CompactMarker?, limit: Int = .max) -> Int {
+        countAfterMarker(history, marker: marker, limit: limit) { message in
+            message.role == .assistant && !message.parts.isEmpty && !RawMessage.isLegacyBridgeRow(message)
         }
     }
 }

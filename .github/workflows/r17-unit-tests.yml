@@ -22,7 +22,7 @@ env:
 
 jobs:
   ios-unit-tests:
-    name: iOS Simulator SQLite behavior tests
+    name: iOS Simulator behavior tests
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 150
     permissions:
@@ -143,7 +143,7 @@ jobs:
           # wrong, non-iOS runtime).
           xcrun simctl bootstatus "$UDID" -b
 
-      - name: Run R17–R19.8 behavior suites on iOS Simulator
+      - name: Run R17–R26 behavior suites on iOS Simulator
         env:
           # Keep xcodebuild/XCTest output visible while the step is running so
           # a wedged case can be identified from the live log instead of only
@@ -186,6 +186,8 @@ jobs:
             -only-testing:MinisTests/R25ContinuityTests \
             -only-testing:MinisTests/R25BridgeTests \
             -only-testing:MinisTests/R25ListenerTests \
+            -only-testing:MinisTests/R26PoolTests \
+            -only-testing:MinisTests/R26SpeedTests \
             CODE_SIGNING_ALLOWED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.2 \
             test 2>&1 | tee xcodebuild-unit-tests.log
@@ -194,7 +196,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R17-${{ github.run_id }}-sqlite-unit-tests
+          name: MinisPro-R26-${{ github.run_id }}-simulator-unit-tests
           path: |
             xcodebuild-unit-tests.log
             test-results/

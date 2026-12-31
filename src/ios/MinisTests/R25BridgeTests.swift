@@ -9,6 +9,19 @@ final class R25BridgeTests: XCTestCase {
                      target: buddy ? .buddy("fixture") : .key(url, instanceID: "instance"))
     }
 
+    func testRegionalAccountIsOptInAndNeverCrossesRegions() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNil(R26GatewayGrants.selected(.cn, defaults: defaults))
+        R26GatewayGrants.set("fixture-cn", region: .cn, defaults: defaults)
+        XCTAssertNil(R26GatewayGrants.selected(.global, defaults: defaults))
+        R26GatewayGrants.set("fixture-global", region: .global, defaults: defaults)
+        R26GatewayGrants.revoke("fixture-cn", defaults: defaults)
+        XCTAssertNil(R26GatewayGrants.selected(.cn, defaults: defaults))
+        XCTAssertEqual(R26GatewayGrants.selected(.global, defaults: defaults), "fixture-global")
+    }
+
     func testEmptyAllowlistDeniesListingAndInference() throws {
         let model = route()
         let body = try JSONSerialization.data(withJSONObject: ["model": model.publicID])

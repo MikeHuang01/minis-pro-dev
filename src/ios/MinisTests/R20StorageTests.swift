@@ -475,6 +475,19 @@ final class R20StorageTests: XCTestCase {
         XCTAssertTrue(vm.r20SetBurnEnabled(false))
         XCTAssertFalse(store.isPrivateRoute(retry))
         XCTAssertNil(store.config.sessionBindings[retry])
+
+        // Rollback queues deletion so the UI can retry immediately. Do not
+        // let XCTest tearDown unlink the database before that task closes it.
+        let oldRoot = service.baseURL.appendingPathComponent(R20StoragePaths.rootsFolderName)
+            .appendingPathComponent(id, isDirectory: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while fm.fileExists(atPath: oldRoot.path), ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await service.shutdownForTests()
+        XCTAssertFalse(fm.fileExists(atPath: oldRoot.path))
+        let pending = try await service.pendingCleanup()
+        XCTAssertTrue(pending.isEmpty)
     }
 
     @MainActor

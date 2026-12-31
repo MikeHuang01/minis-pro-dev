@@ -64,6 +64,14 @@ final class R25BuddyTests: XCTestCase {
         XCTAssertEqual(messages.last?["tool_call_id"] as? String, "call-1")
     }
 
+    func testStreamErrorDoesNotBecomeAnEmptySuccess() {
+        XCTAssertThrowsError(try R25Buddy.validateEvent(["error": ["message": "private-fixture"]])) { error in
+            XCTAssertFalse(error.localizedDescription.contains("private-fixture"))
+        }
+        XCTAssertThrowsError(try R25Buddy.validateEvent(["type": "response.failed"]))
+        XCTAssertNoThrow(try R25Buddy.validateEvent(["error": NSNull()]))
+    }
+
     func testUnknownIsNotFree() {
         XCTAssertNil(R25Buddy.remaining([:]))
         XCTAssertNil(R25Buddy.remaining(["Packages": [["CycleTotalCapacity": 16]]]))

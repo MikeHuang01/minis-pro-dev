@@ -48,7 +48,7 @@ import UniformTypeIdentifiers
                 Text(R20UIStrings.text("手动模式不会自动启动。后台尽力模式只在已有请求时使用系统有限后台时间，不会空转保活；系统随时可能终止请求。", "Manual mode never starts automatically. Best-effort background mode requests limited system background time only for an active request; it never stays alive idly and the system may end a request."))
             }
 
-            Section(R20UIStrings.text("连接", "Connection")) {
+            Section {
                 HStack {
                     Text(R20UIStrings.text("端口", "Port")); Spacer()
                     TextField("8765", text: $portText).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 76)
@@ -71,7 +71,7 @@ import UniformTypeIdentifiers
                 .disabled(controller.lan && controller.boundHost == nil)
                 Text(R20UIStrings.text("仅接受 Bearer 或 x-api-key 鉴权。", "Bearer or x-api-key authentication is required."))
                     .font(.footnote).foregroundStyle(.secondary)
-            } footer: {
+            } header: { Text(R20UIStrings.text("连接", "Connection")) } footer: {
                 Text(R20UIStrings.text("局域网 HTTP 不加密，令牌与对话内容可能被同一网络上的设备读取。每次启动应用都会关闭局域网访问；如需再次开启，必须重新确认。", "LAN HTTP is unencrypted: devices on the same network may read the token and conversation contents. LAN access is off on every app launch and must be explicitly confirmed again."))
             }
 
@@ -99,10 +99,10 @@ import UniformTypeIdentifiers
             }
 
             Section(R20UIStrings.text("API 路由", "API routes")) {
-                LabeledContent("GET", "/v1/models")
-                LabeledContent("POST", "/v1/chat/completions")
-                LabeledContent("POST", "/v1/messages")
-                LabeledContent("POST", "/v1/responses")
+                LabeledContent("GET", value: "/v1/models")
+                LabeledContent("POST", value: "/v1/chat/completions")
+                LabeledContent("POST", value: "/v1/messages")
+                LabeledContent("POST", value: "/v1/responses")
             }
         }
         .navigationTitle(R20UIStrings.text("本机网关", "Local gateway"))

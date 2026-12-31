@@ -91,6 +91,13 @@ enum R25Buddy {
         return request
     }
 
+    static func validateEvent(_ event: [String: Any]) throws {
+        if let error = event["error"], !(error is NSNull) { throw Failure.unavailable }
+        if let type = event["type"] as? String, ["error", "response.failed", "response.error"].contains(type) {
+            throw Failure.unavailable
+        }
+    }
+
     static func chatPayload(_ data: Data) throws -> Data {
         guard var payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               var messages = payload["messages"] as? [[String: Any]], !messages.isEmpty,

@@ -239,6 +239,7 @@ final class OpenAIAgentProvider: AgentProvider {
             body["service_tier"] = "priority"
         }
 
+        let isSubscription = provider.providerInstanceId.flatMap(R25Buddy.accountID) != nil
         let (lineStream, _) = try await provider.streamRaw(body: body, isResponsesAPI: false)
 
         return AsyncThrowingStream { continuation in
@@ -282,7 +283,7 @@ final class OpenAIAgentProvider: AgentProvider {
                 var diagLineCount = 0
                 var diagDataLineCount = 0
                 var diagYieldedAnyContent = false
-                let diagCaptureLimit = 8
+                let diagCaptureLimit = isSubscription ? 0 : 8
                 // [T-agent-model-identity] Chunk-level `model`, reported once.
                 var reportedModel: String? = nil
 
@@ -338,6 +339,7 @@ final class OpenAIAgentProvider: AgentProvider {
                         guard let data = payload.data(using: .utf8),
                               let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
 
+                        if isSubscription { try R25Buddy.validateEvent(event) }
                         // Check for error in SSE stream (OpenRouter / proxy providers)
                         if let error = event["error"] as? [String: Any] {
                             let message = error["message"] as? String ?? "Unknown streaming error"

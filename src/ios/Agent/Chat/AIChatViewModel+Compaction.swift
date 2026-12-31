@@ -1422,22 +1422,12 @@ extension AIChatViewModel {
             try Task.checkCancellation()
             if let prepared {
                 summary = prepared
-            } else if let continuityEntryID {
-                guard self.sessionId == sessionId, let entry = resolveCurrentEntry(), entry.id == continuityEntryID else {
-                    statusMsg.content = "Compaction cancelled."
-                    statusMsg.isCompactLoading = false
-                    return
-                }
-                var text = buildConversationTextForSummary(toCompact)
-                if let previousSummaryText {
-                    text = "Previous context summary:\n\(previousSummaryText)\n\nNew conversation to merge:\n\(text)"
-                }
-                summary = try await generateCompactSummaryOnce(conversationText: text, entry: entry, overallStartedAt: Date())
             } else {
                 summary = try await generateCompactSummaryWithSplitting(
                     messages: toCompact,
                     statusMsg: statusMsg,
-                    previousSummary: previousSummaryText
+                    previousSummary: previousSummaryText,
+                    pinned: continuityEntryID.map { (session: sessionId, entry: $0) }
                 )
             }
             try Task.checkCancellation()
@@ -1468,7 +1458,7 @@ extension AIChatViewModel {
             // the mock server's plug produced "failed after retrying in
             // segments" for an NSURLErrorDomain -1004 that was (correctly) never
             // retried at all.
-            let didSegment = Self.isSegmentRetryableError(error)
+            let didSegment = Self.isSegmentRetryableError(error) && (continuityEntryID == nil || statusMsg.content.hasPrefix("Retry segments "))
             logger.error("[Compact] Summary generation failed (segmented=\(didSegment)): \(error)")
             statusMsg.content = didSegment
                 ? "Compaction failed after retrying in segments: \(error.localizedDescription)"
@@ -1735,7 +1725,8 @@ extension AIChatViewModel {
         statusMsg: ChatMessage,
         previousSummary: String? = nil,
         depth: Int = 0,
-        allowsStreamRetry: Bool = true
+        allowsStreamRetry: Bool = true,
+        pinned: (session: String, entry: String)? = nil
     ) async throws -> String {
         // [T-paste-single-split] agentHistory carries fully-expanded pasted
         // text (consumed at the draft→message boundary), so the summary input
@@ -1749,9 +1740,17 @@ extension AIChatViewModel {
 
         do {
             try Task.checkCancellation()
+            if let pinned {
+                guard sessionId == pinned.session, r20CanUseGenericTools,
+                      let current = resolveCurrentEntry(), current.id == pinned.entry else { throw CancellationError() }
+                return try await generateCompactSummaryOnce(conversationText: conversationText, entry: current,
+                                                            overallStartedAt: Date())
+            }
             return try await generateCompactSummary(conversationText: conversationText, statusMsg: statusMsg,
                                                     allowsStreamRetry: allowsStreamRetry)
         } catch let error where Self.isSegmentRetryableError(error) && messages.count >= 2 && depth < 3 {
+            // Only explicit input overflows justify more requests for an optional budget.
+            if pinned != nil && !ContextSizeMeter.isContextOverflow(error.localizedDescription) { throw error }
             // [T-compact-segment-retry-any-error] Split on ANY non-network,
             // non-cancellation failure — not just a recognised "context too
             // large" one.
@@ -1785,10 +1784,10 @@ extension AIChatViewModel {
             statusMsg.content = "Retry segments \(firstHalf.count)+\(secondHalf.count)..."
 
             let summary1 = try await generateCompactSummaryWithSplitting(messages: firstHalf, statusMsg: statusMsg,
-                                                                         depth: depth + 1, allowsStreamRetry: false)
+                                                                         depth: depth + 1, allowsStreamRetry: false, pinned: pinned)
             try Task.checkCancellation()
             let summary2 = try await generateCompactSummaryWithSplitting(messages: secondHalf, statusMsg: statusMsg,
-                                                                         depth: depth + 1, allowsStreamRetry: false)
+                                                                         depth: depth + 1, allowsStreamRetry: false, pinned: pinned)
             try Task.checkCancellation()
 
             // Join the partial summaries textually — the caller stores a single
@@ -1815,6 +1814,9 @@ extension AIChatViewModel {
             // internally coherent because it was summarised under the full
             // system prompt. A little repeated background beats losing the
             // whole summary to a failed merge.
+            if pinned != nil, let previousSummary, !previousSummary.isEmpty {
+                return [previousSummary, summary1, summary2].joined(separator: "\n\n")
+            }
             return summary1 + "\n\n" + summary2
         }
     }

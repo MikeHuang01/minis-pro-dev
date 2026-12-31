@@ -834,6 +834,7 @@ final class OpenAIProvider: LLMProvider {
                         guard let eventData = payload.data(using: .utf8),
                               let event = try? JSONSerialization.jsonObject(with: eventData) as? [String: Any] else { continue }
 
+                        if self.subscriptionAccount != nil { try R25Buddy.validateEvent(event) }
                         if self.usesChatCompletionsAPI {
                             if let choices = event["choices"] as? [[String: Any]],
                                let delta = choices.first?["delta"] as? [String: Any],

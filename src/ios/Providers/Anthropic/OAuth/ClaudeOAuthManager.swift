@@ -487,12 +487,11 @@ final class OAuthCallbackServer: @unchecked Sendable {
 
         var reuse: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = INADDR_ANY
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
@@ -517,7 +516,7 @@ final class OAuthCallbackServer: @unchecked Sendable {
         }
         listenSocket = fd
         stateLock.unlock()
-        logger.info("[Server] Listening on port (self.port)")
+        logger.info("[Server] Listening on port \(self.port)")
 
         queue.async { self.acceptLoop(fd) }
     }
@@ -641,7 +640,7 @@ final class OAuthCallbackServer: @unchecked Sendable {
             return
         }
 
-        if path.hasPrefix(callbackPath) {
+        if method == "GET", path == callbackPath || path.hasPrefix(callbackPath + "?") {
             handleCallback(fd: fd, path: path)
         } else {
             let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -695,7 +694,8 @@ final class OAuthCallbackServer: @unchecked Sendable {
         logger.info("[Server] Callback — code present: \(code != nil), state present: \(state != nil)")
 
         guard let code, !code.isEmpty else {
-            let errorMsg = queryItems.first(where: { $0.name == "error" })?.value ?? "No code"
+            let denied = queryItems.contains { $0.name == "error" && $0.value == "access_denied" }
+            let errorMsg = denied ? "access_denied" : "Authorization was not completed"
             logger.error("[Server] Authorization failed")
             finish(.failure(LLMError.providerError(message: "OAuth error: \(errorMsg)"))) {
                 sendErrorPage(fd: fd, message: errorMsg)

@@ -59,7 +59,7 @@ let server = OAuthCallbackServer(port: port)
 try! server.start()
 let done = DispatchSemaphore(value: 0)
 var outcome = "none"
-func startWaiting() {
+func startWaiting() -> Task<Void, Never> {
     Task.detached {
         do { let r = try await server.waitForCallback(timeout: 1); outcome = "ok:\(r.code)" }
         catch { outcome = "err:\(error)" }
@@ -72,7 +72,7 @@ if scenario == "callbackBeforeWait" {
     get(port, "/callback?code=early&state=s1")
     usleep(200_000)
 }
-startWaiting()
+let waiter = startWaiting()
 usleep(200_000)
 switch scenario {
 case "errorThenLateStop":
@@ -89,6 +89,10 @@ case "successThenStop":
     usleep(1_500_000)
     server.stop()
     usleep(300_000)
+case "cancelBrowser":
+    waiter.cancel()
+    _ = done.wait(timeout: .now() + 3)
+    server.stop()
 case "timeoutWithoutCallback":
     _ = done.wait(timeout: .now() + 3)
     server.stop()
@@ -136,6 +140,8 @@ check("success callback, then stop(): no crash, code delivered", s2 == 0 && o2.c
 let (s3, o3) = scenario("stopWhileWaiting")
 check("stop() while waiting: no crash, waiter cancelled", s3 == 0 && o3.contains("OUTCOME err:") && o3.contains("cancelled"))
 
+let (s6, o6) = scenario("cancelBrowser")
+check("cancelled browser task releases the waiting flow", s6 == 0 && o6.contains("OUTCOME err:") && o6.contains("CancellationError"))
 let (s5, o5) = scenario("timeoutWithoutCallback")
 check("timeout completes while no browser callback is pending", s5 == 0 && o5.contains("OUTCOME err:") && o5.contains("timeout"))
 

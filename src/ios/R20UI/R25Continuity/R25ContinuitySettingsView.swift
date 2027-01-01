@@ -116,7 +116,7 @@ private struct R27ProviderRulesList: View {
         let providers = store.instances.filter { $0.isEnabled && (query.isEmpty || $0.label.localizedCaseInsensitiveContains(query)) }
         List {
             if providers.isEmpty {
-                Text(R20UIStrings.text("没有已启用的服务商", "No enabled providers")).foregroundStyle(.secondary)
+                Text(R20UIStrings.text("没有匹配的已启用服务商", "No matching enabled providers")).foregroundStyle(.secondary)
             }
             ForEach(providers) { instance in
                 let item = R25BudgetTarget(scope: .provider(instanceID: instance.id), title: instance.label)

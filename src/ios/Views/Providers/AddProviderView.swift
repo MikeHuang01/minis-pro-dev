@@ -158,7 +158,6 @@ enum R26ProviderShortcut: String, CaseIterable, Identifiable {
         }
     }
 
-    var subtitle: String { R20UIStrings.text("账号授权", "Account authorization") }
 }
 /// Flow to add a new provider instance: pick type → credential → enter key/OAuth → done.
 struct AddProviderView: View {
@@ -1215,14 +1214,15 @@ struct AddProviderView: View {
                 Self.deletePendingAuthorization(instanceId: attempt, type: type)
                 guard browserAttempt == attempt else { return }
                 finishBrowserAuthorization()
-                switch error {
-                case is CancellationError, LLMError.providerError(message: OAuthCallbackServer.cancellationMessage):
-                    break
-                case LLMError.providerError(message: OAuthCallbackServer.timeoutMessage):
-                    showAuthorizationTimeout()
-                default:
-                    errorMessage = error.localizedDescription
+                if error is CancellationError { return }
+                if let providerError = error as? LLMError, case .providerError(let message) = providerError {
+                    if message == OAuthCallbackServer.cancellationMessage { return }
+                    if message == OAuthCallbackServer.timeoutMessage {
+                        showAuthorizationTimeout()
+                        return
+                    }
                 }
+                errorMessage = error.localizedDescription
             }
         }
         oauthTimeoutTask = Task { @MainActor in

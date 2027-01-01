@@ -67,6 +67,20 @@ final class R25ContinuityTests: XCTestCase {
         XCTAssertEqual(Policy.read(.global, defaults: defaults), global)
     }
 
+    func testOnlyExplicitModelRulesAppearAndRemovalRestoresOriginalPolicy() throws {
+        let suite = UUID().uuidString
+        let local = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { local.removePersistentDomain(forName: suite) }
+        let id = "example/vendor/model.v1"
+        let scope = R25ContinuityPolicy.Scope.model(entryID: id)
+        XCTAssertTrue(R25ContinuityPolicy.configuredModels(defaults: local).isEmpty)
+        R25ContinuityPolicy.write(.init(userRoundLimit: 50), scope: scope, defaults: local)
+        XCTAssertEqual(R25ContinuityPolicy.configuredModels(defaults: local), Set([id]))
+        R25ContinuityPolicy.write(nil, scope: scope, defaults: local)
+        XCTAssertTrue(R25ContinuityPolicy.configuredModels(defaults: local).isEmpty)
+        XCTAssertNil(R25ContinuityPolicy.effective(entryID: id, defaults: local))
+    }
+
     func testCustomDraftStartsBlankAndStoresOnlyEnteredConditions() {
         var draft = Policy.CustomDraft()
         XCTAssertTrue(draft.count.isEmpty)

@@ -82,6 +82,18 @@ enum R25ContinuityPolicy {
     private static let prefix = "r25.continuity."
     private static func key(_ scope: Scope, _ field: String) -> String { prefix + scope.key + "." + field }
 
+    /// Index only explicitly configured model rows when opening the settings list.
+    static func configuredModels(defaults: UserDefaults = .standard) -> Set<String> {
+        let start = prefix + "model."
+        let fields: Set<String> = ["tokens", "rounds", "estimatedRequests", "preference"]
+        return Set(defaults.dictionaryRepresentation().keys.compactMap { name -> String? in
+            guard name.hasPrefix(start), let split = name.lastIndex(of: "."),
+                  fields.contains(String(name[name.index(after: split)...])) else { return nil }
+            let id = name[..<split].dropFirst(start.count)
+            return id.isEmpty ? nil : String(id)
+        })
+    }
+
     static func read(_ scope: Scope, defaults: UserDefaults = .standard) -> Budget? {
         let tokens = key(scope, "tokens"), rounds = key(scope, "rounds")
         let requests = key(scope, "estimatedRequests"), preference = key(scope, "preference")

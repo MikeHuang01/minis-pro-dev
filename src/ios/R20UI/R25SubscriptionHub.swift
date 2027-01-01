@@ -45,15 +45,17 @@ struct R25SubscriptionHub: View {
                     Button { providerShortcut = shortcut } label: {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(shortcut.title).foregroundStyle(.primary)
+                                Text(shortcut.title).foregroundColor(Color(uiColor: .label))
                                 Text(R20UIStrings.text("账号授权", "Account authorization"))
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundColor(Color(uiColor: .secondaryLabel))
                             }
                         } icon: {
                             Image(systemName: CompatSymbol.resolve("person.crop.circle"))
+                                .foregroundColor(.accentColor)
                                 .offset(y: (subtitleLine + 2) / 2)
                         }
                     }
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("subscriptions.provider.\(shortcut.rawValue)")
                 }
             } header: { Text(R20UIStrings.text("常用订阅服务", "Subscription services")) }

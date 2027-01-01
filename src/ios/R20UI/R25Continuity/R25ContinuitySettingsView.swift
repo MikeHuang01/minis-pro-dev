@@ -4,7 +4,7 @@ enum R25ContinuityCopy {
     private typealias Policy = R25ContinuityPolicy
     static var title: String { R20UIStrings.text("长对话自动整理", "Long Conversation Cleanup") }
     static var global: String { R20UIStrings.text("全局默认", "Global Default") }
-    static var provider: String { R20UIStrings.text("服务商默认", "Provider Default") }
+    static var provider: String { R20UIStrings.text("全部模型", "All models") }
     static var off: String { R20UIStrings.text("关闭", "Off") }
     static var inherit: String { R20UIStrings.text("继承上一级", "Inherit") }
     static var appDefault: String { R20UIStrings.text("使用出厂默认", "Use App Default") }
@@ -25,14 +25,14 @@ enum R25ContinuityCopy {
             limits.append(countTitle(budget.countBasis) + " · " + count.formatted())
         }
         if let tokens = budget.tokenLimit {
-            let percent = Int((Policy.triggerRatio(budget.preference) * 100).rounded())
-            limits.append(R20UIStrings.text("上下文 Token", "Context tokens") + " · " + percent.formatted() + "% × " + tokens.formatted())
+            let start = Int((Double(tokens) * Policy.triggerRatio(budget.preference)).rounded(.up))
+            limits.append(R20UIStrings.text("约 ", "About ") + start.formatted() + " Token")
         }
-        return limits.joined(separator: " / ")
+        return limits.joined(separator: R20UIStrings.text(" 或 ", " or "))
     }
 
     static func status(_ resolution: R25ContinuityPolicy.Resolution?) -> String {
-        guard let resolution else { return R20UIStrings.text("关闭 · 未设置规则", "Off · No rule set") }
+        guard let resolution else { return R20UIStrings.text("使用 Minis Pro 原方案", "Use Minis Pro defaults") }
         let source: String
         switch resolution.scope {
         case .global: source = global
@@ -48,6 +48,33 @@ struct R25ContinuitySettingsView: View {
     private typealias Copy = R25ContinuityCopy
     @AppStorage(R25LimitHint.detectionKey) private var detection = R25LimitHint.Detection.ask.rawValue
     @State private var target: R25BudgetTarget?
+    @ObservedObject private var store = ProviderConfigStore.shared
+    @State private var savedRules: [R25BudgetTarget] = []
+
+    private func reloadRules() {
+        typealias Policy = R25ContinuityPolicy
+        let config = store.config
+        var rows: [R25BudgetTarget] = []
+        // Preserve legacy user decisions without offering a second global control.
+        if Policy.read(.global) != nil {
+            rows.append(.init(scope: .global, title: R20UIStrings.text("旧版全局规则", "Legacy default")))
+        }
+        let names = Dictionary(config.instances.map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
+        for provider in config.instances {
+            let scope = Policy.Scope.provider(instanceID: provider.id)
+            if Policy.read(scope) != nil { rows.append(.init(scope: scope, title: provider.label)) }
+        }
+        let keys = Policy.configuredModels()
+        if !keys.isEmpty {
+            for entry in config.modelEntries where keys.contains(entry.id) {
+                let scope = Policy.Scope.model(entryID: entry.id)
+                guard let name = names[entry.providerInstanceId], Policy.read(scope) != nil else { continue }
+                rows.append(.init(scope: scope, title: name + " · " + entry.model.displayName, providerID: entry.providerInstanceId))
+            }
+        }
+        savedRules = rows
+    }
+
     @State private var showReset = false
     @State private var revision = 0
 
@@ -55,30 +82,38 @@ struct R25ContinuitySettingsView: View {
         let _ = revision
         Form {
             Section {
-                let item = R25BudgetTarget(scope: .global, title: Copy.global)
-                Button { target = item } label: { R25BudgetLabel(target: item, showsChevron: true) }
-            } footer: {
-                Text(R20UIStrings.text("在普通对话手动发送时，可提前把较早消息整理为摘要，保留原消息。默认不提前整理；原有上下文容量保护不变。",
-                    "When you send a message in a regular chat, older messages can be summarized without removing them. Early cleanup is off by default; existing context capacity protection is unchanged."))
-            }
-            Section {
-                NavigationLink {
-                    R27ProviderRulesList(revision: $revision)
-                } label: {
-                    Label(R20UIStrings.text("为服务商或模型单独设置", "Provider and model rules"), systemImage: "slider.horizontal.3")
+                NavigationLink { R27ProviderRulesList(revision: $revision) } label: {
+                    Label(R20UIStrings.text("选择服务商或模型", "Choose a provider or model"), systemImage: "plus.circle")
+                        .foregroundColor(.accentColor)
                 }
-            } footer: {
-                Text(R20UIStrings.text("优先级从高到低：本对话 → 模型 → 服务商 → 全局。可在普通对话的「Token 用量」设置本对话规则。",
-                    "Priority: conversation → model → provider → global. Set a conversation rule in Token Usage for a regular chat."))
+            } header: { Text(R20UIStrings.text("单独设置", "Custom rules")) } footer: {
+                Text(R20UIStrings.text("未单独设置时沿用 Minis Pro 原有方案。需要更早整理时，选择整个服务商或其中一个模型。原消息会保留。",
+                    "Keep normal Minis Pro behavior unless a rule applies. Choose a provider or model to summarize earlier. Original messages are preserved."))
+            }
+            if !savedRules.isEmpty {
+                Section {
+                    ForEach(savedRules) { item in
+                        Button { target = item } label: { R25BudgetLabel(target: item, showsChevron: true) }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    R25ContinuityPolicy.write(nil, scope: item.scope)
+                                    revision += 1
+                                } label: { Label(R20UIStrings.text("删除规则", "Remove rule"), systemImage: "trash") }
+                            }
+                    }
+                } header: { Text(R20UIStrings.text("已设置", "Configured")) } footer: {
+                    Text(R20UIStrings.text("模型规则优先于服务商。左滑删除后沿用上一级。当前对话可以在 Token 用量中单独设置。",
+                        "Model rules take priority over provider rules. Swipe to remove an override. Set conversation rules in Token Usage."))
+                }
             }
             Section {
-                Picker(R20UIStrings.text("识别模式", "Detection Mode"), selection: $detection) {
+                Picker(R20UIStrings.text("采用服务给出的上限", "Apply reported limits"), selection: $detection) {
                     Text(R20UIStrings.text("仅手动", "Manual only")).tag(R25LimitHint.Detection.manual.rawValue)
                     Text(R20UIStrings.text("先询问", "Ask first")).tag(R25LimitHint.Detection.ask.rawValue)
                     Text(R20UIStrings.text("自动用于下次发送", "Apply on next send")).tag(R25LimitHint.Detection.automatic.rawValue)
                 }
             } header: {
-                Text(R20UIStrings.text("服务报告的限制", "Reported Service Limits"))
+                Text(R20UIStrings.text("服务提示超限时", "When the service reports a limit"))
             } footer: {
                 Text(R20UIStrings.text("仅在没有生效规则时使用服务明确报告的限制，不发额外请求，也不覆盖已有规则。",
                     "Uses explicit limits reported by the service only when no rule applies. No extra requests are made and existing rules are not replaced."))
@@ -90,6 +125,9 @@ struct R25ContinuitySettingsView: View {
                     "Resets only Long Conversation Cleanup. Chat history and existing context capacity protection are unchanged."))
             }
         }
+        .onAppear(perform: reloadRules)
+        .onChange(of: revision) { _ in reloadRules() }
+        .onChange(of: store.configRevision) { _ in reloadRules() }
         .navigationTitle(Copy.title)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $target) { R25BudgetEditor(target: $0) { revision += 1 } }

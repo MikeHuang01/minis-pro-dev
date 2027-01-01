@@ -639,7 +639,7 @@ struct AddProviderView: View {
     private var voiceProviderSection: some View {
         let combinedIDs = Set(R31ProviderPreset.cloud.compactMap { $0.voiceTemplateID })
         let templates = VoiceProviderTemplate.all.filter { !combinedIDs.contains($0.id) }
-        Section {
+        return Section {
             ForEach(templates) { voice in
                 voiceTemplateRow(voice, name: voice.name)
             }

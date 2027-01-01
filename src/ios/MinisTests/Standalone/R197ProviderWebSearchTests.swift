@@ -233,7 +233,9 @@ check("settings preview refresh is scheduled asynchronously with stale-result gu
 check("adapter override writes through the revisioned settings API from the sheet",
       toolsSettings.contains("WebSearchSettings.setAdapterOverride(newValue, providerId: instance.id)")
       && !toolsSettings.contains("UserDefaults.standard.set(newValue, forKey: WebSearchSettings.overridePrefix + instance.id)")
-      && service.contains("@MainActor static func setAdapterOverride(_ value: String, providerId: String) {\n        UserDefaults.standard.set(value, forKey: overridePrefix + providerId)\n        availabilityRevision &+= 1\n    }"))
+      && service.contains("@MainActor static func setAdapterOverride(_ value: String, providerId: String) {")
+      && service.contains("explicitProviderEnabled(providerId: providerId) == nil,")
+      && service.contains("setProviderEnabled(true, providerId: providerId)\n        }\n        UserDefaults.standard.set(value, forKey: overridePrefix + providerId)\n        availabilityRevision &+= 1\n    }"))
 check("native adapter label is exposed by policy and reused by the settings preview",
       policy.contains("static func nativeAdapterLabel(_ adapter: String) -> String")
       && !policy.contains("private static func nativeAdapterLabel(")

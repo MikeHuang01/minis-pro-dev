@@ -1076,9 +1076,14 @@ do {
                 memberLabel(entry, isActive: isActive, disabled: disabled)
             }
             .padding(.leading, 30)
-            if !isSystem { memberQuota(entry) }
-            quickTestButton(entry)
-                .padding(.trailing, 10)
+            if isCompaction {
+                ModelQuotaHintView(instanceId: entry.providerInstanceId, modelId: entry.baseModel.id)
+                    .padding(.trailing, 10)
+            } else {
+                if !isSystem { memberQuota(entry) }
+                quickTestButton(entry)
+                    .padding(.trailing, 10)
+            }
         }
         .modifier(SelectionRowFill())
         .listRowInsets(EdgeInsets())
@@ -1087,7 +1092,7 @@ do {
           member.contains(memberControls)
           && pickerFunction("memberQuota(").contains("ModelQuotaMemberPill(instanceId: entry.providerInstanceId,"))
     check("picker: direct selection and quick test are sibling buttons with explicit styles",
-          direct.contains("selectionButton(entry, group: nil, selected: isSelected, disabled: disabled) {\n                entryLabel(entry, traits: traits, isSelected: isSelected, disabled: disabled)\n            }\n            quickTestButton(entry)")
+          direct.contains("selectionButton(entry, group: nil, selected: isSelected, disabled: disabled) {\n                entryLabel(entry, traits: traits, isSelected: isSelected, disabled: disabled)\n            }\n            if !isCompaction {\n                quickTestButton(entry)\n                    .padding(.trailing, 10)\n            }\n        }\n        .modifier(SelectionRowFill())")
           && button.contains(".buttonStyle(SelectionStyle())") && quick.contains(".buttonStyle(.borderless)"))
     let labels = [body, stacked, ebody, pickerFunction("memberRowTags("), pickerFunction("entryRowTags("), pickerFunction("entryRowSubtitle("), pickerFunction("memberRowName(")]
     check("picker: no nested button, quota action, or quick test inside a selection label",

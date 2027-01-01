@@ -82,7 +82,9 @@ check("picker group, member and direct rows paint behind their siblings without 
       && pickerRow.contains("pressed ? PressFeedback.rowFill(scheme) : Color.clear")
       && pickerRow.contains(".allowsHitTesting(false)")
       && picker.components(separatedBy: ".modifier(SelectionRowFill())").count - 1 == 3
-      && picker.components(separatedBy: "quickTestButton(entry)\n                .padding(.trailing, 10)\n        }\n        .modifier(SelectionRowFill())").count - 1 == 2)
+      && picker.components(separatedBy: "                quickTestButton(entry)\n                    .padding(.trailing, 10)\n            }\n        }\n        .modifier(SelectionRowFill())").count - 1 == 2
+      && picker.contains("if !isCompaction {\n                quickTestButton(entry)")
+      && picker.contains("if !isSystem { memberQuota(entry) }\n                quickTestButton(entry)"))
 check("session rows use the same Bot palette and asymmetric timing",
       rows.contains("PressFeedback.overlayTint(colorScheme)")
       && rows.contains("(configuration.isPressed || reduceMotion) ? nil : .easeOut(duration: 0.12)"))

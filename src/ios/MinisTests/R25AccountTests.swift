@@ -96,6 +96,35 @@ final class R25AccountTests: XCTestCase {
         XCTAssertFalse(R25Transfer.preview(accounts: [candidate])[0].label.contains(candidate.accessToken))
     }
 
+    func testDedicatedAddPreviewScopesSelectionAndSkipsExistingAccounts() throws {
+        let data = Data(#"{"accounts":[{"uid":"new-cn","domain":"codebuddy.cn","access_token":"synthetic-cn"},{"uid":"existing-global","domain":"workbuddy.ai","access_token":"synthetic-old"},{"uid":"new-global","domain":"workbuddy.ai","access_token":"synthetic-global"},{"uid":"unknown","domain":"unknown.example","access_token":"synthetic-unknown"}]}"#.utf8)
+        let existing = R25Account(region: .global, uid: "existing-global", label: "Existing", accessToken: "synthetic-local", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+
+        let global = try R25Transfer.prepareNewImport(data, existing: [existing], region: .global)
+        XCTAssertEqual(global.preview.accounts.count, 2)
+        XCTAssertEqual(global.preview.skipped, 1)
+        XCTAssertTrue(global.preview.accounts.first(where: { $0.id == existing.id })?.replacesExisting == true)
+        XCTAssertTrue(global.selected([existing.id]).isEmpty)
+        let newRow = try XCTUnwrap(global.preview.accounts.first(where: { !$0.replacesExisting }))
+        XCTAssertEqual(global.selected([newRow.id]).count, 1)
+        XCTAssertEqual(global.selected(Set(global.preview.accounts.map(\.id))).count, 1)
+
+        let all = try R25Transfer.prepareNewImport(data, existing: [existing], region: nil)
+        XCTAssertEqual(all.preview.accounts.count, 3)
+        let importable = Set(all.preview.accounts.filter { !$0.replacesExisting }.map(\.id))
+        XCTAssertEqual(all.selected(importable).count, 2)
+        XCTAssertFalse(all.selected(importable).contains(where: { $0.id == existing.id }))
+    }
+
+    func testProviderConfigurationPreviewIsSummaryOnlyAndKeepsLegacyValidation() throws {
+        let data = Data(#"{"providerType":"openAI","credentialType":"apiKey","label":"Personal","customBaseURL":"https://private.invalid","apiKey":"synthetic-secret","models":[{"modelId":"example-model","displayName":"Example"}]}"#.utf8)
+        let preview = try R27ProviderTemplate.preview(data)
+        XCTAssertEqual(preview.provider, .openAI)
+        XCTAssertEqual(preview.modelCount, 1)
+        XCTAssertEqual(try R27ProviderTemplate.validate(data), String(decoding: data, as: UTF8.self))
+        XCTAssertThrowsError(try R27ProviderTemplate.preview(Data("{}".utf8)))
+    }
+
     func testExportRequiresExplicitSelectionAndSkipsAPIKeysAndRoundTripsIssuer() throws {
         var oauth = R25Account(region: .global, uid: "fictional-export", label: "Fake Export", accessToken: "synthetic-export-token", refreshToken: "synthetic-export-refresh", expiresAt: Date(timeIntervalSince1970: 1_893_456_000), isAPIKey: false)
         oauth.transferDomain = "codebuddy.ai"

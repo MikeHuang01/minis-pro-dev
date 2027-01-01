@@ -7,9 +7,10 @@ struct R25AccountsView: View {
     @State private var accounts: [R25Account] = []
     private let region: R25Region
     private let start: String
-    @State private var segment = 0
     @State private var modelQuery = ""
     @State private var detailEntry: ModelEntry?
+    @State private var testingAccount: R25Account?
+    @State private var showingTestModelPicker = false
     @State private var editingAlias: R25Account?
     @State private var aliasDraft = ""
     @State private var showingAliasEditor = false
@@ -30,6 +31,8 @@ struct R25AccountsView: View {
         let passed: Bool
         let message: String
         var reason: String? = nil
+        var modelID: String? = nil
+        var maxOutputTokens: Int? = nil
     }
     @State private var editingKey: R25Account?
     @State private var replacementKey = ""
@@ -54,38 +57,17 @@ struct R25AccountsView: View {
 
     @State private var catalogs: [String: [LLMModel]] = [:]
     @State private var balances: [String: String] = [:]
+    @ObservedObject private var regionRefresh = R28RegionRefresh.shared
 
-    private struct Cached<Value> {
-        let value: Value
-        private let expires = ProcessInfo.processInfo.systemUptime + 15 * 60
-        var fresh: Value? { ProcessInfo.processInfo.systemUptime < expires ? value : nil }
-    }
-    // Process-local metadata only. Neither cache contains an account or its credentials.
-    private static var catalogCache: [String: Cached<[LLMModel]>] = [:]
-    private static var balanceCache: [String: Cached<String>] = [:]
-    private static func pruneCaches() {
-        catalogCache = catalogCache.filter { $0.value.fresh != nil }
-        balanceCache = balanceCache.filter { $0.value.fresh != nil }
-    }
     private enum AccountOperation: Equatable { case catalog, balance, testCatalog, testModel }
     @State private var accountOperations: [String: AccountOperation] = [:]
     @State private var accountRefreshTasks: [String: Task<Void, Never>] = [:]
-    private var regionBusy: Bool { directoryTask != nil || balanceTask != nil || testTask != nil || writingAccounts }
+    private var regionBusy: Bool { directoryTask != nil || balanceTask != nil || testTask != nil || writingAccounts || regionRefresh.snapshot(for: region)?.isRefreshing == true }
     private var accountsBusy: Bool { !accountOperations.isEmpty || !accountRefreshTasks.isEmpty }
     private func accountBusy(_ id: String) -> Bool { accountOperations[id] != nil || accountRefreshTasks[id] != nil }
 
     @State private var choosingImport = false
     @State private var readingImport = false
-    @State private var showImportPreview = false
-    @State private var imported: [R25Account] = []
-    @State private var importLabels: [String: String] = [:]
-    @State private var importPreview: R25Transfer.ImportPreview?
-    @State private var importSelection: Set<String> = []
-    @State private var importError: String?
-    @State private var pendingProvider: String?
-    @State private var confirmProvider = false
-    private var singleImport: Bool { start == "accounts" }
-
     @State private var confirmingExport = false
     @State private var exporting = false
     @State private var exportSelection: Set<String> = []
@@ -102,19 +84,12 @@ struct R25AccountsView: View {
         Form {
             if let status { Section { Text(status).font(.footnote) } }
             switch start {
-            case "import": importPage
             case "export": exportPage
             default:
-                Picker(t("配置", "Configuration"), selection: $segment) {
-                    Text(t("账号", "Accounts")).tag(0)
-                    Text(t("模型", "Models")).tag(1)
-                    Text(t("配置", "Settings")).tag(2)
-                }.pickerStyle(.segmented)
-                switch segment {
-                case 1: modelPage
-                case 2: poolSection
-                default: accountPage
-                }
+                accountPage
+                poolSection
+                R28AdvancedSections(region: region)
+                modelPage
             }
         }
         .navigationTitle(pageTitle)
@@ -122,18 +97,6 @@ struct R25AccountsView: View {
         .task { await reload() } // Local Keychain only.
         .fileImporter(isPresented: $choosingImport, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
             acceptImport(result)
-        }
-        .sheet(isPresented: $showImportPreview, onDismiss: clearImport) { importSheet }
-        .alert(t("导入此 Minis 服务商？", "Import this Minis provider?"), isPresented: $confirmProvider) {
-            Button(AppLocalized("Cancel"), role: .cancel) { pendingProvider = nil }
-            Button(AppLocalized("Import")) {
-                defer { pendingProvider = nil }
-                if let pendingProvider, store.importInstanceJSON(pendingProvider) != nil {
-                    status = t("已添加服务商，请核对地址与授权。", "Provider added. Verify the endpoint and authorization.")
-                } else { status = t("导入失败。", "Import failed.") }
-            }
-        } message: {
-            Text(t("配置可能包含授权和自定义地址。仅导入本人可信的配置。", "Configurations can include credentials and endpoints. Import only your own trusted file."))
         }
         .alert(t("导出明文凭据？", "Export plaintext credentials?"), isPresented: $confirmingExport) {
             Button(t("取消", "Cancel"), role: .cancel) {}
@@ -158,6 +121,21 @@ struct R25AccountsView: View {
             Button(t("取消", "Cancel"), role: .cancel) { editingAlias = nil; aliasDraft = "" }
         } message: { Text(t("不要输入手机号、邮箱或凭据。", "Do not enter a phone number, email, or credentials.")) }
         .sheet(item: $detailEntry) { ModelEntryDetailSheet(entry: $0) }
+        .confirmationDialog(t("选择测试模型", "Choose Test Model"), isPresented: $showingTestModelPicker, titleVisibility: .visible) {
+            ForEach(testModels(for: testingAccount), id: \.id) { model in
+                Button(model.displayName + (model.displayName == model.id ? "" : " · " + model.id)) {
+                    guard let testingAccount else { return }
+                    startTest([testingAccount], model: model)
+                }
+            }
+            Button(t("取消", "Cancel"), role: .cancel) { testingAccount = nil }
+        } message: {
+            Text(t("将向所选账号发送一条简短测试消息。", "A short test message will be sent to the selected account."))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .r28RegionRefreshed)) { notification in
+            guard let refreshedRegion = notification.object as? R25Region, refreshedRegion == region else { return }
+            reloadCachedRegionMetadata()
+        }
         .onDisappear {
             testTask?.cancel()
             balanceTask?.cancel()
@@ -182,29 +160,12 @@ struct R25AccountsView: View {
 
 
     private var pageTitle: String {
-        let title: String
-        switch start {
-        case "import": title = t("从文件导入", "Import from File")
-        case "export": title = t("导出账号", "Export Accounts")
-        default: return "WorkBuddy · " + regionTitle(region)
-        }
-        return start == "import" ? title : regionTitle(region) + " · " + title
-    }
-
-    private var importPage: some View {
-        Section {
-            Button { choosingImport = true } label: {
-                Label(t("选择 JSON 文件", "Choose JSON File"), systemImage: "square.and.arrow.down")
-            }.disabled(readingImport || writingAccounts)
-            if readingImport { ProgressView() }
-        } footer: {
-            Text(t("支持 Minis 服务商配置和 dsh-connect-workbuddy 导出的账号。导入前先核对；已有号池账号不覆盖。迁移授权不会自动续期。", "Imported sign-ins may be shared with another device. They will not renew automatically. Update authorization in account details when needed. Existing accounts are preserved."))
-        }
+        start == "export" ? regionTitle(region) + " · " + t("导出账号", "Export Accounts") : R26SubscriptionRegionLink.title(for: region)
     }
 
     @ViewBuilder private var accountPage: some View {
         if regionalAccounts.isEmpty {
-            Text(t("本区还没有账号。可在下方从迁移文件单独导入。", "No accounts in this region. Import one from a transfer file below."))
+            Text(t("本区还没有账号。请在「添加 AI 服务商」中选择此区域。", "Select this region in Add AI Provider to add an account."))
                 .foregroundStyle(.secondary)
         } else {
             let ids = Set(regionalAccounts.map(\.id))
@@ -221,21 +182,23 @@ struct R25AccountsView: View {
             } footer: {
                 Text(t("勾选可用于新会话的账号。测试会发送短消息，可能消耗积分。", "Select accounts for new conversations. Tests send a short message and may cost credits."))
             }
-            ForEach(regionalAccounts) { accountSection($0) }
+            ForEach(expandedAccounts.contains("__more_accounts__") ? regionalAccounts : Array(regionalAccounts.prefix(3))) { accountSection($0) }
+            if regionalAccounts.count > 3 {
+                Section {
+                    Button(expandedAccounts.contains("__more_accounts__") ? t("收起账号", "Show Fewer Accounts") : t("展开其余账号（", "Show More Accounts (") + String(regionalAccounts.count - 3) + " )") {
+                        if expandedAccounts.contains("__more_accounts__") { expandedAccounts.remove("__more_accounts__") }
+                        else { expandedAccounts.insert("__more_accounts__") }
+                    }
+                }
+            }
             accountActions
         }
-        Section {
-            Button { choosingImport = true } label: {
-                Label(t("单独导入账号", "Import One Account"), systemImage: "person.badge.plus")
-            }.disabled(regionBusy || accountsBusy || readingImport)
-            if readingImport { ProgressView() }
-            if !exportable.isEmpty {
+        if !exportable.isEmpty {
+            Section {
                 NavigationLink { AnyView(R25AccountsView(region: region, start: "export")) } label: {
                     Label(t("导出账号", "Export Accounts"), systemImage: "square.and.arrow.up").foregroundColor(.accentColor)
                 }
             }
-        } footer: {
-            Text(t("从 WorkBuddy 迁移文件选择本区一个账号。导入授权不会自动续期。批量迁移请用“从文件导入”。", "Choose one account in this region. Imported sign-ins do not renew automatically. Use Import from File for batches."))
         }
     }
 
@@ -319,41 +282,31 @@ struct R25AccountsView: View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button {
-                    if members.contains(id) { members.remove(id) } else { members.insert(id) }
-                    R26Pool.setMembers(members, region: region)
-                    preferred = R26Pool.preferred(region)
-                } label: {
-                    Image(systemName: members.contains(id) ? "checkmark.circle.fill" : "circle")
-                        .font(.title3).frame(minWidth: 32, minHeight: 38)
-                }.buttonStyle(.borderless).disabled(disabled)
-                    .accessibilityLabel(members.contains(id) ? t("移出账号池", "Remove from pool") : t("加入账号池", "Add to pool"))
+        return layout {
+            Button {
+                if members.contains(id) { members.remove(id) } else { members.insert(id) }
+                R26Pool.setMembers(members, region: region)
+                preferred = R26Pool.preferred(region)
+            } label: {
+                Image(systemName: members.contains(id) ? "checkmark.circle.fill" : "circle")
+                    .font(.title3).frame(minWidth: 36, minHeight: 44)
+            }.buttonStyle(.borderless).disabled(disabled)
+                .accessibilityLabel(members.contains(id) ? t("移出账号池", "Remove from pool") : t("加入账号池", "Add to pool"))
+            VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: Self.safeAlias(account) ?? String(id.prefix(8)).uppercased())
-                    .font(.headline).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-            }
-            layout {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !account.isAPIKey {
-                        Text(authorization(account.expiresAt)).foregroundStyle(expired ? Color.red : Color.secondary)
-                    }
-                    Label(label, systemImage: "circle.fill")
-                        .labelStyle(TestStateLabelStyle(color: testing ? .secondary : color))
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !testing, let result {
-                        if let reason = result.reason { Text(reason).fixedSize(horizontal: false, vertical: true) }
-                        Text(result.date, style: .time)
-                            .accessibilityLabel(t("测试时间", "Test time"))
-                            .accessibilityValue(Text(result.date, style: .time))
-                    }
-                }.font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if testing { ProgressView().accessibilityHidden(true) }
+                    .font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Label(label, systemImage: "circle.fill")
+                    .labelStyle(TestStateLabelStyle(color: testing ? .secondary : color))
+                    .font(.caption).foregroundStyle(.secondary)
+                if let model = result?.modelID, !testing { Text(verbatim: model).font(.caption2).foregroundStyle(.secondary) }
+                if let reason = result?.reason, !testing { Text(reason).font(.caption).foregroundStyle(.secondary) }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 3) {
+                if !account.isAPIKey { Text(balances[id] ?? "—").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary) }
+                if testing { ProgressView() }
                 else {
-                    Button(t("测试", "Test")) { startTest([account]) }
-                        .buttonStyle(.bordered).disabled(expired || disabled || accountsBusy)
+                    Button(t("测试", "Test")) { requestTestModel(account) }
+                        .buttonStyle(.bordered).controlSize(.small).disabled(expired || disabled || accountsBusy)
                 }
             }
         }
@@ -380,16 +333,21 @@ struct R25AccountsView: View {
                         }.tint(.red)
                     }
                 }
-            if !account.isAPIKey {
-                refreshRow(t("余额", "Balance"), value: balances[account.id] ?? "—",
-                           actionLabel: t("刷新余额", "Refresh Balance"),
-                           running: accountOperations[account.id] == .balance, disabled: disabled) {
-                    startAccountRefresh(account, catalog: false)
-                }
-                if let message = balanceErrors[account.id] { Text(message).font(.footnote).foregroundStyle(.secondary) }
-            }
             DisclosureGroup(t("账号详情与操作", "Account Details & Actions"),
                             isExpanded: selectionBinding(account.id, selection: $expandedAccounts)) {
+                if !account.isAPIKey {
+                    refreshRow(t("余额", "Balance"), value: balances[account.id] ?? "—",
+                               actionLabel: t("刷新余额", "Refresh Balance"),
+                               running: accountOperations[account.id] == .balance, disabled: disabled) {
+                        startAccountRefresh(account, catalog: false)
+                    }
+                    if let message = balanceErrors[account.id] { Text(message).font(.footnote).foregroundStyle(.secondary) }
+                }
+                if !account.isAPIKey { Text(authorization(account.expiresAt)).font(.caption).foregroundStyle(.secondary) }
+                if let result = testResults[account.id], let cap = result.maxOutputTokens {
+                    LabeledContent(t("测试输出上限", "Test Output Limit"), value: String(cap))
+                    LabeledContent(t("测试时间", "Tested"), value: result.date.formatted(date: .abbreviated, time: .shortened))
+                }
                 LabeledContent(t("账号 ID", "Account ID"), value: String(account.id.prefix(8)).uppercased())
                 LabeledContent(t("凭据来源", "Credential Source"), value: account.isAPIKey ? "API Key" : t("迁移文件", "Migration File"))
                 refreshRow(t("模型目录", "Model Catalog"), value: catalogs[account.id].map { String($0.count) } ?? "—",
@@ -436,121 +394,69 @@ struct R25AccountsView: View {
 
     private var modelPage: some View {
         let entries = store.entries(for: R26Pool.instanceID(region))
-        let byID = Dictionary(entries.map { ($0.model.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(entries.map { ($0.baseModel.id, $0) }, uniquingKeysWith: { first, _ in first })
         let query = trimmed(modelQuery)
-        let models = regionalModels.filter {
+        let matches = regionalModels.filter {
             query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) || $0.displayName.localizedCaseInsensitiveContains(query)
         }
-        let support = catalogs.values.reduce(into: [String: Int]()) { counts, models in
-            for model in models { counts[model.id, default: 0] += 1 }
-        }
+        let visible = matches.filter { byID[$0.id]?.isHidden == false }
+        let hidden = matches.filter { byID[$0.id]?.isHidden != false }
         return Section {
-            refreshRow(t("本区模型目录", "Regional Model Catalog"),
-                       actionLabel: t("刷新本区模型", "Refresh Regional Models"), running: directoryTask != nil,
-                       disabled: regionalAccounts.isEmpty || regionBusy || accountsBusy,
-                       cancel: { directoryTask?.cancel() }, action: refreshDirectories)
             ForEach(regionalAccounts.filter { catalogErrors[$0.id] != nil }) { account in
                 Text(safeLabel(account) + " · " + (catalogErrors[account.id] ?? "")).font(.caption).foregroundStyle(.secondary)
             }
-            TextField(t("搜索模型", "Search Models"), text: $modelQuery)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-            if models.isEmpty {
+            if !query.isEmpty || matches.count > 8 {
+                TextField(t("搜索模型", "Search Models"), text: $modelQuery)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+            }
+            if matches.isEmpty {
                 Text(query.isEmpty ? t("刷新目录或手动添加模型。", "Refresh the catalog or add a model manually.") : t("没有匹配的模型。", "No matching models.")).foregroundStyle(.secondary)
             }
-            ForEach(models) { model in
-                HStack {
-                    Button {
-                        if let entry = byID[model.id] { detailEntry = entry }
-                        else { status = t("请先启用这个模型，再查看详情。", "Enable this model to open its details.") }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(model.displayName)
-                            if model.displayName != model.id { Text(model.id).font(.caption).foregroundStyle(.secondary) }
-                            Text(t("已加载目录中支持的账号：", "Accounts supporting this model in loaded catalogs: ") + String(support[model.id, default: 0]))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.buttonStyle(.borderless)
-                    Toggle(t("启用 ", "Enable ") + model.displayName, isOn: Binding(
-                        get: { byID[model.id].map { !$0.isHidden } ?? false },
-                        set: { value in
-                            if store.setRegionalModel(model, region: region, enabled: value) == nil {
-                                status = t("未能保存模型设置。", "The model setting could not be saved.")
-                            }
-                        }
-                    )).labelsHidden()
+            ForEach(visible) { model in regionalModelRow(model, entry: byID[model.id]) }
+            if !hidden.isEmpty {
+                DisclosureGroup(t("已隐藏模型 (", "Hidden Models (") + String(hidden.count) + ")") {
+                    ForEach(hidden) { model in regionalModelRow(model, entry: byID[model.id]) }
                 }
             }
             R26ManualModelRow(region: region, accounts: regionalAccounts)
-        } header: { Text(t("分区模型", "Regional Models")) }
-        footer: { Text(t("同分区的相同模型只显示一次。关闭模型不会删除已有会话绑定。", "Each model appears once per region. Disabling a model does not delete existing conversation bindings.")) }
+        } header: {
+            HStack {
+                Text(t("模型", "Models"))
+                Spacer()
+                Button {
+                    if let directoryTask { directoryTask.cancel() } else { refreshDirectories() }
+                } label: {
+                    Label(directoryTask == nil ? t("刷新", "Refresh") : t("取消", "Cancel"),
+                          systemImage: directoryTask == nil ? "arrow.clockwise" : "xmark")
+                }.disabled(directoryTask == nil && (regionalAccounts.isEmpty || regionBusy || accountsBusy))
+            }.textCase(nil)
+        }
     }
 
-    private var importableIDs: Set<String> {
-        Set((importPreview?.accounts ?? []).filter { !$0.replacesExisting }.map(\.id))
-    }
-
-    private func importRow(_ row: R25Transfer.Preview) -> some View {
-        let isChosen = Binding<Bool>(get: { importSelection.contains(row.id) }, set: { enabled in
-            if singleImport { importSelection = enabled ? [row.id] : [] }
-            else if enabled { importSelection.insert(row.id) }
-            else { importSelection.remove(row.id) }
-        })
-        let fallback = t("迁移账号", "Migration account") + " · " + String(row.id.prefix(8)).uppercased()
-        return Toggle(isOn: isChosen) {
-            VStack(alignment: .leading) {
-                Text(verbatim: importLabels[row.id] ?? fallback)
-                Text(row.replacesExisting ? t("已存在 · 跳过", "Already on This Device · Skipped") : authorization(row.expiresAt))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }.disabled(row.replacesExisting || writingAccounts)
-    }
-
-    private var importSheet: some View {
-        NavigationStack {
-            List {
-                if let preview = importPreview {
-                    Section {
-                        LabeledContent(t("文件内重复", "Duplicates in File"), value: String(preview.duplicates))
-                        LabeledContent(t("不支持的记录", "Unsupported Records"), value: String(preview.skipped))
-                        if preview.accounts.isEmpty { Text(t("没有匹配的账号，请核对文件与分区。", "No matching accounts. Check the file and region.")) }
-                        if !singleImport && !importableIDs.isEmpty {
-                            Button(importSelection == importableIDs ? t("取消全选", "Deselect All") : t("全选可导入账号", "Select All Importable")) {
-                                importSelection = importSelection == importableIDs ? [] : importableIDs
-                            }.disabled(writingAccounts)
-                        }
-                        if let importError { Text(importError).foregroundStyle(.red) }
-                    } footer: { Text(t("已存在的账号将跳过。列表仅显示脱敏标识。", "Existing accounts are skipped. This list shows only redacted identifiers.")) }
-                    ForEach(R25Region.allCases, id: \.self) { group in
-                        let rows = preview.accounts.filter { $0.region == group }
-                        let selectable = Set(rows.filter { !$0.replacesExisting }.map(\.id))
-                        if !rows.isEmpty {
-                            Section(regionTitle(group)) {
-                                if !singleImport && !selectable.isEmpty {
-                                    let allSelected = selectable.isSubset(of: importSelection)
-                                    Button(allSelected ? t("取消全选此区", "Deselect This Region") : t("全选此区", "Select This Region")) {
-                                        if allSelected { importSelection.subtract(selectable) }
-                                        else { importSelection.formUnion(selectable) }
-                                    }.disabled(writingAccounts)
-                                }
-                                ForEach(rows) { row in
-                                    importRow(row)
-                                }
-                            }
-                        }
+    private func regionalModelRow(_ model: LLMModel, entry: ModelEntry?) -> some View {
+        let hidden = entry?.isHidden ?? true
+        return HStack(spacing: 8) {
+            Button {
+                detailEntry = entry ?? ModelEntry(providerInstanceId: R26Pool.instanceID(region), model: model, isCustom: false, isHidden: true)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: model.displayName).font(.subheadline).foregroundColor(hidden ? .secondary : .primary)
+                        Text(verbatim: model.id).font(.caption).foregroundStyle(.tertiary)
                     }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.borderless)
+            Button {
+                if store.setRegionalModel(model, region: region, enabled: hidden) == nil {
+                    status = t("未能保存模型设置。", "Could not save model settings.")
                 }
-            }
-            .navigationTitle(t("检查导入内容", "Review Import"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(t("取消", "Cancel")) { showImportPreview = false }.disabled(writingAccounts)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(t("导入", "Import"), action: commitImport).disabled(importSelection.isEmpty || writingAccounts)
-                }
-            }
-        }.interactiveDismissDisabled(writingAccounts)
+            } label: {
+                Image(systemName: hidden ? "eye.slash" : "eye").foregroundColor(hidden ? .secondary : .accentColor)
+                    .frame(minWidth: 44, minHeight: 44)
+            }.buttonStyle(.borderless).accessibilityLabel(hidden ? t("启用模型", "Enable Model") : t("隐藏模型", "Hide Model"))
+        }
     }
 
     @ViewBuilder private var exportPage: some View {
@@ -569,7 +475,6 @@ struct R25AccountsView: View {
     }
 
     private func reload() async {
-        guard start != "import" else { return }
         do {
             accounts = try await R25Vault.shared.accounts().filter { $0.region == region }
             if start == "accounts" {
@@ -582,7 +487,7 @@ struct R25AccountsView: View {
     }
 
     private func acceptImport(_ result: Result<[URL], Error>) {
-        let updateTarget = updatingFromFile
+        guard let updateTarget = updatingFromFile else { return }
         updatingFromFile = nil
         guard !readingImport, !writingAccounts else { return }
         guard case .success(let urls) = result, let url = urls.first else {
@@ -590,39 +495,21 @@ struct R25AccountsView: View {
             return
         }
         readingImport = true
-        clearImport()
         Task {
             defer { readingImport = false }
             do {
-                let universal = start == "import" && updateTarget == nil
-                let (data, provider) = try await Task.detached(priority: .userInitiated) {
-                    let bytes = try R25AccountsImportFile.readData(url)
-                    let json = universal ? (try? R27ProviderTemplate.validate(bytes)) : nil
-                    return (bytes, json)
+                let existing = try await R25Vault.shared.accounts()
+                let targetRegion = region
+                let (candidates, _) = try await Task.detached(priority: .userInitiated) {
+                    let data = try R25AccountsImportFile.readData(url)
+                    return try R25AccountsImportFile.decode(data, existing: existing, updateID: updateTarget.id, region: targetRegion)
                 }.value
-                if let provider {
-                    pendingProvider = provider
-                    confirmProvider = true
+                guard let match = candidates.first(where: { $0.id == updateTarget.id && $0.region == region }) else {
+                    status = t("没有找到此账号和分区的授权。", "No authorization matches this account and region.")
                     return
                 }
-                let existing = try await R25Vault.shared.accounts()
-                let filterRegion = singleImport ? region : nil
-                let (candidates, preview) = try await Task.detached(priority: .userInitiated) {
-                    try R25AccountsImportFile.decode(data, existing: existing, updateID: updateTarget?.id, region: filterRegion)
-                }.value
-                if let updateTarget {
-                    guard let match = candidates.first(where: { $0.id == updateTarget.id && $0.region == region }) else {
-                        status = t("文件中没有匹配当前账号和分区的授权。", "This file has no authorization matching the current account and region.")
-                        return
-                    }
-                    replacementAccount = match
-                    confirmingUpdate = true
-                } else {
-                    imported = candidates
-                    importLabels = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, Self.accountLabel($0)) })
-                    importPreview = preview
-                    showImportPreview = true
-                }
+                replacementAccount = match
+                confirmingUpdate = true
             } catch R25Transfer.Failure.fileTooLarge {
                 status = t("账号文件超过 4 MiB。", "The account file is larger than 4 MiB.")
             } catch is R25Vault.Failure {
@@ -631,34 +518,6 @@ struct R25AccountsView: View {
                 status = t("无法读取迁移文件。没有更改任何账号。", "Could not read this migration file. No accounts were changed.")
             }
         }
-    }
-
-    private func commitImport() {
-        guard !writingAccounts, importPreview != nil else { return }
-        let allowed = importableIDs
-        let selected = imported.filter { allowed.contains($0.id) && importSelection.contains($0.id) }
-        guard !selected.isEmpty, !singleImport || (selected.count == 1 && selected.first?.region == region) else { return }
-        writingAccounts = true
-        importError = nil
-        Task {
-            defer { writingAccounts = false }
-            do {
-                let count = try await R25Vault.shared.insertNew(selected)
-                status = count == 0
-                    ? t("所选账号已存在，未导入任何账号。", "No accounts imported. The selected accounts already exist.")
-                    : t("已导入账号：", "Accounts imported:") + " \(count)/\(selected.count). " + t("已有账号未更改。", "Existing accounts were preserved.")
-                showImportPreview = false
-                await reload()
-            } catch { importError = t("无法保存导入内容。已有账号未更改，请重试。", "Import could not be saved. Existing accounts were not changed. Try again.") }
-        }
-    }
-
-    private func clearImport() {
-        imported = []
-        importLabels.removeAll()
-        importPreview = nil
-        importSelection = []
-        importError = nil
     }
 
     private func prepareExport() {
@@ -732,18 +591,21 @@ struct R25AccountsView: View {
     }
 
     private func restoreCache() {
-        catalogs = Dictionary(regionalAccounts.compactMap { account in
-            Self.catalogCache[account.id]?.fresh.map { (account.id, $0) }
+        let cachedCatalogs = Dictionary(regionalAccounts.compactMap { account in
+            regionRefresh.cachedCatalog(for: account).map { (account.id, $0) }
         }, uniquingKeysWith: { first, _ in first })
-        balances = Dictionary(regionalAccounts.compactMap { account in
-            Self.balanceCache[account.id]?.fresh.map { (account.id, $0) }
+        let cachedBalances = Dictionary(regionalAccounts.compactMap { account in
+            regionRefresh.cachedBalance(for: account).map { (account.id, $0) }
         }, uniquingKeysWith: { first, _ in first })
+        catalogs = cachedCatalogs
+        balances = cachedBalances
     }
+
+    private func reloadCachedRegionMetadata() { restoreCache() }
 
     private func clearAccountResults(_ id: String) {
         R26Pool.invalidateAccountMetadata(id)
-        Self.catalogCache[id] = nil
-        Self.balanceCache[id] = nil
+        regionRefresh.invalidate(id)
         catalogs[id] = nil
         balances[id] = nil
         testResults[id] = nil
@@ -753,7 +615,7 @@ struct R25AccountsView: View {
     }
 
     private func loadCatalog(_ account: R25Account, force: Bool = false) async throws -> [LLMModel] {
-        if !force, let cached = Self.catalogCache[account.id]?.fresh {
+        if !force, let cached = regionRefresh.cachedCatalog(for: account, freshOnly: true) {
             catalogs[account.id] = cached
             return cached
         }
@@ -762,8 +624,7 @@ struct R25AccountsView: View {
         try Task.checkCancellation()
         let safe = fetched.filter { safeModel($0) && seen.insert($0.id).inserted }
         guard !safe.isEmpty else { throw R25Buddy.Failure.noModels }
-        Self.pruneCaches()
-        Self.catalogCache[account.id] = Cached(value: safe)
+        regionRefresh.storeCatalog(safe, for: account)
         catalogs[account.id] = safe
         R26Pool.recordCatalog(Set(safe.map(\.id)), accountID: account.id)
         return safe
@@ -830,7 +691,7 @@ struct R25AccountsView: View {
     private func refreshBalance(_ account: R25Account, force: Bool) async {
         let id = account.id
         guard !account.isAPIKey, !Task.isCancelled, accountOperations[id] == nil else { return }
-        if !force, let cached = Self.balanceCache[id]?.fresh {
+        if !force, let cached = regionRefresh.cachedBalance(for: account, freshOnly: true) {
             balances[id] = cached
             return
         }
@@ -849,9 +710,8 @@ struct R25AccountsView: View {
             } else {
                 value = t("不可用", "Unavailable")
             }
-            Self.pruneCaches()
             balances[account.id] = value
-            Self.balanceCache[account.id] = Cached(value: value)
+            regionRefresh.storeBalance(value, for: account)
             balanceErrors[account.id] = nil
         } catch {
             if !Task.isCancelled { balanceErrors[account.id] = R25Buddy.userMessage(error) }
@@ -860,47 +720,75 @@ struct R25AccountsView: View {
 
     private func testBatch() { startTest(regionalAccounts) }
 
-    private func startTest(_ candidates: [R25Account]) {
+    private func testModels(for account: R25Account?) -> [LLMModel] {
+        guard let account else { return [] }
+        var byID: [String: LLMModel] = [:]
+        for model in regionRefresh.cachedCatalog(for: account) ?? []
+        where (model.modalityOverride ?? model.capabilities.supportedModalities).isSuperset(of: .textOnly) { byID[model.id] = model }
+        for entry in store.entries(for: R26Pool.instanceID(account.region))
+        where !entry.isHidden && !entry.isUnavailableFromProvider && R26Pool.knownModel(entry.baseModel.id, accountID: account.id) &&
+            (entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities).isSuperset(of: .textOnly) { byID[entry.model.id] = entry.model }
+        return byID.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+    }
+
+    private func requestTestModel(_ account: R25Account) {
+        testingAccount = account
+        guard !testModels(for: account).isEmpty else {
+            accountOperations[account.id] = .testCatalog
+            Task {
+                defer { accountOperations[account.id] = nil }
+                do { _ = try await loadCatalog(account, force: true) }
+                catch { status = t("模型目录不可用，未发送测试。", "Catalog unavailable; no test was sent.") }
+                showingTestModelPicker = !testModels(for: account).isEmpty
+            }
+            return
+        }
+        showingTestModelPicker = true
+    }
+
+    private func startTest(_ candidates: [R25Account], model: LLMModel? = nil) {
         guard !regionBusy, !accountsBusy, !candidates.isEmpty else { return }
         testTask = Task {
             defer { testTask = nil }
             for account in candidates {
                 if Task.isCancelled { break }
-                await testAccount(account)
+                await testAccount(account, model: model)
             }
         }
     }
 
-    private func testAccount(_ account: R25Account) async {
+    private func testAccount(_ account: R25Account, model selectedModel: LLMModel? = nil) async {
         let id = account.id
         guard !Task.isCancelled, accountOperations[id] == nil else { return }
         accountOperations[id] = .testCatalog
         defer { accountOperations[id] = nil }
 
         let model: LLMModel
-        // A known enabled model (including a manually entered ID) can be
-        // tested directly. The directory and model APIs fail independently.
-        let local = store.entries(for: R26Pool.instanceID(account.region)).first { entry in
-            !entry.isHidden && !entry.isUnavailableFromProvider &&
-            R26Pool.knownModel(entry.baseModel.id, accountID: id) &&
-            (entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities).isSuperset(of: .textOnly)
-        }
-        if let local {
-            model = local.model
+        if let selectedModel {
+            model = selectedModel
         } else {
-            do {
-                let catalog = try await loadCatalog(account)
-                guard let textModel = catalog.first(where: {
-                    ($0.modalityOverride ?? $0.capabilities.supportedModalities).isSuperset(of: .textOnly)
-                }) else { throw R25Buddy.Failure.noModels }
-                try Task.checkCancellation()
-                model = textModel
-            } catch {
-                guard !Task.isCancelled else { return }
-                testResults[id] = TestResult(passed: false,
-                    message: t("模型目录不可用 · 未发送测试消息", "Catalog unavailable · No test message sent"),
-                    reason: R25Buddy.userMessage(error))
-                return
+            let local = store.entries(for: R26Pool.instanceID(account.region)).first { entry in
+                !entry.isHidden && !entry.isUnavailableFromProvider &&
+                R26Pool.knownModel(entry.baseModel.id, accountID: id) &&
+                (entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities).isSuperset(of: .textOnly)
+            }
+            if let local {
+                model = local.model
+            } else {
+                do {
+                    let catalog = try await loadCatalog(account)
+                    guard let textModel = catalog.first(where: {
+                        ($0.modalityOverride ?? $0.capabilities.supportedModalities).isSuperset(of: .textOnly)
+                    }) else { throw R25Buddy.Failure.noModels }
+                    try Task.checkCancellation()
+                    model = textModel
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    testResults[id] = TestResult(passed: false,
+                        message: t("模型目录不可用 · 未发送测试消息", "Catalog unavailable · No test message sent"),
+                        reason: R25Buddy.userMessage(error))
+                    return
+                }
             }
         }
 
@@ -910,9 +798,14 @@ struct R25AccountsView: View {
             // Fixed route; no publishing, pool allocation, transcript, or session binding.
             let provider = OpenAIProvider(apiKey: "", model: model, customBaseURL: R25Buddy.base(account.region), appendV1Suffix: false)
             provider.providerInstanceId = R25Buddy.instanceID(account)
+            provider.subscriptionSettingsID = R26Pool.instanceID(account.region)
+            provider.networkTag = NetworkSessionFactory.tag(forProvider: R26Pool.instanceID(account.region))
+            if let instance = store.instance(for: R26Pool.instanceID(account.region)) {
+                LLMProviderFactory.applyCustomUserAgent(provider, instance: instance)
+            }
             let started = ProcessInfo.processInfo.systemUptime
             let stream = try await provider.streamMessage(messages: [LLMMessage(role: .user, content: "Reply OK.")],
-                systemPrompt: nil, maxTokens: 16, temperature: nil)
+                systemPrompt: nil, maxTokens: QuickTestTextSample.subscriptionOutputBudget, temperature: nil)
             var sample = QuickTestTextSample()
             for try await chunk in stream {
                 try Task.checkCancellation()
@@ -922,14 +815,14 @@ struct R25AccountsView: View {
             sample.finish()
             let elapsed = ProcessInfo.processInfo.systemUptime - started
             guard !trimmed(sample.text).isEmpty else {
-                testResults[id] = TestResult(passed: false, message: t("模型未返回文字", "No text returned by model"))
+                testResults[id] = TestResult(passed: false, message: t("模型未返回文字", "No text returned by model"), modelID: model.id, maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget)
                 return
             }
-            testResults[id] = TestResult(passed: true, message: t("测试通过 · ", "Test passed · ") + String(format: "%.1f s", elapsed))
+            testResults[id] = TestResult(passed: true, message: t("测试通过 · ", "Test passed · " ) + String(format: "%.1f s", elapsed), modelID: model.id, maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget)
         } catch {
             guard !Task.isCancelled else { return }
             testResults[id] = TestResult(passed: false, message: t("模型请求失败", "Model request failed"),
-                                         reason: R25Buddy.userMessage(error))
+                                         reason: R25Buddy.userMessage(error), modelID: model.id, maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget)
         }
     }
 

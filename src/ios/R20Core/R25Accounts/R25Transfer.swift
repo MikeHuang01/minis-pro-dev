@@ -37,6 +37,22 @@ enum R25Transfer {
         let duplicates: Int
     }
 
+    /// A local preview, not a sign-in. Only the selected, previously unseen records are eligible for insertion.
+    struct NewImport: Sendable {
+        let preview: ImportPreview
+        private let candidates: [R25Account]
+
+        func selected(_ ids: Set<String>) -> [R25Account] {
+            candidates.filter { ids.contains($0.id) }
+        }
+
+        fileprivate init(preview: ImportPreview, candidates: [R25Account]) {
+            self.preview = preview
+            self.candidates = candidates
+        }
+
+    }
+
     static func decode(_ data: Data) throws -> [R25Account] {
         try parse(data).accounts
     }
@@ -50,6 +66,17 @@ enum R25Transfer {
         return ImportPreview(
             accounts: preview(accounts: parsed.accounts, existing: existing),
             skipped: parsed.skipped, duplicates: parsed.duplicates
+        )
+    }
+
+    static func prepareNewImport(_ data: Data, existing: [R25Account], region: R25Region?) throws -> NewImport {
+        let parsed = try parse(data)
+        let accounts = parsed.accounts.filter { region == nil || $0.region == region }
+        let rows = preview(accounts: accounts, existing: existing)
+        let eligible = Set(rows.filter { !$0.replacesExisting }.map(\.id))
+        return NewImport(
+            preview: ImportPreview(accounts: rows, skipped: parsed.skipped, duplicates: parsed.duplicates),
+            candidates: accounts.filter { !$0.isAPIKey && eligible.contains($0.id) }
         )
     }
 

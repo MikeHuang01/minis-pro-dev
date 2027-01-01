@@ -1160,20 +1160,37 @@ extension AIChatViewModel {
             if let preset = takePresetToolStream(tools: tools) {
                 stream = preset
             } else {
-                stream = try await streamWithGroupFallback(
-                    requestBudget: requestBudget,
-                    provider: provider,
-                    messages: contextHistory,
-                    baseSystemPrompt: baseSystemPrompt,
-                    systemPrompt: userSystemPrompt,
-                    systemPromptStable: systemPromptStable,
-                    tools: tools,
-                    model: activeModel,
-                    lastContextTokens: dispatchInputTokens,
-                    chatMessage: messages[msgIdx],
-                    activeGroupId: &activeGroupId,
-                    activeEntryId: &activeEntryId
-                )
+                do {
+                    stream = try await streamWithGroupFallback(
+                        requestBudget: requestBudget,
+                        provider: provider,
+                        messages: contextHistory,
+                        baseSystemPrompt: baseSystemPrompt,
+                        systemPrompt: userSystemPrompt,
+                        systemPromptStable: systemPromptStable,
+                        tools: tools,
+                        model: activeModel,
+                        lastContextTokens: dispatchInputTokens,
+                        chatMessage: messages[msgIdx],
+                        activeGroupId: &activeGroupId,
+                        activeEntryId: &activeEntryId
+                    )
+                } catch {
+                    // No stream opened: only explicit history-size rejections can recover.
+                    guard R28TurnRecovery.isHistoryRejection(error),
+                          R28TurnRecovery.canRecover(attempts: requestBudget.attempts, turn: turnCount,
+                              isResume: existingMsgIdx != nil, grouped: activeGroupId != nil,
+                              alreadyCompacted: compactionsThisLoop > 0,
+                              hasPendingWork: !promptQueue.isEmpty || !queuedCallbackReminderIds.isEmpty || pendingR20ToolBatch != nil),
+                          let id = activeEntryId, id == prevEntryId,
+                          await r28ReduceRejectedHistory(entryID: id, bubble: runMsgId, sentCount: contextHistory.count)
+                    else { throw error }
+                    try Task.checkCancellation()
+                    compactionsThisLoop += 1
+                    trimReplanPending = true
+                    turnCount -= 1
+                    continue loopLabel
+                }
                 // [T-queued-callback-reminder] Dispatched: these jobs have
                 // now been mentioned once and are not listed again.
                 if !queuedCallbackReminderIds.isEmpty {

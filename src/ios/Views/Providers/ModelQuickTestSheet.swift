@@ -137,6 +137,7 @@ struct QuickTestMetrics: Equatable {
 /// Times visible delivery, not server-side generation or billing tokens.
 struct QuickTestTextSample {
     private(set) var text = ""
+    static let subscriptionOutputBudget = 512
     private var parser = OpenAIAgentProvider.ThinkPrefixStreamParser()
     private var latestDeltaTime: TimeInterval?
     private var first: TimeInterval?
@@ -256,7 +257,8 @@ final class TestSession: ObservableObject {
 
     private static func safeFailure(_ error: Error) -> String {
         // Provider errors may contain raw response bodies, URLs or credentials.
-        (error as? QuickTestError)?.errorDescription
+        if let failure = error as? R25Buddy.Failure { return R25Buddy.userMessage(failure) }
+        return (error as? QuickTestError)?.errorDescription
             ?? R20UIStrings.text("测试未完成。请检查服务商与模型设置。",
                                  "Test failed. Check the provider and model settings.")
     }
@@ -308,8 +310,10 @@ final class TestSession: ObservableObject {
             sample.finish()
             return sample
         }
+        let budget = (provider as? OpenAIProvider)?.isWorkBuddy == true
+            ? QuickTestTextSample.subscriptionOutputBudget : 128
         let stream = try await provider.streamMessage(messages: messages, systemPrompt: nil,
-                                                      maxTokens: 128, temperature: nil)
+                                                      maxTokens: budget, temperature: nil)
         for try await event in stream {
             try Task.checkCancellation()
             sample.receive(event, at: ProcessInfo.processInfo.systemUptime - startedAt)

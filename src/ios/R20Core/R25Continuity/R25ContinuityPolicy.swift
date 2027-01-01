@@ -117,6 +117,13 @@ enum R25ContinuityPolicy {
         else { defaults.removeObject(forKey: preference) }
     }
 
+    /// Update only the explicit user-round limit, preserving token and preference rules.
+    static func writeUserRoundLimit(_ limit: Int?, scope: Scope, defaults: UserDefaults = .standard) {
+        let storageKey = key(scope, "rounds")
+        if let limit, countRange.contains(limit) { defaults.set(limit, forKey: storageKey) }
+        else { defaults.removeObject(forKey: storageKey) }
+    }
+
     /// Remove only cleanup rules and limit detection, including rules for no-longer-listed scopes.
     static func resetSettings(defaults: UserDefaults = .standard) {
         let scopes = ["provider.", "model.", "session."]
@@ -158,15 +165,31 @@ enum R25ContinuityPolicy {
         switch preference { case .cost: return 0.70; case .balanced: return 0.85; case .quality: return 0.95 }
     }
 
+    /// Explicit model round limits leave headroom for a compact-and-send.
+    /// Legacy request-count and token policies keep their existing thresholds.
+    static func userRoundTrigger(_ limit: Int) -> Int? {
+        guard countRange.contains(limit) else { return nil }
+        return max(1, Int(floor(Double(limit) * 0.90)))
+    }
+
     static func shouldCompact(measuredTokens: @autoclosure () -> Int,
                               realUserRoundsAfterMarker: @autoclosure () -> Int,
                               estimatedModelRequestsAfterMarker: @autoclosure () -> Int = 0,
                               budget: Budget?) -> Bool {
         guard let budget else { return false }
         if let limit = budget.tokenLimit, Double(measuredTokens()) >= Double(limit) * triggerRatio(budget.preference) { return true }
-        if let limit = budget.userRoundLimit, realUserRoundsAfterMarker() >= limit - 1 { return true }
+        if let limit = budget.userRoundLimit,
+           realUserRoundsAfterMarker() >= (userRoundTrigger(limit) ?? limit) { return true }
         if let limit = budget.estimatedModelRequestLimit, estimatedModelRequestsAfterMarker() >= limit { return true }
         return false
+    }
+
+    // A relay can reject a long list of tiny messages even when its token
+    // window is mostly empty. Keep enough turns for the native warm-up tail.
+    static func worthSummarizing(tokenGain: Int, budget: Budget, rounds: @autoclosure () -> Int) -> Bool {
+        if tokenGain > 0 { return true }
+        guard let limit = budget.userRoundLimit, let trigger = userRoundTrigger(limit) else { return false }
+        return rounds() >= max(6, trigger)
     }
 
     private static func startAfterMarker(_ history: [AgentMessage], marker: CompactMarker?) -> Int? {

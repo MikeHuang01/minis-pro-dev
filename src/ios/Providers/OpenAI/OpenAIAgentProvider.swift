@@ -311,6 +311,14 @@ final class OpenAIAgentProvider: AgentProvider {
                     }
                 }
 
+                func checkSubscriptionEnd(_ reason: String?) throws {
+                    guard isSubscription, !emittedDone else { return }
+                    if let failure = R25Buddy.outputFailure(hasText: emittedTextStart, hasTools: hasToolCalls,
+                        hasReasoning: !reasoningContent.isEmpty || sawReasoningFieldEver, finishReason: reason) {
+                        throw failure
+                    }
+                }
+
                 do {
                     for try await line in lineStream {
                         diagLineCount += 1
@@ -326,6 +334,7 @@ final class OpenAIAgentProvider: AgentProvider {
                             if sawReasoningFieldEver || !reasoningContent.isEmpty {
                                 continuation.yield(.reasoningContent(reasoningContent))
                             }
+                            try checkSubscriptionEnd(nil)
                             // A proxy that sends no finish_reason still needs
                             // [DONE] to end the turn.
                             if !emittedDone {
@@ -388,7 +397,8 @@ final class OpenAIAgentProvider: AgentProvider {
                               let choice = choices.first else { continue }
 
                         let finishReason = choice["finish_reason"] as? String
-                        let delta = choice["delta"] as? [String: Any] ?? [:]
+                        let delta = choice["delta"] as? [String: Any]
+                            ?? (isSubscription && !emittedTextStart && !hasToolCalls ? choice["message"] as? [String: Any] : nil) ?? [:]
 
                         // Reasoning content from thinking models via dedicated fields.
                         // Preserve empty strings — DeepSeek V4 emits them legitimately
@@ -490,7 +500,8 @@ final class OpenAIAgentProvider: AgentProvider {
                         // models that embed reasoning in content (MiniMax
                         // M-series, Qwen, DeepSeek via OpenRouter, etc.) stream
                         // their thinking live and get a trimmed body.
-                        if let text = delta["content"] as? String, !text.isEmpty {
+                        let bodyText = isSubscription ? R25Buddy.visibleText(delta["content"]) : delta["content"] as? String
+                        if let text = bodyText, !text.isEmpty {
                             emitParsed(thinkParser.consume(text))
                         }
 
@@ -546,6 +557,7 @@ final class OpenAIAgentProvider: AgentProvider {
                             // Flush the think parser's tail (idempotent — the
                             // [DONE] handler may flush again harmlessly).
                             emitParsed(thinkParser.finishTurn())
+                            try checkSubscriptionEnd(fr)
                             logger.info("SSE finish_reason=\(fr) hasToolCalls=\(hasToolCalls) emittedTextStart=\(emittedTextStart) reasoningLen=\(reasoningContent.count) encryptedReasoningChunks=\(encryptedReasoningChunks)")
                             // Emit completed tool calls
                             for (_, entry) in toolCallAccum.sorted(by: { $0.key < $1.key }) {
@@ -583,6 +595,10 @@ final class OpenAIAgentProvider: AgentProvider {
                             }
                         }
                     }
+                    if isSubscription && !emittedDone {
+                        emitParsed(thinkParser.finishTurn())
+                        try checkSubscriptionEnd(nil)
+                    }
                     // Empty-stream diagnostic. The "no content, no stop reason"
                     // detector higher up will throw transientError on this
                     // outcome; before that fires, dump what actually came over
@@ -595,7 +611,8 @@ final class OpenAIAgentProvider: AgentProvider {
                     }
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: self.provider.mapError(error))
+                    if let failure = error as? R25Buddy.Failure { continuation.finish(throwing: failure) }
+                    else { continuation.finish(throwing: self.provider.mapError(error)) }
                 }
             }
             continuation.onTermination = { _ in task.cancel() }

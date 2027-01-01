@@ -1918,6 +1918,13 @@ final class ProviderConfigStore: ObservableObject {
         guard !config.modelEntries.contains(where: {
             $0.providerInstanceId == entry.providerInstanceId && $0.baseModel.id == entry.baseModel.id
         }) else { return false }
+        if instance(for: entry.providerInstanceId) == nil,
+           let accountRegion = R26Pool.region(entry.providerInstanceId) {
+            let title = accountRegion == .cn ? R20UIStrings.text("WorkBuddy 国内版", "WorkBuddy China")
+                                              : R20UIStrings.text("WorkBuddy 国际版", "WorkBuddy Global")
+            config.instances.append(ProviderInstance(id: entry.providerInstanceId, label: title, providerType: .openAI,
+                credentialType: .apiKey, customBaseURL: R25Buddy.base(accountRegion), appendV1Suffix: false))
+        }
         let inferredModel = entry.baseModel.withInferredModality()
         // Stamp userModifiedAt — addEntry is only called when the user explicitly
         // creates a custom entry (UI "Add Model" flow), so the entry carries user intent.

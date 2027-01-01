@@ -549,6 +549,10 @@ extension AIChatViewModel {
     func compactAndSend() { compactAndSend(continuityEntryID: nil) }
 
     func compactAndSend(continuityEntryID: String?) {
+        // A queued draft is consumed exactly once. Duplicate callbacks (for example
+        // a deferred history-ready replay racing a second trigger) must not enqueue
+        // a second copy or compact an empty draft.
+        guard pendingSendText != nil else { return }
         guard r20CanUseGenericTools else {
             r20PolicyNotice = AppLocalized("Automatic compaction is not available in temporary chats yet. Your message remains in the composer.")
             cancelCompactBeforeSend()
@@ -1145,7 +1149,8 @@ extension AIChatViewModel {
     ///   handoff is needed.
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
                         allowDuringProcessing: Bool = false, idle: IdleSummaryPlan? = nil,
-                        continuityEntryID: String? = nil) async {
+                        continuityEntryID: String? = nil,
+                        retainedTurn: (anchor: String, user: UUID)? = nil) async {
         guard r20CanUseGenericTools else {
             r20PolicyNotice = AppLocalized("Compaction is not available in temporary chats yet because summaries could outlive the private conversation.")
             return
@@ -1210,7 +1215,12 @@ extension AIChatViewModel {
         let allRaw = await ChatStore.shared.loadMessages(sessionId: sessionId)
         if let idle, !acceptsIdleSummary(idle) { return }
         var firstKeptMessageId: String? = nil
-        if let bso = boundaryUIMsg.sourceSortOrder,
+        if let retainedTurn {
+            // A rejected request is already in history. Never summarize its input.
+            guard agentHistory.last?.anchorId == retainedTurn.user,
+                  allRaw.contains(where: { $0.id == retainedTurn.anchor }) else { return }
+            firstKeptMessageId = retainedTurn.anchor
+        } else if let bso = boundaryUIMsg.sourceSortOrder,
            let rawMsg = allRaw.first(where: { $0.sortOrder == bso }) {
             firstKeptMessageId = rawMsg.id
         }
@@ -1521,6 +1531,13 @@ extension AIChatViewModel {
             logger.error("[Compact] Cannot write v2 marker: no agentHistory entry in [0..\(endExclusive)) has a persisted dbMessageId. Aborting compact.")
             statusMsg.content = "Compaction failed: could not anchor marker to a persisted message."
             statusMsg.isCompactLoading = false
+            return
+        }
+        if let retainedTurn, (Task.isCancelled || turnWasStopped || self.sessionId != sessionId ||
+            agentHistory.last?.anchorId != retainedTurn.user || lastCompactedMessageId != retainedTurn.anchor ||
+            resolveCurrentEntry()?.id != continuityEntryID) {
+            statusMsg.isCompactLoading = false
+            statusMsg.content = AppLocalized("Compaction cancelled.")
             return
         }
         if lcmHistoryIdx != endExclusive - 1 {

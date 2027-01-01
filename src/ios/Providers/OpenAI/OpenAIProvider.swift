@@ -84,13 +84,13 @@ private func sharedSession(tag: String) -> URLSession {
 /// Deliberately NOT registered with `LLMSessionRegistry`: that registry exists
 /// to evict long-lived pooled connections on network-interface changes, and a
 /// session that lives for exactly one stream has nothing to evict.
-private func makeStreamingSession(tag: String) -> URLSession {
+private func makeStreamingSession(tag: String, delegate: URLSessionDelegate? = nil) -> URLSession {
     let config = URLSessionConfiguration.default
     config.timeoutIntervalForRequest = 600  // 10 minutes — matches the shared session
     // One stream per session, so there is no second connection to pool.
     config.httpMaximumConnectionsPerHost = 1
     // [T-net-ios-phase3] Route per Settings > Network (unchanged when direct).
-    return NetworkSessionFactory.makeSession(tag: tag, config: config)
+    return NetworkSessionFactory.makeSession(tag: tag, config: config, delegate: delegate)
 }
 
 /// LLMProvider implementation for OpenAI models.
@@ -297,7 +297,12 @@ final class OpenAIProvider: LLMProvider {
             account = id
         } else { throw R25Buddy.Failure.missing }
         try Task.checkCancellation()
-        return try await R25Buddy.request(accountID: account, body: data)
+        var authorized = try await R25Buddy.request(accountID: account, body: data)
+        if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,
+           userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {
+            authorized.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
+        return authorized
     }
     /// When true, always use the Responses API format (/v1/responses) regardless of auth mode.
     /// Used by the "Responses API" provider type for third-party Responses-compatible endpoints.
@@ -795,7 +800,11 @@ final class OpenAIProvider: LLMProvider {
         // [T-ios-stream-connection-reuse] Own session for this stream; see
         // `makeStreamingSession()`. Invalidated on every exit path below so the
         // connection is torn down rather than returned to a long-lived pool.
-        let session = makeStreamingSession(tag: networkTag)
+        let session = makeStreamingSession(tag: networkTag, delegate: isWorkBuddy ? R25Buddy.NoRedirect() : nil)
+        let idle = streamIdleSeconds
+        if isWorkBuddy, let longer = ResponseIdleTimeoutSetting.requestTimeout(forIdleSeconds: idle) { request.timeoutInterval = longer }
+        let streamIdleTimeout = TimeInterval(idle)
+        let subscription = isWorkBuddy
         let byteStream: Compat14AsyncBytes
         let response: URLResponse
         do {
@@ -804,7 +813,8 @@ final class OpenAIProvider: LLMProvider {
             // is consumed after the lease is released, so a long generation
             // never occupies a quota slot.
             (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
-                try await session.compat14Bytes(for: request)
+                if subscription { return try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout) }
+                return try await session.compat14Bytes(for: request)
             }
         } catch {
             session.finishTasksAndInvalidate()
@@ -820,11 +830,7 @@ final class OpenAIProvider: LLMProvider {
             defer { session.finishTasksAndInvalidate() }
             if isWorkBuddy {
                 byteStream.cancel()
-                if statusCode == 401 { throw R25Buddy.Failure.unauthorized }
-                if statusCode == 403 { throw R25Buddy.Failure.rejected }
-                if statusCode == 429 { throw R25Buddy.Failure.rateLimited }
-                if statusCode == 400 || statusCode == 422 { throw R25Buddy.Failure.badRequest(statusCode) }
-                throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
+                throw R25Buddy.streamFailure(statusCode) ?? R25Buddy.Failure.unavailable
             }
             let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
@@ -846,6 +852,9 @@ final class OpenAIProvider: LLMProvider {
             let task = Task {
                 do {
                     continuation.yield(.started)
+                    var hasText = false
+                    var hasReasoning = false
+                    var finishReason: String?
                     for try await line in byteStream.lines {
                         let effectiveLine = try definitionStream?.transform(line: line) ?? line
                         // Tolerate `data:` with or without the optional space
@@ -855,7 +864,9 @@ final class OpenAIProvider: LLMProvider {
                         let after = effectiveLine.dropFirst(5)
                         let payload = after.first == " " ? String(after.dropFirst()) : String(after)
                         if payload == "[DONE]" {
-                            continuation.yield(.finished(stopReason: nil))
+                            if self.isWorkBuddy, let failure = R25Buddy.outputFailure(
+                                hasText: hasText, hasReasoning: hasReasoning, finishReason: finishReason) { throw failure }
+                            continuation.yield(.finished(stopReason: subscription ? finishReason : nil))
                             byteStream.cancel()
                             break
                         }
@@ -865,28 +876,50 @@ final class OpenAIProvider: LLMProvider {
                         if self.isWorkBuddy { try R25Buddy.validateEvent(event) }
                         if self.usesChatCompletionsAPI {
                             if let choices = event["choices"] as? [[String: Any]],
-                               let delta = choices.first?["delta"] as? [String: Any],
-                               let text = delta["content"] as? String {
-                                continuation.yield(.text(text))
+                               let choice = choices.first {
+                                let delta = choice["delta"] as? [String: Any] ?? (subscription && !hasText ? choice["message"] as? [String: Any] : nil) ?? [:]
+                                if let reason = choice["finish_reason"] as? String, !reason.isEmpty { finishReason = reason }
+                                if self.isWorkBuddy {
+                                    hasReasoning = hasReasoning || Self.chatDeltaHasReasoning(delta)
+                                }
+                                let bodyText = subscription ? R25Buddy.visibleText(delta["content"]) : delta["content"] as? String
+                                if let text = bodyText, !text.isEmpty {
+                                    hasText = true
+                                    continuation.yield(.text(text))
+                                }
                             }
                             if let usage = event["usage"] as? [String: Any] {
                                 continuation.yield(.usage(self.parseChatCompletionsUsage(usage)))
                             }
                         } else {
                             if let text = self.parseResponsesAPITextDelta(event) {
+                                if self.isWorkBuddy { hasText = hasText || !text.isEmpty }
                                 continuation.yield(.text(text))
+                            }
+                            if self.isWorkBuddy, let type = event["type"] as? String {
+                                if type == "response.completed",
+                                   let response = event["response"] as? [String: Any] {
+                                    finishReason = (response["status"] as? String) == "incomplete" ? "length" : "completed"
+                                } else if type == "response.incomplete" {
+                                    finishReason = "length"
+                                } else if type == "response.refusal.delta" {
+                                    finishReason = "content_filter"
+                                }
                             }
                             if let usage = self.parseResponsesAPIUsage(event) {
                                 continuation.yield(.usage(usage))
                             }
                         }
                     }
+                    if self.isWorkBuddy, let failure = R25Buddy.outputFailure(
+                        hasText: hasText, hasReasoning: hasReasoning, finishReason: finishReason) { throw failure }
                     _ = try definitionStream?.finish()
                     continuation.finish()
                 } catch {
                     byteStream.cancel()
                     definitionStream?.cancel()
-                    continuation.finish(throwing: self.mapError(error))
+                    if let failure = error as? R25Buddy.Failure { continuation.finish(throwing: failure) }
+                    else { continuation.finish(throwing: self.mapError(error)) }
                 }
             }
             // [T-ios-stream-connection-reuse] Cancel the pump AND tear down
@@ -900,6 +933,19 @@ final class OpenAIProvider: LLMProvider {
                 session.finishTasksAndInvalidate()
             }
         }
+    }
+
+    private static func chatDeltaHasReasoning(_ delta: [String: Any]) -> Bool {
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            if let value = delta[key] as? String, !value.isEmpty { return true }
+        }
+        guard let details = delta["reasoning_details"] as? [[String: Any]] else { return false }
+        for detail in details {
+            let kind = detail["type"] as? String
+            let key = kind == "reasoning.summary" ? "summary" : (kind == "reasoning.encrypted" ? "data" : "text")
+            if let value = detail[key] as? String, !value.isEmpty { return true }
+        }
+        return false
     }
 
     // MARK: - Request body size guard
@@ -1052,7 +1098,11 @@ final class OpenAIProvider: LLMProvider {
 
     // MARK: - Streaming for Agent (tool use)
 
+    var subscriptionSettingsID: String?
     var streamIdleSeconds: Int {
+        if isWorkBuddy, let subscriptionSettingsID {
+            return ResponseIdleTimeoutSetting.seconds(forInstanceId: subscriptionSettingsID)
+        }
         if isOAuth && customBaseURL == nil { return ResponseIdleTimeoutSetting.defaultSeconds }
         return ResponseIdleTimeoutSetting.seconds(forInstanceId: providerInstanceId)
     }
@@ -1193,7 +1243,7 @@ final class OpenAIProvider: LLMProvider {
         // [T-ios-stream-connection-reuse] Own session for this stream; see
         // `makeStreamingSession()`. This is the agent loop's request path — the
         // one the 22:11 stall happened on.
-        let session = makeStreamingSession(tag: networkTag)
+        let session = makeStreamingSession(tag: networkTag, delegate: isWorkBuddy ? R25Buddy.NoRedirect() : nil)
         let byteStream: Compat14AsyncBytes
         let response: URLResponse
         do {
@@ -1220,11 +1270,7 @@ final class OpenAIProvider: LLMProvider {
             defer { session.finishTasksAndInvalidate() }
             if isWorkBuddy {
                 byteStream.cancel()
-                if statusCode == 401 { throw R25Buddy.Failure.unauthorized }
-                if statusCode == 403 { throw R25Buddy.Failure.rejected }
-                if statusCode == 429 { throw R25Buddy.Failure.rateLimited }
-                if statusCode == 400 || statusCode == 422 { throw R25Buddy.Failure.badRequest(statusCode) }
-                throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
+                throw R25Buddy.streamFailure(statusCode) ?? R25Buddy.Failure.unavailable
             }
             let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
@@ -1839,6 +1885,18 @@ final class OpenAIProvider: LLMProvider {
         let type = event["type"] as? String
         if type == "response.output_text.delta" {
             return event["delta"] as? String
+        }
+        if type == "response.output_text.done" {
+            return event["text"] as? String
+        }
+        if type == "response.output_item.done",
+           let item = event["item"] as? [String: Any],
+           item["type"] as? String == "message",
+           let content = item["content"] as? [[String: Any]] {
+            return content.compactMap {
+                guard ["text", "output_text"].contains($0["type"] as? String ?? "") else { return nil }
+                return $0["text"] as? String ?? ($0["text"] as? [String: Any])?["value"] as? String
+            }.joined()
         }
         return nil
     }

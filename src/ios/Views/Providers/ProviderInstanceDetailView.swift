@@ -1773,6 +1773,14 @@ struct ModelEntryDetailSheet: View {
     @State private var contextWindowText: String = ""
     @State private var supportsThinking: Bool = false
     @State private var maxTokensText: String = ""
+    @State private var roundLimitChoice: RoundLimitChoice = .automatic
+    @State private var customRoundLimitText = ""
+    @State private var originalRoundLimit: Int?
+    @State private var loadedRoundLimit = false
+
+    private enum RoundLimitChoice: Hashable {
+        case automatic, fifty, hundred, custom
+    }
     /// [T-ios-model-quick-test] Presents the modality-matched Quick Test sheet.
     @State private var showQuickTest: Bool = false
     @State private var effortCeiling: ThinkingLevel?
@@ -1846,6 +1854,7 @@ struct ModelEntryDetailSheet: View {
                                 .frame(maxWidth: 120)
                         }
                         maxTokensField()
+                        roundLimitField
                         Toggle(AppLocalized("Thinking"), isOn: $supportsThinking)
                     } header: {
                         Text(AppLocalized("Capabilities"))
@@ -1867,6 +1876,7 @@ struct ModelEntryDetailSheet: View {
                         }
 
                         maxTokensField()
+                        roundLimitField
 
                         HStack {
                             Text(AppLocalized("Thinking"))
@@ -2002,6 +2012,7 @@ struct ModelEntryDetailSheet: View {
                         save()
                     }
                         .font(.body.weight(.semibold))
+                        .disabled(!canSaveRoundLimit)
                 }
             }
             .onAppear { loadFromEntry() }
@@ -2111,7 +2122,56 @@ struct ModelEntryDetailSheet: View {
         }
     }
 
+    @ViewBuilder private var roundLimitField: some View {
+        Picker(R20UIStrings.text("对话轮数上限", "Conversation Round Limit"), selection: $roundLimitChoice) {
+            Text(AppLocalized("Default")).tag(RoundLimitChoice.automatic)
+            Text(R20UIStrings.text("50轮", "50 rounds")).tag(RoundLimitChoice.fifty)
+            Text(R20UIStrings.text("100轮", "100 rounds")).tag(RoundLimitChoice.hundred)
+            Text(R20UIStrings.text("自定义", "Custom")).tag(RoundLimitChoice.custom)
+        }
+        .pickerStyle(.menu)
+
+        if roundLimitChoice == .custom {
+            HStack {
+                Text(R20UIStrings.text("自定义轮数", "Custom Round Limit"))
+                Spacer()
+                TextField("2–100000", text: $customRoundLimitText)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 120)
+                    .accessibilityLabel(Text(R20UIStrings.text("自定义轮数", "Custom Round Limit")))
+            }
+        }
+    }
+
+    private var selectedRoundLimit: Int? {
+        switch roundLimitChoice {
+        case .automatic: return nil
+        case .fifty: return 50
+        case .hundred: return 100
+        case .custom:
+            let value = Int(customRoundLimitText.trimmingCharacters(in: .whitespacesAndNewlines))
+            return value.flatMap { R25ContinuityPolicy.countRange.contains($0) ? $0 : nil }
+        }
+    }
+
+    private var canSaveRoundLimit: Bool {
+        loadedRoundLimit && (roundLimitChoice != .custom || selectedRoundLimit != nil)
+    }
+
     private func loadFromEntry() {
+        guard !loadedRoundLimit else { return }
+        let limit = R25ContinuityPolicy.read(.model(entryID: entry.id))?.userRoundLimit
+        originalRoundLimit = limit
+        switch limit {
+        case nil: roundLimitChoice = .automatic
+        case 50: roundLimitChoice = .fifty
+        case 100: roundLimitChoice = .hundred
+        case let value?:
+            roundLimitChoice = .custom
+            customRoundLimitText = String(value)
+        }
+        loadedRoundLimit = true
         // Show the effective (user-visible) name — this is `baseModel.displayName` overlaid
         // with any existing displayName override.
         displayName = entry.model.displayName
@@ -2171,6 +2231,7 @@ struct ModelEntryDetailSheet: View {
     }
 
     private func save() {
+        guard canSaveRoundLimit else { return }
         // [T-custom-model-name-trailing-space] Keep the user's spacing verbatim in
         // the display NAME (see addModel for the full reasoning). Only a
         // whitespace-only entry counts as empty, which still falls back to the base
@@ -2278,7 +2339,16 @@ struct ModelEntryDetailSheet: View {
             isHidden: isHidden,
             userModifiedAt: newOverrides.isEmpty && !isHidden ? nil : Date()
         )
-        store.updateEntry(updatedEntry)
+        if store.entry(for: updatedEntry.id) != nil {
+            store.updateEntry(updatedEntry)
+        } else {
+            // A hidden catalogue row can reach this sheet before it has been stored.
+            guard entry.isHidden, R26Pool.region(entry.providerInstanceId) != nil,
+                  store.addEntry(updatedEntry) else { return }
+        }
+        if selectedRoundLimit != originalRoundLimit {
+            R25ContinuityPolicy.writeUserRoundLimit(selectedRoundLimit, scope: .model(entryID: updatedEntry.id))
+        }
         presentationMode.wrappedValue.dismiss()
     }
 }

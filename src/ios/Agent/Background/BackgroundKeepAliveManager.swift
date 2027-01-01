@@ -819,6 +819,10 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         logger.info("[BackgroundKeepAlive] prepareForTermination — stopping location session + Live Activity")
         // [T-ios-bg-idle-grace] Never carry a pending grace timer into termination.
         cancelIdleGrace(reason: "prepareForTermination")
+        stopAudioUpdateTimer(resumeUpdateTimer: false)
+        stopUpdateTimer()
+        continuedProgressTimer?.invalidate()
+        continuedProgressTimer = nil
         disarmBackgroundLocation()
         locationTimer?.invalidate()
         locationTimer = nil
@@ -1180,9 +1184,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         guard !backgroundLocationArmed, backgroundLocationArmTimer == nil else { return }
         let delay = Self.backgroundLocationArmDelay
         logger.info("[BKA][LocationArm] scheduling location keep-alive in \(Int(delay))s")
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] timer in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.backgroundLocationArmTimer === timer else { return }
                 self.backgroundLocationArmTimer = nil
                 // Re-check we're still backgrounded — a fg blip may have fired
                 // after the timer was created but the disarm beat us here.
@@ -1994,11 +1998,11 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         audioUpdateTimer = timer
     }
 
-    private func stopAudioUpdateTimer() {
+    private func stopAudioUpdateTimer(resumeUpdateTimer: Bool = true) {
         guard audioUpdateTimer != nil else { return }
         audioUpdateTimer?.cancel()
         audioUpdateTimer = nil
-        if isActive {
+        if resumeUpdateTimer && isActive {
             startUpdateTimer()
             logger.info("[BackgroundKeepAlive] audioUpdateTimer stopped — fgTimer resumed")
         }

@@ -143,7 +143,7 @@ jobs:
           # wrong, non-iOS runtime).
           xcrun simctl bootstatus "$UDID" -b
 
-      - name: Run R17–R27 behavior suites on iOS Simulator
+      - name: Run R17–R28 behavior suites on iOS Simulator
         env:
           # Keep xcodebuild/XCTest output visible while the step is running so
           # a wedged case can be identified from the live log instead of only
@@ -187,6 +187,8 @@ jobs:
             -only-testing:MinisTests/R25BridgeTests \
             -only-testing:MinisTests/R25ListenerTests \
             -only-testing:MinisTests/R26PoolTests \
+            -only-testing:MinisTests/R28SubscriptionStreamTests \
+            -only-testing:MinisTests/R28TurnRecoveryTests \
             -only-testing:MinisTests/R26SpeedTests \
             CODE_SIGNING_ALLOWED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=16.2 \
@@ -196,7 +198,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R27-${{ github.run_id }}-simulator-unit-tests
+          name: MinisPro-R28-${{ github.run_id }}-simulator-unit-tests
           path: |
             xcodebuild-unit-tests.log
             test-results/

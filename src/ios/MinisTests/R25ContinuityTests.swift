@@ -189,13 +189,43 @@ final class R25ContinuityTests: XCTestCase {
         let cases: [(Policy.Preference, Int)] = [(.cost, 224_000), (.balanced, 272_000), (.quality, 304_000)]
         for (preference, threshold) in cases {
             let budget = Policy.Budget(tokenLimit: 320_000, userRoundLimit: 100, preference: preference)
-            XCTAssertFalse(Policy.shouldCompact(measuredTokens: threshold - 1, realUserRoundsAfterMarker: 98, budget: budget))
-            XCTAssertTrue(Policy.shouldCompact(measuredTokens: threshold, realUserRoundsAfterMarker: 98, budget: budget))
+            XCTAssertFalse(Policy.shouldCompact(measuredTokens: threshold - 1, realUserRoundsAfterMarker: 89, budget: budget))
+            XCTAssertTrue(Policy.shouldCompact(measuredTokens: threshold, realUserRoundsAfterMarker: 89, budget: budget))
             XCTAssertTrue(Policy.shouldCompact(measuredTokens: 0, realUserRoundsAfterMarker: 99, budget: budget))
         }
         XCTAssertEqual(Policy.Budget(tokenLimit: 100_000_000, userRoundLimit: 100_000).userRoundLimit, 100_000)
         XCTAssertNil(Policy.Budget(tokenLimit: 1_023, userRoundLimit: 1).tokenLimit)
         XCTAssertNil(Policy.Budget(tokenLimit: 1_023, userRoundLimit: 1).userRoundLimit)
+    }
+
+    func testExplicitUserRoundLimitCompactsAtNinetyPercentWithSafeCeiling() {
+        XCTAssertEqual(Policy.userRoundTrigger(2), 1)
+        XCTAssertEqual(Policy.userRoundTrigger(10), 9)
+        XCTAssertEqual(Policy.userRoundTrigger(50), 45)
+        XCTAssertEqual(Policy.userRoundTrigger(100), 90)
+        XCTAssertNil(Policy.userRoundTrigger(1))
+
+        let budget = Policy.Budget(userRoundLimit: 50)
+        XCTAssertFalse(Policy.shouldCompact(measuredTokens: 0, realUserRoundsAfterMarker: 44, budget: budget))
+        XCTAssertTrue(Policy.shouldCompact(measuredTokens: 0, realUserRoundsAfterMarker: 45, budget: budget))
+        // Old estimated-request rules and token-only rules keep their own semantics.
+        XCTAssertFalse(Policy.shouldCompact(measuredTokens: 0, realUserRoundsAfterMarker: 999,
+            estimatedModelRequestsAfterMarker: 4, budget: .init(estimatedModelRequestLimit: 5)))
+        XCTAssertTrue(Policy.shouldCompact(measuredTokens: 5_440, realUserRoundsAfterMarker: 0,
+            budget: .init(tokenLimit: 6_400)))
+    }
+
+    func testWritingUserRoundLimitPreservesOtherModelFields() throws {
+        let suite = "R25ContinuityTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let scope = Policy.Scope.model(entryID: "service/model")
+        Policy.write(.init(tokenLimit: 32_000, preference: .quality), scope: scope, defaults: defaults)
+
+        Policy.writeUserRoundLimit(50, scope: scope, defaults: defaults)
+        XCTAssertEqual(Policy.read(scope, defaults: defaults), .init(tokenLimit: 32_000, userRoundLimit: 50, preference: .quality))
+        Policy.writeUserRoundLimit(nil, scope: scope, defaults: defaults)
+        XCTAssertEqual(Policy.read(scope, defaults: defaults), .init(tokenLimit: 32_000, preference: .quality))
     }
 
     func testRequestsCountRecordedResponsesWithoutPredictingTheNextRequest() {

@@ -230,14 +230,6 @@ struct ContextManagementView: View {
             trigger
             if selected == .seamless { idleSummary }
             preview
-            Section {
-                NavigationLink(value: SettingsDestination.continuityOptions) {
-                    Label(R25ContinuityCopy.title, systemImage: "arrow.triangle.2.circlepath")
-                }
-            } footer: {
-                Text(R20UIStrings.text("为普通长对话提前整理，不改变上面的上下文容量保护。",
-                    "Clean up ordinary long chats earlier without changing the context capacity protection above."))
-            }
         }
         .navigationTitle(AppLocalized("Context Management"))
         .navigationBarTitleDisplayMode(.inline)

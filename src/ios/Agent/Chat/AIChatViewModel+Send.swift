@@ -190,7 +190,10 @@ extension AIChatViewModel {
                    pendingAttachments.allSatisfy({ ComposerOutbox.Attachment($0) != nil }),
                    AgentCallback.parse(text) == nil,
                    let gain = Self.simulatedSummaryGain(history: agentHistory, current: cachedLatestMarker,
-                       warmUpDrop: warmUpDropByMarker, summaryTokens: ContextTrimPlanner.simulatedSummaryTokens), gain > 0 {
+                       warmUpDrop: warmUpDropByMarker, summaryTokens: ContextTrimPlanner.simulatedSummaryTokens),
+                   R25ContinuityPolicy.worthSummarizing(tokenGain: gain, budget: budget,
+                       rounds: R25ContinuityPolicy.realUserRoundsAfterMarker(agentHistory,
+                           marker: cachedLatestMarker, limit: max(6, budget.userRoundLimit ?? 0))) {
                     pendingSendText = text
                     pendingSendAttachments = pendingAttachments
                     pendingSendIsFromComposer = true

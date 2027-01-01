@@ -12,15 +12,13 @@ import SwiftUI
 /// Replaces the old ProvidersView for the new multi-instance model.
 struct ProviderInstancesView: View {
     @ObservedObject private var store = ProviderConfigStore.shared
+    let onNavigate: (SettingsDestination) -> Void
+    @State private var accountCounts: [R25Region: Int] = [:]
     @State private var showAddProvider = false
     @State private var transfer: R27ProviderTransfer.Mode?
     @State private var forceSyncToast: String?
     @AppStorage("cloudSync.v2.enabled") private var iCloudSyncEnabled: Bool = false
     @AppStorage("modelProviderDefinitions.enabled") private var providerDefinitionsEnabled: Bool = true
-    /// [T-provider-group-swipe-actions] Swipe-to-edit target. Value-driven so
-    /// the swipe opens the SAME detail screen the row's NavigationLink does,
-    /// rather than a second editor that could drift from it.
-    @State private var editingInstanceId: String?
     /// Swipe-to-delete target. Deletion goes through the existing confirmation
     /// alert — a provider carries API keys and every model entry under it, so
     /// it must never be a one-swipe irreversible act.
@@ -34,11 +32,7 @@ struct ProviderInstancesView: View {
                 if let instancesOfType = sections.providers[type] {
                     Section(header: Text(type.displayName)) {
                         ForEach(instancesOfType) { instance in
-                            NavigationLink {
-                                ProviderInstanceDetailView(instanceId: instance.id)
-                            } label: {
-                                InstanceRow(instance: instance)
-                            }
+                            providerRow(instance)
                             // [T-provider-group-swipe-actions] Swipe actions and
                             // `.onMove` coexist without extra work: UIKit routes a
                             // horizontal drag to the row's swipe actions and a
@@ -56,7 +50,7 @@ struct ProviderInstancesView: View {
                                     pendingDeleteInstance = instance
                                 }
                                 CompatSwipeAction("Edit", systemImage: CompatSymbol.resolve("pencil"), tint: .blue) {
-                                    editingInstanceId = instance.id
+                                    onNavigate(.providerDetail(instanceId: instance.id))
                                 }
                             }
                         }
@@ -68,7 +62,7 @@ struct ProviderInstancesView: View {
                 // Anchor to the Responses slot, not to whether it has any rows.
                 if type == .openAIResponses {
                     subscriptionSection(legacy: sections.legacy)
-                    Section { R27GatewayLink() }
+                    Section { R27GatewayLink(onNavigate: onNavigate) }
                 }
             }
             // [T-mimo-shadow-voice] Voice Services = a read-only SHADOW view of any
@@ -134,12 +128,10 @@ struct ProviderInstancesView: View {
         .navigationTitle(LKey("Providers"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .compatTopBarLeading) {
+            ToolbarItemGroup(placement: .compatTopBarTrailing) {
                 if !sections.providers.isEmpty {
                     EditButton()
                 }
-            }
-            ToolbarItem(placement: .compatTopBarTrailing) {
                 Menu {
                     Button {
                         showAddProvider = true
@@ -174,23 +166,6 @@ struct ProviderInstancesView: View {
             }
         }
         .sheet(item: $transfer) { R27ProviderTransfer(mode: $0) }
-        // [T-provider-group-swipe-actions] Swipe-Edit lands on the very screen
-        // the row taps into, so there is one provider editor, not two.
-        //
-        // [T-swipe-edit-white-screen] The destination is built from the id
-        // captured at push time, NOT re-read from `editingInstanceId` inside
-        // the closure. The previous form guarded the destination with
-        // `if let id = editingInstanceId, store.instances.contains(id)`, which
-        // yielded NO content whenever that read came back empty during the
-        // swipe's retraction — pushing an opaque blank screen the user was
-        // stuck on. See SwipeEditDestination.swift for the full mechanism.
-        //
-        // The deleted-while-open case that guard was aiming at is handled by
-        // ProviderInstanceDetailView itself, which is reached the same way by
-        // the row tap and so must already tolerate a vanishing instance.
-        .swipeEditDestination(item: $editingInstanceId) { id in
-            ProviderInstanceDetailView(instanceId: id)
-        }
         // Same wording and same call (`store.removeInstance`) as the Delete
         // button inside ProviderInstanceDetailView — the swipe is a shortcut to
         // the existing flow, not a second deletion path with its own semantics.
@@ -232,18 +207,40 @@ struct ProviderInstancesView: View {
             ProviderDefinitionDiagnostics.log("providersList.appear",
                 "instances=\(store.instances.count)")
         }
+        .task(id: showAddProvider || transfer != nil) {
+            if !showAddProvider && transfer == nil { await loadAccountCounts() }
+        }
+    }
+
+    private func providerRow(_ instance: ProviderInstance) -> some View {
+        ProviderSettingsLink {
+            onNavigate(.providerDetail(instanceId: instance.id))
+        } label: {
+            InstanceRow(instance: instance)
+        }
+    }
+
+    @MainActor private func loadAccountCounts() async {
+        guard let accounts = try? await R25Vault.shared.accounts(), !Task.isCancelled else { return }
+        var counts = Dictionary(uniqueKeysWithValues: R25Region.allCases.map { ($0, 0) })
+        for account in accounts { counts[account.region, default: 0] += 1 }
+        if counts != accountCounts { accountCounts = counts }
     }
 
     private func subscriptionSection(legacy: [ProviderInstance]) -> some View {
         Section {
             ForEach(R25Region.allCases, id: \.self) { region in
-                R26SubscriptionRegionLink(region: region)
+                R26SubscriptionRegionLink(region: region, accountCount: accountCounts[region],
+                                          modelCount: store.visibleEntryCount(for: R26Pool.instanceID(region)),
+                                          onNavigate: onNavigate)
             }
             if !legacy.isEmpty {
                 DisclosureGroup(isExpanded: $showLegacyBindings) {
                     if showLegacyBindings {
                         ForEach(legacy) { instance in
-                            NavigationLink(value: SettingsDestination.providerDetail(instanceId: instance.id)) {
+                            ProviderSettingsLink {
+                                onNavigate(.providerDetail(instanceId: instance.id))
+                            } label: {
                                 Label(instance.label, systemImage: CompatSymbol.resolve("link"))
                             }
                         }

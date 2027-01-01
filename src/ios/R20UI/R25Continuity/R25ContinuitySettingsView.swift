@@ -81,15 +81,6 @@ struct R25ContinuitySettingsView: View {
     var body: some View {
         let _ = revision
         Form {
-            Section {
-                NavigationLink { R27ProviderRulesList(revision: $revision) } label: {
-                    Label(R20UIStrings.text("选择服务商或模型", "Choose a provider or model"), systemImage: "plus.circle")
-                        .foregroundColor(.accentColor)
-                }
-            } header: { Text(R20UIStrings.text("单独设置", "Custom rules")) } footer: {
-                Text(R20UIStrings.text("未单独设置时沿用 Minis Pro 原有方案。需要更早整理时，选择整个服务商或其中一个模型。原消息会保留。",
-                    "Keep normal Minis Pro behavior unless a rule applies. Choose a provider or model to summarize earlier. Original messages are preserved."))
-            }
             if !savedRules.isEmpty {
                 Section {
                     ForEach(savedRules) { item in
@@ -144,72 +135,6 @@ struct R25ContinuitySettingsView: View {
     }
 }
 
-private struct R27ProviderRulesList: View {
-    @ObservedObject private var store = ProviderConfigStore.shared
-    @Binding var revision: Int
-    @State private var query = ""
-
-    var body: some View {
-        let _ = revision
-        let providers = store.instances.filter { $0.isEnabled && (query.isEmpty || $0.label.localizedCaseInsensitiveContains(query)) }
-        List {
-            if providers.isEmpty {
-                Text(R20UIStrings.text("没有匹配的已启用服务商", "No matching enabled providers")).foregroundStyle(.secondary)
-            }
-            ForEach(providers) { instance in
-                let item = R25BudgetTarget(scope: .provider(instanceID: instance.id), title: instance.label)
-                NavigationLink {
-                    R25ProviderRulesView(instance: instance, revision: $revision)
-                } label: {
-                    R25BudgetLabel(target: item)
-                }
-            }
-        }
-        .compatInsetGroupedList()
-        .navigationTitle(R20UIStrings.text("服务商与模型", "Providers and Models"))
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: R20UIStrings.text("搜索服务商", "Search providers"))
-    }
-}
-
-private struct R25ProviderRulesView: View {
-    private typealias Copy = R25ContinuityCopy
-    let instance: ProviderInstance
-    @Binding var revision: Int
-    @ObservedObject private var store = ProviderConfigStore.shared
-    @State private var target: R25BudgetTarget?
-
-    var body: some View {
-        let _ = revision
-        let entries = store.entries(for: instance.id).filter { !$0.isHidden }
-        Form {
-            Section {
-                row(.init(scope: .provider(instanceID: instance.id), title: Copy.provider))
-            } footer: {
-                Text(R20UIStrings.text("用于该服务商下没有更具体规则的模型。",
-                    "Applies to models from this provider unless a more specific rule overrides it."))
-            }
-            Section {
-                if entries.isEmpty {
-                    Text(R20UIStrings.text("没有可见的模型", "No visible models")).foregroundStyle(.secondary)
-                }
-                ForEach(entries) { entry in
-                    row(.init(scope: .model(entryID: entry.id), title: entry.model.displayName, providerID: instance.id))
-                }
-            } header: {
-                Text(R20UIStrings.text("模型规则", "Model Rules"))
-            }
-        }
-        .navigationTitle(instance.label)
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $target) { R25BudgetEditor(target: $0) { revision += 1 } }
-    }
-
-    private func row(_ item: R25BudgetTarget) -> some View {
-        Button { target = item } label: { R25BudgetLabel(target: item, showsChevron: true) }
-    }
-}
-
 private struct R25BudgetTarget: Identifiable {
     let scope: R25ContinuityPolicy.Scope
     let title: String
@@ -258,6 +183,15 @@ private struct R25BudgetLabel: View {
 struct R25SessionBudgetRow: View {
     let sessionID: String
     var entry: ModelEntry? = nil
+    @State private var showLegacy = false
+    private var hasLegacySettings: Bool {
+        typealias Policy = R25ContinuityPolicy
+        if Policy.read(.global) != nil || UserDefaults.standard.object(forKey: R25LimitHint.detectionKey) != nil { return true }
+        guard let entry else { return false }
+        if Policy.read(.provider(instanceID: entry.providerInstanceId)) != nil { return true }
+        guard let budget = Policy.read(.model(entryID: entry.id)) else { return false }
+        return budget.userRoundLimit == nil || budget.tokenLimit != nil
+    }
     @State private var target: R25BudgetTarget?
     @State private var revision = 0
 
@@ -271,6 +205,18 @@ struct R25SessionBudgetRow: View {
             }
         }
         .sheet(item: $target) { R25BudgetEditor(target: $0) { revision += 1 } }
+        if hasLegacySettings {
+            Button(R20UIStrings.text("管理旧版整理规则", "Manage legacy cleanup rules")) { showLegacy = true }
+                .sheet(isPresented: $showLegacy, onDismiss: { revision += 1 }) {
+                    CompatNavigationStack {
+                        R25ContinuitySettingsView().toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button(AppLocalized("Done")) { showLegacy = false }
+                            }
+                        }
+                    }
+                }
+        }
     }
 }
 

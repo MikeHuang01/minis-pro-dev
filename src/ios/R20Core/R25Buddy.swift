@@ -40,6 +40,7 @@ enum R25Buddy {
         case missing, expired, rejected, invalid, noModels, unsupported, unavailable
         case badRequest(Int), invalidIdentity, invalidEndpoint
         case unauthorized, rateLimited, timedOut, network, cancelled, invalidResponse, catalogUnavailable
+        case reasoningOnly, outputLimit, emptyReply, businessFailure, redirect
         var errorDescription: String? { R25Buddy.userMessage(self) }
     }
 
@@ -63,12 +64,17 @@ enum R25Buddy {
         case .cancelled: copy = ("已取消 WorkBuddy 请求。", "The WorkBuddy request was cancelled.")
         case .invalidResponse: copy = ("WorkBuddy 返回了无法识别的响应。现有模型列表不受影响。", "WorkBuddy returned an unrecognized response. The current model list is unchanged.")
         case .catalogUnavailable: copy = ("WorkBuddy 未提供此账号的模型目录。", "WorkBuddy did not provide a model catalog for this account.")
+        case .reasoningOnly: copy = ("WorkBuddy 只返回了思考，没有正文。", "WorkBuddy returned reasoning but no answer.")
+        case .outputLimit: copy = ("WorkBuddy 达到输出长度上限，未返回正文。", "WorkBuddy reached the output limit before returning an answer.")
+        case .emptyReply: copy = ("WorkBuddy 未返回正文或工具调用。", "WorkBuddy returned neither an answer nor a tool call.")
+        case .businessFailure: copy = ("WorkBuddy 报告请求失败。", "WorkBuddy reported that the request failed.")
+        case .redirect: copy = ("已阻止 WorkBuddy 请求重定向。", "The WorkBuddy request redirect was blocked.")
         case .unavailable: copy = ("WorkBuddy 服务暂不可用，请稍后再试。", "WorkBuddy is temporarily unavailable. Try again later.")
         }
         return R20UIStrings.text(copy.0, copy.1)
     }
 
-    private static func classify(_ error: Error) -> Failure {
+    static func classify(_ error: Error) -> Failure {
         if let known = error as? Failure { return known }
         if error is CancellationError { return .cancelled }
         let ns = error as NSError
@@ -123,11 +129,49 @@ enum R25Buddy {
         return request
     }
 
+    static func streamFailure(_ status: Int) -> Failure? {
+        if (200..<300).contains(status) { return nil }
+        if (300..<400).contains(status) { return .redirect }
+        return metadataFailure(status: status)
+    }
+
     static func validateEvent(_ event: [String: Any]) throws {
-        if let error = event["error"], !(error is NSNull) { throw Failure.unavailable }
-        if let type = event["type"] as? String, ["error", "response.failed", "response.error"].contains(type) {
-            throw Failure.unavailable
+        let error = event["error"] ?? event["Error"]
+        let detail = error as? [String: Any]
+        for code in [detail?["code"], detail?["Code"], event["code"], event["statusCode"], event["status"]] {
+            if let status = (code as? Int) ?? (code as? String).flatMap(Int.init),
+               (400...599).contains(status), let failure = streamFailure(status) {
+                throw failure == .unavailable ? Failure.businessFailure : failure
+            }
+            switch (code as? String)?.lowercased() {
+            case "unauthorized", "invalid_api_key", "authfailure": throw Failure.unauthorized
+            case "token_expired", "authfailure.tokenexpired": throw Failure.expired
+            case "forbidden", "permission_denied": throw Failure.rejected
+            case "rate_limit_exceeded": throw Failure.rateLimited
+            default: break
+            }
         }
+        if error.map({ !($0 is NSNull) }) == true || event["success"] as? Bool == false ||
+           ["error", "response.failed", "response.error"].contains(event["type"] as? String ?? "") {
+            throw Failure.businessFailure
+        }
+    }
+
+    static func outputFailure(hasText: Bool, hasTools: Bool = false,
+                              hasReasoning: Bool, finishReason: String?) -> Failure? {
+        if hasText || hasTools || finishReason == "content_filter" { return nil }
+        if finishReason == "length" { return .outputLimit }
+        return hasReasoning ? .reasoningOnly : .emptyReply
+    }
+
+    static func visibleText(_ content: Any?) -> String? {
+        if let text = content as? String { return text }
+        guard let parts = content as? [Any] else { return nil }
+        return parts.compactMap { part -> String? in
+            guard let block = part as? [String: Any],
+                  block["type"] == nil || ["text", "output_text"].contains(block["type"] as? String ?? "") else { return nil }
+            return block["text"] as? String ?? (block["text"] as? [String: Any])?["value"] as? String
+        }.joined()
     }
 
     static func chatPayload(_ data: Data) throws -> Data {
@@ -156,7 +200,7 @@ enum R25Buddy {
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    final class NoRedirect: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
@@ -192,7 +236,7 @@ enum R25Buddy {
     }
 
     private static func metadata(_ account: R25Account, query: URLRequest) async throws -> (status: Int, body: Data) {
-        let tag = NetworkSessionFactory.tag(forProvider: instanceID(account))
+        let tag = NetworkSessionFactory.tag(forProvider: R26Pool.instanceID(account.region))
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         let session = NetworkSessionFactory.makeSession(tag: tag, config: config, delegate: NoRedirect())

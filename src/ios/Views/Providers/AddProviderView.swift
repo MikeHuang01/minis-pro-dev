@@ -508,17 +508,19 @@ struct AddProviderView: View {
 
         Section {
             ForEach(R25Region.allCases, id: \.self) { region in
-                NavigationLink {
-                    AnyView(R25AccountsView(region: region))
-                } label: {
-                    HStack(alignment: .center, spacing: 12) {
+                NavigationLink { AnyView(R27AccountImport(region: region)) } label: {
+                    HStack(spacing: 12) {
                         Image(systemName: CompatSymbol.resolve(region == .cn ? "person.2.fill" : "globe"))
                             .foregroundColor(.blue).frame(width: 32, height: 32)
                             .background(Color.blue.opacity(0.12))
                             .clipShape(RoundedRectangle(cornerRadius: 8))
-                        Text(R26SubscriptionRegionLink.title(for: region))
-                            .font(.body.weight(.medium)).foregroundColor(Color(UIColor.label))
-                    }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(R26SubscriptionRegionLink.title(for: region))
+                                .font(.body.weight(.medium)).foregroundColor(Color(UIColor.label))
+                            Text(R20UIStrings.text("添加 WorkBuddy 订阅账号", "Add a WorkBuddy subscription account"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.accessibilityElement(children: .combine)
                 }
             }
         } header: { Text(R20UIStrings.text("号池", "Account pools")) }
@@ -533,7 +535,7 @@ struct AddProviderView: View {
                 Label(R20UIStrings.text("导出", "Export"), systemImage: "square.and.arrow.up")
             }
         } footer: {
-            Text(R20UIStrings.text("支持 Minis 服务商配置和 WorkBuddy 账号迁移文件。", "Supports Minis provider settings and WorkBuddy account transfers."))
+            Text(R27AccountImport.fileHelp)
         }
     }
 

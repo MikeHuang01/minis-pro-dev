@@ -111,6 +111,7 @@ struct MinisApp: App {
 
     /// Tracks when the app entered background for duration logging.
     @State private var backgroundEntryDate: Date?
+    @State private var didScheduleCredentialDiagnostic = false
 
     init() {
         // [T-ios-mac-uncaught-nsexception] FIRST statement in the process's own
@@ -715,31 +716,36 @@ struct MinisApp: App {
                 Self.signalFileProvider()
                 MountedFoldersManager.shared.refreshAllWritability()
 
-                // Credential-presence diagnostic (Keychain reads off-main)
-                let credInstances: [(id: String, type: ProviderType, cred: String, enabled: Bool)] =
-                    ProviderConfigStore.shared.instances.map {
-                        ($0.id, $0.providerType, $0.credentialType.rawValue, $0.isEnabled)
-                    }
-                Task.detached(priority: .utility) {
-                    // [R19.5 E1] Pure diagnostic Keychain sweep for every
-                    // provider: optional prefetch work, not part of the chat
-                    // or restore path, so it yields under foreground/thermal
-                    // pressure instead of adding launch Burst.
-                    _ = try? await LaunchTaskBudget.shared.run(.prefetch) {
-                        let logger = AppLogger(category: "Provider")
-                        for inst in credInstances {
-                            let hasKey = ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) != nil
-                            let hasOAuthTok: Bool
-                            switch inst.type {
-                            case .anthropic: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: ClaudeTokenStorage.self) != nil
-                            case .gemini: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: GeminiTokenStorage.self) != nil
-                            case .openAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: CodexTokenStorage.self) != nil
-                            case .xAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: XAITokenStorage.self) != nil
-                            case .kimiCode: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: KimiTokenStorage.self) != nil
-                            default: hasOAuthTok = false
+                // This sweep is diagnostic only. Never re-read every credential on
+                // browser dismiss, Control Center dismissal or ordinary foregrounding.
+                // Authentication itself still reads the live Keychain on demand.
+                if !didScheduleCredentialDiagnostic && UIApplication.shared.isProtectedDataAvailable {
+                    didScheduleCredentialDiagnostic = true
+                    let credInstances: [(id: String, type: ProviderType, cred: String, enabled: Bool)] =
+                        ProviderConfigStore.shared.instances.map {
+                            ($0.id, $0.providerType, $0.credentialType.rawValue, $0.isEnabled)
+                        }
+                    Task.detached(priority: .utility) {
+                        // [R19.5 E1] Pure diagnostic Keychain sweep for every
+                        // provider: optional prefetch work, not part of the chat
+                        // or restore path, so it yields under foreground/thermal
+                        // pressure instead of adding launch Burst.
+                        _ = try? await LaunchTaskBudget.shared.run(.prefetch) {
+                            let logger = AppLogger(category: "Provider")
+                            for inst in credInstances {
+                                let hasKey = ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) != nil
+                                let hasOAuthTok: Bool
+                                switch inst.type {
+                                case .anthropic: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: ClaudeTokenStorage.self) != nil
+                                case .gemini: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: GeminiTokenStorage.self) != nil
+                                case .openAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: CodexTokenStorage.self) != nil
+                                case .xAI: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: XAITokenStorage.self) != nil
+                                case .kimiCode: hasOAuthTok = ProviderKeychainHelper.loadOAuthToken(instanceId: inst.id, as: KimiTokenStorage.self) != nil
+                                default: hasOAuthTok = false
+                                }
+                                let hasManual = ProviderKeychainHelper.loadOAuthString(instanceId: inst.id, account: "manual-oauth-token") != nil
+                                logger.info("appPhase=active instanceId=\(inst.id.prefix(8)) type=\(inst.type.rawValue) cred=\(inst.cred) enabled=\(inst.enabled) hasApiKey=\(hasKey) hasOAuthToken=\(hasOAuthTok) hasManualOAuth=\(hasManual)")
                             }
-                            let hasManual = ProviderKeychainHelper.loadOAuthString(instanceId: inst.id, account: "manual-oauth-token") != nil
-                            logger.info("appPhase=active instanceId=\(inst.id.prefix(8)) type=\(inst.type.rawValue) cred=\(inst.cred) enabled=\(inst.enabled) hasApiKey=\(hasKey) hasOAuthToken=\(hasOAuthTok) hasManualOAuth=\(hasManual)")
                         }
                     }
                 }

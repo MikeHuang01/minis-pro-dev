@@ -27,7 +27,7 @@ enum SettingsDestination: Hashable {
     /// view value on every list render and brought back the R19.4 diagnostic
     /// noise (`definition.init route constructed` every second).
     case providerDefinitions
-    case localGateway, continuityOptions
+    case localGateway
     case regionalSubscription(region: R25Region)
     case providerDetail(instanceId: String)
     case modelGroups
@@ -214,6 +214,7 @@ struct SettingsSheet: View {
     // StateObject's autoclosure avoids allocating three discarded objects
     // whenever the presenting view reconstructs this SwiftUI value.
     @StateObject private var rootSource = SettingsTapSource()
+    @StateObject private var providersSource = SettingsTapSource()
     @StateObject private var skillsSource = SettingsTapSource()
     @StateObject private var detailSource = SettingsTapSource()
     @State private var navigationGeneration = 0
@@ -452,13 +453,13 @@ struct SettingsSheet: View {
     fileprivate func settingsDestination(_ dest: SettingsDestination) -> AnyView {
         switch dest {
         case .providers:
-            return settingsPage(ProviderInstancesView())
+            return settingsPage(ProviderInstancesView { destination in
+                pushTapped(destination, from: [.providers], source: providersSource)
+            }.background(SettingsTapMarker(source: providersSource, route: dest)))
         case let .regionalSubscription(region):
             return settingsPage(R25AccountsView(region: region))
         case .localGateway:
             return settingsPage(R25GatewaySettingsView())
-        case .continuityOptions:
-            return settingsPage(R25ContinuitySettingsView())
         case .providerDefinitions:
             return settingsPage(ProviderDefinitionViews())
         case .providerDetail(let id):

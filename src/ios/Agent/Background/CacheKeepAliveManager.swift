@@ -16,6 +16,7 @@ final class CacheKeepAliveManager {
     static let shared = CacheKeepAliveManager()
 
     private struct SessionState {
+        let generation = UUID()
         var lastRequestTime: Date
         var keepAliveCount: Int = 0
         var timer: Timer?
@@ -35,6 +36,11 @@ final class CacheKeepAliveManager {
         let previousCount = sessions[sessionId]?.keepAliveCount ?? 0
         let hadTimer = sessions[sessionId]?.timer != nil
         sessions[sessionId]?.timer?.invalidate()
+
+        guard Self.allowsWarmup else {
+            sessions.removeValue(forKey: sessionId)
+            return
+        }
 
         var state = SessionState(lastRequestTime: Date(), vm: vm)
         state.timer = scheduleTimer(sessionId: sessionId)
@@ -56,38 +62,39 @@ final class CacheKeepAliveManager {
 
     // MARK: - Timer
 
+    private static var allowsWarmup: Bool {
+        let info = ProcessInfo.processInfo
+        let tier = LowPowerTierPolicy.tier(
+            lowPower: info.isLowPowerModeEnabled,
+            thermalState: info.thermalState.rawValue,
+            batteryLevel: -1)
+        return LowPowerTierPolicy.allowWarmup(tier)
+    }
+
     private func scheduleTimer(sessionId: String) -> Timer {
-        Timer.scheduledTimer(withTimeInterval: keepAliveDelay, repeats: false) { [weak self] _ in
+        Timer.scheduledTimer(withTimeInterval: keepAliveDelay, repeats: false) { [weak self] timer in
             Task { @MainActor in
-                self?.fireKeepAlive(sessionId: sessionId)
+                self?.fireKeepAlive(sessionId: sessionId, timer: timer)
             }
         }
     }
 
-    private func fireKeepAlive(sessionId: String) {
-        guard var state = sessions[sessionId] else {
-            logger.warning("🔥 cache keep-alive: timer fired but no session state")
+    private func fireKeepAlive(sessionId: String, timer: Timer) {
+        guard var state = sessions[sessionId], state.timer === timer else { return }
+        state.timer = nil
+        sessions[sessionId] = state
+
+        // Do not poll for recovery. The next real request can re-arm warming.
+        guard Self.allowsWarmup else {
+            sessions.removeValue(forKey: sessionId)
             return
         }
 
         let elapsed = Date().timeIntervalSince(state.lastRequestTime)
         let elapsedStr = String(format: "%.1fs", elapsed)
 
-        // Cache warmups are optional prewarming. Under low power or thermal
-        // pressure, defer them rather than cancelling any running agent work or
-        // changing request/data semantics.
-        let tier = LowPowerTierPolicy.tier(
-            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
-            thermalState: ProcessInfo.processInfo.thermalState.rawValue,
-            batteryLevel: -1)
-        guard LowPowerTierPolicy.allowWarmup(tier) else {
-            logger.info("🔥 cache keep-alive: deferred by power tier=\(tier.rawValue)")
-            state.timer = scheduleTimer(sessionId: sessionId)
-            sessions[sessionId] = state
-            return
-        }
-
         guard state.keepAliveCount < maxKeepAlives else {
+            sessions.removeValue(forKey: sessionId)
             logger.info("🔥 cache keep-alive: max count reached (\(state.keepAliveCount)/\(self.maxKeepAlives)) elapsed=\(elapsedStr) — no more warmups")
             return
         }
@@ -103,6 +110,7 @@ final class CacheKeepAliveManager {
             return
         }
         guard !vm.enhancedCacheEnabled else {
+            sessions.removeValue(forKey: sessionId)
             logger.info("🔥 cache keep-alive: skipping (enhanced cache 1h TTL) elapsed=\(elapsedStr)")
             return
         }
@@ -112,20 +120,26 @@ final class CacheKeepAliveManager {
 
         logger.info("🔥 cache keep-alive: FIRING warmup #\(state.keepAliveCount)/\(self.maxKeepAlives) elapsed=\(elapsedStr) historyMsgs=\(vm.keepAliveHistory.count) tools=\(vm.keepAliveTools.count)")
 
+        let generation = state.generation
         Task {
             // [R19.5 E1] Prompt-cache keep-alive is optional prefetch work: it
             // yields to foreground chat/tool work and pauses on thermal
             // pressure (in addition to the existing low-power/thermal check
             // above) instead of competing with an active turn.
             _ = try? await LaunchTaskBudget.shared.run(.prefetch) {
-                await sendWarmup(sessionId: sessionId, vm: vm)
+                await sendWarmup(sessionId: sessionId, generation: generation)
+            }
+            if let current = sessions[sessionId], current.generation == generation, current.timer == nil {
+                sessions.removeValue(forKey: sessionId)
             }
         }
     }
 
     // MARK: - Warmup Request
 
-    private func sendWarmup(sessionId: String, vm: AIChatViewModel) async {
+    private func sendWarmup(sessionId: String, generation: UUID) async {
+        guard Self.allowsWarmup, let state = sessions[sessionId], state.generation == generation,
+              let vm = state.vm, !vm.isProcessing, !vm.enhancedCacheEnabled else { return }
         guard vm.sessionId == sessionId, let key = vm.keepAliveMemoryKey,
               key == vm.systemPromptFreezeKey else { return }
         guard let provider = vm.makeAnthropicProviderForWarmup() else {
@@ -159,8 +173,9 @@ final class CacheKeepAliveManager {
             }
 
             // Reschedule if we haven't hit the max
-            if var state = sessions[sessionId], state.keepAliveCount < maxKeepAlives {
-                state.timer?.invalidate()
+            if Self.allowsWarmup, !vm.enhancedCacheEnabled,
+               var state = sessions[sessionId], state.generation == generation,
+               state.keepAliveCount < maxKeepAlives {
                 let nextFireDate = Date().addingTimeInterval(keepAliveDelay)
                 let nextFireStr = ISO8601DateFormatter().string(from: nextFireDate)
                 state.timer = scheduleTimer(sessionId: sessionId)

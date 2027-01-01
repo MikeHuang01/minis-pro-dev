@@ -533,7 +533,7 @@ extension AIChatViewModel {
     /// key on and no turn has been sent yet, so build fresh.
     var frozenDynamicPrompt: String {
         guard !r20WillUsePrivateStorage else { return buildDynamicPrompt() }
-        guard let key = memoryPromptFreezeKey else { return buildDynamicPrompt() }
+        guard let key = systemPromptFreezeKey else { return buildDynamicPrompt() }
         if let cached = FrozenDynamicPromptStore.shared.value(for: key) { return cached }
         // [T-sysprompt-split] [T-memory-per-file-injection] Any cache miss here
         // means the gate or the per-file selection changed. Drop EVERY block

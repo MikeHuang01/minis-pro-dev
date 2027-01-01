@@ -102,6 +102,19 @@ extension AIChatViewModel {
         return memoryPreferenceReady
     }
 
+    static func readOnlyMemoryKey(_ id: String) -> String { "r29.memory.readOnly." + id }
+    var ordinaryMemoryReadOnly: Bool {
+        guard !isHelper, !r20WillUsePrivateStorage, let id = sessionId else { return false }
+        return UserDefaults.standard.bool(forKey: Self.readOnlyMemoryKey(id))
+    }
+    func setOrdinaryMemoryReadOnly(_ enabled: Bool, owner: SessionHandle) {
+        guard !isProcessing, !r20IsSending, !isHelper, memoryPreferenceReady,
+              !r20WillUsePrivateStorage, let sid = sessionId, r20CanCommit(owner),
+              memoryEnabled, ordinaryMemoryReadOnly != enabled else { return }
+        UserDefaults.standard.set(enabled, forKey: Self.readOnlyMemoryKey(sid))
+        r20PolicyDidChange()
+    }
+
     var r20MemoryPolicy: MemoryPolicySnapshot {
         let now = Date()
         let expired = (r20BurnDeadline.map { now >= $0 } ?? false) || r20BurnRecord?.isExpired(at: now) == true
@@ -118,7 +131,8 @@ extension AIChatViewModel {
             // A stale R20 preference must never grant recall after a process
             // restart, when the selected-file exclusions no longer exist.
             suppressMemoryForBurn: isPrivate && consent == nil,
-            policyRevision: r20PolicyRevision
+            policyRevision: r20PolicyRevision,
+            readOnly: !isPrivate && ordinaryMemoryReadOnly
         )
     }
 

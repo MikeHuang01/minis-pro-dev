@@ -11,6 +11,7 @@ final class R29continuity41Dispatch {
     private let markerID: String?
     private var decisions: [String: Checkpoint] = [:]
     private var evaluated: Set<String> = []
+    private var initialDispatchFinished = false
     private(set) var usedCheckpointOrTriedSummary = false
 
     private struct Checkpoint {
@@ -45,6 +46,8 @@ final class R29continuity41Dispatch {
         self.markerID = viewModel.cachedLatestMarker?.id
     }
 
+    func finishInitialDispatch() { initialDispatchFinished = true }
+
     func messages(for entryID: String?, from source: [AgentMessage]) async throws -> [AgentMessage] {
         try Task.checkCancellation()
         guard let vm = viewModel, let entryID, accepts(vm),
@@ -56,7 +59,7 @@ final class R29continuity41Dispatch {
         if let checkpoint = decisions[entryID], checkpoint.limit == limit {
             return Self.applying(checkpoint, to: source, marker: vm.cachedLatestMarker) ?? source
         }
-        guard evaluated.insert(entryID).inserted, vm.agentHistory.last?.anchorId == user,
+        guard !initialDispatchFinished, evaluated.insert(entryID).inserted, vm.agentHistory.last?.anchorId == user,
               vm.promptQueue.isEmpty, vm.pendingR20ToolBatch == nil,
               !UserAskCenter.shared.hasPendingAsk(inSession: sessionID),
               let start = Self.checkpoint(in: source, freshUser: user, limit: limit),
@@ -203,20 +206,19 @@ final class R29continuity41Dispatch {
     }
 
     static func checkpoint(in history: [AgentMessage], freshUser: UUID, limit: Int) -> UUID? {
-        guard R25ContinuityPolicy.countRange.contains(limit),
+        guard let window = R25ContinuityPolicy.checkpointWindow(limit),
               let freshIndex = history.lastIndex(where: { $0.anchorId == freshUser }),
               isUserInput(history[freshIndex]), !history[freshIndex...].dropFirst().contains(where: {
                   $0.role != .user || isUserInput($0)
               }) else { return nil }
         let inputs = history.indices.filter { isUserInput(history[$0]) }
-        guard inputs.count > limit else { return nil }
+        guard inputs.count >= window.trigger else { return nil }
         // Stable segments: when the configured window is full, keep up to
         // three complete recent rounds plus the fresh input. Do not move the
         // start every send, and never cut between a call and its result.
-        let minimum = min(4, limit)
-        let stride = max(1, limit - minimum + 1)
-        let preferred = ((inputs.count - minimum) / stride) * stride
-        let earliest = inputs.count - limit
+        let stride = window.trigger - window.retained
+        let preferred = ((inputs.count - window.retained) / stride) * stride
+        let earliest = max(1, inputs.count - limit)
         guard preferred >= earliest else { return nil }
         for offset in (earliest...preferred).reversed() {
             let index = inputs[offset]

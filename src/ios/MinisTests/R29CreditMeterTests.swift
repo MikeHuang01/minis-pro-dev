@@ -2,6 +2,16 @@ import XCTest
 @testable import Minis
 
 final class R29CreditMeterTests: XCTestCase {
+    func testReadOnlyCannotOverrideDisabledMemory() {
+        for global in [false, true] {
+            let policy = MemoryPolicySnapshot.resolve(policyLoaded: true, expired: false, isHelper: false,
+                globalMemoryEnabled: global, rawSessionMemory: true, isEphemeral: false, isBurnEnabled: false,
+                suppressMemoryForBurn: false, policyRevision: 1, readOnly: true)
+            XCTAssertEqual(policy.recallEnabled, global)
+            XCTAssertFalse(policy.longTermWriteEnabled)
+            XCTAssertFalse(policy.allowsPersistentMemoryEditing)
+        }
+    }
     func testInvalidCreditsNeverRenderAsZero() {
         XCTAssertNil(R29CreditRoute.compact(.nan))
         XCTAssertNil(R29CreditRoute.compact(.infinity))

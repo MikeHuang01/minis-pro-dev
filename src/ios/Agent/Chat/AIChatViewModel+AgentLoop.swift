@@ -1159,6 +1159,7 @@ extension AIChatViewModel {
             // One allowance per logical request, including empty reminders,
             // interrupted streams and every fallback hop (not per turn/session).
             let requestBudget = AttemptBudget.begin(maxAttempts: AttemptBudget.defaultMaxAttempts)
+            let requestContinuity = compactionsThisLoop == 0 ? continuity : nil
             let stream: AsyncThrowingStream<AgentStreamEvent, Error>
             if let preset = takePresetToolStream(tools: tools) {
                 stream = preset
@@ -1177,11 +1178,11 @@ extension AIChatViewModel {
                         chatMessage: messages[msgIdx],
                         activeGroupId: &activeGroupId,
                         activeEntryId: &activeEntryId,
-                        continuity: compactionsThisLoop == 0 ? continuity : nil
+                        continuity: requestContinuity
                     )
                 } catch {
                     // No stream opened: only explicit, input-only history-size refusals can recover.
-                    guard R28TurnRecovery.isHistoryRejection(error),
+                    guard continuity != nil, R28TurnRecovery.isHistoryRejection(error),
                           R28TurnRecovery.canRecover(attempts: requestBudget.attempts, turn: turnCount,
                               isResume: existingMsgIdx != nil, grouped: activeGroupId != nil,
                               alreadyCompacted: alreadyCompactedForSend || compactionsThisLoop > 0 ||
@@ -1196,6 +1197,7 @@ extension AIChatViewModel {
                     turnCount -= 1
                     continue loopLabel
                 }
+                requestContinuity?.finishInitialDispatch()
                 // [T-queued-callback-reminder] Dispatched: these jobs have
                 // now been mentioned once and are not listed again.
                 if !queuedCallbackReminderIds.isEmpty {
@@ -1461,7 +1463,8 @@ extension AIChatViewModel {
                             lastContextTokens: dispatchInputTokens,
                             chatMessage: messages[msgIdx],
                             activeGroupId: &activeGroupId,
-                            activeEntryId: &activeEntryId
+                            activeEntryId: &activeEntryId,
+                            continuity: requestContinuity
                         )
                         await applyFallbackSwitch()
                     } else {
@@ -1475,6 +1478,7 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
+                            continuity: requestContinuity,
                             entryId: &activeEntryId
                         )
                         if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
@@ -1586,7 +1590,8 @@ extension AIChatViewModel {
                         msgIdx: msgIdx,
                         firstTokenClock: activeFirstTokenClock,
                         activeGroupId: &activeGroupId,
-                        activeEntryId: &activeEntryId
+                        activeEntryId: &activeEntryId,
+                        continuity: requestContinuity
                     )
                     await applyFallbackSwitch()
                 } else {
@@ -1609,6 +1614,7 @@ extension AIChatViewModel {
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
                             initialError: streamError,
+                            continuity: requestContinuity,
                             entryId: &activeEntryId
                         )
                         if activeEntryId != retryStartEntry { await applyFallbackSwitch() }
@@ -1627,6 +1633,7 @@ extension AIChatViewModel {
                         }
                         streamResult = retryResult
                     } catch let retryError as LLMError where retryError.isFallbackable || retryError.isRetryable {
+                        if R28TurnRecovery.isUpstreamSessionRefusal(retryError) { throw retryError }
                         // Auto-retry exhausted or still empty — attempt group fallback.
                         logger.error("🔀STREAM retries exhausted, attempting group fallback: \(retryError.localizedDescription)")
                         if let eid = activeEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
@@ -1677,7 +1684,8 @@ extension AIChatViewModel {
                             msgIdx: msgIdx,
                             firstTokenClock: activeFirstTokenClock,
                             activeGroupId: &activeGroupId,
-                            activeEntryId: &activeEntryId
+                            activeEntryId: &activeEntryId,
+                            continuity: requestContinuity
                         )
                         await applyFallbackSwitch()
                     }

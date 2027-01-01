@@ -189,6 +189,10 @@ final class SessionForkManager {
         // under a different global setting — a confusing "same chat, different
         // tools" surprise.
         ToolLoadingSettings.copyFreeze(from: sessionId, to: newSession.id)
+        R29soul41SessionSelection.copySelection(from: sessionId, to: newSession.id)
+        if UserDefaults.standard.bool(forKey: AIChatViewModel.readOnlyMemoryKey(sessionId)) {
+            UserDefaults.standard.set(true, forKey: AIChatViewModel.readOnlyMemoryKey(newSession.id))
+        }
 
         if let category = session.category {
             await store.updateSessionTitle(newSession.id, title: dupTitle, category: category)

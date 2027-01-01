@@ -260,6 +260,12 @@ struct SessionMemoryView: View {
                         set: { if owner == vm.r20SessionHandle { vm.setSessionMemoryEnabled($0) } }
                     ))
                     .disabled(!masterEnabled || !vm.memoryPreferenceReady || vm.isHelper)
+                    if masterEnabled && vm.memoryEnabled && vm.sessionId != nil && !vm.isHelper {
+                        Toggle(R20UIStrings.text("仅参考已有记忆", "Read memory only"), isOn: Binding(
+                            get: { vm.ordinaryMemoryReadOnly },
+                            set: { vm.setOrdinaryMemoryReadOnly($0, owner: owner) }
+                        )).disabled(vm.isProcessing || vm.r20IsSending)
+                    }
                     if !vm.isHelper && !vm.memoryPreferenceReady && failedPreferenceOwner == owner {
                         Button(R20UIStrings.text("重新读取记忆设置", "Retry loading memory settings")) {
                             preferenceRetry &+= 1
@@ -399,6 +405,9 @@ struct SessionMemoryView: View {
         }
         if !vm.sessionMemoryEnabled {
             return AppLocalized("memory_session_off")
+        }
+        if vm.ordinaryMemoryReadOnly {
+            return R20UIStrings.text("本会话的记忆工具只读，不新增长期记忆。聊天记录仍正常保存。", "Memory tools are read-only for this chat. Chat history is still saved.")
         }
         return AppLocalized("memory_session_scope")
     }

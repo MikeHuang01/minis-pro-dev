@@ -164,7 +164,10 @@ extension ChatStore {
         }
         Task { @MainActor [idsToNotify] in
             R29soul41SessionSelection.removeSessions(Array(idsToNotify))
-            for id in idsToNotify { R26Pool.removeSessionBindings(sessionID: id) }
+            for id in idsToNotify {
+                R26Pool.removeSessionBindings(sessionID: id)
+                UserDefaults.standard.removeObject(forKey: AIChatViewModel.readOnlyMemoryKey(id))
+            }
         }
         for id in idsToNotify { NotificationCenter.default.post(name: .sessionDidUpdate, object: id) }
         return R20SessionDeletionReport(intent: intent, sessionIDs: plan.sessionIDs, messageIDs: [], markerIDs: [], filesQueued: maintenance.queued, directoriesRemoved: maintenance.removed, quarantinedSessionIDs: plan.quarantinedSessionIDs, cloudRecordsQueued: queuedCloudRecords.count)

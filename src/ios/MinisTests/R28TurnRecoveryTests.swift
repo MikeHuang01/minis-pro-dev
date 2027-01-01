@@ -14,9 +14,9 @@ final class R28TurnRecoveryTests: XCTestCase {
         func accepts(_ reason: String) -> Bool {
             R28TurnRecovery.isHistoryRejection(LLMError.providerError(message: reason))
         }
-        XCTAssertTrue(accepts("session_turn_limit_exceeded: max_user_turns: 100"))
         XCTAssertTrue(accepts("too_many_messages"))
-        for reason in ["429 too_many_messages", "503", "quota exceeded", "session_turn_limit_exceeded: max_model_turns: 100",
+        for reason in ["429 too_many_messages", "503 too_many_messages", "quota exceeded",
+                       "session_turn_limit_exceeded: max_model_turns: 100", "session_turn_limit_exceeded: max_user_turns: 100",
                        "new session required: too_many_messages", "请切换会话", "invalid API key", "empty stream"] {
             XCTAssertFalse(accepts(reason))
         }
@@ -24,11 +24,31 @@ final class R28TurnRecoveryTests: XCTestCase {
         XCTAssertFalse(R28TurnRecovery.isHistoryRejection(LLMError.cancelled))
     }
 
-    func testFreshCheckpointExcludesResumeAndGroupedFallback() {
-        XCTAssertTrue(R28TurnRecovery.isFreshNormalSession(attempts: 1, turn: 0, isResume: false, grouped: false))
-        XCTAssertFalse(R28TurnRecovery.isFreshNormalSession(attempts: 2, turn: 0, isResume: false, grouped: false))
-        XCTAssertFalse(R28TurnRecovery.isFreshNormalSession(attempts: 1, turn: 0, isResume: true, grouped: false))
-        XCTAssertFalse(R28TurnRecovery.isFreshNormalSession(attempts: 1, turn: 0, isResume: false, grouped: true))
+    func testCapacityIsNotTurnEvidenceAndSessionRefusalsAreNotReplayable() {
+        let refusal = "session_turn_limit_exceeded: max_user_turns: 100"
+        XCTAssertTrue(R28TurnRecovery.isUpstreamSessionRefusal(LLMError.providerError(message: refusal)))
+        XCTAssertFalse(R28TurnRecovery.canOfferLimitHint(LLMError.transientError(message: refusal, statusCode: 503)))
+        XCTAssertFalse(R28TurnRecovery.canOfferLimitHint(LLMError.providerError(message: "HTTP 503 " + refusal)))
+        XCTAssertFalse(R28TurnRecovery.isUpstreamSessionRefusal(LLMError.providerError(message: "503 " + refusal)))
+    }
+
+    @MainActor func testCheckpointKeepsWholeTailAndNeedsSummary() {
+        var history: [AgentMessage] = []
+        for i in 0..<5 {
+            history.append(AgentMessage(role: .user, parts: [.text("question " + String(i))], dbMessageId: "u" + String(i)))
+            if i < 4 {
+                history.append(AgentMessage(role: .assistant, parts: [.text("answer " + String(i))], dbMessageId: "a" + String(i)))
+            }
+        }
+        let start = history[2].anchorId
+        XCTAssertEqual(R29continuity41Dispatch.checkpoint(in: history, freshUser: history[8].anchorId, limit: 4), start)
+        XCTAssertNil(R29continuity41Dispatch.retainingTail(in: history, from: start, summary: ""))
+        let tail = R29continuity41Dispatch.retainingTail(in: history, from: start, summary: "Prior question and answer")
+        XCTAssertEqual(tail?.map { $0.anchorId }, history.dropFirst(2).map { $0.anchorId })
+        XCTAssertEqual(history[2].parts.count, 1)
+        XCTAssertEqual(tail?.first?.parts.count, 2)
+        history.insert(AgentMessage(role: .user, parts: [.toolResult(id: "orphan", name: "t", content: "", isError: false)]), at: 3)
+        XCTAssertNil(R29continuity41Dispatch.retainingTail(in: history, from: start, summary: "Valid summary"))
     }
 
     func testNeverReplayToolLoopsOrResumedAttempts() {

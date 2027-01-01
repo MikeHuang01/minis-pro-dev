@@ -375,17 +375,9 @@ struct ContextManagementView: View {
 
     private var idleStart: Int? {
         guard let model else { return nil }
-        if idleFixed || (20...80).contains(idlePercent) {
-            return model.idleSummaryThreshold(
-                idleFixed ? .tokens(idleCount) : .percent(AutoCompactOffer.idle.normalized(idlePercent)),
-                waitLine: waitLine)
-        }
-        guard model.window >= AutoCompactSetting.IdleSummaryTrigger.minimumWindow,
-              waitLine > 0 else { return nil }
-        let automatic = model.window / 100 * 75 + model.window % 100 * 75 / 100
-        let lead = model.window / 10 + (model.window.isMultiple(of: 10) ? 0 : 1)
-        let effective = min(automatic, waitLine - lead)
-        return effective >= AutoCompactSetting.IdleSummaryTrigger.minimumHeadroomTokens ? effective : nil
+        return model.idleSummaryThreshold(
+            idleFixed ? .tokens(idleCount) : .percent(AutoCompactOffer.idle.normalized(idlePercent)),
+            waitLine: waitLine)
     }
 
     private var compactionModel: some View {
@@ -448,7 +440,7 @@ struct ContextManagementView: View {
             } else if idleStart == nil {
                 Text(AppLocalized("Automatic background summaries are unavailable for this context window or wait line."))
             } else {
-                Text(AppLocalized("Automatic is 75% and starts at least 10 percentage points before the compaction wait line. Small windows below 64k skip background summaries. Background summaries may incur model charges."))
+                Text(R20UIStrings.text("自动在上下文的 75% 开始，至少比需要等待的触发点提前 10 个百分点。后台摘要可能产生费用。", "Automatic starts at 75%, at least 10 percentage points before waiting. Background summaries may incur charges."))
             }
         }
     }

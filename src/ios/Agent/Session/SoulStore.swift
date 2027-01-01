@@ -1208,6 +1208,10 @@ enum R29soul41SessionSelection {
         drafts.removeObject(forKey: vm)
     }
 
+    static func copySelection(from source: String, to target: String) {
+        if let item = assignments[source] { assignments[target] = item }
+    }
+
     static func removeSessions(_ ids: [String]) {
         var next = assignments
         let count = next.count

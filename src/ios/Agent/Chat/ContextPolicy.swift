@@ -1337,14 +1337,16 @@ enum AutoCompactSetting {
         static let minimumWindow = 64_000
         static let minimumHeadroomTokens = 20_000
 
-        static func automaticPercent(window: Int) -> Int { window > 400_000 ? 50 : 60 }
+        static func automaticPercent(window: Int) -> Int { 75 }
 
         /// Effective trigger for the background start point. It must remain at
-        /// least 20 percentage points before the compaction wait line.
+        /// least 10 percentage points before waiting (20 for existing explicit values).
         func line(window: Int, waitLine: Int) -> Int? {
             guard window >= Self.minimumWindow, window > 0, waitLine > 0,
                   waitLine <= window else { return nil }
-            let lead = window / 5 + (window.isMultiple(of: 5) ? 0 : 1)
+            let divisor: Int
+            if case .percent(0) = self { divisor = 10 } else { divisor = 5 }
+            let lead = window / divisor + (window.isMultiple(of: divisor) ? 0 : 1)
             let maxStart = waitLine - lead
             guard maxStart > 0 else { return nil }
             let requested: Int

@@ -132,7 +132,8 @@ struct MemoryPolicySnapshot: Equatable, Sendable {
         isEphemeral: Bool,
         isBurnEnabled: Bool,
         suppressMemoryForBurn: Bool,
-        policyRevision: UInt64
+        policyRevision: UInt64,
+        readOnly: Bool = false
     ) -> MemoryPolicySnapshot {
         let mode: Mode
         if !policyLoaded {
@@ -147,7 +148,7 @@ struct MemoryPolicySnapshot: Equatable, Sendable {
             mode = .disabled(.sessionPreferenceDisabled)
         } else if isBurnEnabled && suppressMemoryForBurn {
             mode = .disabled(.burnSuppression)
-        } else if isEphemeral {
+        } else if isEphemeral || readOnly {
             // The explicit opt-out only removes the burn mask. Ephemeral recall
             // remains read-only: nothing in this domain can become ordinary
             // long-term memory or leave through a persistent file edit.

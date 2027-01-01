@@ -183,10 +183,9 @@ extension AIChatViewModel {
                    let sid = sessionId,
                    let entry = resolveCurrentEntry(),
                    let budget = R25ContinuityPolicy.resolve(sessionID: sid, entryID: entry.id, providerID: entry.providerInstanceId),
-                   R25ContinuityPolicy.shouldCompact(
+                   R25ContinuityPolicy.shouldCompactForSize(
                        measuredTokens: measureOutboundContextTokens()
                            + ContextSizeMeter.calibrated(ContextSizeMeter.estimateTokens(text), ratio: contextCalibrationRatio(for: entry.model.id)),
-                       realUserRoundsAfterMarker: 0,
                        estimatedModelRequestsAfterMarker: R25ContinuityPolicy.estimatedModelRequestsAfterMarker(agentHistory,
                            marker: cachedLatestMarker, limit: budget.estimatedModelRequestLimit ?? 0),
                        budget: budget), // User rounds are handled at the actual model dispatch.

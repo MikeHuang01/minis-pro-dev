@@ -302,6 +302,8 @@ check("idle compaction requires explicit opt-in, preserves three real turns and 
       && compactionSource.contains("acceptsIdleSummary(idle), messages.last?.id == chatMessageId")
       && compactionSource.contains("sessionId == plan.session && cachedLatestMarker?.id == plan.marker")
       && compactionSource.contains("resolveCurrentEntry()?.id == plan.entry")
+      && compactionSource.contains("compactionPrimaryEntry()?.id == plan.summaryEntry")
+      && compactionSource.contains("!r20WillUsePrivateStorage && compactionSource == plan.source")
       && source("Agent/Chat/AIChatViewModel.swift").contains("didSet { idleSummaryTask?.cancel() }")
       && source("Agent/Chat/AIChatViewModel+Send.swift").contains("self.scheduleIdleSummary()"))
 check("revert refreshes count from remaining persisted markers",

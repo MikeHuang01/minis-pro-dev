@@ -37,16 +37,7 @@ extension AIChatViewModel {
     /// Default seamless start: 75%, capped at ten percentage points before
     /// the wait line. Existing explicit idle values are read unchanged.
     private func seamlessSummaryLine(window: Int, waitLine: Int) -> Int? {
-        guard window >= 64_000, waitLine > 0 else { return nil }
-        let defaults = UserDefaults.standard
-        if defaults.bool(forKey: AutoCompactSetting.idleFixedKey) ||
-            (20...80).contains(defaults.integer(forKey: AutoCompactSetting.idlePercentKey)) {
-            return AutoCompactSetting.idleTrigger().line(window: window, waitLine: waitLine)
-        }
-        let automatic = window / 100 * 75 + window % 100 * 75 / 100
-        let lead = window / 10 + (window.isMultiple(of: 10) ? 0 : 1)
-        let effective = min(automatic, waitLine - lead)
-        return effective >= 20_000 ? effective : nil
+        AutoCompactSetting.idleTrigger().line(window: window, waitLine: waitLine)
     }
 
     // MARK: - Context Compaction
@@ -55,7 +46,7 @@ extension AIChatViewModel {
     /// this. In particular: no timer, no background wake-up or automatic
     /// retries. Foreground work owns the queue, Stop, and all status rows.
     func scheduleIdleSummary() {
-        guard r20CanUseGenericTools,
+        guard r20CanUseGenericTools, !r20WillUsePrivateStorage,
               AutoCompactSetting.mode() == .seamless, idleSummaryTask == nil,
               !isHelper, sessionSource != "shortcut", !turnWasStopped, !canResume,
               let sid = sessionId, let entry = compactionPrimaryEntry(),
@@ -66,7 +57,8 @@ extension AIChatViewModel {
                let context = currentContextPolicy(), context.policy.compactThreshold > 0 else { return }
         guard let idleLine = seamlessSummaryLine(window: context.window,
                                                  waitLine: context.policy.compactThreshold) else { return }
-        let plan = IdleSummaryPlan(session: sid, entry: entry.id, marker: cachedLatestMarker?.id,
+        guard let chatEntry = resolveCurrentEntry() else { return }
+        let plan = IdleSummaryPlan(session: sid, entry: chatEntry.id, summaryEntry: entry.id, source: compactionSource, marker: cachedLatestMarker?.id,
                                    anchor: anchor, trigger: idleLine,
                                    waitTrigger: context.policy.compactThreshold)
         idleSummaryTask = Task { @MainActor [weak self] in
@@ -84,6 +76,8 @@ extension AIChatViewModel {
     struct IdleSummaryPlan {
         let session: String
         let entry: String
+        let summaryEntry: String
+        let source: String
         let marker: String?
         let anchor: String
         let trigger: Int
@@ -95,7 +89,9 @@ extension AIChatViewModel {
         !isProcessing && !isCompacting && compactTask == nil && promptQueue.isEmpty &&
         !showCompactBeforeSendPrompt && !showContextExhaustedPrompt && !turnWasStopped &&
         sessionId == plan.session && cachedLatestMarker?.id == plan.marker &&
-        agentHistory.last?.dbMessageId == plan.anchor && compactionPrimaryEntry()?.id == plan.entry else { return false }
+        agentHistory.last?.dbMessageId == plan.anchor && resolveCurrentEntry()?.id == plan.entry &&
+        !r20WillUsePrivateStorage && compactionSource == plan.source &&
+        compactionPrimaryEntry()?.id == plan.summaryEntry else { return false }
         guard let context = currentContextPolicy(),
               context.policy.compactThreshold == plan.waitTrigger,
               seamlessSummaryLine(window: context.window, waitLine: plan.waitTrigger) == plan.trigger else { return false }
@@ -1354,7 +1350,7 @@ extension AIChatViewModel {
         if let idle {
             guard acceptsIdleSummary(idle), firstKeptMessageId == idle.anchor,
                   allRaw.contains(where: { $0.id == idle.anchor }),
-                   let entry = compactionPrimaryEntry(), entry.id == idle.entry else { return }
+                   let entry = compactionPrimaryEntry(), entry.id == idle.summaryEntry else { return }
             var start = 0
             if let previous = cachedLatestMarker {
                 guard previous.version >= 2, let oldAnchor = previous.lastCompactedMessageId,

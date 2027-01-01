@@ -15,12 +15,14 @@ func check(_ label: String, _ ok: Bool) {
 let detail = readIOS("Views/Providers/ProviderInstanceDetailView.swift")
 let service = readIOS("Agent/WebSearch/WebSearchService.swift")
 let policy = readIOS("Agent/WebSearch/WebSearchPolicy.swift")
-let native = detail.range(of: "private func providerWebSearchSection(")
-    .flatMap { start in detail.range(of: "// MARK: - Credential Section", range: start.lowerBound..<detail.endIndex).map { String(detail[start.lowerBound..<$0.lowerBound]) } } ?? ""
-let definitions = detail.range(of: "private func providerDefinitionSection(")
-    .flatMap { start in detail.range(of: "private func providerWebSearchSection(", range: start.lowerBound..<detail.endIndex).map { String(detail[start.lowerBound..<$0.lowerBound]) } } ?? ""
-let timeout = detail.range(of: "private func responseIdleTimeoutSection(")
-    .flatMap { start in detail.range(of: "/// Out-of-range or non-numeric input", range: start.lowerBound..<detail.endIndex).map { String(detail[start.lowerBound..<$0.lowerBound]) } } ?? ""
+let sections = readIOS("R20UI/R29adv41ProviderSettings.swift")
+let workBuddy = readIOS("R20UI/R28AdvancedSections.swift")
+let native = sections.range(of: "struct R29adv41ProviderWebSearchSection:")
+    .map { String(sections[$0.lowerBound...]) } ?? ""
+let definitions = sourceSlice(detail, from: "private func providerDefinitionSection(",
+                              to: "// MARK: - Credential Section")
+let timeout = sourceSlice(sections, from: "private func responseIdleTimeoutSection(",
+                          to: "/// Out-of-range or non-numeric input")
 func pickerSource(in source: String, label: String) -> String {
     guard let start = source.range(of: "Text(AppLocalized(\"\(label)\"))"),
           let picker = source.range(of: "Picker(selection: Binding(", range: source.startIndex..<start.lowerBound),
@@ -36,8 +38,21 @@ let definitionPicker = pickerSource(in: definitions, label: "Definition File")
 let searchAdapterPicker = pickerSource(in: native, label: "Search Adapter")
 let timeoutPicker = pickerSource(in: timeout, label: "Response idle timeout")
 
+let ordinarySearch = "R29adv41ProviderWebSearchSection(instanceID: instance.id)"
+let ordinarySettings = "R29adv41ProviderSettings(instanceID: instance.id)"
 check("provider detail hosts Web Search section before custom User-Agent",
-      detail.contains("providerWebSearchSection(instance)") && detail.range(of: "providerWebSearchSection(instance)")!.lowerBound < detail.range(of: "customUserAgentSection(instance)")!.lowerBound)
+      sourceSlice(detail, from: ordinarySearch, to: ordinarySettings).contains(ordinarySearch)
+      && sections.contains("if instance.supportsCustomUserAgent {\n                customUserAgentSection(instance)"))
+check("WorkBuddy reuses network, UA, timeout and enabled settings without a native search claim",
+      workBuddy.contains("let instanceID = R26Pool.instanceID(region)")
+      && workBuddy.contains("ProviderNetworkRouteSection(instanceId: instanceID)")
+      && workBuddy.contains("R29adv41ProviderSettings(instanceID: instanceID)")
+      && workBuddy.contains("R29adv41ProviderEnabledSection(instanceID: instanceID)")
+      && detail.contains("R29adv41ProviderEnabledSection(instanceID: instance.id)")
+      && sections.contains("latest.isEnabled = enabled")
+      && !workBuddy.contains("R29adv41ProviderWebSearchSection")
+      && !workBuddy.contains("\"Advanced\"")
+      && native.contains("R26Pool.region(instanceID) == nil, R25Buddy.accountID(instanceID) == nil"))
 check("provider Web Search toggle and adapter picker persist per-instance choices",
       native.contains("WebSearchSettings.setProviderEnabled(value, providerId: instance.id)")
       && native.contains("WebSearchSettings.setAdapterOverride(value, providerId: instance.id)")
@@ -93,10 +108,11 @@ check("definition section retains the native row and settings footer layout",
        && definitions.contains("Text(AppLocalized(\"Definition File\")).foregroundStyle(.primary)")
        && definitions.contains("Choose a definition file to link it to this provider."))
 check("response idle timeout covers Chat Completions and Responses but excludes direct Codex OAuth",
-       detail.contains("if (instance.providerType == .openAI || instance.providerType == .openAIResponses)\n                && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {\n                responseIdleTimeoutSection(instance)"))
+       detail.contains(ordinarySettings)
+       && sections.contains("if (instance.providerType == .openAI || instance.providerType == .openAIResponses)\n                && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {\n                responseIdleTimeoutSection(instance)"))
 check("API-key Responses with a custom base URL keeps the same idle timeout setting",
-       detail.contains("instance.providerType == .openAIResponses")
-       && detail.contains("instance.effectiveCustomBaseURL == nil"))
+       sections.contains("instance.providerType == .openAIResponses")
+       && sections.contains("instance.effectiveCustomBaseURL == nil"))
 check("response idle timeout reads and writes the existing per-instance setting",
        timeout.contains("ResponseIdleTimeoutSetting.seconds(forInstanceId: instance.id)")
        && timeout.contains("ResponseIdleTimeoutSetting.set(picked, forInstanceId: instance.id)"))
@@ -113,7 +129,7 @@ check("response idle timeout keeps native group header and secondary value tint"
        timeoutPicker.contains("Text(AppLocalized(\"Response idle timeout\")).foregroundStyle(.primary)")
        && timeoutPicker.contains(".tint(Color(UIColor.secondaryLabel))")
        && !timeoutPicker.contains(".disabled(")
-       && detail.contains("} header: {\n            Text(AppLocalized(\"Response idle timeout\"))"))
+       && timeout.contains("} header: {\n            Text(AppLocalized(\"Response idle timeout\"))"))
 let manager = readIOS("Views/Providers/ProviderDefinitionViews.swift")
 let availability = service.components(separatedBy: "enum WebSearchService {").first ?? ""
 check("detail readiness and native requests share the full endpoint mismatch policy",

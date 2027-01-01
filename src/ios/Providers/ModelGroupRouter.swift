@@ -50,19 +50,21 @@ enum ModelGroupRouter {
         if let group, let entry { health.succeeded(group, entry) }
     }
 
-    static func reconsider(group: ModelGroup, current: String, store: ProviderConfigStore) -> String? {
+    static func reconsider(group: ModelGroup, current: String, store: ProviderConfigStore,
+                           sessionId: String? = nil, poolInventory: [R25Region: Set<String>]? = nil) -> String? {
         guard group.memberEntryIds.count > 1, let index = group.memberEntryIds.firstIndex(of: current) else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
-        if health.cooling(group.id, current, now: now) {
-            return nextFallback(group: group, currentEntryId: current, store: store)
+        let available = Set(availableEntryIds(group: group, store: store, sessionId: sessionId,
+                                              poolInventory: poolInventory))
+        if !available.contains(current) || health.cooling(group.id, current, now: now) {
+            return nextFallback(group: group, currentEntryId: current, store: store,
+                                sessionId: sessionId, poolInventory: poolInventory)
         }
         // Only priority groups switch back. Preserve load-balanced sessions
         // and explicit direct-entry bindings. Don't probe disabled members.
         guard group.strategy == .fallback else { return nil }
         return group.memberEntryIds.prefix(index).first { id in
-            guard health.recovered(group.id, id, now: now), let entry = store.entry(for: id), !entry.isHidden,
-                  let provider = store.instance(for: entry.providerInstanceId) else { return false }
-            return provider.isEnabled && provider.hasAnyCredential
+            available.contains(id) && health.recovered(group.id, id, now: now)
         }
     }
 
@@ -72,8 +74,9 @@ enum ModelGroupRouter {
     ///   - sessionId: Used for deterministic load-balance hashing.
     ///   - store: The provider config store to look up entries.
     /// - Returns: The resolved ModelEntry id, or nil if no enabled member is available.
-    static func resolve(group: ModelGroup, sessionId: String, store: ProviderConfigStore) -> String? {
-        let available = availableEntryIds(group: group, store: store)
+    static func resolve(group: ModelGroup, sessionId: String, store: ProviderConfigStore,
+                        poolInventory: [R25Region: Set<String>]? = nil) -> String? {
+        let available = availableEntryIds(group: group, store: store, sessionId: sessionId, poolInventory: poolInventory)
         logger.info("🔀ROUTE resolve group=\(group.name) strategy=\(group.strategy.rawValue) members=\(group.memberEntryIds) available=\(available)")
         guard !available.isEmpty else {
             logger.warning("🔀ROUTE resolve: no available entries")
@@ -105,9 +108,11 @@ enum ModelGroupRouter {
         group: ModelGroup,
         currentEntryId: String,
         store: ProviderConfigStore,
-        excluding tried: Set<String> = []
+        excluding tried: Set<String> = [],
+        sessionId: String? = nil,
+        poolInventory: [R25Region: Set<String>]? = nil
     ) -> String? {
-        let available = availableEntryIds(group: group, store: store)
+        let available = availableEntryIds(group: group, store: store, sessionId: sessionId, poolInventory: poolInventory)
         let now = ProcessInfo.processInfo.systemUptime
         let candidates = available.filter { !tried.contains($0) && $0 != currentEntryId }
         let selectable = candidates.filter { !health.cooling(group.id, $0, now: now) }
@@ -139,7 +144,8 @@ enum ModelGroupRouter {
 
     /// Returns group members that were filtered out (unavailable) with reasons.
     static func unavailableMembers(
-        group: ModelGroup, store: ProviderConfigStore
+        group: ModelGroup, store: ProviderConfigStore, sessionId: String? = nil,
+        poolInventory: [R25Region: Set<String>]? = nil
     ) -> [(model: String, instance: String, reason: String)] {
         var result: [(model: String, instance: String, reason: String)] = []
         for entryId in group.memberEntryIds {
@@ -150,8 +156,9 @@ enum ModelGroupRouter {
                 result.append((model: entry.model.displayName, instance: label, reason: AppLocalized("Hidden")))
             } else if !inst.isEnabled {
                 result.append((model: entry.model.displayName, instance: label, reason: AppLocalized("Disabled")))
-            } else if !inst.hasAnyCredential {
-                result.append((model: entry.model.displayName, instance: label, reason: AppLocalized("Not logged in")))
+            } else if let reason = credentialFailure(entry: entry, instance: inst, sessionId: sessionId,
+                                                     poolInventory: poolInventory) {
+                result.append((model: entry.model.displayName, instance: label, reason: reason))
             }
         }
         return result
@@ -167,7 +174,8 @@ enum ModelGroupRouter {
     /// a 403 `OAuth authentication is currently not allowed for this
     /// organization`. The factory would still build a provider for it, but
     /// the request would fail immediately and waste a fallback slot.
-    private static func availableEntryIds(group: ModelGroup, store: ProviderConfigStore) -> [String] {
+    private static func availableEntryIds(group: ModelGroup, store: ProviderConfigStore, sessionId: String?,
+                                          poolInventory: [R25Region: Set<String>]?) -> [String] {
         group.memberEntryIds.filter { entryId in
             guard let entry = store.entry(for: entryId) else {
                 logger.warning("🔀ROUTE filter: entry \(entryId) not found in store")
@@ -185,11 +193,18 @@ enum ModelGroupRouter {
                 logger.info("🔀ROUTE filter: instance \(instance.label) (\(instance.id)) disabled for entry \(entryId)")
                 return false
             }
-            guard instance.hasAnyCredential else {
-                logger.info("🔀ROUTE filter: instance \(instance.label) (\(instance.id)) has no credential for entry \(entryId)")
-                return false
-            }
-            return true
+            return credentialFailure(entry: entry, instance: instance, sessionId: sessionId,
+                                     poolInventory: poolInventory) == nil
         }
+    }
+
+    private static func credentialFailure(entry: ModelEntry, instance: ProviderInstance, sessionId: String?,
+                                          poolInventory: [R25Region: Set<String>]?) -> String? {
+        if let region = R26Pool.region(instance.id) {
+            let localIDs = poolInventory.map { $0[region] ?? [] }
+            return R26Pool.eligibilityFailure(region, modelID: entry.model.id, sessionID: sessionId,
+                                              localIDs: localIDs)?.errorDescription
+        }
+        return instance.hasAnyCredential ? nil : AppLocalized("Not logged in")
     }
 }

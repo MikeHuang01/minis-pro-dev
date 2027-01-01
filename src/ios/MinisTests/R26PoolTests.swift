@@ -260,6 +260,106 @@ final class R26PoolTests: XCTestCase {
     }
 
     @MainActor
+    func testCancelledOrRejectedReservationDoesNotAdvanceRoundRobin() async throws {
+        let state = configured()
+        let discarded = try await state.reserve(.cn, modelID: model, sessionID: "discarded") { [a, b] }
+        XCTAssertEqual(discarded.accountID, a)
+        XCTAssertNil(state.current(.cn, sessionID: "discarded"))
+        state.cancel(discarded)
+        XCTAssertThrowsError(try state.commitSend(discarded)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+
+        let rejected = try await state.reserve(.cn, modelID: model, sessionID: "rejected") { [a, b] }
+        XCTAssertEqual(rejected.accountID, a)
+        state.update(.cn) { $0.members = [b] }
+        XCTAssertThrowsError(try state.commitSend(rejected)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .boundAccountRevoked)
+        }
+        state.update(.cn) { $0.members = [a, b] }
+        let first = try await state.reserve(.cn, modelID: model, sessionID: "sent") { [a, b] }
+        XCTAssertEqual(first.accountID, a)
+        try state.commitSend(first)
+        XCTAssertEqual(state.current(.cn, sessionID: "sent"), a)
+        let repeated = try await state.reserve(.cn, modelID: model, sessionID: "sent") { [a, b] }
+        try state.commitSend(repeated)
+        let next = try await state.reserve(.cn, modelID: model, sessionID: "next") { [a, b] }
+        XCTAssertEqual(next.accountID, b)
+        state.cancel(next)
+    }
+
+    @MainActor
+    func testPoolPreflightUsesTheExactModelAndExistingAccount() async throws {
+        let state = configured()
+        let backup = "same-region-backup"
+        state.recordCatalog([model, backup], accountID: b)
+        XCTAssertNil(state.eligibilityFailure(.cn, modelID: backup, sessionID: "unbound", localIDs: [b]))
+        XCTAssertEqual(state.eligibilityFailure(.cn, modelID: backup, sessionID: "unbound", localIDs: [a]), .noEligibleAccount)
+        XCTAssertNil(state.current(.cn, sessionID: "unbound"))
+        let first = try await state.reserve(.cn, modelID: model, sessionID: "bound") { [a, b] }
+        XCTAssertEqual(first.accountID, a)
+        try state.commitSend(first)
+        XCTAssertEqual(state.eligibilityFailure(.cn, modelID: backup, sessionID: "bound", localIDs: [a, b]), .boundModelUnavailable)
+        XCTAssertNil(state.eligibilityFailure(.cn, modelID: model, sessionID: "bound", localIDs: [a, b]))
+        XCTAssertEqual(state.eligibilityFailure(.cn, modelID: model, sessionID: "bound", localIDs: [b]), .boundAccountRevoked)
+        await assertFailure(.boundModelUnavailable) {
+            try await state.reserve(.cn, modelID: backup, sessionID: "bound") { [a, b] }.accountID
+        }
+    }
+
+    @MainActor
+    func testOnlyCommittedOrdinaryBindingsSurviveRestartAndDeletionClearsThem() async throws {
+        let suite = "R26PoolTests.reservations." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = R26Pool.State(defaults: defaults)
+        for region in R25Region.allCases { state.update(region) { $0.members = [a, b] } }
+        state.recordCatalog([model], accountID: a)
+        state.recordCatalog([model], accountID: b)
+        let privateSend = try await state.reserve(.cn, modelID: model, sessionID: "private-synthetic") { [a, b] }
+        try state.commitSend(privateSend)
+        let ordinary = try await state.reserve(.cn, modelID: model, sessionID: "ordinary-synthetic", persist: true) { [a, b] }
+        XCTAssertEqual(ordinary.accountID, b)
+        try state.commitSend(ordinary)
+        let abandoned = try await state.reserve(.cn, modelID: model, sessionID: "unsent-synthetic", persist: true) { [a, b] }
+        state.cancel(abandoned)
+        let persisted = try XCTUnwrap(defaults.data(forKey: "r29.workbuddy.bindings.cn.v1"))
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: persisted), ["ordinary-synthetic": b])
+
+        let restarted = R26Pool.State(defaults: defaults)
+        XCTAssertNil(restarted.current(.cn, sessionID: "private-synthetic"))
+        XCTAssertNil(restarted.current(.cn, sessionID: "unsent-synthetic"))
+        XCTAssertNil(restarted.current(.global, sessionID: "ordinary-synthetic"))
+        let restored = try await restarted.reserve(.cn, modelID: model, sessionID: "ordinary-synthetic", persist: true) { [a, b] }
+        XCTAssertEqual(restored.accountID, b)
+        try restarted.commitSend(restored)
+        restarted.update(.cn) { $0.members = [a] }
+        let revoked = R26Pool.State(defaults: defaults)
+        XCTAssertEqual(revoked.current(.cn, sessionID: "ordinary-synthetic"), b)
+        await assertFailure(.boundAccountRevoked) {
+            try await revoked.reserve(.cn, modelID: model, sessionID: "ordinary-synthetic", persist: true) { [a] }.accountID
+        }
+        XCTAssertTrue(revoked.clearRevokedBinding(.cn, sessionID: "ordinary-synthetic"))
+        let next = try await revoked.reserve(.global, modelID: model, sessionID: "ordinary-synthetic", persist: true) { [a, b] }
+        try revoked.commitSend(next)
+        revoked.removeSessionBindings(sessionID: "ordinary-synthetic")
+        let clean = R26Pool.State(defaults: defaults)
+        XCTAssertNil(clean.current(.cn, sessionID: "ordinary-synthetic"))
+        XCTAssertNil(clean.current(.global, sessionID: "ordinary-synthetic"))
+    }
+
+    @MainActor
+    func testDeletingSessionInvalidatesOutstandingReservation() async throws {
+        let state = configured()
+        let pending = try await state.reserve(.cn, modelID: model, sessionID: "removed", persist: true) { [a, b] }
+        state.removeSessionBindings(sessionID: "removed")
+        XCTAssertThrowsError(try state.commitSend(pending)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+        XCTAssertNil(state.current(.cn, sessionID: "removed"))
+    }
+
+    @MainActor
     private func configured(bindingLimit: Int = 16) -> R26Pool.State {
         let state = R26Pool.State(defaults: nil, bindingLimit: bindingLimit)
         state.update(.cn) { $0.members = [a, b] }

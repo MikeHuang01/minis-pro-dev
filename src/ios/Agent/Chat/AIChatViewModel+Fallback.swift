@@ -63,6 +63,7 @@ extension AIChatViewModel {
         chatMessage: ChatMessage?,
         delays: [Int]? = nil,
         initialError: Error? = nil,
+        continuity: R29continuity41Dispatch? = nil,
         entryId: inout String?
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var lastError: Error? = initialError
@@ -151,10 +152,13 @@ extension AIChatViewModel {
                 // [T-cache-warmup-thinking] Remembered for the keep-alive warm-up.
                 self.lastRequestThinkingLevel = thinkLvl
                 self.lastRequestMaxTokens = maxTokens
+                let retryMessages = try await continuity?.messages(for: checkedEntryId, from: messages) ?? messages
+                if continuity != nil, providerProblem(forEntryId: checkedEntryId) != nil { throw CancellationError() }
+                try Task.checkCancellation()
                 try reserveSend(requestBudget, attempt == 0 ? .direct : .retry)
                 let stream = try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
                     try await currentProvider.streamAgentMessage(
-                        messages: messages,
+                        messages: retryMessages,
                         systemPrompt: requestPrompt,
                         tools: requestTools,
                         maxTokens: maxTokens,
@@ -251,18 +255,28 @@ extension AIChatViewModel {
         lastContextTokens: Int = 0,
         chatMessage: ChatMessage?,
         activeGroupId: inout String?,
-        activeEntryId: inout String?
+        activeEntryId: inout String?,
+        continuity: R29continuity41Dispatch? = nil
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var currentProvider = initialProvider
         var currentSystemPrompt = initialSystemPrompt
         var currentTools = tools
         var currentEntryId = activeEntryId
         var triedEntries: Set<String> = []
+        var poolInventory: [R25Region: Set<String>]?
+        if let gid = activeGroupId, let group = ProviderConfigStore.shared.group(for: gid),
+           group.memberEntryIds.contains(where: { id in
+               guard let entry = ProviderConfigStore.shared.entry(for: id) else { return false }
+               return R26Pool.region(entry.providerInstanceId) != nil
+           }) {
+            poolInventory = (try? await R26Pool.availableInventory()) ?? [:]
+            try Task.checkCancellation()
+        }
         // Once per logical request, before the original request goes out.
         // Empty-stream recovery has its own visited set and must not jump back.
         if requestBudget.attempts == 0, !pendingModelSwitch, let groupID = activeGroupId,
            let current = currentEntryId, let group = ProviderConfigStore.shared.group(for: groupID),
-           let selected = ModelGroupRouter.reconsider(group: group, current: current, store: ProviderConfigStore.shared),
+           let selected = ModelGroupRouter.reconsider(group: group, current: current, store: ProviderConfigStore.shared, sessionId: sessionId, poolInventory: poolInventory),
            let replacement = ProviderConfigStore.shared.entry(for: selected) {
             currentEntryId = selected
             currentProvider = await makeAgentProvider(for: replacement)
@@ -299,7 +313,7 @@ extension AIChatViewModel {
                                  reason: ProviderAvailabilityRules.reason(hit.problem))
                 let group = activeGroupId.flatMap { store.group(for: $0) }
                 let candidate = group.flatMap {
-                    ModelGroupRouter.nextFallback(group: $0, currentEntryId: unavailableEid, store: store)
+                    ModelGroupRouter.nextFallback(group: $0, currentEntryId: unavailableEid, store: store, sessionId: sessionId, poolInventory: poolInventory)
                 }
                 let step = ProviderAvailabilityRules.nextStep(
                     hasGroup: group != nil,
@@ -316,7 +330,7 @@ extension AIChatViewModel {
                     if let group {
                         // The router's own list of skipped members, minus the
                         // line just written for this one.
-                        let skipped = ModelGroupRouter.unavailableMembers(group: group, store: store)
+                        let skipped = ModelGroupRouter.unavailableMembers(group: group, store: store, sessionId: sessionId, poolInventory: poolInventory)
                             .filter { !($0.model == trailLine.model && $0.instance == trailLine.instance) }
                         fallbackReasons.append(contentsOf: skipped)
                     }
@@ -338,6 +352,9 @@ extension AIChatViewModel {
                     continue
                 }
             }
+            let outbound = try await continuity?.messages(for: currentEntryId, from: messages) ?? messages
+            try Task.checkCancellation()
+            if continuity != nil, providerProblem(forEntryId: currentEntryId) != nil { continue }
             do {
                 logger.info("🔀ROUTE trying entry=\(currentEntryId ?? "nil") provider=\(currentProvider.name) tried=\(triedEntries)")
                 // First attempt: call provider directly (no auto-retry) so we can
@@ -368,7 +385,7 @@ extension AIChatViewModel {
                 try reserveSend(requestBudget, currentEntryId == activeEntryId ? .direct : .routeChange)
                 let stream = try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
                     try await currentProvider.streamAgentMessage(
-                    messages: messages,
+                    messages: outbound,
                     systemPrompt: currentSystemPrompt,
                     tools: currentTools,
                     maxTokens: maxTok,
@@ -414,6 +431,7 @@ extension AIChatViewModel {
                 }
                 return stream
             } catch let error as LLMError where error.isFallbackable {
+                if R28TurnRecovery.isUpstreamSessionRefusal(error) { throw error }
                 try Task.checkCancellation()
                 // Provider-level error (rate limit, invalid key, provider rejection):
                 // immediately try next model in group without retry countdown.
@@ -435,7 +453,7 @@ extension AIChatViewModel {
                 ModelGroupRouter.failed(group: group, entry: currentEid)
                 guard requestBudget.canAttempt else { throw error }
                 let nextEntryId = ModelGroupRouter.nextFallback(
-                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries
+                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries, sessionId: sessionId, poolInventory: poolInventory
                 )
                 logger.info("🔀ROUTE nextFallback returned: \(nextEntryId ?? "nil")")
 
@@ -443,7 +461,7 @@ extension AIChatViewModel {
                       !triedEntries.contains(nextEntryId),
                       let nextEntry = ProviderConfigStore.shared.entry(for: nextEntryId) else {
                     logger.error("🔀ROUTE exhausted: nextEntryId=\(nextEntryId ?? "nil") alreadyTried=\(nextEntryId.map { triedEntries.contains($0) } ?? false)")
-                    let skipped = ModelGroupRouter.unavailableMembers(group: group, store: ProviderConfigStore.shared)
+                    let skipped = ModelGroupRouter.unavailableMembers(group: group, store: ProviderConfigStore.shared, sessionId: sessionId, poolInventory: poolInventory)
                     fallbackReasons.append(contentsOf: skipped)
                     throw groupExhaustedError(fallbackTrail: fallbackReasons, finalError: error)
                 }
@@ -482,7 +500,7 @@ extension AIChatViewModel {
                         ModelGroupRouter.failed(group: group, entry: currentEid)
                     }
                     let nextEntryId = ModelGroupRouter.nextFallback(
-                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries
+                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries, sessionId: sessionId, poolInventory: poolInventory
                     )
                     logger.info("🔀ROUTE always-strategy nextFallback returned: \(nextEntryId ?? "nil")")
 
@@ -490,7 +508,7 @@ extension AIChatViewModel {
                           !triedEntries.contains(nextEntryId),
                           let nextEntry = ProviderConfigStore.shared.entry(for: nextEntryId) else {
                         logger.error("🔀ROUTE always-strategy exhausted: nextEntryId=\(nextEntryId ?? "nil") alreadyTried=\(nextEntryId.map { triedEntries.contains($0) } ?? false)")
-                        let skipped = ModelGroupRouter.unavailableMembers(group: group, store: ProviderConfigStore.shared)
+                        let skipped = ModelGroupRouter.unavailableMembers(group: group, store: ProviderConfigStore.shared, sessionId: sessionId, poolInventory: poolInventory)
                         fallbackReasons.append(contentsOf: skipped)
                         throw groupExhaustedError(fallbackTrail: fallbackReasons, finalError: error)
                     }
@@ -517,7 +535,7 @@ extension AIChatViewModel {
                 let hasFallbackTarget: Bool = {
                     guard let gid = activeGroupId, let eid = currentEntryId,
                           let group = ProviderConfigStore.shared.group(for: gid) else { return false }
-                    return ModelGroupRouter.nextFallback(group: group, currentEntryId: eid, store: ProviderConfigStore.shared, excluding: triedEntries) != nil
+                    return ModelGroupRouter.nextFallback(group: group, currentEntryId: eid, store: ProviderConfigStore.shared, excluding: triedEntries, sessionId: sessionId, poolInventory: poolInventory) != nil
                 }()
                 if (error as? LLMError)?.isServerCapacityTransient == true, hasFallbackTarget {
                     let code = (error as? LLMError)?.httpStatusCode ?? 0
@@ -539,6 +557,7 @@ extension AIChatViewModel {
                         chatMessage: chatMessage,
                         delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
                         initialError: error,
+                            continuity: continuity,
                         entryId: &currentEntryId
                     )
                     // Auto-retry succeeded
@@ -565,7 +584,8 @@ extension AIChatViewModel {
                     return stream
                 } catch {
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                    // Auto-retry exhausted — attempt group fallback
+                    if R28TurnRecovery.isUpstreamSessionRefusal(error) { throw error }
+                // Auto-retry exhausted — attempt group fallback
                     logger.error("🔀ROUTE auto-retry exhausted for entry=\(currentEntryId ?? "nil"), attempting group fallback")
                     if let eid = currentEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
                         let inst = ProviderConfigStore.shared.instance(for: entry.providerInstanceId)?.label ?? entry.model.provider
@@ -586,7 +606,7 @@ extension AIChatViewModel {
                     }
                     guard requestBudget.canAttempt else { throw error }
                     let nextEntryId = ModelGroupRouter.nextFallback(
-                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries
+                        group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: triedEntries, sessionId: sessionId, poolInventory: poolInventory
                     )
                     logger.info("🔀ROUTE after retry exhaustion, nextFallback returned: \(nextEntryId ?? "nil")")
 
@@ -594,7 +614,7 @@ extension AIChatViewModel {
                           !triedEntries.contains(nextEntryId),
                           let nextEntry = ProviderConfigStore.shared.entry(for: nextEntryId) else {
                         logger.error("🔀ROUTE exhausted all entries after retry: nextEntryId=\(nextEntryId ?? "nil") alreadyTried=\(nextEntryId.map { triedEntries.contains($0) } ?? false)")
-                        let skipped = ModelGroupRouter.unavailableMembers(group: group, store: ProviderConfigStore.shared)
+                        let skipped = ModelGroupRouter.unavailableMembers(group: group, store: ProviderConfigStore.shared, sessionId: sessionId, poolInventory: poolInventory)
                         fallbackReasons.append(contentsOf: skipped)
                         throw groupExhaustedError(fallbackTrail: fallbackReasons, finalError: error)
                     }
@@ -635,7 +655,8 @@ extension AIChatViewModel {
         // 而不是按切换后的模型重新起算。
         firstTokenClock: FirstTokenClock,
         activeGroupId: inout String?,
-        activeEntryId: inout String?
+        activeEntryId: inout String?,
+        continuity: R29continuity41Dispatch? = nil
     ) async throws -> StreamResult {
         // Track entries we've gotten empty responses from to avoid infinite loops.
         var emptyResponseEntries: Set<String> = []
@@ -658,7 +679,7 @@ extension AIChatViewModel {
                 lastContextTokens: lastContextTokens,
                 chatMessage: chatMessage,
                 activeGroupId: &activeGroupId,
-                activeEntryId: &activeEntryId
+                activeEntryId: &activeEntryId, continuity: continuity
             )
             if startedOn != activeEntryId, let id = activeEntryId,
                let served = ProviderConfigStore.shared.entry(for: id) {
@@ -724,7 +745,7 @@ extension AIChatViewModel {
             if let gid = activeGroupId, let currentEid = activeEntryId,
                let group = ProviderConfigStore.shared.group(for: gid) {
                 let nextEid = ModelGroupRouter.nextFallback(
-                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: emptyResponseEntries
+                    group: group, currentEntryId: currentEid, store: ProviderConfigStore.shared, excluding: emptyResponseEntries, sessionId: sessionId
                 )
                 if let nextEid, !emptyResponseEntries.contains(nextEid) {
                     logger.info("🔀ROUTE-CONTENT manually advancing: \(currentEid) → \(nextEid)")

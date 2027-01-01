@@ -212,7 +212,19 @@ enum R25Buddy {
     private static func metadataRequest(_ account: R25Account, path: String, post: Bool = false) throws -> URLRequest {
         var query = try authorized(account, path: path)
         query.httpMethod = post ? "POST" : "GET"
-        if path == catalogPath { query.setValue("SaaS", forHTTPHeaderField: "X-Product") }
+        if path == catalogPath {
+            query.setValue("SaaS", forHTTPHeaderField: "X-Product")
+            if account.region == .global {
+                // The issuer is data, never an endpoint. Do not forward CN or unverified domains.
+                query.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+                if let issuer = account.transferDomain, R25Transfer.region(ofDomain: issuer) == .global {
+                    let host = issuer.lowercased().replacingOccurrences(of: "https://", with: "")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    guard host == "workbuddy.ai" || host == "www.workbuddy.ai" else { throw Failure.unsupported }
+                    query.setValue(host, forHTTPHeaderField: "X-Domain")
+                }
+            }
+        }
         query.setValue("application/json", forHTTPHeaderField: "Accept")
         if post {
             query.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -426,6 +438,13 @@ enum R25Buddy {
             if Task.isCancelled || failure == .cancelled { throw CancellationError() }
             throw failure
         }
+    }
+
+    /// Only a current, numeric zero price qualifies; never infer from a model ID.
+    static func isReportedFree(_ displayName: String) -> Bool {
+        guard let split = displayName.range(of: " · ", options: .backwards) else { return false }
+        let rate = displayName[split.upperBound...].lowercased()
+        return rate.range(of: "^[x×]?0([.]0+)?$", options: .regularExpression) != nil
     }
 
     static func remaining(_ payload: [String: Any]) -> String? {

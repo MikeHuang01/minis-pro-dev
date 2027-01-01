@@ -26,6 +26,59 @@ import UIKit
 import os.log
 
 extension AIChatViewModel {
+    var r29soul41ShowsSessionSoul: Bool {
+        !isHelper && !r20WillUsePrivateStorage && remoteDeviceId == nil
+    }
+
+    var r29soul41CanChangeSessionSoul: Bool {
+        r29soul41ShowsSessionSoul && !isProcessing && !r20IsSending
+            && !r21PurgeInProgress && !r22KeepingChat
+    }
+
+    var r29soul41RequestedSoul: String? {
+        guard !isHelper, !r20WillUsePrivateStorage else { return nil }
+        return R29soul41SessionSelection.selection(for: self)
+    }
+
+    func r29soul41SelectSoul(_ id: String, owner: SessionHandle, generation: UInt64, scope: String) {
+        guard r29soul41CanChangeSessionSoul, r20CanCommit(owner),
+              generation == sessionGeneration, scope == memoryScopeID,
+              let library = try? SoulPersonalityLibrary.load(),
+              id == SoulPersonalityLibrary.legacySelectionID || library.isSelectable(id),
+              r29soul41RequestedSoul != id else { return }
+        R29soul41SessionSelection.set(id, for: self)
+        contextFixedTokens = 0
+        resetFrozenDynamicPrompt()
+        objectWillChange.send()
+    }
+
+    /// Called on ordinary creation before assigning the new sessionId.
+    func r29soul41PromoteDraftSoul(to id: String, owner: SessionHandle? = nil) {
+        guard sessionId == nil, r29soul41ShowsSessionSoul,
+              owner.map({ r20CanCommit($0) }) ?? true else { return }
+        R29soul41SessionSelection.promote(self, to: id)
+    }
+
+    var r29soul41PromptSoulNames: [String] {
+        guard !isHelper, !r20WillUsePrivateStorage, let library = try? SoulPersonalityLibrary.load() else { return [] }
+        let choice = library.resolvedSelection(r29soul41RequestedSoul, fallback: R29soul41SessionSelection.defaultID)
+        let documents = library.promptDocuments(primaryBody: SoulStore.load()?.body ?? "",
+            includePrimaryBody: sessionSoulEnabled, selection: choice)
+        return SystemPromptBuilder.activePersonalities(documents).map { document in
+            (document.soulID == nil ? document.name : document.displayName)
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+    }
+
+    private var r29soul41IdentitySection: String {
+        if helperConfig == nil, let requested = r29soul41RequestedSoul {
+            return SystemPromptBuilder.identitySection(includePrimaryBody: sessionSoulEnabled,
+                selectedSoul: requested, fallbackSoul: R29soul41SessionSelection.defaultID)
+        }
+        return helperConfig != nil ? helperIdentitySection : SystemPromptBuilder.identitySection(includePrimaryBody: sessionSoulEnabled)
+    }
+
     private var approximateTimeString: String {
         let now = Date()
         if now.timeIntervalSince(_cachedTimeDate) > 3600 {
@@ -82,7 +135,8 @@ extension AIChatViewModel {
         // Personality section from SOUL.md's body. The original wording
         // is preserved inside SystemPromptBuilder.identityTemplate so we
         // don't regress model behavior that depended on it.
-        (helperConfig != nil ? helperIdentitySection : SystemPromptBuilder.identitySection(includePrimaryBody: sessionSoulEnabled))
+        if r20WillUsePrivateStorage { return r20PrivateSystemPromptPrefix }
+        return r29soul41IdentitySection
             + Self.userCallPromptFragment()
             + "You should proactively use shell commands to accomplish the user's tasks — installing packages (apk add), "
             + "writing and running scripts, managing files, networking, and any other operations a Linux terminal can perform.\n\n"
@@ -452,6 +506,15 @@ extension AIChatViewModel {
     /// the dynamic half on the next request instead of serving a snapshot that
     /// still contains (or still lacks) the switched file.
     var systemPromptFreezeKey: String? {
+        guard let key = memoryPromptFreezeKey else { return nil }
+        guard !isHelper, !r20WillUsePrivateStorage else { return key }
+        // Keep-alive and dispatch must not reuse an old identity. The Soul
+        // choice does not re-key the shared memory snapshot itself.
+        let soul = r29soul41RequestedSoul ?? SoulPersonalityLibrary.legacySelectionID
+        return key + "|soul-\(soul)|rev-\(SoulPersonalityLibrary.promptRevision)"
+    }
+
+    private var memoryPromptFreezeKey: String? {
         guard let sid = helperConfig?.parentSessionId ?? sessionId else { return nil }
         let gate = sid + (memoryEnabled ? "|mem-on" : "|mem-off")
             + "|minisdev-\(MinisDevEnvironmentInstaller.agentCapabilityRevision())"
@@ -470,7 +533,7 @@ extension AIChatViewModel {
     /// key on and no turn has been sent yet, so build fresh.
     var frozenDynamicPrompt: String {
         guard !r20WillUsePrivateStorage else { return buildDynamicPrompt() }
-        guard let key = systemPromptFreezeKey else { return buildDynamicPrompt() }
+        guard let key = memoryPromptFreezeKey else { return buildDynamicPrompt() }
         if let cached = FrozenDynamicPromptStore.shared.value(for: key) { return cached }
         // [T-sysprompt-split] [T-memory-per-file-injection] Any cache miss here
         // means the gate or the per-file selection changed. Drop EVERY block

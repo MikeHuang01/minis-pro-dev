@@ -51,6 +51,7 @@ let openaiAgent = source("Providers/OpenAI/OpenAIAgentProvider.swift")
 let openaiProvider = source("Providers/OpenAI/OpenAIProvider.swift")
 let sse = source("Agent/Chat/AIChatViewModel+SSEStream.swift")
 let detail = source("Views/Providers/ProviderInstanceDetailView.swift")
+let settings = source("R20UI/R29adv41ProviderSettings.swift")
 let strings = source("Localizable.xcstrings")
 
 guard let settingBlock = between(agentProvider, "// BEGIN ResponseIdleTimeoutSetting", "// END ResponseIdleTimeoutSetting"),
@@ -335,9 +336,10 @@ check("both protocols raise the system timeout above 600 s, without touching oth
       openaiProvider.contains("if let longer = ResponseIdleTimeoutSetting.requestTimeout(forIdleSeconds: idleSeconds)")
       && openaiProvider.contains("request.timeoutInterval = longer"))
 check("the settings row is shown for OpenAI-compatible providers only, not for Codex sign-in",
-      detail.contains("if (instance.providerType == .openAI || instance.providerType == .openAIResponses)\n                && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {\n                responseIdleTimeoutSection(instance)"))
+      detail.contains("R29adv41ProviderSettings(instanceID: instance.id)")
+      && settings.contains("if (instance.providerType == .openAI || instance.providerType == .openAIResponses)\n                && !(instance.credentialType == .oauth && instance.effectiveCustomBaseURL == nil) {\n                responseIdleTimeoutSection(instance)"))
 check("a custom value outside 30-3600 is not stored",
-      detail.contains("typed >= ResponseIdleTimeoutSetting.minSeconds, typed <= ResponseIdleTimeoutSetting.maxSeconds else { return }"))
+      settings.contains("typed >= ResponseIdleTimeoutSetting.minSeconds, typed <= ResponseIdleTimeoutSetting.maxSeconds else { return }"))
 check("no ProviderInstance field, so no DB column / sync / backup change",
       !source("Providers/ProviderInstance.swift").contains("IdleTimeout") && !source("Providers/ProviderConfigDB.swift").contains("IdleTimeout"))
 

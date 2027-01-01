@@ -18,7 +18,7 @@ enum R26Pool {
 
     enum Failure: LocalizedError, Equatable {
         case missingSession, noMembers, noEligibleAccount, manualUnavailable
-        case boundAccountRevoked, boundModelUnavailable, bindingImmutable, capacityReached
+        case boundAccountRevoked, boundModelUnavailable, bindingImmutable, capacityReached, reservationExpired
 
         var errorDescription: String? {
             switch self {
@@ -36,6 +36,8 @@ enum R26Pool {
                 return R20UIStrings.text("此会话绑定的账号未配置该模型。请选择该账号已配置的模型。", "The account bound to this conversation is not configured for this model. Choose one configured for that account.")
             case .bindingImmutable:
                 return R20UIStrings.text("此会话已固定到授权账号，不能换号。", "This conversation is pinned to an authorized account and cannot switch accounts.")
+            case .reservationExpired:
+                return R20UIStrings.text("发送前账号状态已改变，未发送请求。请重新发送。", "The account selection changed before sending. No request was sent. Please try again.")
             case .capacityReached:
                 return R20UIStrings.text("当前运行期间的区域账号绑定已达上限；没有切换已有会话的账号。", "This app run has reached its regional binding limit. No existing conversation was switched.")
             }
@@ -111,6 +113,42 @@ enum R26Pool {
         try await state.select(region, modelID: modelID, sessionID: sessionID) { try await localAccountIDs(region) }
     }
 
+    struct Reservation: Sendable {
+        let accountID: String
+        fileprivate let token: UUID
+    }
+
+    /// `persist` is an opt-in for a verified ordinary stored conversation only.
+    static func reserve(_ region: R25Region, modelID: String, sessionID: String?,
+                        persist: Bool = false) async throws -> Reservation {
+        try await state.reserve(region, modelID: modelID, sessionID: sessionID, persist: persist) {
+            try await localAccountIDs(region)
+        }
+    }
+
+    /// Call immediately before handing the request to transport. Never retry here.
+    static func commitSend(_ reservation: Reservation) throws { try state.commitSend(reservation) }
+    static func cancel(_ reservation: Reservation) { state.cancel(reservation) }
+
+    /// Permanently deleted conversations only. Revocation intentionally keeps a binding tombstone.
+    static func removeSessionBindings(sessionID: String) { state.removeSessionBindings(sessionID: sessionID) }
+
+    /// Read-only preflight. Supply local IDs at send time to include Vault availability.
+    static func eligibilityFailure(_ region: R25Region, modelID: String, sessionID: String?,
+                                   localIDs: Set<String>? = nil) -> Failure? {
+        state.eligibilityFailure(region, modelID: modelID, sessionID: sessionID, localIDs: localIDs)
+    }
+
+    /// Read a single local snapshot; never probes providers and returns no credential material.
+    static func availableInventory() async throws -> [R25Region: Set<String>] {
+        let accounts = try await R25Vault.shared.accounts()
+        try Task.checkCancellation()
+        let now = Date()
+        return Dictionary(uniqueKeysWithValues: R25Region.allCases.map { region in
+            (region, Set(accounts.lazy.filter { isLocallyUsable($0, region: region, now: now) }.map(\.id)))
+        })
+    }
+
     /// Invoked only in response to explicit user choice, before a new send.
     static func bindManually(_ accountID: String, region: R25Region, modelID: String, sessionID: String) async throws {
         try await state.bindManually(accountID, region: region, modelID: modelID, sessionID: sessionID) {
@@ -139,8 +177,8 @@ enum R26Pool {
         var preferred: String?
     }
 
-    /// Local defaults retain pool settings and model IDs only (separately by source).
-    /// Bindings, balances and scheduling history never leave memory.
+    /// Local defaults retain settings, model IDs and explicitly opted-in ordinary bindings.
+    /// Reservations, private/temporary bindings, balances and scheduling state stay in memory.
     @MainActor
     final class State {
         private struct BindingKey: Hashable {
@@ -151,7 +189,19 @@ enum R26Pool {
         private let defaults: UserDefaults?
         private let bindingLimit: Int
         private var configurations: [R25Region: Settings] = [:]
+        private struct Pending {
+            let key: BindingKey
+            let accountID: String
+            let modelID: String
+            let policy: Policy?
+            let persist: Bool
+        }
+
         private var bindings: [BindingKey: String] = [:]
+        private var pending: [UUID: Pending] = [:]
+        private var pendingKeys: [BindingKey: Set<UUID>] = [:]
+        private var storedBindings: [R25Region: [String: String]] = [:]
+        private var removalGeneration: UInt64 = 0
         private enum ModelSource: String {
             case catalog = "r26.workbuddy.catalog.v1"
             case manual = "r26.workbuddy.manual-models.v1"
@@ -169,6 +219,46 @@ enum R26Pool {
         }
 
         private func defaultsKey(_ region: R25Region) -> String { "r26.workbuddy.pool." + region.rawValue + ".v1" }
+        private func bindingDefaultsKey(_ region: R25Region) -> String { "r29.workbuddy.bindings." + region.rawValue + ".v1" }
+
+        private func durableBindings(_ region: R25Region) -> [String: String] {
+            if let loaded = storedBindings[region] { return loaded }
+            var loaded: [String: String] = [:]
+            if let data = defaults?.data(forKey: bindingDefaultsKey(region)), data.count <= 4 * 1024 * 1024,
+               let decoded = try? JSONDecoder().decode([String: String].self, from: data),
+               decoded.count <= 8_192,
+               decoded.allSatisfy({ Self.isStorableSessionID($0.key) && Self.isAccountID($0.value) }) {
+                loaded = decoded
+            }
+            storedBindings[region] = loaded
+            return loaded
+        }
+
+        private func storeBinding(_ accountID: String?, for key: BindingKey) throws {
+            var value = durableBindings(key.region)
+            guard value[key.sessionID] != accountID else { return }
+            guard accountID == nil || value[key.sessionID] != nil || value.count < min(bindingLimit, 8_192) else {
+                throw Failure.capacityReached
+            }
+            value[key.sessionID] = accountID
+            if !value.isEmpty {
+                let data = try JSONEncoder().encode(value)
+                guard data.count <= 4 * 1024 * 1024 else { throw Failure.capacityReached }
+                defaults?.set(data, forKey: bindingDefaultsKey(key.region))
+            } else {
+                defaults?.removeObject(forKey: bindingDefaultsKey(key.region))
+            }
+            storedBindings[key.region] = value
+        }
+
+        private nonisolated static func isStorableSessionID(_ id: String) -> Bool {
+            !id.isEmpty && id.utf8.count <= 256 &&
+                !id.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+        }
+
+        private func boundAccount(_ key: BindingKey, includeStored: Bool = true) -> String? {
+            (includeStored ? durableBindings(key.region)[key.sessionID] : nil) ?? bindings[key]
+        }
 
         func settings(_ region: R25Region) -> Settings {
             if let config = configurations[region] { return config }
@@ -192,6 +282,10 @@ enum R26Pool {
             if let defaults, let data = try? JSONEncoder().encode(next) { defaults.set(data, forKey: defaultsKey(region)) }
             if next.members != old.members {
                 smartHistory[region]?.removeAll { !next.members.contains($0) }
+            }
+            if next.policy != old.policy || next.preferred != old.preferred {
+                let keys = Set(pending.values.lazy.filter { $0.key.region == region && $0.policy != nil }.map(\.key))
+                for key in keys { discardPending(for: key) }
             }
         }
 
@@ -292,20 +386,38 @@ enum R26Pool {
         func decimalBalance(_ accountID: String) -> Decimal? { balances[accountID] }
 
         func current(_ region: R25Region, sessionID: String) -> String? {
-            bindings[BindingKey(region: region, sessionID: sessionID)]
+            boundAccount(BindingKey(region: region, sessionID: sessionID))
         }
 
         func clearRevokedBinding(_ region: R25Region, sessionID: String) -> Bool {
             let key = BindingKey(region: region, sessionID: sessionID)
-            guard let id = bindings[key], !settings(region).members.contains(id) else { return false }
+            guard let id = boundAccount(key), !settings(region).members.contains(id) else { return false }
+            do { try storeBinding(nil, for: key) } catch { return false }
+            discardPending(for: key)
             bindings.removeValue(forKey: key)
             return true
         }
 
-        private func validatedBinding(_ key: BindingKey, modelID: String) throws -> String? {
-            guard let id = bindings[key] else { return nil }
-            guard settings(key.region).members.contains(id) else { throw Failure.boundAccountRevoked }
+        func removeSessionBindings(sessionID: String) {
+            removalGeneration &+= 1
+            for region in R25Region.allCases {
+                let key = BindingKey(region: region, sessionID: sessionID)
+                discardPending(for: key)
+                bindings.removeValue(forKey: key)
+                try? storeBinding(nil, for: key)
+            }
+        }
+
+        private func validate(_ id: String, region: R25Region, modelID: String, localIDs: Set<String>? = nil) throws {
+            guard settings(region).members.contains(id), localIDs?.contains(id) != false else {
+                throw Failure.boundAccountRevoked
+            }
             guard supports(modelID, accountID: id) else { throw Failure.boundModelUnavailable }
+        }
+
+        private func validatedBinding(_ key: BindingKey, modelID: String) throws -> String? {
+            guard let id = boundAccount(key) else { return nil }
+            try validate(id, region: key.region, modelID: modelID)
             return id
         }
 
@@ -318,12 +430,12 @@ enum R26Pool {
 
         private func checkManualBinding(_ key: BindingKey, accountID: String, modelID: String) throws -> Bool {
             let config = settings(key.region)
-            if let id = bindings[key], config.members.contains(id) {
+            if let id = boundAccount(key), config.members.contains(id) {
                 guard id == accountID else { throw Failure.bindingImmutable }
                 guard supports(modelID, accountID: id) else { throw Failure.boundModelUnavailable }
                 return true
             }
-            guard bindings[key] != nil || bindings.count < bindingLimit else { throw Failure.capacityReached }
+            guard boundAccount(key) != nil || bindings.count < bindingLimit else { throw Failure.capacityReached }
             guard config.members.contains(accountID), supports(modelID, accountID: accountID) else {
                 throw Failure.manualUnavailable
             }
@@ -334,11 +446,141 @@ enum R26Pool {
                           localAccountIDs: @MainActor () async throws -> Set<String>) async throws {
             let key = try bindingKey(region, sessionID: sessionID)
             if try checkManualBinding(key, accountID: accountID, modelID: modelID) { return }
+            let generation = removalGeneration
             let localIDs = try await localAccountIDs()
             try Task.checkCancellation()
+            guard generation == removalGeneration else { throw Failure.reservationExpired }
             if try checkManualBinding(key, accountID: accountID, modelID: modelID) { return }
             guard localIDs.contains(accountID) else { throw Failure.manualUnavailable }
+            try storeBinding(nil, for: key)
+            discardPending(for: key)
             bindings[key] = accountID
+        }
+
+        func eligibilityFailure(_ region: R25Region, modelID: String, sessionID: String?,
+                                localIDs: Set<String>? = nil) -> Failure? {
+            do {
+                if let sessionID {
+                    let key = BindingKey(region: region, sessionID: sessionID)
+                    if let id = boundAccount(key) ?? pendingAccount(key)?.accountID {
+                        try validate(id, region: region, modelID: modelID, localIDs: localIDs)
+                        return nil
+                    }
+                }
+                _ = try choose(region, modelID: modelID, localIDs: localIDs)
+                return nil
+            } catch {
+                return (error as? Failure) ?? .noEligibleAccount
+            }
+        }
+
+        private func pendingAccount(_ key: BindingKey) -> Pending? {
+            pendingKeys[key]?.first.flatMap { pending[$0] }
+        }
+
+        private func discardPending(for key: BindingKey) {
+            for token in pendingKeys.removeValue(forKey: key) ?? [] { pending.removeValue(forKey: token) }
+        }
+
+        func cancel(_ reservation: Reservation) {
+            guard let item = pending.removeValue(forKey: reservation.token) else { return }
+            pendingKeys[item.key]?.remove(reservation.token)
+            if pendingKeys[item.key]?.isEmpty == true { pendingKeys.removeValue(forKey: item.key) }
+        }
+
+        func reserve(_ region: R25Region, modelID: String, sessionID: String?, persist: Bool = false,
+                     localAccountIDs: @MainActor () async throws -> Set<String>) async throws -> Reservation {
+            let key = try bindingKey(region, sessionID: sessionID)
+            guard !persist || Self.isStorableSessionID(key.sessionID) else { throw Failure.missingSession }
+            guard !settings(region).members.isEmpty || boundAccount(key, includeStored: persist) != nil else {
+                throw Failure.noMembers
+            }
+            let generation = removalGeneration
+            let localIDs = try await localAccountIDs()
+            try Task.checkCancellation()
+            guard generation == removalGeneration else { throw Failure.reservationExpired }
+            guard pending.count < bindingLimit else { throw Failure.capacityReached }
+            let id: String
+            let policy: Policy?
+            if let bound = boundAccount(key, includeStored: persist) {
+                try validate(bound, region: region, modelID: modelID, localIDs: localIDs)
+                id = bound
+                policy = nil
+            } else if let existing = pendingAccount(key) {
+                guard existing.persist == persist else { throw Failure.reservationExpired }
+                try validate(existing.accountID, region: region, modelID: modelID, localIDs: localIDs)
+                id = existing.accountID
+                policy = existing.policy
+            } else {
+                guard persist || bindings.count < bindingLimit else { throw Failure.capacityReached }
+                let reserved = Set(pending.values.lazy.filter { $0.key.region == region && $0.policy != nil }.map(\.accountID))
+                id = try choose(region, modelID: modelID, localIDs: localIDs, avoiding: reserved)
+                policy = settings(region).policy
+            }
+            let token = UUID()
+            pending[token] = Pending(key: key, accountID: id, modelID: modelID, policy: policy, persist: persist)
+            pendingKeys[key, default: []].insert(token)
+            return Reservation(accountID: id, token: token)
+        }
+
+        func commitSend(_ reservation: Reservation) throws {
+            guard let item = pending[reservation.token] else { throw Failure.reservationExpired }
+            defer { cancel(reservation) }
+            try Task.checkCancellation()
+            let key = item.key
+            let config = settings(key.region)
+            try validate(item.accountID, region: key.region, modelID: item.modelID)
+            let bound = boundAccount(key, includeStored: item.persist)
+            if let bound {
+                guard bound == item.accountID else { throw Failure.bindingImmutable }
+            } else {
+                guard let policy = item.policy, config.policy == policy,
+                      policy != .manual || config.preferred == item.accountID else { throw Failure.reservationExpired }
+                guard item.persist || bindings.count < bindingLimit else { throw Failure.capacityReached }
+            }
+            if item.persist {
+                try storeBinding(item.accountID, for: key)
+                bindings.removeValue(forKey: key)
+            } else { bindings[key] = item.accountID }
+            if bound == nil, let policy = item.policy {
+                noteAssignment(item.accountID, region: key.region, policy: policy)
+            }
+        }
+
+        private func choose(_ region: R25Region, modelID: String, localIDs: Set<String>?,
+                            avoiding reserved: Set<String> = []) throws -> String {
+            let config = settings(region)
+            guard !config.members.isEmpty else { throw Failure.noMembers }
+            let eligible = config.members.filter { localIDs?.contains($0) != false && supports(modelID, accountID: $0) }
+            switch config.policy {
+            case .manual:
+                guard let id = config.preferred, eligible.contains(id) else { throw Failure.manualUnavailable }
+                return id
+            case .roundRobin:
+                let unreserved = eligible.subtracting(reserved)
+                let options = unreserved.isEmpty ? eligible : unreserved
+                guard let first = options.min() else { throw Failure.noEligibleAccount }
+                return cursor[region].flatMap { last in options.lazy.filter { $0 > last }.min() } ?? first
+            case .smart:
+                if let preferred = config.preferred, eligible.contains(preferred) { return preferred }
+                let unreserved = eligible.subtracting(reserved)
+                let options = unreserved.isEmpty ? eligible : unreserved
+                let history = smartHistory[region] ?? []
+                guard let id = options.subtracting(history).min() ?? history.first(where: { options.contains($0) }) else {
+                    throw Failure.noEligibleAccount
+                }
+                return id
+            }
+        }
+
+        private func noteAssignment(_ id: String, region: R25Region, policy: Policy) {
+            switch policy {
+            case .manual: break
+            case .roundRobin: cursor[region] = id
+            case .smart:
+                smartHistory[region, default: []].removeAll { $0 == id }
+                smartHistory[region, default: []].append(id)
+            }
         }
 
         func select(_ region: R25Region, modelID: String, sessionID: String?,
@@ -348,40 +590,15 @@ enum R26Pool {
             guard bindings.count < bindingLimit else { throw Failure.capacityReached }
             guard !settings(region).members.isEmpty else { throw Failure.noMembers }
 
+            let generation = removalGeneration
             let localIDs = try await localAccountIDs()
             try Task.checkCancellation()
+            guard generation == removalGeneration else { throw Failure.reservationExpired }
             // Pool settings or another send may have changed during the local Vault read.
             if let bound = try validatedBinding(key, modelID: modelID) { return bound }
             guard bindings.count < bindingLimit else { throw Failure.capacityReached }
-            let config = settings(region)
-            guard !config.members.isEmpty else { throw Failure.noMembers }
-            let confirmed = modelIDs(.catalog)
-            let manual = modelIDs(.manual)
-            let eligible = config.members.intersection(localIDs).filter {
-                confirmed[$0]?.contains(modelID) == true || manual[$0]?.contains(modelID) == true
-            }
-            let selected: String
-            switch config.policy {
-            case .manual:
-                guard let id = config.preferred, eligible.contains(id) else { throw Failure.manualUnavailable }
-                selected = id
-            case .roundRobin:
-                guard let first = eligible.min() else { throw Failure.noEligibleAccount }
-                selected = cursor[region].flatMap { last in eligible.lazy.filter { $0 > last }.min() } ?? first
-                cursor[region] = selected
-            case .smart:
-                guard !eligible.isEmpty else { throw Failure.noEligibleAccount }
-                var history = smartHistory[region] ?? []
-                let unassigned = eligible.subtracting(history)
-                guard let id = config.preferred.flatMap({ eligible.contains($0) ? $0 : nil })
-                    ?? unassigned.min() ?? history.first(where: { eligible.contains($0) }) else { throw Failure.noEligibleAccount }
-                // User preference, then least recently assigned to a *new conversation*.
-                // No usage, credit, request failure, or rate-limit data enter this choice.
-                selected = id
-                history.removeAll { $0 == id }
-                history.append(id)
-                smartHistory[region] = history
-            }
+            let selected = try choose(region, modelID: modelID, localIDs: localIDs)
+            noteAssignment(selected, region: region, policy: settings(region).policy)
             bindings[key] = selected
             return selected
         }

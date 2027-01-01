@@ -7,6 +7,48 @@ private let logger = AppLogger(category: "AIChatVM")
 
 extension AIChatViewModel {
 
+    /// Optional compaction-only model/group source. `follow` preserves legacy
+    /// behavior and this preference never mutates a chat session binding.
+    private var compactionSource: String {
+        UserDefaults.standard.string(forKey: "agent.compaction.modelSource") ?? "follow"
+    }
+
+    private func compactionPrimaryEntry() -> ModelEntry? {
+        let store = ProviderConfigStore.shared
+        let source = compactionSource
+        if source == "follow" { return resolveCurrentEntry() }
+        if source.hasPrefix("entry:") {
+            let id = String(source.dropFirst("entry:".count))
+            guard let entry = store.entry(for: id), !entry.isHidden,
+                  let instance = store.instance(for: entry.providerInstanceId),
+                  instance.isEnabled, instance.hasAnyCredential else { return nil }
+            return entry
+        }
+        if source.hasPrefix("group:") {
+            let id = String(source.dropFirst("group:".count))
+            guard let group = store.group(for: id),
+                  let entryId = ModelGroupRouter.resolve(group: group,
+                    sessionId: sessionId ?? "compaction", store: store) else { return nil }
+            return store.entry(for: entryId)
+        }
+        return resolveCurrentEntry()
+    }
+
+    /// Default seamless start: 75%, capped at ten percentage points before
+    /// the wait line. Existing explicit idle values are read unchanged.
+    private func seamlessSummaryLine(window: Int, waitLine: Int) -> Int? {
+        guard window >= 64_000, waitLine > 0 else { return nil }
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: AutoCompactSetting.idleFixedKey) ||
+            (20...80).contains(defaults.integer(forKey: AutoCompactSetting.idlePercentKey)) {
+            return AutoCompactSetting.idleTrigger().line(window: window, waitLine: waitLine)
+        }
+        let automatic = window / 100 * 75 + window % 100 * 75 / 100
+        let lead = window / 10 + (window.isMultiple(of: 10) ? 0 : 1)
+        let effective = min(automatic, waitLine - lead)
+        return effective >= 20_000 ? effective : nil
+    }
+
     // MARK: - Context Compaction
 
     /// No opt-in, no work. Only an ordinary successful user turn schedules
@@ -16,15 +58,14 @@ extension AIChatViewModel {
         guard r20CanUseGenericTools,
               AutoCompactSetting.mode() == .seamless, idleSummaryTask == nil,
               !isHelper, sessionSource != "shortcut", !turnWasStopped, !canResume,
-              let sid = sessionId, let entry = resolveCurrentEntry(),
+              let sid = sessionId, let entry = compactionPrimaryEntry(),
               let target = messages.last, target.role == .assistant, target.error == nil,
               !target.isCompactedHistory, !target.isQueued,
               let anchor = agentHistory.last?.dbMessageId,
               cachedLatestMarker?.lastCompactedMessageId != anchor,
                let context = currentContextPolicy(), context.policy.compactThreshold > 0 else { return }
-        let idleTrigger = AutoCompactSetting.idleTrigger()
-        guard let idleLine = idleTrigger.line(window: context.window,
-                                              waitLine: context.policy.compactThreshold) else { return }
+        guard let idleLine = seamlessSummaryLine(window: context.window,
+                                                 waitLine: context.policy.compactThreshold) else { return }
         let plan = IdleSummaryPlan(session: sid, entry: entry.id, marker: cachedLatestMarker?.id,
                                    anchor: anchor, trigger: idleLine,
                                    waitTrigger: context.policy.compactThreshold)
@@ -54,11 +95,10 @@ extension AIChatViewModel {
         !isProcessing && !isCompacting && compactTask == nil && promptQueue.isEmpty &&
         !showCompactBeforeSendPrompt && !showContextExhaustedPrompt && !turnWasStopped &&
         sessionId == plan.session && cachedLatestMarker?.id == plan.marker &&
-        agentHistory.last?.dbMessageId == plan.anchor && resolveCurrentEntry()?.id == plan.entry else { return false }
+        agentHistory.last?.dbMessageId == plan.anchor && compactionPrimaryEntry()?.id == plan.entry else { return false }
         guard let context = currentContextPolicy(),
               context.policy.compactThreshold == plan.waitTrigger,
-              AutoCompactSetting.idleTrigger().line(window: context.window,
-                                                    waitLine: plan.waitTrigger) == plan.trigger else { return false }
+              seamlessSummaryLine(window: context.window, waitLine: plan.waitTrigger) == plan.trigger else { return false }
         return true
     }
 
@@ -1314,7 +1354,7 @@ extension AIChatViewModel {
         if let idle {
             guard acceptsIdleSummary(idle), firstKeptMessageId == idle.anchor,
                   allRaw.contains(where: { $0.id == idle.anchor }),
-                  let entry = resolveCurrentEntry(), entry.id == idle.entry else { return }
+                   let entry = compactionPrimaryEntry(), entry.id == idle.entry else { return }
             var start = 0
             if let previous = cachedLatestMarker {
                 guard previous.version >= 2, let oldAnchor = previous.lastCompactedMessageId,
@@ -1941,7 +1981,19 @@ extension AIChatViewModel {
             }
         }
 
-        if let sid = sessionId, let binding = store.binding(for: sid),
+        let source = compactionSource
+        if source.hasPrefix("group:") {
+            appendGroupMembers(String(source.dropFirst("group:".count)))
+            if let current = resolveCurrentEntry(), seen.insert(current.id).inserted {
+                ordered.append(current)
+            }
+        } else if source.hasPrefix("entry:") {
+            // A one-model choice may fall back to this conversation’s own model,
+            // never to an unrelated default group.
+            if let current = resolveCurrentEntry(), seen.insert(current.id).inserted {
+                ordered.append(current)
+            }
+        } else if let sid = sessionId, let binding = store.binding(for: sid),
            case .group(let groupId, _) = binding.primarySource {
             appendGroupMembers(groupId)
         } else {
@@ -2002,7 +2054,7 @@ extension AIChatViewModel {
         // resolve cache is keyed on `configRevision` / `authRevision`, so a
         // model or group the user switches to mid-compact is picked up
         // immediately rather than served from a stale entry (requirement 3).
-        guard let primary = resolveCurrentEntry() else {
+        guard let primary = compactionPrimaryEntry() else {
             throw NSError(domain: "Compact", code: -1, userInfo: [NSLocalizedDescriptionKey: "No model available for summarization"])
         }
 
@@ -2026,7 +2078,7 @@ extension AIChatViewModel {
                     let summary = try await generateCompactSummaryOnce(
                         conversationText: conversationText, entry: entry, statusMsg: statusMsg,
                         overallStartedAt: summaryStartedAt)
-                    if idx > 0 {
+                    if idx > 0 && compactionSource == "follow" {
                         // Requirement 2: a fallback that SUCCEEDS becomes the
                         // session's effective model, exactly as the agent loop does
                         // — otherwise the next chat turn would go straight back to
@@ -2073,12 +2125,60 @@ extension AIChatViewModel {
     }
 
     /// One compact attempt against one specific entry.
+    /// One-shot, non-persistent summary for R29 continuity checkpoints.
+    /// The caller owns preservation/fallback: this never writes a marker,
+    /// updates UI, changes the binding, retries, splits, or selects another entry.
+    @MainActor
+    func r29continuity41Summarize(prefix: [AgentMessage], previousSummary: String?,
+                                  actualEntryID: String) async throws -> String {
+        guard r29continuity41IsOrdinary, let sid = sessionId,
+              let entry = ProviderConfigStore.shared.entry(for: actualEntryID),
+              !entry.isHidden,
+              let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId),
+              instance.isEnabled, instance.hasAnyCredential else {
+            throw CancellationError()
+        }
+        guard !prefix.isEmpty else {
+            throw NSError(domain: "Compact", code: -20, userInfo: [NSLocalizedDescriptionKey: "Empty continuity prefix"])
+        }
+        var text = buildConversationTextForSummary(prefix)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "Compact", code: -21, userInfo: [NSLocalizedDescriptionKey: "Empty continuity summary input"])
+        }
+        if let previousSummary, !previousSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text = "Previous context summary:\n\(previousSummary)\n\nNew conversation to merge:\n\(text)"
+        }
+        let generation = sessionGeneration
+        let box = openCodeSessionBox
+        let provider = try await LLMProviderFactory.makeProvider(for: entry, resolveSessionId: { box.value })
+        // Provider construction suspends. Re-validate ownership, privacy and
+        // authorization before any request can leave the current session.
+        guard !Task.isCancelled, sessionGeneration == generation, sessionId == sid,
+              r20CanUseGenericTools, !r20WillUsePrivateStorage, !isHelper,
+              sessionSource != "shortcut", remoteDeviceId == nil, !turnWasStopped,
+              let current = ProviderConfigStore.shared.entry(for: actualEntryID), current == entry,
+              let currentInstance = ProviderConfigStore.shared.instance(for: current.providerInstanceId),
+              currentInstance.isEnabled, currentInstance.hasAnyCredential else { throw CancellationError() }
+        let result = try await generateCompactSummaryOnce(
+            conversationText: text, entry: entry, overallStartedAt: Date(),
+            providerOverride: provider, ownership: (sid, generation))
+        guard sessionGeneration == generation, sessionId == sid, r20CanUseGenericTools,
+              !r20WillUsePrivateStorage, !isHelper, sessionSource != "shortcut",
+              remoteDeviceId == nil, !turnWasStopped,
+              !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CancellationError()
+        }
+        return result
+    }
+
     private func generateCompactSummaryOnce(
         conversationText: String,
         entry: ModelEntry,
         statusMsg: ChatMessage? = nil,
         overallStartedAt: Date,
-        idle: IdleSummaryPlan? = nil
+        idle: IdleSummaryPlan? = nil,
+        providerOverride: (any LLMProvider)? = nil,
+        ownership: (session: String, generation: UInt64)? = nil
     ) async throws -> String {
         // [T-opencode-every-entry] Built through the shared factory, with this
         // conversation's live session id. This used to call a hand-written copy
@@ -2087,8 +2187,19 @@ extension AIChatViewModel {
         // OpenCode Go instance failed with "400 Request is missing
         // x-opencode-session" — the summary is this conversation's traffic and
         // must carry the same id as its turns.
-        let box = openCodeSessionBox
-        let provider = try await LLMProviderFactory.makeProvider(for: entry, resolveSessionId: { box.value })
+        let provider: any LLMProvider
+        if let providerOverride {
+            provider = providerOverride
+        } else {
+            let box = openCodeSessionBox
+            provider = try await LLMProviderFactory.makeProvider(for: entry, resolveSessionId: { box.value })
+        }
+        if let ownership {
+            guard !Task.isCancelled, sessionId == ownership.session,
+                  sessionGeneration == ownership.generation, r20CanUseGenericTools,
+                  !r20WillUsePrivateStorage, !isHelper, sessionSource != "shortcut",
+                  remoteDeviceId == nil, !turnWasStopped else { throw CancellationError() }
+        }
         let contextWindow = effectiveContextWindow(for: entry.model)
 
         let systemPrompt = """

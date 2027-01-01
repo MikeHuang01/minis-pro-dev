@@ -397,20 +397,20 @@ final class KeepScreenAwakeController {
 ///     NOT take one: a parent waiting on its own sub agents already holds one,
 ///     and routing the children through the same pool could leave every parent
 ///     waiting behind its own children.
-///   - `childJobsPerParent` (3): sub agents running at once PER PARENT
-///     conversation (AgentJobRegistry). Each parent has its own 3; parents do
+///   - `childJobsPerParent` (5): sub agents running at once PER PARENT
+///     conversation (AgentJobRegistry). Each parent has its own 5; parents do
 ///     not compete for them.
 ///   - `queuedDelegationsPerParent` (10): delegations waiting for one of those
 ///     slots, per parent. Past it a delegation is refused, and told it was NOT
 ///     queued.
 ///   - `toolsPerTurn` (10): tool calls one turn runs in parallel.
 ///
-/// Worst case these allow: 6 parents x 3 sub agents + the 6 parents = 24 agent
+/// Worst case these allow: 6 parents x 5 sub agents + the 6 parents = 36 agent
 /// loops at once, with no shell concurrency cap on iOS. Raise any of them with
 /// that in mind.
 enum ConcurrencyLimits {
     static let shippingSessionSlots = 6
-    static let shippingChildJobsPerParent = 3
+    static let shippingChildJobsPerParent = 5
     static let shippingQueuedDelegationsPerParent = 10
     static let shippingToolsPerTurn = 10
 
@@ -435,7 +435,7 @@ enum ConcurrencyLimits {
 enum LoadTestLimits {
     /// ConcurrencyLimits.sessionSlots (shipping: 6).
     nonisolated(unsafe) static var sessionSlots: Int?
-    /// ConcurrencyLimits.childJobsPerParent (shipping: 3 per parent).
+    /// ConcurrencyLimits.childJobsPerParent (shipping: 5 per parent).
     nonisolated(unsafe) static var childJobs: Int?
     /// ConcurrencyLimits.queuedDelegationsPerParent (shipping: 10 per parent).
     nonisolated(unsafe) static var queuedDelegations: Int?

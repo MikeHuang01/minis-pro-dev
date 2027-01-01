@@ -1050,7 +1050,7 @@ enum SoulStore {
         } else {
             cachedMetadata = .default
         }
-        NotificationCenter.default.post(name: .soulMdChanged, object: nil)
+        SoulPersonalityLibrary.notifyPromptChanged()
     }
 
     /// Persist a SoulFile back to disk and refresh the cache.
@@ -1067,7 +1067,7 @@ enum SoulStore {
         let text = SoulMDParser.serialize(onDisk)
         try text.data(using: .utf8)?.write(to: url, options: .atomic)
         cachedMetadata = file.metadata
-        NotificationCenter.default.post(name: .soulMdChanged, object: nil)
+        SoulPersonalityLibrary.notifyPromptChanged()
         // Notify the V2 sync layer so SOUL.md changes propagate to the
         // user's other devices. SoulStore is a singleton record on
         // iCloud (recordId "soul"); the hydrator reads SOUL.md from
@@ -1140,7 +1140,7 @@ enum SoulStore {
         var cached = inbound.metadata
         cached.icon = resolvedIcon
         cachedMetadata = cached
-        NotificationCenter.default.post(name: .soulMdChanged, object: nil)
+        SoulPersonalityLibrary.notifyPromptChanged()
     }
 }
 
@@ -1158,6 +1158,80 @@ extension Notification.Name {
 /// truth for minis-config, SoulV2, the icon sidecar and the editor. The private
 /// local library only holds additional documents and the on-device switches.
 /// Document names are display labels, never paths supplied to FileManager.
+/// Device-local assignments; drafts must never appear in the persisted map.
+@MainActor
+enum R29soul41SessionSelection {
+    static let changed = Notification.Name("R29soul41SessionSoulChanged")
+    private static let key = "r29.soul.sessionAssignments.v1"
+    private static let defaultKey = "r29.soul.defaultAssignment.v1"
+    private static let drafts = NSMapTable<AIChatViewModel, DraftChoice>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+
+    private final class DraftChoice {
+        let scope: String
+        var id: String
+        init(scope: String, id: String) { self.scope = scope; self.id = id }
+    }
+
+    private static var assignments: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+
+    static var defaultID: String {
+        UserDefaults.standard.string(forKey: defaultKey) ?? SoulPersonalityLibrary.primary
+    }
+
+    static func setDefault(_ id: String) {
+        guard id != defaultID, (try? SoulPersonalityLibrary.load())?.isSelectable(id) == true else { return }
+        UserDefaults.standard.set(id, forKey: defaultKey)
+        SoulPersonalityLibrary.notifyPromptChanged()
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+
+    static func selection(for vm: AIChatViewModel) -> String? {
+        guard vm.r29soul41ShowsSessionSoul else { return nil }
+        if let sessionID = vm.sessionId { return assignments[sessionID] }
+        let draft = drafts.object(forKey: vm)
+        return draft?.scope == vm.draftMemoryScope ? draft?.id : defaultID
+    }
+
+    static func set(_ id: String, for vm: AIChatViewModel) {
+        guard vm.r29soul41CanChangeSessionSoul else { return }
+        if let sessionID = vm.sessionId { assignments[sessionID] = id }
+        else { drafts.setObject(DraftChoice(scope: vm.draftMemoryScope, id: id), forKey: vm) }
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+
+    static func promote(_ vm: AIChatViewModel, to sessionID: String) {
+        guard vm.r29soul41ShowsSessionSoul, vm.sessionId == nil, assignments[sessionID] == nil else { return }
+        assignments[sessionID] = selection(for: vm) ?? defaultID
+        drafts.removeObject(forKey: vm)
+    }
+
+    static func removeSessions(_ ids: [String]) {
+        var next = assignments
+        let count = next.count
+        for id in ids { next.removeValue(forKey: id) }
+        guard next.count != count else { return }
+        assignments = next
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+
+    static func forget(_ id: String) {
+        if defaultID == id { UserDefaults.standard.removeObject(forKey: defaultKey) }
+        let defaultChoice = defaultID
+        let fallback = (try? SoulPersonalityLibrary.load())?.resolvedSelection(defaultChoice, fallback: nil)
+            ?? SoulPersonalityLibrary.primary
+        assignments = assignments.mapValues { $0 == id ? fallback : $0 }
+        if let values = drafts.objectEnumerator() {
+            while let draft = values.nextObject() as? DraftChoice {
+                if draft.id == id { draft.id = fallback }
+            }
+        }
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+}
+
 struct SoulPersonalityLibrary: Codable, Equatable {
     struct Draft: Codable, Equatable {
         var baseBody: String
@@ -1165,13 +1239,37 @@ struct SoulPersonalityLibrary: Codable, Equatable {
     }
 
     struct Document: Codable, Equatable, Identifiable {
+        struct Identity: Codable, Equatable {
+            var name: String
+            var style: String = ""
+            var icon: String = ""
+        }
+
         let name: String
         var body: String
         var enabled: Bool
+        // Absent on legacy add-ons, which still join the original prompt.
+        // Independent Souls are opt-in per chat.
+        var soulID: UUID? = nil
+        var identity: Identity? = nil
         var id: String { name }
+        var selectionID: String {
+            if name == SoulPersonalityLibrary.primary { return name }
+            return soulID?.uuidString ?? "file:" + name
+        }
+        var displayName: String { identity?.name ?? (name as NSString).deletingPathExtension }
     }
 
     static let primary = "SOUL.md"
+    static let legacySelectionID = "legacy-combined"
+    @MainActor private(set) static var promptRevision: UInt64 = 0
+
+    @MainActor
+    static func notifyPromptChanged() {
+        promptRevision &+= 1
+        NotificationCenter.default.post(name: .soulMdChanged, object: nil)
+    }
+
     static let maxBytes = 64 * 1024
     static let backupName = "soul-personalities-v1.json"
     private static let maxLibraryBytes = 2 * 1024 * 1024
@@ -1186,6 +1284,27 @@ struct SoulPersonalityLibrary: Codable, Equatable {
     var additional: [Document] = []
     /// Uncommitted edits are device-private and never enter a prompt or backup.
     var drafts: [String: Draft] = [:]
+
+    func isSelectable(_ id: String) -> Bool {
+        id == Self.primary || additional.contains { $0.selectionID == id && $0.enabled }
+    }
+
+    func resolvedSelection(_ requested: String?, fallback: String?) -> String? {
+        guard let requested, requested != Self.legacySelectionID else { return nil }
+        if isSelectable(requested) { return requested }
+        if let fallback, isSelectable(fallback) { return fallback }
+        return Self.primary
+    }
+
+    func promptDocuments(primaryBody: String, includePrimaryBody: Bool, selection: String?) -> [Document] {
+        if selection == Self.primary {
+            return includePrimaryBody ? [Document(name: Self.primary, body: primaryBody, enabled: primaryEnabled)] : []
+        }
+        if let selection, let document = additional.first(where: { $0.selectionID == selection && $0.enabled }) {
+            return includePrimaryBody ? [document] : []
+        }
+        return documents(primaryBody: includePrimaryBody ? primaryBody : "").filter { $0.soulID == nil }
+    }
 
     func documents(primaryBody: String, applyingDrafts: Bool = false) -> [Document] {
         var result = [Document(name: Self.primary, body: primaryBody, enabled: primaryEnabled)] + additional
@@ -1220,7 +1339,6 @@ struct SoulPersonalityLibrary: Codable, Equatable {
             var next = original
             next.primaryEnabled = enabled
             try next.save(replacing: original)
-            NotificationCenter.default.post(name: .soulMdChanged, object: nil)
             return true
         } catch {
             AppLogger(category: "Soul").warning("[Soul] could not change the SOUL.md personality switch: \(error.localizedDescription)")
@@ -1258,10 +1376,19 @@ struct SoulPersonalityLibrary: Codable, Equatable {
     private func validate() throws {
         guard version == 1, additional.count <= 128, drafts.count <= 129 else { throw CocoaError(.fileReadCorruptFile) }
         var seen = Set([Self.primary.lowercased()])
+        var soulIDs = Set<UUID>()
         for doc in additional {
             guard Self.validName(doc.name), seen.insert(doc.name.lowercased()).inserted,
                   doc.body.utf8.count <= Self.maxBytes, !doc.body.contains("\0"),
                   !SoulStore.isOverLimit(doc.body).isOverLimit else { throw CocoaError(.fileReadCorruptFile) }
+            if let id = doc.soulID, !soulIDs.insert(id).inserted { throw CocoaError(.fileReadCorruptFile) }
+            if let identity = doc.identity {
+                guard identity.name.count <= 128, !identity.name.isEmpty,
+                      identity.name.rangeOfCharacter(from: .controlCharacters) == nil,
+                      identity.style.utf8.count <= 4096, !identity.style.contains("\0"),
+                      identity.icon.utf8.count <= 64 * 1024, !identity.icon.contains("\0")
+                else { throw CocoaError(.fileReadCorruptFile) }
+            }
         }
         for (name, draft) in drafts {
             guard (name == Self.primary || Self.validName(name)),
@@ -1289,6 +1416,7 @@ struct SoulPersonalityLibrary: Codable, Equatable {
             next = original
             next.drafts = original.drafts
             for var doc in additional where next.canAdd(doc.name) {
+                if let id = doc.soulID, next.additional.contains(where: { $0.soulID == id }) { continue }
                 doc.enabled = false
                 next.additional.append(doc)
             }
@@ -1312,6 +1440,10 @@ struct SoulPersonalityLibrary: Codable, Equatable {
         #else
         try bytes.write(to: Self.storageURL, options: .atomic)
         #endif
+        // Draft autosaves must not invalidate a prompt or change the picker.
+        if additional != original.additional || primaryEnabled != original.primaryEnabled {
+            Self.notifyPromptChanged()
+        }
     }
 }
 
@@ -1357,52 +1489,41 @@ enum SystemPromptBuilder {
         }
     }
 
-    /// Missing library = existing single-file install. If an existing library
-    /// cannot be decoded, don't silently turn a disabled SOUL.md back on.
-    static func identitySection(includePrimaryBody: Bool = true) -> String {
+    /// Match the exact default/selected Soul, while leaving unassigned existing
+    /// chats on their historical multi-personality behavior.
+    static func identitySection(includePrimaryBody: Bool = true, selectedSoul: String? = nil,
+                                fallbackSoul: String? = nil) -> String {
         let file = SoulStore.load()
-        let name: String = {
-            let n = (file?.metadata.name ?? SoulMetadata.default.name)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return n.isEmpty ? "Minis Pro" : n
-        }()
-        let style: String = (file?.metadata.style ?? "")
+        let library = try? SoulPersonalityLibrary.load()
+        let choice = library?.resolvedSelection(selectedSoul, fallback: fallbackSoul)
+        let selected = library?.additional.first { $0.selectionID == choice }
+        let rawName = (selected?.displayName ?? file?.metadata.name ?? SoulMetadata.default.name)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = rawName.isEmpty ? "Minis Pro" : rawName
+        let style = (selected != nil ? selected?.identity?.style ?? "" : file?.metadata.style ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         let identity = identityTemplate.replacingOccurrences(of: "{name}", with: name)
         let identityTrimmed = identity.trimmingCharacters(in: .whitespaces)
+        let soulEditHint = selected != nil
+            ? "---\nEdit this Soul in Settings → Soul. minis-config edits the default SOUL.md, not this Soul."
+            : "---\n" +
+              "SOUL.md fields (name / icon / style / lang / body) can be edited two ways:\n" +
+              "1. Tool: call `minis-config` to propose changes (user must approve).\n" +
+              "2. UI: ask the user to go to Settings → Soul to edit directly.\n" +
+              "Pick whichever the user finds easier in context. Do not say you cannot change your personality."
 
-        // [T-soul-hint] Fixed hint telling the model how SOUL fields can be
-        // changed. Always appended (with or without a personality body) so
-        // the model never says "I can't change my personality". This hint
-        // is system-owned text and is NOT counted against the user-facing
-        // SOUL body length limit (#356 / 500 EN words / 800 CN chars).
-        let soulEditHint =
-            "---\n" +
-            "SOUL.md fields (name / icon / style / lang / body) can be edited two ways:\n" +
-            "1. Tool: call `minis-config` to propose changes (user must approve).\n" +
-            "2. UI: ask the user to go to Settings → Soul to edit directly.\n" +
-            "Pick whichever the user finds easier in context. Do not say you cannot change your personality."
-
-        // [T-soul-style-injection 2026-05-18] The `style` frontmatter field
-        // (response voice / tone / formatting preference, e.g. a row of
-        // emojis or "concise, no markdown") was parsed and shown in the UI
-        // but never reached the model — only the Markdown body was injected.
-        // Render it as its own labeled paragraph so the model treats it as
-        // a hard constraint on response style rather than free-form context.
-        func styleBlock(_ s: String) -> String {
-            guard !s.isEmpty else { return "" }
-            // [T-agent-prompt-consistency-pass] Language priority made explicit:
-            // the base prompt's "reply in the language matching the user's input"
-            // rule is the generic default; a user-authored style that prescribes
-            // a reply language is a more specific user preference and wins.
-            return "\n\nResponse style (from SOUL.md `style` — apply to every reply unless the user explicitly asks otherwise; if it prescribes a reply language, it overrides the default match-the-user's-language rule):\n\(s)"
+        func styleBlock(_ text: String) -> String {
+            guard !text.isEmpty else { return "" }
+            let source = selected == nil ? "SOUL.md" : "the selected Soul"
+            return "\n\nResponse style (from \(source) `style` — apply to every reply unless the user explicitly asks otherwise; if it prescribes a reply language, it overrides the default match-the-user's-language rule):\n\(text)"
         }
 
         let documents: [SoulPersonalityLibrary.Document]
-        do {
-            documents = try SoulPersonalityLibrary.load().documents(primaryBody: includePrimaryBody ? (file?.body ?? "") : "")
-        } catch {
+        if let library {
+            documents = library.promptDocuments(primaryBody: file?.body ?? "",
+                includePrimaryBody: includePrimaryBody, selection: choice)
+        } else {
             logger.warning("[Soul] Could not read personality settings; skipping personality files.")
             documents = []
         }

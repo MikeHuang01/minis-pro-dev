@@ -286,23 +286,35 @@ final class OpenAIProvider: LLMProvider {
 
     // Resolve at send time, after a draft has a real conversation identity.
     // Never fall back to a generic API key or reissue a failed tool request.
-    private func subscriptionRequest(_ request: URLRequest) async throws -> URLRequest {
+    var canPersistSubscription: (@MainActor @Sendable (String) async -> Bool)?
+    private func subscriptionRequest(_ request: URLRequest) async throws -> (URLRequest, R26Pool.Reservation?) {
         guard let instance = providerInstanceId, let data = request.httpBody else { throw R25Buddy.Failure.invalid }
         try Task.checkCancellation()
         let account: String
+        var reservation: R26Pool.Reservation?
         if let region = R26Pool.region(instance) {
-            let session = subscriptionSession?() ?? oneOffSubscriptionID
-            account = try await R26Pool.select(region, modelID: model.id, sessionID: session)
+            let current = subscriptionSession?()
+            let session = current ?? oneOffSubscriptionID
+            var persist = false
+            if let current, let check = canPersistSubscription { persist = await check(current) }
+            let pending = try await R26Pool.reserve(region, modelID: model.id, sessionID: session, persist: persist)
+            reservation = pending
+            account = pending.accountID
         } else if let id = R25Buddy.accountID(instance) {
             account = id
         } else { throw R25Buddy.Failure.missing }
-        try Task.checkCancellation()
-        var authorized = try await R25Buddy.request(accountID: account, body: data)
-        if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,
-           userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {
-            authorized.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        do {
+            try Task.checkCancellation()
+            var authorized = try await R25Buddy.request(accountID: account, body: data)
+            if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,
+               userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {
+                authorized.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            }
+            return (authorized, reservation)
+        } catch {
+            if let reservation { await R26Pool.cancel(reservation) }
+            throw error
         }
-        return authorized
     }
     /// When true, always use the Responses API format (/v1/responses) regardless of auth mode.
     /// Used by the "Responses API" provider type for third-party Responses-compatible endpoints.
@@ -784,7 +796,9 @@ final class OpenAIProvider: LLMProvider {
             stream: true
         )
 
-        if isWorkBuddy { request = try await subscriptionRequest(request) }
+        let reservation: R26Pool.Reservation?
+        if isWorkBuddy { (request, reservation) = try await subscriptionRequest(request) }
+        else { reservation = nil }
         // [R19.7 BOT-OFFICIAL] Same self-answered definition path as
         // sendMessage, exposed as the existing stream chunk enum so the Agent
         // loop receives produced text/finish/usage without any network call.
@@ -812,11 +826,15 @@ final class OpenAIProvider: LLMProvider {
             // (connect + wait for the response head). The returned byte stream
             // is consumed after the lease is released, so a long generation
             // never occupies a quota slot.
-            (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
+            let wireRequest = request
+            (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) { [request = wireRequest] in
+                try Task.checkCancellation()
+                if let reservation { try await R26Pool.commitSend(reservation) }
                 if subscription { return try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout) }
                 return try await session.compat14Bytes(for: request)
             }
         } catch {
+            if let reservation { await R26Pool.cancel(reservation) }
             session.finishTasksAndInvalidate()
             throw error
         }
@@ -1231,7 +1249,9 @@ final class OpenAIProvider: LLMProvider {
         #endif
 
         // Authorize only the fixed subscription endpoint, after diagnostics.
-        if isWorkBuddy { request = try await subscriptionRequest(request) }
+        let reservation: R26Pool.Reservation?
+        if isWorkBuddy { (request, reservation) = try await subscriptionRequest(request) }
+        else { reservation = nil }
 
         // Keep URLSession's own inactivity limit above the app's sliding
         // deadline when the instance setting exceeds its 600 s session default.
@@ -1252,10 +1272,14 @@ final class OpenAIProvider: LLMProvider {
             // streaming the body and the caller's retry/backoff happen after
             // release. Cancellation while waiting for the lease throws
             // CancellationError and is handled by the existing catch below.
-            (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) {
-                try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout)
+            let wireRequest = request
+            (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) { [request = wireRequest] in
+                try Task.checkCancellation()
+                if let reservation { try await R26Pool.commitSend(reservation) }
+                return try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout)
             }
         } catch {
+            if let reservation { await R26Pool.cancel(reservation) }
             session.finishTasksAndInvalidate()
             throw error
         }

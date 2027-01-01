@@ -1,0 +1,283 @@
+import Foundation
+
+/// A request-only checkpoint. Never rotates an upstream ID, writes a marker,
+/// changes local history, or submits a second copy of the user request.
+@MainActor
+final class R29continuity41Dispatch {
+    private weak var viewModel: AIChatViewModel?
+    private let sessionID: String
+    private let generation: UInt64
+    private let user: UUID
+    private let markerID: String?
+    private var decisions: [String: Checkpoint] = [:]
+    private var evaluated: Set<String> = []
+    private(set) var usedCheckpointOrTriedSummary = false
+
+    private struct Checkpoint {
+        let start: UUID
+        let prefix: [UUID]
+        let summary: String
+        let limit: Int
+    }
+
+    private final class CacheEntry {
+        weak var owner: AIChatViewModel?
+        var valid: Checkpoint?
+        var failedPrefix: [UUID]?
+        init(owner: AIChatViewModel) { self.owner = owner }
+    }
+
+    // Live view models only; no transcript, IDs or summary are written to disk.
+    private static let cache: NSCache<NSString, CacheEntry> = {
+        let cache = NSCache<NSString, CacheEntry>()
+        cache.countLimit = 24
+        return cache
+    }()
+
+    init?(viewModel: AIChatViewModel, freshUser: UUID) {
+        guard let sessionID = viewModel.sessionId, viewModel.r29continuity41IsOrdinary,
+              let last = viewModel.agentHistory.last, last.anchorId == freshUser,
+              last.dbMessageId != nil, Self.isUserInput(last) else { return nil }
+        self.viewModel = viewModel
+        self.sessionID = sessionID
+        self.generation = viewModel.sessionGeneration
+        self.user = freshUser
+        self.markerID = viewModel.cachedLatestMarker?.id
+    }
+
+    func messages(for entryID: String?, from source: [AgentMessage]) async throws -> [AgentMessage] {
+        try Task.checkCancellation()
+        guard let vm = viewModel, let entryID, accepts(vm),
+              let entry = ProviderConfigStore.shared.entry(for: entryID),
+              Self.isStateless(entry),
+              let limit = R25ContinuityPolicy.resolve(sessionID: sessionID, entryID: entryID,
+                                                      providerID: entry.providerInstanceId)?.userRoundLimit else { return source }
+
+        if let checkpoint = decisions[entryID], checkpoint.limit == limit {
+            return Self.applying(checkpoint, to: source, marker: vm.cachedLatestMarker) ?? source
+        }
+        guard evaluated.insert(entryID).inserted, vm.agentHistory.last?.anchorId == user,
+              vm.promptQueue.isEmpty, vm.pendingR20ToolBatch == nil,
+              !UserAskCenter.shared.hasPendingAsk(inSession: sessionID),
+              let start = Self.checkpoint(in: source, freshUser: user, limit: limit),
+              let startIndex = source.firstIndex(where: { $0.anchorId == start }) else { return source }
+
+        let prefix = source[..<startIndex]
+        let anchors = prefix.map({ $0.anchorId })
+        guard Set(anchors).count == anchors.count else { return source }
+        let key = "\(ObjectIdentifier(vm))|\(generation)|\(markerID ?? "-")|\(entryID)|\(limit)" as NSString
+        let memo: CacheEntry
+        if let found = Self.cache.object(forKey: key), found.owner === vm {
+            memo = found
+        } else {
+            memo = CacheEntry(owner: vm)
+            Self.cache.setObject(memo, forKey: key)
+        }
+
+        let marker = vm.cachedLatestMarker
+        let covered: Int
+        let previous: String?
+        if let cached = memo.valid, anchors == cached.prefix {
+            decisions[entryID] = cached
+            let result = Self.applying(cached, to: source, marker: marker)
+            if result != nil { usedCheckpointOrTriedSummary = true }
+            return result ?? source
+        } else if let cached = memo.valid, anchors.starts(with: cached.prefix) {
+            covered = cached.prefix.count
+            previous = cached.summary
+        } else if let marker {
+            guard let count = Self.coveredPrefixCount(in: prefix, history: vm.agentHistory, marker: marker) else { return source }
+            covered = count
+            previous = marker.summary
+        } else {
+            covered = 0
+            previous = nil
+        }
+
+        let summary: String
+        if covered == prefix.count, let previous {
+            summary = previous
+        } else {
+            guard !usedCheckpointOrTriedSummary, memo.failedPrefix != anchors else { return source }
+            let delta = Array(prefix.dropFirst(covered))
+            guard !delta.isEmpty, delta.allSatisfy({ $0.dbMessageId != nil }),
+                  Self.hasCompleteToolPairs(delta[...]), Self.canSummarize(delta[...]) else { return source }
+            usedCheckpointOrTriedSummary = true
+            // Claim before suspension; no second summary from a retry or group hop.
+            memo.failedPrefix = anchors
+            let owner = vm.r20SessionHandle
+            let revision = ProviderConfigStore.shared.configRevision
+            let authRevision = ProviderConfigStore.shared.authRevision
+            let before = vm.agentHistory.map({ $0.anchorId })
+            let result: String?
+            do {
+                result = try await vm.r29continuity41Summarize(prefix: delta, previousSummary: previous, actualEntryID: entryID)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                result = nil
+            }
+            try Task.checkCancellation()
+            // Sending the old request across a local session/model/policy change
+            // is unsafe whether the optional summary succeeded or failed.
+            guard accepts(vm), vm.r20SessionHandle == owner, vm.r20CanCommit(owner),
+                  vm.agentHistory.map({ $0.anchorId }) == before, vm.promptQueue.isEmpty, vm.pendingR20ToolBatch == nil,
+                  ProviderConfigStore.shared.configRevision == revision,
+                  ProviderConfigStore.shared.authRevision == authRevision else { throw CancellationError() }
+            guard let result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return source }
+            summary = result
+        }
+
+        let checkpoint = Checkpoint(start: start, prefix: anchors, summary: summary, limit: limit)
+        guard let result = Self.applying(checkpoint, to: source, marker: marker) else { return source }
+        usedCheckpointOrTriedSummary = true
+        decisions[entryID] = checkpoint
+        memo.valid = checkpoint
+        memo.failedPrefix = nil
+        return result
+    }
+
+    private func accepts(_ vm: AIChatViewModel) -> Bool {
+        vm.sessionId == sessionID && vm.sessionGeneration == generation && vm.r29continuity41IsOrdinary &&
+            vm.cachedLatestMarker?.id == markerID && !vm.pendingModelSwitch
+    }
+
+    static func isStateless(_ entry: ModelEntry) -> Bool {
+        guard let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId) else { return false }
+        return supportsHistoryWindow(instance.providerType,
+            isSessionBound: instance.isOpenCodeChannel || R25Buddy.accountID(instance.id) != nil || R26Pool.region(instance.id) != nil,
+            hasCustomRequest: !(entry.overrides.extraBodyParams?.isEmpty ?? true) || !(entry.overrides.customHeaders?.isEmpty ?? true))
+    }
+
+    private static func canSummarize(_ prefix: ArraySlice<AgentMessage>) -> Bool {
+        // The text compactor cannot losslessly represent historical image bytes.
+        !prefix.contains { row in row.parts.contains { part in
+            switch part {
+            case .imageData: return true
+            case .toolResult(_, _, _, _, let image, _, _, _, _): return image != nil
+            default: return false
+            }
+        } }
+    }
+
+    private static func coveredPrefixCount(in prefix: ArraySlice<AgentMessage>, history: [AgentMessage], marker: CompactMarker) -> Int? {
+        guard marker.version >= 2, let id = marker.lastCompactedMessageId,
+              let edge = history.lastIndex(where: { $0.dbMessageId == id }),
+              !marker.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let covered = Set(history[...edge].map({ $0.anchorId }))
+        let count = prefix.prefix(while: { covered.contains($0.anchorId) }).count
+        return count
+    }
+
+    private static func applying(_ checkpoint: Checkpoint, to source: [AgentMessage], marker: CompactMarker?) -> [AgentMessage]? {
+        guard let start = source.firstIndex(where: { $0.anchorId == checkpoint.start }),
+              source[..<start].map({ $0.anchorId }) == checkpoint.prefix else { return nil }
+        return retainingTail(in: source, from: checkpoint.start, summary: checkpoint.summary, priorSummary: marker?.summary)
+    }
+
+    static func supportsHistoryWindow(_ type: ProviderType, isSessionBound: Bool, hasCustomRequest: Bool) -> Bool {
+        // These adapters send a full `messages`, `contents`, or `input` array.
+        // Exclude known stateful channels and arbitrary request overrides that
+        // could supply their own continuation/session identifiers.
+        guard !isSessionBound, !hasCustomRequest else { return false }
+        switch type {
+        case .openAI, .openAIResponses, .openRouter, .anthropic, .gemini: return true
+        default: return false
+        }
+    }
+
+    static func isUserInput(_ message: AgentMessage) -> Bool {
+        guard message.role == .user, !message.isInterrupted, !message.parts.contains(where: {
+            if case .toolResult = $0 { return true }; return false
+        }) else { return false }
+        return message.parts.contains {
+            switch $0 {
+            case .text(let text):
+                let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !value.isEmpty && !value.hasPrefix("<context-summary>") &&
+                    !AIChatViewModel.syntheticUserTextPrefixes.contains { value.hasPrefix($0) }
+            case .imageData: return true
+            default: return false
+            }
+        }
+    }
+
+    static func checkpoint(in history: [AgentMessage], freshUser: UUID, limit: Int) -> UUID? {
+        guard R25ContinuityPolicy.countRange.contains(limit),
+              let freshIndex = history.lastIndex(where: { $0.anchorId == freshUser }),
+              isUserInput(history[freshIndex]), !history[freshIndex...].dropFirst().contains(where: {
+                  $0.role != .user || isUserInput($0)
+              }) else { return nil }
+        let inputs = history.indices.filter { isUserInput(history[$0]) }
+        guard inputs.count > limit else { return nil }
+        // Stable segments: when the configured window is full, keep up to
+        // three complete recent rounds plus the fresh input. Do not move the
+        // start every send, and never cut between a call and its result.
+        let minimum = min(4, limit)
+        let stride = max(1, limit - minimum + 1)
+        let preferred = ((inputs.count - minimum) / stride) * stride
+        let earliest = inputs.count - limit
+        guard preferred >= earliest else { return nil }
+        for offset in (earliest...preferred).reversed() {
+            let index = inputs[offset]
+            guard index > 0, index < freshIndex else { continue }
+            let previous = history[index - 1]
+            guard previous.role == .assistant, !previous.isInterrupted,
+                  previous.dbMessageId != nil, history[index].dbMessageId != nil,
+                  !previous.parts.isEmpty,
+                  !previous.parts.contains(where: { if case .toolUse = $0 { return true }; return false })
+            else { continue }
+            if hasCompleteToolPairs(history[index...]) { return history[index].anchorId }
+        }
+        return nil
+    }
+
+    static func retainingTail(in source: [AgentMessage], from anchor: UUID, summary: String,
+                              priorSummary: String? = nil) -> [AgentMessage]? {
+        guard let start = source.firstIndex(where: { $0.anchorId == anchor }), start > 0,
+              !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              isUserInput(source[start]), hasCompleteToolPairs(source[start...]) else { return nil }
+        var tail = Array(source[start...])
+        let wrapped = AIChatViewModel.compactSummaryWrappedText(summary)
+        let old = priorSummary.map { AIChatViewModel.compactSummaryWrappedText($0) }
+        if let old {
+            // If the previous summary was in the retained region, preserve all
+            // other parts while replacing just its one exact injected envelope.
+            for index in tail.indices where tail[index].role == .user {
+                tail[index].parts.removeAll { if case .text(let text) = $0 { return text == old }; return false }
+            }
+            tail.removeAll { $0.parts.isEmpty }
+        }
+        guard tail.first?.anchorId == anchor else { return nil }
+        tail[0].parts.insert(.text(wrapped), at: 0)
+        return tail
+    }
+
+    private static func hasCompleteToolPairs(_ messages: ArraySlice<AgentMessage>) -> Bool {
+        var pending: Set<String> = []
+        var used: Set<String> = []
+        for message in messages {
+            guard !message.isInterrupted else { return false }
+            for part in message.parts {
+                switch part {
+                case .toolUse(let id, _, _, _):
+                    let key = AIChatViewModel.pairingKey(id)
+                    guard message.role == .assistant, !key.isEmpty, used.insert(key).inserted else { return false }
+                    pending.insert(key)
+                case .toolResult(let id, _, _, _, _, _, _, _, _):
+                    guard message.role == .user, pending.remove(AIChatViewModel.pairingKey(id)) != nil else { return false }
+                default: break
+                }
+            }
+        }
+        return pending.isEmpty
+    }
+}
+
+extension AIChatViewModel {
+    var r29continuity41IsOrdinary: Bool {
+        !Task.isCancelled && !turnWasStopped && !isCompacting && isModelHistoryLoaded &&
+            r20CanUseGenericTools && !r20WillUsePrivateStorage && !isHelper &&
+            sessionSource != "shortcut" && remoteDeviceId == nil
+    }
+}

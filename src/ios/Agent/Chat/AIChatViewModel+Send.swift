@@ -159,6 +159,13 @@ extension AIChatViewModel {
             r20InvalidateFrozenPromptForPolicy()
         }
 
+        // Outbox compaction replay, edits, retries, callbacks and private sends
+        // must not establish another round checkpoint. Only the persisted input
+        // from this ordinary composer submission owns the first dispatch.
+        let alreadyCompactedForSend = skipCompactCheck
+        let allowsRoundCheckpoint = !alreadyCompactedForSend && (usingComposer || replayingComposer) &&
+            editingMessageIndex == nil && !reviewedAskRetryDraft && AgentCallback.parse(text) == nil
+
         // Check if context is near capacity
         if skipCompactCheck {
             skipCompactCheck = false
@@ -179,11 +186,10 @@ extension AIChatViewModel {
                    R25ContinuityPolicy.shouldCompact(
                        measuredTokens: measureOutboundContextTokens()
                            + ContextSizeMeter.calibrated(ContextSizeMeter.estimateTokens(text), ratio: contextCalibrationRatio(for: entry.model.id)),
-                       realUserRoundsAfterMarker: R25ContinuityPolicy.realUserRoundsAfterMarker(agentHistory,
-                           marker: cachedLatestMarker, limit: budget.countLimit ?? 0),
+                       realUserRoundsAfterMarker: 0,
                        estimatedModelRequestsAfterMarker: R25ContinuityPolicy.estimatedModelRequestsAfterMarker(agentHistory,
-                           marker: cachedLatestMarker, limit: budget.countLimit ?? 0),
-                       budget: budget),
+                           marker: cachedLatestMarker, limit: budget.estimatedModelRequestLimit ?? 0),
+                       budget: budget), // User rounds are handled at the actual model dispatch.
                    // Early cleanup queues the draft. If it cannot enter the ordinary
                    // outbox, let the normal direct send handle the draft instead.
                    canOpenComposerOutbox, pastedTexts.isEmpty || !text.contains("[Pasted#"),
@@ -191,9 +197,7 @@ extension AIChatViewModel {
                    AgentCallback.parse(text) == nil,
                    let gain = Self.simulatedSummaryGain(history: agentHistory, current: cachedLatestMarker,
                        warmUpDrop: warmUpDropByMarker, summaryTokens: ContextTrimPlanner.simulatedSummaryTokens),
-                   R25ContinuityPolicy.worthSummarizing(tokenGain: gain, budget: budget,
-                       rounds: R25ContinuityPolicy.realUserRoundsAfterMarker(agentHistory,
-                           marker: cachedLatestMarker, limit: max(6, budget.userRoundLimit ?? 0))) {
+                   gain > 0 {
                     pendingSendText = text
                     pendingSendAttachments = pendingAttachments
                     pendingSendIsFromComposer = true
@@ -741,9 +745,11 @@ extension AIChatViewModel {
             guard let slotLease = await self.acquireSessionSlot(sid) else { return }
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
+            let continuity = allowsRoundCheckpoint && persistedId != nil
+                ? R29continuity41Dispatch(viewModel: self, freshUser: userMessage.anchorId) : nil
             var replyCompleted = false
             do {
-                try await self.runAgentLoop()
+                try await self.runAgentLoop(continuity: continuity, alreadyCompactedForSend: alreadyCompactedForSend)
                 replyCompleted = true
             } catch is CancellationError {
                 logger.info("Agent loop cancelled")

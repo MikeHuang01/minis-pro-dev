@@ -15,6 +15,30 @@ struct DelimitedTextDocument: Sendable {
     let columnCount: Int
     let truncatedSize: Int64?
 
+    /// Keep the original file indices (including row 1 as header). Never reorder the document.
+    func previewIndices(search: String, sort: Int?, ascending: Bool) -> [Int] {
+        guard !rows.isEmpty else { return [] }
+        let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        var indices = rows.indices.dropFirst().filter { index in
+            needle.isEmpty || rows[index].contains { $0.localizedCaseInsensitiveContains(needle) }
+        }
+        if let column = sort, (0..<min(columnCount, Self.columnLimit)).contains(column) {
+            func value(_ index: Int) -> String { column < rows[index].count ? rows[index][column] : "" }
+            let numbers = indices.map { Double(value($0)) }
+            let numeric = !numbers.isEmpty && numbers.allSatisfy { $0?.isFinite == true }
+            indices.sort { left, right in
+                let lhs = value(left), rhs = value(right)
+                if numeric, let x = Double(lhs), let y = Double(rhs) {
+                    return x == y ? left < right : (ascending ? x < y : x > y)
+                }
+                let result = lhs.localizedStandardCompare(rhs)
+                if result == .orderedSame { return left < right }
+                return ascending ? result == .orderedAscending : result == .orderedDescending
+            }
+        }
+        return [0] + indices
+    }
+
     static func supports(_ url: URL) -> Bool {
         ["csv", "tsv"].contains(url.pathExtension.lowercased())
     }

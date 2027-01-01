@@ -78,6 +78,7 @@ final class R28RegionRefresh: ObservableObject {
     }
 
     func invalidate(_ accountID: String) {
+        R29CreditMeter.shared.invalidate(accountID)
         catalogs[accountID] = nil
         balances[accountID] = nil
         if isDraining { invalidated.insert(accountID) }

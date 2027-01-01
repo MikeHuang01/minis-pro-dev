@@ -213,6 +213,7 @@ struct ContextManagementView: View {
     @AppStorage(AutoCompactSetting.idleFixedKey) private var idleFixed = false
     @AppStorage(AutoCompactSetting.idlePercentKey) private var idlePercent = 0
     @AppStorage(AutoCompactSetting.idleTokenKey) private var idleTokens = 0
+    @AppStorage("agent.compaction.modelSource") private var compactionModelSource = "follow"
     @State private var model: AutoCompactSetting.Preview?
     @State private var resolved = false
     @State private var edit = ""
@@ -227,6 +228,7 @@ struct ContextManagementView: View {
     var body: some View {
         Form {
             methods
+            compactionModel
             trigger
             if selected == .seamless { idleSummary }
             preview
@@ -372,7 +374,44 @@ struct ContextManagementView: View {
     }
 
     private var idleStart: Int? {
-        model?.idleSummaryThreshold(idleFixed ? .tokens(idleCount) : .percent(AutoCompactOffer.idle.normalized(idlePercent)), waitLine: waitLine)
+        guard let model else { return nil }
+        if idleFixed || (20...80).contains(idlePercent) {
+            return model.idleSummaryThreshold(
+                idleFixed ? .tokens(idleCount) : .percent(AutoCompactOffer.idle.normalized(idlePercent)),
+                waitLine: waitLine)
+        }
+        guard model.window >= AutoCompactSetting.IdleSummaryTrigger.minimumWindow,
+              waitLine > 0 else { return nil }
+        let automatic = model.window / 100 * 75 + model.window % 100 * 75 / 100
+        let lead = model.window / 10 + (model.window.isMultiple(of: 10) ? 0 : 1)
+        let effective = min(automatic, waitLine - lead)
+        return effective >= AutoCompactSetting.IdleSummaryTrigger.minimumHeadroomTokens ? effective : nil
+    }
+
+    private var compactionModel: some View {
+        Section {
+            Picker(AppLocalized("Summary Model"), selection: $compactionModelSource) {
+                Text(AppLocalized("Follow Current Model")).tag("follow")
+                ForEach(store.config.modelGroups) { group in
+                    Text("\(AppLocalized("Group")) · \(group.name)").tag("group:\(group.id)")
+                }
+                ForEach(compactionAvailableEntries) { entry in
+                    Text(entry.model.displayName).tag("entry:\(entry.id)")
+                }
+            }.pickerStyle(.menu)
+        } header: {
+            Text(AppLocalized("Summary Model"))
+        } footer: {
+            Text(R20UIStrings.text("摘要会使用此处选中的模型或模型组，不会改变聊天模型。选中模型组时，按组内顺序回退，之后可回到当前会话模型；单独选择模型时不向无关默认组回退。对话内容会发送给所选模型提供方。", "Summaries use this model or group independently of the chat model. A selected group tries members in configured order, then may return to the current session model; a selected individual model does not fall back to unrelated default groups. Conversation content is sent to the selected provider."))
+        }
+    }
+
+    private var compactionAvailableEntries: [ModelEntry] {
+        store.config.modelEntries.filter { entry in
+            guard !entry.isHidden,
+                  let instance = store.instance(for: entry.providerInstanceId) else { return false }
+            return instance.isEnabled && instance.hasAnyCredential
+        }
     }
 
     @ViewBuilder private var idleSummary: some View {
@@ -409,13 +448,13 @@ struct ContextManagementView: View {
             } else if idleStart == nil {
                 Text(AppLocalized("Automatic background summaries are unavailable for this context window or wait line."))
             } else {
-                Text(AppLocalized("Automatic is 60% at 400k or below and 50% above 400k. It starts at least 20 percentage points before the compaction wait line. Background summaries may incur model charges."))
+                Text(AppLocalized("Automatic is 75% and starts at least 10 percentage points before the compaction wait line. Small windows below 64k skip background summaries. Background summaries may incur model charges."))
             }
         }
     }
 
     private var idleAutomaticLabel: String {
-        let value = AutoCompactSetting.IdleSummaryTrigger.automaticPercent(window: model?.window ?? 0)
+        let value = 75
         return String(format: AppLocalized("Automatic (%lld%%)"), Int64(value))
     }
 

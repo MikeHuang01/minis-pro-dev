@@ -24,6 +24,13 @@ final class R28TurnRecoveryTests: XCTestCase {
         XCTAssertFalse(R28TurnRecovery.isHistoryRejection(LLMError.cancelled))
     }
 
+    func testFreshCheckpointExcludesResumeAndGroupedFallback() {
+        XCTAssertTrue(R28TurnRecovery.isFreshNormalSession(attempts: 1, turn: 0, isResume: false, grouped: false))
+        XCTAssertFalse(R28TurnRecovery.isFreshNormalSession(attempts: 2, turn: 0, isResume: false, grouped: false))
+        XCTAssertFalse(R28TurnRecovery.isFreshNormalSession(attempts: 1, turn: 0, isResume: true, grouped: false))
+        XCTAssertFalse(R28TurnRecovery.isFreshNormalSession(attempts: 1, turn: 0, isResume: false, grouped: true))
+    }
+
     func testNeverReplayToolLoopsOrResumedAttempts() {
         for flags in 0..<64 {
             let result = R28TurnRecovery.canRecover(attempts: flags & 1 == 0 ? 1 : 2, turn: flags & 2,

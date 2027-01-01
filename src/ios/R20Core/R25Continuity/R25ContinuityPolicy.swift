@@ -172,16 +172,30 @@ enum R25ContinuityPolicy {
         return max(1, Int(floor(Double(limit) * 0.90)))
     }
 
+    /// The trigger includes the just-persisted user input. Retain up to three
+    /// complete recent turns before it and leave headroom on larger budgets.
+    static func checkpointWindow(_ limit: Int) -> (trigger: Int, retained: Int)? {
+        guard let trigger = userRoundTrigger(limit) else { return nil }
+        let retained = min(4, limit)
+        return (max(retained + 1, trigger + 1), retained)
+    }
+
+    static func shouldCompactForSize(measuredTokens: @autoclosure () -> Int,
+                                     estimatedModelRequestsAfterMarker: @autoclosure () -> Int, budget: Budget?) -> Bool {
+        guard let budget else { return false }
+        if let limit = budget.tokenLimit, Double(measuredTokens()) >= Double(limit) * triggerRatio(budget.preference) { return true }
+        if let limit = budget.estimatedModelRequestLimit, estimatedModelRequestsAfterMarker() >= limit { return true }
+        return false
+    }
+
     static func shouldCompact(measuredTokens: @autoclosure () -> Int,
                               realUserRoundsAfterMarker: @autoclosure () -> Int,
                               estimatedModelRequestsAfterMarker: @autoclosure () -> Int = 0,
                               budget: Budget?) -> Bool {
-        guard let budget else { return false }
-        if let limit = budget.tokenLimit, Double(measuredTokens()) >= Double(limit) * triggerRatio(budget.preference) { return true }
-        if let limit = budget.userRoundLimit,
-           realUserRoundsAfterMarker() >= (userRoundTrigger(limit) ?? limit) { return true }
-        if let limit = budget.estimatedModelRequestLimit, estimatedModelRequestsAfterMarker() >= limit { return true }
-        return false
+        if shouldCompactForSize(measuredTokens: measuredTokens(),
+                                estimatedModelRequestsAfterMarker: estimatedModelRequestsAfterMarker(), budget: budget) { return true }
+        guard let limit = budget?.userRoundLimit, let trigger = userRoundTrigger(limit) else { return false }
+        return realUserRoundsAfterMarker() >= trigger
     }
 
     // A relay can reject a long list of tiny messages even when its token

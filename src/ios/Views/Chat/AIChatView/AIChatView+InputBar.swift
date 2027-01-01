@@ -541,16 +541,22 @@ extension AIChatView {
     @ViewBuilder
     var sessionTelemetryBar: some View {
         if let telemetry = sessionTelemetry {
-            SessionTelemetryBar(
-                telemetry: telemetry,
-                // Same sheet the toolbar's token item opens — the strip is a
-                // second door to the detail page, never a second page.
-                onOpenDetails: { showTokenUsage = true }
-            )
-            // Rebuild, not animate, across sessions: the figures belong to one
-            // conversation, so a new session starts the strip from its own
-            // numbers rather than morphing the previous ones across.
-            .id(telemetry.sessionId)
+            if remoteDeviceId == nil, let route = R29CreditRoute.current(vm, session: telemetry.sessionId) {
+                R29CreditStrip(route: route, telemetry: telemetry, processing: vm.isProcessing) {
+                    showTokenUsage = true
+                }.id(route)
+            } else {
+                SessionTelemetryBar(
+                    telemetry: telemetry,
+                    // Same sheet the toolbar's token item opens — the strip is a
+                    // second door to the detail page, never a second page.
+                    onOpenDetails: { showTokenUsage = true }
+                )
+                // Rebuild, not animate, across sessions: the figures belong to one
+                // conversation, so a new session starts the strip from its own
+                // numbers rather than morphing the previous ones across.
+                .id(telemetry.sessionId)
+            }
         }
     }
 

@@ -228,9 +228,9 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     r.endManualHelperStart("retry-child")
     out("r.cap", AgentJobRegistry.maxChildJobsPerParent)
     out("r.queueCap", AgentJobRegistry.maxQueuedDelegationsPerParent)
-    job("A", 3)
+    job("A", 5)
     out("r.aFull", !r.canStartChildJob(parent: "A"))
-    out("r.bFree", r.canStartChildJob(parent: "B") && r.freeChildSlots(parent: "B") == 3)
+    out("r.bFree", r.canStartChildJob(parent: "B") && r.freeChildSlots(parent: "B") == 5)
     out("r.countA", r.runningChildJobCount(parent: "A"))
     // Per-parent queue cap: A fills 10, the 11th is refused; B unaffected.
     var accepted = 0
@@ -260,14 +260,14 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     for _ in 0..<50 { await Task.yield() }
     out("r.oneFreeOneStart", AIChatViewModel.started.map(\.toolUseId) == ["qa0"])
     out("r.aFullAgain", !r.canStartChildJob(parent: "A") && r.queuedCount(parent: "A") == 9)
-    // Reservations: C has 3 free; queue 5 with a start that does NOT register
-    // (still between admission and markRunning) - only 3 may start.
+    // Reservations: C has 5 free; queue 7 with a start that does NOT register
+    // (still between admission and markRunning) - only 5 may start.
     AIChatViewModel.startHook = nil
     AIChatViewModel.started = []
-    for i in 0..<5 { _ = r.enqueueDelegation(.init(parentSessionId: "C", args: [:], toolUseId: "qc\(i)")) }
+    for i in 0..<7 { _ = r.enqueueDelegation(.init(parentSessionId: "C", args: [:], toolUseId: "qc\(i)")) }
     r.drainQueuedDelegations()
     r.drainQueuedDelegations()   // a second pass in the same gap must not over-admit
-    out("r.reservedNoOverAdmit", 5 - r.queuedCount(parent: "C"))
+    out("r.reservedNoOverAdmit", 7 - r.queuedCount(parent: "C"))
     for _ in 0..<50 { await Task.yield() }
     // ...but the drain Task releases each reservation when its start returns, so
     // with nothing registered as running C is free again and the rest start.
@@ -278,12 +278,14 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     r.reserveChildStart(key: "self", parent: "D")
     r.reserveChildStart(key: "d2", parent: "D")
     r.reserveChildStart(key: "d3", parent: "D")
+    r.reserveChildStart(key: "d4", parent: "D"); r.reserveChildStart(key: "d5", parent: "D")
     out("r.selfExcluded", !r.canStartChildJob(parent: "D") && r.canStartChildJob(parent: "D", excludingReservation: "self"))
     r.releaseChildStart(key: "self"); r.releaseChildStart(key: "d2"); r.releaseChildStart(key: "d3")
-    out("r.releaseIdempotent", { r.releaseChildStart(key: "self"); return r.freeChildSlots(parent: "D") == 3 }())
+    r.releaseChildStart(key: "d4"); r.releaseChildStart(key: "d5")
+    out("r.releaseIdempotent", { r.releaseChildStart(key: "self"); return r.freeChildSlots(parent: "D") == 5 }())
     #if DEBUG
-    LoadTestLimits.childJobs = 5
-    out("r.override", AgentJobRegistry.maxChildJobsPerParent == 5 && r.canStartChildJob(parent: "A"))
+    LoadTestLimits.childJobs = 7
+    out("r.override", AgentJobRegistry.maxChildJobsPerParent == 7 && r.canStartChildJob(parent: "A"))
     LoadTestLimits.childJobs = nil
     LoadTestLimits.queuedDelegations = 12
     out("r.queueOverride", AgentJobRegistry.maxQueuedDelegationsPerParent)
@@ -374,7 +376,7 @@ for line in rout.split(separator: "\n") where line.hasPrefix("R ") {
 }
 
 print("1. Session slots: 6, sub agent runs exempt, every lease paired")
-check("shipping caps 6 sessions / 3 per parent / 10 queued per parent / 10 tools", r["ship"] == "6/3/10/10")
+check("shipping caps 6 sessions / 5 per parent / 10 queued per parent / 10 tools", r["ship"] == "6/5/10/10")
 check("SessionConcurrencyManager allows 6", r["s.max"] == "6" && r["s.sixRunning"] == "6")
 check("a sub agent run gets a lease that holds no slot, even with all 6 taken", r["s.helperHolds"] == "false" && r["s.helperNotCounted"] == "true")
 check("a 7th conversation waits", r["s.seventhSuspended"] == "true")
@@ -384,18 +386,18 @@ check("cancelled while queued: no lease, no slot leaked or double-freed", r["s.c
 check("every lease returned leaves no slot held", r["s.allReleased"] == "true")
 check("DEBUG override still reaches the session cap", r["s.override"] == "9")
 
-print("\n2. Sub agents: 3 per parent, queue 10 per parent, no head-of-line blocking")
+print("\n2. Sub agents: 5 per parent, queue 10 per parent, no head-of-line blocking")
 check("one retry per child through lookup, queue and handoff, then release on refusal",
       ["first", "secondRefused", "otherChild", "rearmed", "notWhileQueued", "notDuringHandoff", "reservationReleased"]
           .allSatisfy { r["retry." + $0] == "true" })
-check("per-parent cap 3, queue cap 10", r["r.cap"] == "3" && r["r.queueCap"] == "10")
-check("a parent with 3 running is full; another parent has all 3 free", r["r.aFull"] == "true" && r["r.bFree"] == "true" && r["r.countA"] == "3")
+check("per-parent cap 5, queue cap 10", r["r.cap"] == "5" && r["r.queueCap"] == "10")
+check("a parent with 5 running is full; another parent has all 5 free", r["r.aFull"] == "true" && r["r.bFree"] == "true" && r["r.countA"] == "5")
 check("a parent queues 10, the 11th is refused", r["r.aQueued"] == "10")
 check("another parent still queues when the first is at its queue cap", r["r.bStillQueues"] == "true")
 check("drain starts B's item behind ten of full parent A (no head-of-line block)", r["r.hol.bStarted"] == "true")
 check("…and keeps A's items waiting in order", r["r.hol.aKeptInOrder"] == "true")
 check("one slot freed starts exactly one item - the parent's oldest", r["r.oneFreeOneStart"] == "true" && r["r.aFullAgain"] == "true")
-check("reservations stop two drains in the same gap from over-admitting a parent", r["r.reservedNoOverAdmit"] == "3")
+check("reservations stop two drains in the same gap from over-admitting a parent", r["r.reservedNoOverAdmit"] == "5")
 check("reservations are released when the start returns", r["r.reservationsReleased"] == "true")
 check("a start is not counted against its own reservation", r["r.selfExcluded"] == "true")
 check("releasing a reservation twice is harmless", r["r.releaseIdempotent"] == "true")

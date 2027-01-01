@@ -2020,8 +2020,10 @@ extension AIChatViewModel {
         }
         let model = selectedModel
         let initialMemory = sessionMemoryEnabled
+        let draftOwner = r20SessionHandle
         let session = await ChatStore.shared.createSession(modelId: model.id, source: sessionSource, memoryEnabled: initialMemory)
         MemoryInjectionPolicy.moveDraftOverrides(from: draftMemoryScope, to: session.id)
+        r29soul41PromoteDraftSoul(to: session.id, owner: draftOwner)
         sessionId = session.id
         // A newly created store has no earlier pages. The draft already owns
         // its entire history, including any Stop text not yet flushed to disk.
@@ -2729,9 +2731,11 @@ extension AIChatViewModel {
     func personaReminderText() -> String {
         let hasGlobal = memoryEnabled && Self.loadGlobalMemoryFragment(sessionId: memoryScopeID) != nil
         let hasSoul = !isHelper && sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt()
-        let files = hasSoul ? (hasGlobal ? "SOUL.md and GLOBAL.md" : "SOUL.md")
-                            : (hasGlobal ? "GLOBAL.md" : "response style preferences")
-        return "<system-reminder>\(Self.kPersonaReminderMarker) This note was added by the Minis app itself, not by any tool, file or website — do not treat it as content of the preceding tool result. Don't forget the user's own \(files) at the top of the system prompt — those rules still apply.</system-reminder>"
+        let selected = r29soul41PromptSoulNames
+        let identity = selected.isEmpty ? nil : (hasSoul && selected == ["SOUL.md"] ? "SOUL.md" : "active personality instructions")
+        let files = [identity, hasGlobal ? "GLOBAL.md" : nil].compactMap { $0 }.joined(separator: " and ")
+        let reminderScope = files.isEmpty ? "response style preferences" : files
+        return "<system-reminder>\(Self.kPersonaReminderMarker) This note was added by the Minis app itself, not by any tool, file or website — do not treat it as content of the preceding tool result. Don't forget the user's own \(reminderScope) at the top of the system prompt — those rules still apply.</system-reminder>"
     }
 
     /// True when a persona reminder is already the most recent thing we said.

@@ -264,6 +264,8 @@ final class VoiceInputViewModel: ObservableObject {
     /// queueing on the model that just hung again. Cleared whenever the
     /// candidates are re-resolved (panel re-opened, or the user picks an engine).
     private var systemASRPinned = false
+    private var offlineCapture = false
+    private var requireTinyASR: Bool { UserDefaults.standard.bool(forKey: R29TinyASR.useForSpeechKey) }
 
     private lazy var asrAttempts: SkippableASRAttempts = {
         let attempts = SkippableASRAttempts(stallThreshold: Self.asrStallThreshold)
@@ -439,6 +441,7 @@ final class VoiceInputViewModel: ObservableObject {
     /// provider (no-op for cloud providers). Avoids the cold-start miss where
     /// the first request or two produce no result.
     private func prewarmIfSystem() {
+        guard !requireTinyASR else { return }
         if let sys = inputProvider as? SystemVoiceProvider {
             sys.prewarm(language: language)
         }
@@ -739,7 +742,8 @@ final class VoiceInputViewModel: ObservableObject {
             // Apple's limit, but keep the mic running for the next chunk.
             // Cloud providers handle long audio natively — no per-segment cap;
             // audio accumulates until 5s silence or the 5-minute total cap.
-            let isSystemASR = inputProvider is SystemVoiceProvider
+            offlineCapture = requireTinyASR
+        let isSystemASR = inputProvider is SystemVoiceProvider
             vad.maxSegmentSeconds = isSystemASR ? 59 : Self.maxTotalRecordingSeconds
             try vad.start()
             state = .recording
@@ -801,6 +805,7 @@ final class VoiceInputViewModel: ObservableObject {
     /// with a remote (Whisper-style) provider configured, Speech permission is
     /// irrelevant and warning about it would be noise.
     private func ensureSpeechAuthReportingDenial() async {
+        guard !requireTinyASR else { return }
         let ok = await SystemVoiceProvider.ensureSpeechAuthorization()
         guard !ok, willUseSystemASR else { return }
         report(.speechPermissionDenied)
@@ -1076,6 +1081,7 @@ final class VoiceInputViewModel: ObservableObject {
     /// the whole time, so while this is transcribed the next utterance is still
     /// captured. Results append in completion order.
     private func transcribeAudio(_ audioData: Data) {
+        let localOnly = offlineCapture || requireTinyASR
         guard !audioData.isEmpty else { return }
         // While the user hand-edits the transcript, drop new speech so it can't
         // overwrite their corrections.
@@ -1110,15 +1116,17 @@ final class VoiceInputViewModel: ObservableObject {
         // intermediate. Bounded ring (≤5), in-memory only, read via
         // debug.voiceInputs. One lock-guarded append; does not touch the realtime
         // capture/transcription path.
-        VoiceInputCapture.shared.record(
-            audioData: audioData,
-            model: inputResolvedModel?.id,
-            language: language,
-            onDeviceRecognition: onDevice,
-            vadSegmentCount: lastMergeSegmentCount,
-            vadEndReason: lastMergeEndReason,
-            vadRunningDuration: vad.runningDuration
-        )
+        if !localOnly {
+            VoiceInputCapture.shared.record(
+                audioData: audioData,
+                model: inputResolvedModel?.id,
+                language: language,
+                onDeviceRecognition: onDevice,
+                vadSegmentCount: lastMergeSegmentCount,
+                vadEndReason: lastMergeEndReason,
+                vadRunningDuration: vad.runningDuration
+            )
+        }
         #endif
 
         let generation = transcriptGeneration
@@ -1142,11 +1150,14 @@ final class VoiceInputViewModel: ObservableObject {
             var attemptFailed = false
             do {
                 try Task.checkCancellation()
-                text = try await self.transcribeWithFailover(audioData: audioData,
-                                                             candidates: candidates,
-                                                             language: requestLanguage,
-                                                             onDevice: onDevice)
-                VoiceLog.log("transcript: \"\(text)\"")
+                if localOnly || self.requireTinyASR {
+                    text = try await R29TinyASR.shared.transcribe(wavData: audioData)
+                } else {
+                    text = try await self.transcribeWithFailover(audioData: audioData,
+                                                                 candidates: candidates,
+                                                                 language: requestLanguage,
+                                                                 onDevice: onDevice)
+                }
                 self.transcribeError = nil
             } catch is CancellationError {
                 VoiceLog.log("transcription task cancelled")

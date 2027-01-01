@@ -13,7 +13,8 @@ import UIKit
 //
 // Audio sources → intents (System TTS and cloud TTS are the SAME `replyTTS`
 // source, just different engines resolved from the Voice Output group):
-//   .capture            — mic recording (.record/.measurement)            [highest]
+//   .liveCall           — full-duplex realtime voice (.playAndRecord/.voiceChat) [highest]
+//   .capture            — mic recording (.record/.measurement)
 //   .mediaAttachment    — Markdown audio attachment / auto_play playback
 //   .replyTTS           — read-replies (cloud VoiceOutputPlayer OR System AVSpeech)
 //   .backgroundKeepAlive— silent keep-alive track (background only)        [lowest]
@@ -34,6 +35,7 @@ final class AudioSessionCoordinator {
         case mediaAttachment = 2
         case capture = 3
         case commandCapture = 4
+        case liveCall = 5
     }
 
     private let logger = AppLogger(category: "AudioSession")
@@ -115,6 +117,15 @@ final class AudioSessionCoordinator {
         apply(reason: "end(\(intent))")
     }
 
+    /// Route the active full-duplex call to the built-in speaker or receiver.
+    /// AVAudioSession remains exclusively mutated on the coordinator serial queue.
+    func setLiveCallSpeaker(_ enabled: Bool) {
+        guard active.contains(.liveCall) else { return }
+        Self.sessionQueue.async {
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
+        }
+    }
+
     /// Re-assert the correct session on foreground return (the stale-category fix)
     /// and stop the background keep-alive track (not needed in foreground).
     func reassertForForeground() {
@@ -154,6 +165,8 @@ final class AudioSessionCoordinator {
         switch intent {
         case .capture, .commandCapture:
             return (.record, .measurement, [])
+        case .liveCall:
+            return (.playAndRecord, .voiceChat, [.allowBluetooth, .defaultToSpeaker])
         case .mediaAttachment:
             return (.playback, .default, [.duckOthers])
         case .replyTTS:

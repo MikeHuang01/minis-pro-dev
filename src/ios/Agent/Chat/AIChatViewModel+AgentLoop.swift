@@ -112,10 +112,12 @@ extension AIChatViewModel {
         toolFoldSeparatorSignal.send(messageId)
     }
 
-    func runAgentLoop(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil) async throws {
+    func runAgentLoop(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil,
+                      continuity: R29continuity41Dispatch? = nil, alreadyCompactedForSend: Bool = false) async throws {
         guard pendingR20ToolBatch == nil else { throw R20ToolBatchFailure.unsaved }
         do {
-            try await runAgentLoopCore(resumingAt: existingMsgIdx, committedBlocks: committedBlocks)
+            try await runAgentLoopCore(resumingAt: existingMsgIdx, committedBlocks: committedBlocks,
+                                       continuity: continuity, alreadyCompactedForSend: alreadyCompactedForSend)
             // [T-workspace-hooks] turn_end: after a completed turn, without
             // holding the loop; only output or a failure reaches the chat.
             if helperConfig == nil, let sid = sessionId, WorkspaceHooks.exists("turn_end", sessionId: sid) {
@@ -136,12 +138,13 @@ extension AIChatViewModel {
             // exactly as before.
             let text = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             noteContextOverflow(errorText: text, modelId: nil)
-            r25ConsiderLimit(text)
+            if R28TurnRecovery.canOfferLimitHint(error) { r25ConsiderLimit(text) }
             throw error
         }
     }
 
-    private func runAgentLoopCore(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil) async throws {
+    private func runAgentLoopCore(resumingAt existingMsgIdx: Int?, committedBlocks: Int?,
+                                  continuity: R29continuity41Dispatch?, alreadyCompactedForSend: Bool) async throws {
         // REPRO-DIAG(2026-05-16): bump global round counter and emit a clear
         // BEGIN/END marker so the user can grep `ROUND \d+` to slice the log
         // by attempt. A "round" = one runAgentLoop invocation, which is
@@ -1173,14 +1176,16 @@ extension AIChatViewModel {
                         lastContextTokens: dispatchInputTokens,
                         chatMessage: messages[msgIdx],
                         activeGroupId: &activeGroupId,
-                        activeEntryId: &activeEntryId
+                        activeEntryId: &activeEntryId,
+                        continuity: compactionsThisLoop == 0 ? continuity : nil
                     )
                 } catch {
-                    // No stream opened: only explicit history-size rejections can recover.
+                    // No stream opened: only explicit, input-only history-size refusals can recover.
                     guard R28TurnRecovery.isHistoryRejection(error),
                           R28TurnRecovery.canRecover(attempts: requestBudget.attempts, turn: turnCount,
                               isResume: existingMsgIdx != nil, grouped: activeGroupId != nil,
-                              alreadyCompacted: compactionsThisLoop > 0,
+                              alreadyCompacted: alreadyCompactedForSend || compactionsThisLoop > 0 ||
+                                  continuity?.usedCheckpointOrTriedSummary == true,
                               hasPendingWork: !promptQueue.isEmpty || !queuedCallbackReminderIds.isEmpty || pendingR20ToolBatch != nil),
                           let id = activeEntryId, id == prevEntryId,
                           await r28ReduceRejectedHistory(entryID: id, bubble: runMsgId, sentCount: contextHistory.count)
@@ -1494,6 +1499,7 @@ extension AIChatViewModel {
                     streamResult = result
                 }
             } catch let streamError as LLMError where streamError.isRetryable || streamError.isFallbackable {
+                if R28TurnRecovery.isUpstreamSessionRefusal(streamError) { throw streamError }
                 try Task.checkCancellation()
                 guard requestBudget.canAttempt else { throw streamError }
                 // [T-fallback-midstream-fallbackable] `isRetryable` and

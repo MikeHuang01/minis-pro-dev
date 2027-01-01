@@ -7,6 +7,77 @@
 
 import SwiftUI
 
+/// Session picker is deliberately separate from the home default picker.
+@MainActor
+struct R29soul41SessionSoulPicker: View {
+    @ObservedObject var vm: AIChatViewModel
+    @State private var catalog: SoulPersonalityLibrary?
+    @State private var showManagement = false
+
+    var body: some View {
+        let owner = vm.r20SessionHandle
+        let generation = vm.sessionGeneration
+        let scope = vm.memoryScopeID
+        let requested = vm.r29soul41RequestedSoul
+        let legacy = SoulPersonalityLibrary.legacySelectionID
+        let primary = SoulPersonalityLibrary.primary
+        let selected = (requested == nil || requested == legacy) ? legacy
+            : (catalog?.resolvedSelection(requested, fallback: R29soul41SessionSelection.defaultID) ?? primary)
+        let primaryName = SoulStore.displayName(for: SoulStore.cachedMetadata.name)
+        let legacyName = R29soul41Text("所有已启用人格", "All enabled personalities")
+        let title = selected == legacy ? legacyName
+            : (catalog?.additional.first { $0.selectionID == selected }?.displayName ?? primaryName)
+        let choose: (String) -> Void = { id in
+            vm.r29soul41SelectSoul(id, owner: owner, generation: generation, scope: scope)
+        }
+        return Menu {
+            if let catalog {
+                option(primaryName, id: primary, selected: selected, choose: choose)
+                ForEach(catalog.additional.filter { $0.enabled }) { document in
+                    option(document.displayName, id: document.selectionID, selected: selected, choose: choose)
+                }
+                option(legacyName, id: legacy, selected: selected, choose: choose)
+            }
+            Button {
+                guard vm.r29soul41CanChangeSessionSoul, vm.r20CanCommit(owner),
+                      generation == vm.sessionGeneration, scope == vm.memoryScopeID else { return }
+                showManagement = true
+            } label: {
+                Label(R29soul41Text("管理 Soul…", "Manage Souls…"), systemImage: "slider.horizontal.3")
+            }
+        } label: {
+            HStack {
+                Label(R29soul41Text("当前会话的 Soul", "Soul (current session)"), systemImage: "person.crop.circle")
+                Spacer(minLength: 8)
+                Text(title).foregroundColor(.secondary).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").font(.caption)
+            }
+        }
+        .disabled(!vm.r29soul41CanChangeSessionSoul)
+        .accessibilityValue(Text(title))
+        .task(id: owner) { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .soulMdChanged)) { _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: R29soul41SessionSelection.changed)) { _ in reload() }
+        .onChange(of: vm.r29soul41ShowsSessionSoul) { if !$0 { showManagement = false; catalog = nil } }
+        .sheet(isPresented: $showManagement) {
+            CompatNavigationStack { SoulSettingsView(onDismiss: { showManagement = false }) }
+        }
+    }
+
+    private func option(_ name: String, id: String, selected: String, choose: @escaping (String) -> Void) -> some View {
+        Button { choose(id) } label: {
+            if id == selected { Label(name, systemImage: "checkmark") }
+            else { Text(name) }
+        }
+    }
+
+    private func reload() {
+        guard vm.r29soul41ShowsSessionSoul else { catalog = nil; return }
+        catalog = try? SoulPersonalityLibrary.load()
+    }
+}
+
+@MainActor
 struct SessionMemoryView: View {
     @ObservedObject var vm: AIChatViewModel
     @AppStorage("memory.global.enabled") private var masterEnabled = true
@@ -37,12 +108,17 @@ struct SessionMemoryView: View {
         let scope: String
         let memory: Bool
         let soul: Bool
+        let requestedSoul: String?
+        let fallbackSoul: String
+        let soulBodyEnabled: Bool
         let revision: Int
     }
     @State private var snapshot: (request: FileRequest, rows: [AutoItem])?
     private var fileRequest: FileRequest {
         FileRequest(scope: vm.memoryScopeID, memory: masterEnabled && vm.memoryEnabled,
                     soul: !vm.isHelper && vm.sessionSoulEnabled && SoulPersonalityLibrary.primaryEnabledForPrompt(),
+                    requestedSoul: vm.r29soul41RequestedSoul, fallbackSoul: R29soul41SessionSelection.defaultID,
+                    soulBodyEnabled: !vm.isHelper && vm.sessionSoulEnabled,
                     revision: refreshToken)
     }
 
@@ -165,9 +241,19 @@ struct SessionMemoryView: View {
         // Keep the same rows mounted across file-only refreshes. Never show
         // another session's snapshot or a row hidden by a gate change.
         let reusable = snapshot?.request.scope == request.scope && snapshot?.request.memory == request.memory && snapshot?.request.soul == request.soul
+            && snapshot?.request.requestedSoul == request.requestedSoul && snapshot?.request.fallbackSoul == request.fallbackSoul
+            && snapshot?.request.soulBodyEnabled == request.soulBodyEnabled
         let rows = reusable ? (snapshot?.rows ?? []) : []
         return CompatNavigationStack {
             List {
+                if vm.r29soul41ShowsSessionSoul {
+                    Section {
+                        R29soul41SessionSoulPicker(vm: vm)
+                    } footer: {
+                        Text(R29soul41Text("所有 Soul 共用记忆。切换 Soul 不会改变聊天历史或记忆权限。",
+                            "All souls share memory. Changing the soul does not change chat history or memory permissions."))
+                    }
+                }
                 Section {
                     Toggle(AppLocalized("memory_session_enabled"), isOn: Binding(
                         get: { masterEnabled && vm.memoryEnabled },
@@ -260,6 +346,9 @@ struct SessionMemoryView: View {
                 refreshToken &+= 1
             }
             .onReceive(NotificationCenter.default.publisher(for: .soulMdChanged)) { _ in
+                refreshToken &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: R29soul41SessionSelection.changed)) { _ in
                 refreshToken &+= 1
             }
             .toolbar {
@@ -355,7 +444,7 @@ struct SessionMemoryView: View {
     // MARK: - Auto-injected
 
     private enum AutoKind: Sendable {
-        case soul, global, daily
+        case soul, selectedSoul, global, daily
     }
 
     private struct AutoItem: Sendable {
@@ -382,14 +471,18 @@ struct SessionMemoryView: View {
         guard !vm.isHelper else { return false }
         switch item.kind {
         case .soul: return SoulPersonalityLibrary.primaryEnabledForPrompt()
+        case .selectedSoul: return vm.r29soul41CanChangeSessionSoul
         case .global, .daily: return masterEnabled && vm.memoryEnabled && MemoryInjectionPolicy.isInjectionEnabled(item.fileName)
         }
     }
 
     private func injectionBinding(for item: AutoItem) -> Binding<Bool> {
         let scopeID = vm.memoryScopeID
+        let owner = vm.r20SessionHandle
+        let choice = vm.r29soul41RequestedSoul
         return Binding(get: { item.isEnabled }, set: { on in
             guard vm.memoryScopeID == scopeID, deviceAllows(item) else { return }
+            guard vm.r20CanCommit(owner), choice == vm.r29soul41RequestedSoul else { return }
             MemoryInjectionPolicy.setInjectionEnabled(on, fileName: item.fileName, sessionId: scopeID)
             vm.resetFrozenDynamicPrompt()
         })
@@ -411,7 +504,19 @@ struct SessionMemoryView: View {
         // no way to confirm SOUL.md was reaching the model.
         let soulURL = memDir.appendingPathComponent("SOUL.md")
         let soulEnabled = request.soul
-        if fm.fileExists(atPath: soulURL.path),
+        if let library = try? SoulPersonalityLibrary.load(),
+           let chosen = library.resolvedSelection(request.requestedSoul, fallback: request.fallbackSoul),
+           let document = library.additional.first(where: { $0.selectionID == chosen }) {
+            let hasContent = !document.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let injected = !SystemPromptBuilder.activePersonalities([document]).isEmpty && request.soulBodyEnabled
+            let lineCount = document.body.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+            let detail = !hasContent ? emptyDetail : (injected
+                ? String(format: AppLocalized("%lld lines (full)"), Int64(lineCount)) : offDetail)
+            items.append(AutoItem(fileName: MemoryInjectionPolicy.soulFileName, kind: .selectedSoul,
+                name: document.displayName, detail: detail, icon: "person.fill",
+                content: hasContent ? document.body : AppLocalized("(empty)"), fileURL: nil,
+                hasContent: hasContent, isEnabled: request.soulBodyEnabled, isInjected: injected))
+        } else if fm.fileExists(atPath: soulURL.path),
            let content = try? String(contentsOf: soulURL, encoding: .utf8),
            !content.isEmpty {
             let lineCount = content.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }

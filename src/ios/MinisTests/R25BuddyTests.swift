@@ -8,6 +8,14 @@ final class R25BuddyTests: XCTestCase {
                    refreshToken: nil, expiresAt: nil, isAPIKey: key)
     }
 
+    func testFreeTestModelRequiresExplicitZero() {
+        XCTAssertTrue(R25Buddy.isReportedFree("model · x0.00"))
+        XCTAssertTrue(R25Buddy.isReportedFree("model · ×0"))
+        XCTAssertFalse(R25Buddy.isReportedFree("model:free"))
+        XCTAssertFalse(R25Buddy.isReportedFree("model · x0.01"))
+        XCTAssertFalse(R25Buddy.isReportedFree("model · —"))
+    }
+
     func testIsolation() throws {
         let cn = fixture(.cn), global = fixture(.global)
         XCTAssertNotEqual(R25Buddy.instanceID(cn), R25Buddy.instanceID(global))
@@ -153,6 +161,8 @@ final class R25BuddyTests: XCTestCase {
                 XCTAssertEqual(request.url?.host, region == .cn ? "copilot.tencent.com" : "www.workbuddy.ai")
                 if count == 1 {
                     XCTAssertEqual(request.value(forHTTPHeaderField: "X-Product"), "SaaS")
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "X-Domain"), region == .cn ? nil : domain)
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "X-Requested-With"), region == .cn ? nil : "XMLHttpRequest")
                     if region == .cn { return (400, Data()) }
                 }
                 return (200, Data(#"{"code":0,"data":{"models":[{"id":"m"}]}}"#.utf8))
@@ -169,9 +179,27 @@ final class R25BuddyTests: XCTestCase {
                 calls += 1
                 return (422, Data())
             }
-            XCTFail("Expected a format error")
+            XCTFail("Expected a format rejection")
         } catch { XCTAssertEqual(error as? R25Buddy.Failure, .badRequest(422)) }
         XCTAssertEqual(calls, 1)
+    }
+
+    func testInternationalCatalogFormatRejectionDoesNotFallbackToCN() async {
+        for status in [400, 422] {
+            var requests = [URLRequest]()
+            do {
+                _ = try await R25Buddy.catalog(fixture(.global)) { request in
+                    requests.append(request)
+                    return (status, Data())
+                }
+                XCTFail("Expected an unavailable international catalog")
+            } catch {
+                XCTAssertEqual(error as? R25Buddy.Failure, .badRequest(status))
+            }
+            XCTAssertEqual(requests.count, 1)
+            XCTAssertEqual(requests.first?.url?.host, "www.workbuddy.ai")
+            XCTAssertEqual(requests.first?.url?.path, "/v3/config")
+        }
     }
 
     func testNetworkDiagnosticsUseCodeAndHideUnderlyingDetails() async {

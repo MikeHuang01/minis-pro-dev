@@ -317,7 +317,7 @@ extension ContentView {
                 // sync dot keeps riding it as a zero-layout overlay. On wider
                 // columns (iPad landscape, larger iPads) this is a no-op — the
                 // item was already getting its full width there.
-                Group {
+                HStack(spacing: 4) {
                     if canOpenSync {
                         Button {
                             activeToolSheet = .syncMigrationDetail
@@ -328,6 +328,7 @@ extension ContentView {
                     } else {
                         titleLabel
                     }
+                    R29soul41DefaultSoulPicker()
                 }
                 // Give UIKit a nonzero fitting width even during a foreground relayout.
                 .frame(minWidth: 64, idealWidth: 112, maxWidth: .infinity, alignment: .center)

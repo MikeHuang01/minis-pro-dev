@@ -2,8 +2,14 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
+func R29soul41Text(_ zh: String, _ en: String) -> String {
+    let fallback = ConfigReadableRenderer.currentLanguage.hasPrefix("zh") ? zh : en
+    return AppBundle.current.localizedString(forKey: en, value: fallback, table: nil)
+}
+
 /// Settings page for SOUL.md — Minis's persistent personality file.
 /// Lives between Skills and Memory in the Agent Runtime section.
+@MainActor
 struct SoulSettingsView: View {
     @State private var name: String = SoulMetadata.default.name
     /// Raw emoji value loaded from SOUL.md. Not user-editable; preserved
@@ -29,6 +35,8 @@ struct SoulSettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
     @State private var loadedFile = SoulFile(metadata: .default, body: "")
     @State private var didLoad = false
+    private let onDismiss: (() -> Void)?
+    @State private var soulEditor: R29soul41SoulEditor.Request?
     @State private var library = SoulPersonalityLibrary()
     @State private var selected: String?
     @State private var pendingSelection: String?
@@ -55,6 +63,8 @@ struct SoulSettingsView: View {
     /// Settings. Same pattern as SkillDetailView (#440 / 3a4fe546).
     @AppStorage("cloudSync.v2.enabled") private var iCloudSyncEnabled: Bool = false
 
+    init(onDismiss: (() -> Void)? = nil) { self.onDismiss = onDismiss }
+
     private static var langOptions: [(label: String, value: String)] {
         [
             (AppLocalized("Auto"), "auto"),
@@ -74,7 +84,11 @@ struct SoulSettingsView: View {
     private func requestExit() {
         pendingSelection = nil
         if isDirty { confirmDiscard = true }
-        else { presentationMode.wrappedValue.dismiss() }
+        else { dismiss() }
+    }
+
+    private func dismiss() {
+        if let onDismiss { onDismiss() } else { presentationMode.wrappedValue.dismiss() }
     }
 
     var body: some View {
@@ -93,6 +107,8 @@ struct SoulSettingsView: View {
                         }
                         .accessibilityLabel(AppLocalized("Back"))
                         .disabled(!didLoad || importing)
+                    } else if let onDismiss {
+                        Button(AppLocalized("Done"), action: onDismiss)
                     }
                 }
                 ToolbarItem(placement: .compatTopBarTrailing) {
@@ -117,16 +133,19 @@ struct SoulSettingsView: View {
                         if currentFile.metadata != loadedFile.metadata {
                             save()
                             guard !isDirty else { return }
-                            presentationMode.wrappedValue.dismiss()
+                            dismiss()
                             return
                         }
                         guard saveDraft() else { return }
-                        presentationMode.wrappedValue.dismiss()
+                        dismiss()
                     }
                 }
                 CompatAlertAction(AppLocalized("Cancel"), role: .cancel) {}
             }
             .onAppear { if !didLoad { reload() } }
+            .sheet(item: $soulEditor, onDismiss: { reload() }) { request in
+                R29soul41SoulEditor(request: request)
+            }
             .onChange(of: bodyText) { _ in scheduleDraftSave() }
             .onChange(of: shareSheetContact) { value in SoulStore.updateUserProfile { $0.shareSheetContact = value } }
             .onChange(of: userName) { value in
@@ -152,6 +171,7 @@ struct SoulSettingsView: View {
 
     private var settingsForm: some View {
         Form {
+            soulsSection
             Section {
                 previewCard
             }
@@ -472,9 +492,41 @@ struct SoulSettingsView: View {
         library.documents(primaryBody: loadedFile.body)
     }
 
+    private var soulsSection: some View {
+        Section {
+            ForEach(library.additional.filter { $0.soulID != nil }) { document in
+                Button { soulEditor = .init(document: document) } label: {
+                    HStack(spacing: 10) {
+                        SoulIconView(icon: document.identity?.icon ?? "", size: 28)
+                        Text(document.displayName).foregroundColor(.primary).lineLimit(1)
+                        Spacer()
+                        if !document.enabled {
+                            Text(R29soul41Text("已停用", "Disabled")).font(.caption).foregroundColor(.secondary)
+                        }
+                        Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .contextMenu {
+                    Button { soulEditor = .init(copy: document) } label: {
+                        Label(R29soul41Text("复制 Soul", "Duplicate Soul"), systemImage: "plus.square.on.square")
+                    }
+                }
+            }
+            Button { soulEditor = .init() } label: {
+                Label(R29soul41Text("新建 Soul", "New Soul"), systemImage: "plus")
+            }
+        } header: {
+            Text(R29soul41Text("Soul 管理", "Souls"))
+        } footer: {
+            Text(R29soul41Text("每个普通聊天都可以选择自己的 Soul。所有 Soul 共用记忆；你的姓名、称呼和头像仍在下方统一设置。",
+                "Each ordinary chat can have its own soul. All souls share memory and the user profile below."))
+        }
+        .disabled(isDirty)
+    }
+
     private var personalitySection: some View {
         Section(header: Text(localized("人格文件", "Personality Files")), footer: personalityFooter, content: {
-            ForEach(documents) { document in
+            ForEach(documents.filter { $0.soulID == nil }) { document in
                 personalityRow(document)
             }
             Button {
@@ -508,8 +560,8 @@ struct SoulSettingsView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(localized("当前注入：", "Currently included: ") + (activeNames.isEmpty
                  ? localized("无", "None") : activeNames.joined(separator: localized("、", ", "))))
-            Text(localized("所有打开开关的人格都会注入系统提示，每个用 <ops-notes> 包裹。点按文件可在上方编辑，左滑删除。原来的人格提示词已转为这里的 SOUL.md。",
-                           "Enabled personalities are included in the system prompt, each wrapped in <ops-notes>. Tap a file to edit above or swipe left to delete. Your original prompt is SOUL.md."))
+            Text(localized("选择使用所有已启用人格的聊天会注入这些文件。点按文件可在上方编辑，左滑删除。",
+                           "Chats using all enabled personalities include these files in the system prompt. Tap a file to edit above or swipe left to delete."))
             Text(localized("导入后默认关闭，请核对内容再开启。空白、重复或超限的提示词不会注入。额外人格和开关仅保存在本机。",
                            "Review imports before enabling them. Empty, duplicate or oversized prompts are skipped. Additional files and switches are local to this device."))
         }
@@ -658,6 +710,7 @@ struct SoulSettingsView: View {
     }
 
     private func refreshActiveNames() {
+        let documents = self.documents.filter { $0.soulID == nil }
         activeNames = SystemPromptBuilder.activePersonalities(documents).map(\.name)
     }
 
@@ -762,9 +815,11 @@ struct SoulSettingsView: View {
             }
         } else {
             var next = library
+            let removed = next.additional.first { $0.name == deleting }
             next.additional.removeAll { $0.name == deleting }
             next.drafts.removeValue(forKey: deleting)
             guard persist(next) else { return }
+            if let removed { R29soul41SessionSelection.forget(removed.selectionID) }
         }
         if selected == deleting { select(nil) }
         refreshActiveNames()
@@ -844,6 +899,216 @@ struct SoulSettingsView: View {
             refreshActiveNames()
             saveError = nil
         } catch { saveError = error.localizedDescription }
+    }
+}
+
+@MainActor
+private struct R29soul41SoulEditor: View {
+    typealias Document = SoulPersonalityLibrary.Document
+    struct Request: Identifiable {
+        let id = UUID()
+        var document: Document? = nil
+        var copy: Document? = nil
+    }
+    let request: Request
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var name: String
+    @State private var style: String
+    @State private var icon: String
+    @State private var prompt: String
+    @State private var enabled: Bool
+    @State private var showIconOptions = false
+    @State private var showEmojiPrompt = false
+    @State private var emojiDraft = ""
+    @State private var showPhotoPicker = false
+    @State private var photoItem: CompatPhotoItem?
+    @State private var iconError: String?
+    @State private var saveError: String?
+    @State private var showDelete = false
+
+    init(request: Request) {
+        self.request = request
+        let source = request.document ?? request.copy
+        _name = State(initialValue: request.document?.displayName ?? request.copy.map { copy in
+            String(copy.displayName.prefix(110)) + R29soul41Text("（副本）", " (Copy)")
+        } ?? "")
+        _style = State(initialValue: source?.identity?.style ?? "")
+        _icon = State(initialValue: source?.identity?.icon ?? "")
+        _prompt = State(initialValue: source?.body ?? "")
+        _enabled = State(initialValue: request.document?.enabled ?? true)
+    }
+
+    var body: some View {
+        CompatNavigationStack {
+            form
+                .navigationTitle(request.document == nil ? R29soul41Text("新建 Soul", "New Soul")
+                                 : R29soul41Text("编辑 Soul", "Edit Soul"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .compatTopBarLeading) {
+                        Button(AppLocalized("Cancel")) { presentationMode.wrappedValue.dismiss() }
+                    }
+                    ToolbarItem(placement: .compatTopBarTrailing) {
+                        Button(AppLocalized("Save")) { save() }
+                            .disabled(cleanName.isEmpty || SoulStore.isOverLimit(prompt).isOverLimit || photoItem != nil)
+                    }
+                }
+                .modifier(SoulIconEditing(icon: $icon, showEmojiPrompt: $showEmojiPrompt, emojiDraft: $emojiDraft,
+                    showPhotoPicker: $showPhotoPicker, photoItem: $photoItem, iconError: $iconError))
+                .compatAlert(R29soul41Text("删除 Soul？", "Delete Soul?"), isPresented: $showDelete,
+                    message: R29soul41Text("聊天和记忆会保留；使用此 Soul 的聊天将改用默认 Soul。",
+                        "Chats and memory stay. Chats using this soul will use the default soul.")) {
+                    CompatAlertAction(AppLocalized("Delete"), role: .destructive) { delete() }
+                    CompatAlertAction(AppLocalized("Cancel"), role: .cancel) {}
+                }
+        }
+        .compat14InteractiveDismissDisabled(true)
+    }
+
+    private var form: some View {
+        Form {
+            Section(header: Text(AppLocalized("Identity"))) {
+                iconButton
+                TextField(AppLocalized("Name"), text: $name)
+                TextField(AppLocalized("Style"), text: $style)
+                Toggle(R29soul41Text("允许在聊天中选择", "Available for chats"), isOn: $enabled)
+            }
+            Section {
+                TextEditor(text: $prompt).frame(minHeight: 180).font(.body.monospaced())
+            } header: {
+                Text(AppLocalized("Personality Prompt"))
+            } footer: {
+                Text("\(SoulStore.tokenCount(prompt)) / \(SoulStore.bodyTokenLimit) tokens")
+            }
+            if let saveError { Text(saveError).foregroundColor(.red).font(.footnote) }
+            if request.document != nil {
+                Section {
+                    Button(role: .destructive) { showDelete = true } label: {
+                        Text(R29soul41Text("删除 Soul", "Delete Soul"))
+                    }
+                }
+            }
+        }
+    }
+
+    private var iconButton: some View {
+        Button { showIconOptions = true } label: {
+            HStack {
+                SoulIconView(icon: icon, size: SoulIconImage.renderPoints)
+                Text(AppLocalized("Change icon"))
+            }
+        }
+        .compatConfirmationDialog(AppLocalized("Change icon"), isPresented: $showIconOptions) {
+            CompatAlertAction(AppLocalized("Choose Emoji…")) {
+                emojiDraft = SoulIconImage.isDataURI(icon) ? "" : icon
+                showEmojiPrompt = true
+            }
+            CompatAlertAction(AppLocalized("Choose Image…")) { showPhotoPicker = true }
+            CompatAlertAction(AppLocalized("Use Default")) { icon = "" }
+            CompatAlertAction(AppLocalized("Cancel"), role: .cancel) {}
+        }
+    }
+
+    private var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func save() {
+        do {
+            let original = try SoulPersonalityLibrary.load()
+            let name = cleanName
+            guard !name.isEmpty, name.count <= 128, name.rangeOfCharacter(from: .controlCharacters) == nil else {
+                saveError = R29soul41Text("请输入 1–128 个字符的单行名称。", "Enter a name between 1 and 128 characters on one line.")
+                return
+            }
+            guard !original.additional.contains(where: {
+                $0.name != request.document?.name && $0.displayName.caseInsensitiveCompare(name) == .orderedSame
+            }) else {
+                saveError = R29soul41Text("已有同名 Soul。", "A soul with this name already exists.")
+                return
+            }
+            var next = original
+            let id = request.document?.soulID ?? UUID()
+            let document = Document(name: request.document?.name ?? id.uuidString + ".md",
+                body: prompt, enabled: enabled, soulID: id, identity: .init(name: name, style: style, icon: icon))
+            if let editing = request.document {
+                guard let index = next.additional.firstIndex(of: editing) else { throw CocoaError(.fileWriteFileExists) }
+                next.additional[index] = document
+            } else {
+                next.additional.append(document)
+            }
+            try next.save(replacing: original)
+            presentationMode.wrappedValue.dismiss()
+        } catch { saveError = error.localizedDescription }
+    }
+
+    private func delete() {
+        guard let document = request.document else { return }
+        do {
+            let original = try SoulPersonalityLibrary.load()
+            var next = original
+            guard let index = next.additional.firstIndex(of: document) else { throw CocoaError(.fileWriteFileExists) }
+            next.additional.remove(at: index)
+            next.drafts.removeValue(forKey: document.name)
+            try next.save(replacing: original)
+            R29soul41SessionSelection.forget(document.selectionID)
+            presentationMode.wrappedValue.dismiss()
+        } catch { saveError = error.localizedDescription }
+    }
+}
+
+/// Device default for new ordinary chats; can sit next to the native home title.
+@MainActor
+struct R29soul41DefaultSoulPicker: View {
+    @State private var library: SoulPersonalityLibrary?
+    @State private var chosenID = SoulPersonalityLibrary.primary
+    @State private var showManagement = false
+
+    var body: some View {
+        Menu {
+            if let library {
+                Section(header: Text(R29soul41Text("新聊天的默认 Soul", "Soul for New Chats"))) {
+                    option(SoulStore.displayName(for: SoulStore.cachedMetadata.name), id: SoulPersonalityLibrary.primary)
+                    ForEach(library.additional.filter(\.enabled)) { document in
+                        option(document.displayName, id: document.selectionID)
+                    }
+                }
+            }
+            Button { showManagement = true } label: {
+                Label(R29soul41Text("管理 Soul…", "Manage Souls…"), systemImage: "slider.horizontal.3")
+            }
+        } label: {
+            Image(systemName: "person.crop.circle")
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text(R29soul41Text("新聊天的默认 Soul", "Soul for New Chats")))
+        .accessibilityValue(Text(chosenName))
+        .task { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .soulMdChanged)) { _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: R29soul41SessionSelection.changed)) { _ in reload() }
+        .sheet(isPresented: $showManagement) {
+            CompatNavigationStack {
+                SoulSettingsView(onDismiss: { showManagement = false })
+            }
+        }
+    }
+
+    private var chosenName: String {
+        library?.additional.first { $0.selectionID == chosenID }?.displayName
+            ?? SoulStore.displayName(for: SoulStore.cachedMetadata.name)
+    }
+
+    private func reload() {
+        let current = try? SoulPersonalityLibrary.load()
+        library = current
+        chosenID = current?.resolvedSelection(R29soul41SessionSelection.defaultID, fallback: nil)
+            ?? SoulPersonalityLibrary.primary
+    }
+
+    private func option(_ title: String, id: String) -> some View {
+        Button { R29soul41SessionSelection.setDefault(id) } label: {
+            if chosenID == id { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
     }
 }
 

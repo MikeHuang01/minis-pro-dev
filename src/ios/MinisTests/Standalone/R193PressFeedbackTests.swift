@@ -103,8 +103,8 @@ check("skill detail and chevron use native buttons; toggle remains independent",
       skillRow.components(separatedBy: "Button {").count >= 3
       && !skillRow.contains("onTapGesture")
       && skillRow.contains("PressHighlightButtonStyle(shape: RoundedRectangle(cornerRadius: 8))")
-      && skillRow.contains("Toggle(AppLocalized(\"\"), isOn:"))
-let providerSearchFooter = between(read("Views/Providers/ProviderInstanceDetailView.swift"),
+       && skillRow.contains("Toggle(AppLocalized(\"\"), isOn:"))
+let providerSearchFooter = between(read("R20UI/R29adv41ProviderSettings.swift"),
                                    "private func providerWebSearchSection(",
                                    "private func webSearchStatus(")
 check("provider web-search footer reuses the Bot 28 source wording and retains the global gate",

@@ -20,7 +20,7 @@ import SwiftUI
     }
 
     var body: some View {
-        DisclosureGroup(R20UIStrings.text("手动添加模型", "Add a model manually")) {
+        DisclosureGroup(R20UIStrings.text("添加自定义模型", "Add Custom Model")) {
             Picker(R20UIStrings.text("使用账号", "Account"), selection: $selectedID) {
                 Text(R20UIStrings.text("请选择", "Choose")).tag("")
                 ForEach(accounts.filter { R26Pool.members(region).contains($0.id) }) { account in

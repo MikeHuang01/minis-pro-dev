@@ -280,7 +280,12 @@ enum WebSearchService {
     }
 
     @MainActor static func resolvedAdapter(override: String, instance: ProviderInstance, modelId: String?) -> String {
-        WebSearchPolicy.resolvedAdapter(override: override,
+        if R26Pool.region(instance.id) != nil || R25Buddy.accountID(instance.id) != nil {
+            guard WebSearchPolicy.independentAdapters.contains(override),
+                  WebSearchSettings.provider.rawValue == override else { return "off" }
+            return override
+        }
+        return WebSearchPolicy.resolvedAdapter(override: override,
                                         providerType: instance.providerType.rawValue,
                                         customBase: instance.effectiveCustomBaseURL,
                                         credentialType: instance.credentialType.rawValue,

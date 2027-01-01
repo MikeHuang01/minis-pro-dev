@@ -463,6 +463,7 @@ struct AIChatView: View {
     @State var showSessionSkills = false
     @State var showSessionMCPs = false
     @State var showSessionMemory = false
+    @State var showLiveCall = false
     @State var showR20BurnOptions = false
     @State var r22ConfirmKeep = false
     @State var r22KeepOwner: SessionHandle?
@@ -1225,6 +1226,9 @@ struct AIChatView: View {
                 SessionModelPicker(sessionId: vm.modelSelectionSessionId, ensureSessionId: vm.modelPickerResolver())
             }
             .compatDetents([.large])
+        }
+        .sheet(isPresented: $showLiveCall) {
+            R29CallSheet(vm: cached.vm, owner: cached.vm.r20SessionHandle)
         }
         .sheet(isPresented: $showTokenUsage) {
             TokenUsageSheet(vm: cached.vm)

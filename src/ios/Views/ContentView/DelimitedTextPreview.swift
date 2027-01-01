@@ -6,6 +6,10 @@ struct DelimitedTextPreview: View {
     let url: URL
     var onPrintableText: ((String) -> Void)? = nil
     @State private var document: DelimitedTextDocument?
+    @State private var query = ""
+    @State private var sortColumn: Int?
+    @State private var ascending = true
+    @State private var visible: [Int] = []
     @State private var failed = false
     @State private var showText = false
     @State private var codec = DelimitedTextDocument.Codec.automatic
@@ -41,7 +45,28 @@ struct DelimitedTextPreview: View {
                 if showText || doc.rows.isEmpty {
                     MinisTextView(text: doc.text)
                 } else {
-                    table(doc)
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField(R20UIStrings.text("搜索预览行", "Search preview rows"), text: $query)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                                .accessibilityLabel(R20UIStrings.text("清除搜索", "Clear search"))
+                        }
+                    }.padding(8).background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal).padding(.vertical, 6)
+                    if !query.isEmpty && visible.count == 1 {
+                        Text(R20UIStrings.text("预览范围内无匹配行", "No matching rows in preview")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    table(doc).task(id: Filter(url: url, codec: codec, query: query, sort: sortColumn, ascending: ascending)) {
+                        let key = query, col = sortColumn, asc = ascending
+                        if !key.isEmpty { try? await Task.sleep(nanoseconds: 150_000_000) }
+                        guard !Task.isCancelled else { return }
+                        let indices = await Task.detached(priority: .userInitiated) {
+                            doc.previewIndices(search: key, sort: col, ascending: asc)
+                        }.value
+                        if !Task.isCancelled { visible = indices }
+                    }
                 }
             } else if failed {
                 Text(AppLocalized("Could not read file"))
@@ -53,6 +78,7 @@ struct DelimitedTextPreview: View {
         .task(id: LoadID(url: url, codec: codec)) {
             let requestedURL = url, requestedCodec = codec
             document = nil
+            query = ""; sortColumn = nil; visible = []
             failed = false
             onPrintableText?("")
             let worker = Task.detached(priority: .userInitiated) {
@@ -60,10 +86,19 @@ struct DelimitedTextPreview: View {
             }
             let loaded = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             guard !Task.isCancelled else { return }
+            visible = loaded.map { Array($0.rows.indices) } ?? []
             document = loaded
             failed = loaded == nil
             if let loaded, loaded.truncatedSize == nil { onPrintableText?(loaded.text) }
         }
+    }
+
+    private struct Filter: Equatable {
+        let url: URL
+        let codec: DelimitedTextDocument.Codec
+        let query: String
+        let sort: Int?
+        let ascending: Bool
     }
 
     private struct LoadID: Equatable {
@@ -96,12 +131,24 @@ struct DelimitedTextPreview: View {
     private func table(_ doc: DelimitedTextDocument) -> some View {
         ScrollView([.horizontal, .vertical]) {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(doc.rows.indices, id: \.self) { row in
+                ForEach(visible, id: \.self) { row in
                     HStack(spacing: 0) {
                         Text(String(row + 1)).font(.caption.monospacedDigit()).foregroundColor(.secondary)
                             .frame(width: 44, height: lineHeight).background(Color(UIColor.secondarySystemBackground))
                         ForEach(0..<min(doc.columnCount, DelimitedTextDocument.columnLimit), id: \.self) { column in
-                            cell(column < doc.rows[row].count ? doc.rows[row][column] : "")
+                            let value = column < doc.rows[row].count ? doc.rows[row][column] : ""
+                            if row == 0 {
+                                Button {
+                                    if sortColumn != column { sortColumn = column; ascending = true }
+                                    else if ascending { ascending = false }
+                                    else { sortColumn = nil; ascending = true }
+                                } label: {
+                                    cell(value).overlay(alignment: .trailing) {
+                                        Image(systemName: sortColumn == column ? (ascending ? "chevron.up" : "chevron.down") : "chevron.up.chevron.down")
+                                            .font(.caption2).foregroundStyle(.secondary).padding(.trailing, 3)
+                                    }
+                                }.buttonStyle(.plain).accessibilityHint(R20UIStrings.text("按此列排序表格", "Sort by this column"))
+                            } else { cell(value) }
                         }
                     }
                     Divider()

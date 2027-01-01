@@ -38,6 +38,7 @@ enum SettingsDestination: Hashable {
     case skillFile(id: String, path: String)
     // [T-ios-assistant-header-open-soul]
     case soul
+    case offlineRecognition
     // [T-tools-master-switch]
     case tools
     case subAgents
@@ -483,6 +484,8 @@ struct SettingsSheet: View {
             return settingsPage(SkillFileScreen(skillId: id, relativePath: path))
         case .soul:
             return settingsPage(SoulSettingsView())
+        case .offlineRecognition:
+            return settingsPage(R29TinyASRView())
         case .tools:
             return settingsPage(ToolsSettingsView())
         case .subAgents:
@@ -784,6 +787,11 @@ struct SettingsSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
+            }
+            settingsNavigationRow(.offlineRecognition, id: "settings.agent.offlineRecognition") {
+                Label { Text(R20UIStrings.text("离线语音识别", "Offline Speech Recognition")) } icon: {
+                    SettingsRowIcon(symbol: "waveform", size: 11, color: .indigo)
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
             settingsNavigationRow(.memory, id: "settings.agent.memory") {
                 Label {

@@ -58,6 +58,7 @@ struct SessionTelemetryBar: View {
     /// Opens the Session Token Usage sheet. Optional so the strip also works
     /// as a plain readout (previews, tests).
     var onOpenDetails: (() -> Void)?
+    var credits: String? = nil
 
     var body: some View {
         labelled(content)
@@ -111,7 +112,7 @@ struct SessionTelemetryBar: View {
         // readable at this floor.
         .minimumScaleFactor(0.7)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, credits == nil ? 20 : 6)
         .padding(.top, 1)
         .padding(.bottom, 5)
     }
@@ -126,7 +127,7 @@ struct SessionTelemetryBar: View {
                     if segment.separatorBefore {
                         Text(verbatim: "·")
                             .foregroundColor(ChatColors.tertiaryText.opacity(0.6))
-                            .padding(.horizontal, 2)
+                            .padding(.horizontal, credits == nil ? 2 : 0)
                             .accessibilityHidden(true)
                     }
                     if segment.id == "context", let context = telemetry.context {
@@ -197,6 +198,10 @@ struct SessionTelemetryBar: View {
                                  value: SessionTelemetry.latency(firstToken),
                                  tint: ChatColors.secondaryText, separatorBefore: true))
         }
+        if let credits {
+            parts.append(Segment(id: "credits", symbol: "creditcard", value: credits,
+                                 tint: ChatColors.secondaryText, separatorBefore: true))
+        }
         return parts
     }
 
@@ -239,6 +244,7 @@ struct SessionTelemetryBar: View {
             parts.append(String(format: AppLocalized("First token %@", comment: "VoiceOver: time to first token for the latest turn"),
                                 SessionTelemetry.latency(firstToken)))
         }
+        if let credits { parts.append(R20UIStrings.text("WorkBuddy 剩余积分 ", "WorkBuddy credits remaining ") + credits) }
         return parts.joined(separator: ", ")
     }
 }

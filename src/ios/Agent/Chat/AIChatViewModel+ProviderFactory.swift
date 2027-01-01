@@ -41,6 +41,12 @@ extension AIChatViewModel {
         noteProviderIdentity(for: entry)  // [T-provider-live-check]
         let provider = await Self.makeAgentProvider(
             for: entry,
+            canPersistSubscription: { [weak self] id in
+                guard let self, self.sessionId == id, !self.isHelper, !self.r20WillUsePrivateStorage,
+                      self.remoteDeviceId == nil, self.sessionSource != "shortcut" else { return false }
+                guard await ChatStore.shared.sessionExists(id: id) else { return false }
+                return self.sessionId == id && !self.r20WillUsePrivateStorage
+            },
             resolveSessionId: { box.value }
         )
         applyPendingThoughtSignatures(to: provider)
@@ -87,6 +93,7 @@ extension AIChatViewModel {
     /// is resolved per request rather than captured at construction.
     static func makeAgentProvider(
         for entry: ModelEntry,
+        canPersistSubscription: (@MainActor @Sendable (String) async -> Bool)? = nil,
         resolveSessionId: @escaping @Sendable () -> String?
     ) async -> AgentProvider {
         let store = ProviderConfigStore.shared
@@ -103,7 +110,10 @@ extension AIChatViewModel {
         // The channel installs a PER-REQUEST hook, so the session id is read
         // when each request is built rather than captured here.
         func wrap(_ p: OpenAIProvider) -> OpenAIProvider {
-            if R26Pool.region(instance.id) != nil { p.subscriptionSession = resolveSessionId }
+            if R26Pool.region(instance.id) != nil {
+                p.subscriptionSession = resolveSessionId
+                p.canPersistSubscription = canPersistSubscription
+            }
             if instance.isOpenCodeChannel {
                 OpenCodeChannel.attach(to: p, resolveSessionId: resolveSessionId)
             }

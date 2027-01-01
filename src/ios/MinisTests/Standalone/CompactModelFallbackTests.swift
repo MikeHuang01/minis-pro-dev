@@ -143,9 +143,11 @@ if c.isEmpty {
           c.contains("noteEffectiveEntry(entry.id)"))
     check("status line names the model actually compacting",
           c.contains("statusMsg?.content = \"Compacting with \\(entry.model.displayName)...\""))
-    check("failed entries are recorded", c.contains("Self.compactFailedEntryIds.insert(entry.id)"))
+    check("different chat view models never share exhausted entries",
+          source("Agent/Chat/AIChatViewModel.swift").contains("    var compactFailedEntryIds: Set<String>") && !c.contains("static var compactFailedEntryIds"))
+    check("failed entries are recorded", c.contains("compactFailedEntryIds.insert(entry.id)"))
     check("burn list is per-run, reset at compact start",
-          c.contains("Self.compactFailedEntryIds.removeAll()"))
+          c.contains("compactFailedEntryIds.removeAll()"))
     check("direct-entry sessions borrow the default primary group",
           c.contains("appendGroupMembers(store.defaultPrimaryGroupId)"))
     check("group walk is bounded by member count",

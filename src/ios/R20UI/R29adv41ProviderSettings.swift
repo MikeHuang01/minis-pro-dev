@@ -6,12 +6,14 @@ struct R29adv41ProviderSettings: View {
     let instanceID: String
     @ObservedObject private var store = ProviderConfigStore.shared
     @State private var editingCustomUserAgent = ""
+    @State private var originalUserAgent: String?
+    @FocusState private var userAgentFocused: Bool
     @State private var responseIdleSeconds = ResponseIdleTimeoutSetting.defaultSeconds
     @State private var responseIdleIsCustom = false
     @State private var responseIdleCustomText = ""
 
     var body: some View {
-        if let instance = store.instance(for: instanceID) {
+        if let instance = store.settingsInstance(for: instanceID) {
             if instance.supportsCustomUserAgent {
                 customUserAgentSection(instance)
             }
@@ -28,7 +30,15 @@ struct R29adv41ProviderSettings: View {
                 .font(.system(.body, design: .monospaced))
                 .compat14TextInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .onAppear { editingCustomUserAgent = instance.customUserAgent ?? "" }
+                .focused($userAgentFocused)
+                .onAppear {
+                    let value = instance.customUserAgent ?? ""
+                    originalUserAgent = value
+                    editingCustomUserAgent = value
+                }
+                .onChange(of: userAgentFocused) { focused in
+                    if !focused { saveCustomUserAgent(instance) }
+                }
                 .compat14OnSubmit { saveCustomUserAgent(instance) }
                 .onDisappear { saveCustomUserAgent(instance) }
         } header: {
@@ -114,14 +124,17 @@ struct R29adv41ProviderSettings: View {
     }
 
     private func saveCustomUserAgent(_ instance: ProviderInstance) {
-        guard let latest = store.instance(for: instance.id), latest.supportsCustomUserAgent else { return }
+        guard let latest = store.settingsInstance(for: instance.id), latest.supportsCustomUserAgent else { return }
         let current = latest.customUserAgent ?? ""
         let trimmed = editingCustomUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != current, trimmed.utf8.count <= 512,
+        guard let originalUserAgent, current == originalUserAgent, editingCustomUserAgent != originalUserAgent,
+              trimmed != current, trimmed.utf8.count <= 512,
               !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return }
         var updated = latest
         updated.customUserAgent = trimmed.isEmpty ? nil : trimmed
-        store.updateInstance(updated)
+        store.saveSettingsInstance(updated)
+        self.originalUserAgent = trimmed
+        editingCustomUserAgent = trimmed
     }
 }
 
@@ -131,14 +144,14 @@ struct R29adv41ProviderEnabledSection: View {
     @ObservedObject private var store = ProviderConfigStore.shared
 
     var body: some View {
-        if let instance = store.instance(for: instanceID) {
+        if let instance = store.settingsInstance(for: instanceID) {
             Section(header: Text(LKey("Status"))) {
                 Toggle(AppLocalized("Enabled"), isOn: Binding(
                     get: { instance.isEnabled },
                     set: { enabled in
-                        guard var latest = store.instance(for: instanceID), latest.isEnabled != enabled else { return }
+                        guard var latest = store.settingsInstance(for: instanceID), latest.isEnabled != enabled else { return }
                         latest.isEnabled = enabled
-                        store.updateInstance(latest)
+                        store.saveSettingsInstance(latest)
                     }
                 ))
             }

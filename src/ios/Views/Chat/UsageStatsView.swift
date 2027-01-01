@@ -405,9 +405,11 @@ struct UsageStatsView: View {
                                     vm.range = .all
                                 } label: {
                                     Text(LKey("Show all time"))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
                                 }
-                                .buttonStyle(SettingsRowButtonStyle())
-                                .listRowInsets(EdgeInsets())
+                                .buttonStyle(.borderless)
+                                .id(vm.range)
                             }
                         }
                     } else {
@@ -455,8 +457,7 @@ struct UsageStatsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(SettingsRowButtonStyle())
-            .listRowInsets(EdgeInsets())
+            .buttonStyle(.borderless)
             if counting.scope.sinceMs != nil {
                 Button(AppLocalized("Count all usage again")) { counting.setStart(nil) }
             }

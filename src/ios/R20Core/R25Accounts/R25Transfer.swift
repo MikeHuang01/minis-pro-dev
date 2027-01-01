@@ -118,6 +118,7 @@ enum R25Transfer {
                 auth["refreshExpiresAt"] = refreshExpires / 1_000
             }
             if let uin = account.transferUIN, R25Account.validUID(uin) { identity["uin"] = uin }
+            if let org = R25Account.organization(account.enterpriseID) { identity["enterpriseId"] = org }
             record["auth_raw"] = ["auth": auth, "account": identity]
             records.append(record)
         }
@@ -189,6 +190,9 @@ enum R25Transfer {
         var account = R25Account(region: region, uid: uid, label: exportLabel(record["nickname"] as? String) ?? "",
                                  accessToken: token, refreshToken: refresh, expiresAt: date(record["expiresAt"]), isAPIKey: false)
         account.transferDomain = domain
+        if region == .global, identifier(in: rawIdentity?["uid"]) == account.uid {
+            account.enterpriseID = R25Account.organization(identifier(in: rawIdentity?["enterpriseId"]))
+        }
         account.transferUIN = identifier(in: rawIdentity?["uin"])
         account.transferRefreshExpiresAt = date(record["refreshExpiresAt"])
         account.label = previewLabel(account)

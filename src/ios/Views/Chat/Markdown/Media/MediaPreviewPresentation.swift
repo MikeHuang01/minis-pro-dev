@@ -39,6 +39,20 @@ private extension UIView {
         return nil
     }
 
+    /// An unrelated topmost chat is never a sufficient reason to attach a
+    /// preview. Only the renderer owning this tapped message can opt in.
+    @MainActor func floatingPreviewOwner() -> AIChatViewModel? {
+        guard let vm = R30WindowRegistry.shared.visible else { return nil }
+        var node: UIView? = self
+        while let view = node {
+            if let text = view as? UITextView,
+               let renderer = (text.delegate as? SelectableMarkdownView.Coordinator)?.renderer,
+               let message = renderer.messageId, vm.messages.contains(where: { $0.id == message }) { return vm }
+            node = view.superview
+        }
+        return nil
+    }
+
     /// Walk the superview chain to find the nearest UIScrollView.
     func enclosingScrollView() -> UIScrollView? {
         var current = self.superview
@@ -121,8 +135,11 @@ final class VideoTapGesture: UITapGestureRecognizer {
         let scrollView = self.view?.enclosingScrollView()
         let savedOffset = scrollView?.contentOffset
         // Reuse the shared MinisVideoFullscreenPlayer from AIChatView.
+        let owner = view?.floatingPreviewOwner()
         let playerView = ScrollRestoringDismissWrapper(scrollView: scrollView, savedOffset: savedOffset) {
-            MinisVideoFullscreenPlayer(fileURL: url)
+            R30WindowRules.preview(.video(url), vm: owner) {
+                MinisVideoFullscreenPlayer(fileURL: url)
+            }
         }
         let hosting = UIHostingController(rootView: playerView)
         hosting.modalPresentationStyle = .overFullScreen
@@ -139,8 +156,9 @@ final class AudioTapGesture: UITapGestureRecognizer {
     @objc func handleTap() {
         guard let url = fileURL else { return }
         guard let presenter = self.view?.nearestViewController() else { return }
-        // Playback continues seamlessly — global player is shared with preview
-        let preview = MinisAudioPreviewView(fileURL: url)
+        let preview = R30WindowRules.preview(.audio(url), vm: view?.floatingPreviewOwner()) {
+            MinisAudioPreviewView(fileURL: url)
+        }
         let hosting = UIHostingController(rootView: preview)
         if let sheet = hosting.sheetPresentationController {
             sheet.detents = [.large()]

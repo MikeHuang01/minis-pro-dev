@@ -15,6 +15,7 @@ import SwiftUI
     @AppStorage("r29.call.language") private var language = "auto"
     @AppStorage("r29.call.tone") private var tone = "natural"
     @AppStorage("r29.call.pause") private var pauseWhenIdle = true
+    @AppStorage("r30.call.idleSeconds") private var idleSeconds = 120
     @AppStorage("r29.call.volume") private var volume = 0.85
     @ObservedObject private var store = ProviderConfigStore.shared
 
@@ -63,7 +64,14 @@ import SwiftUI
                             }
                             HStack { Image(systemName: "speaker.fill"); Slider(value: $volume, in: 0...1); Image(systemName: "speaker.wave.3.fill") }
                                 .accessibilityLabel(t("通话音量", "Call volume"))
-                            Toggle(t("静默两分钟后暂停", "Pause after two minutes of silence"), isOn: $pauseWhenIdle)
+                            Toggle(t("静默后自动暂停", "Pause when silent"), isOn: $pauseWhenIdle)
+                            if pauseWhenIdle {
+                                Picker(t("播报后等待", "Wait after playback"), selection: $idleSeconds) {
+                                    ForEach(R30CallIdleClock.options, id: \.self) { seconds in
+                                        Text(t("\(seconds / 60) 分钟", "\(seconds / 60) min")).tag(seconds)
+                                    }
+                                }
+                            }
                         }
                         Section {
                             if providers.isEmpty {
@@ -72,7 +80,7 @@ import SwiftUI
                             ForEach(providers, id: \.id) { item in
                                 Button {
                                     guard allowed, session == nil else { return }
-                                    session = R29LiveVoiceSession(instanceID: item.id, model: model, voice: voice, language: language, tone: tone, volume: Float(volume), pauseWhenIdle: pauseWhenIdle)
+                                    session = R29LiveVoiceSession(instanceID: item.id, model: model, voice: voice, language: language, tone: tone, volume: Float(volume), pauseWhenIdle: pauseWhenIdle, idleSeconds: idleSeconds)
                                 } label: { Label(item.label, systemImage: "phone.fill") }
                             }
                         } header: { Text(t("选择服务商并开始通话", "Select a provider to call")) } footer: {

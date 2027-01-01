@@ -20,7 +20,7 @@ import SwiftUI
     }
 
     var body: some View {
-        DisclosureGroup(R20UIStrings.text("添加自定义模型", "Add Custom Model")) {
+        DisclosureGroup {
             Picker(R20UIStrings.text("使用账号", "Account"), selection: $selectedID) {
                 Text(R20UIStrings.text("请选择", "Choose")).tag("")
                 ForEach(accounts.filter { R26Pool.members(region).contains($0.id) }) { account in
@@ -39,11 +39,16 @@ import SwiftUI
                     return
                 }
                 let model = LLMModel(id: modelID, displayName: modelID, provider: "OpenAI", modalityOverride: .textOnly)
-                ProviderConfigStore.shared.setRegionalModel(model, region: region, enabled: true)
+                guard let saved = ProviderConfigStore.shared.setRegionalModel(model, region: region, enabled: true), !saved.isHidden else {
+                    status = R20UIStrings.text("模型未能保存。", "The model could not be saved.")
+                    return
+                }
                 input = ""
                 status = R20UIStrings.text("已启用，尚未验证。可在模型详情中快速测试。", "Enabled but unverified. Run a quick test in model details.")
             }.disabled(!valid || selectedID.isEmpty)
             if let status { Text(status).font(.footnote).foregroundStyle(.secondary) }
+        } label: {
+            Text(R20UIStrings.text("添加自定义模型", "Add Custom Model")).foregroundColor(.accentColor)
         }
     }
 }

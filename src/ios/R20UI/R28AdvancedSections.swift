@@ -19,7 +19,6 @@ struct R28AdvancedSections: View {
     @State private var choice = "automatic"
     @State private var enabled = false
     @State private var configured = false
-    @State private var settings = false
     private func sync() {
         let stored = WebSearchSettings.adapterOverride(providerId: instanceID)
         choice = WebSearchPolicy.independentAdapters.contains(stored) ? stored : "automatic"
@@ -41,13 +40,9 @@ struct R28AdvancedSections: View {
                 Text("Tavily").tag("tavily")
                 Text("Brave Search").tag("brave")
                 Text("Exa").tag("exa")
-            }.pickerStyle(.menu)
-            if !configured {
-                Button(R20UIStrings.text("配置独立搜索 API", "Configure Search API")) { settings = true }
             }
         } header: { Text(AppLocalized("Web Search")) } footer: {
             Text(R20UIStrings.text("请选用与独立搜索密钥匹配的适配器。搜索不会使用 WorkBuddy 账号；总开关在可用工具中。", "Use the adapter matching your independent search key. WorkBuddy credentials are not used. The main switch is in Agent Tools."))
         }.onAppear { sync() }
-        .sheet(isPresented: $settings, onDismiss: { sync() }) { CompatNavigationStack { WebSearchSettingsView() } }
     }
 }

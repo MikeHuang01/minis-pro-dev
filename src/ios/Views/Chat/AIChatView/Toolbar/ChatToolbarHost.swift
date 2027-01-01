@@ -147,6 +147,7 @@ struct ChatToolbarKey: Equatable {
     let keepAwakeEnabled: Bool
     /// [T-always-on-now] Checkmark of the "Use Screen Saver" row.
     let screenSaverNowEnabled: Bool
+    let canStartLiveCall: Bool
 }
 
 /// [T-ios-navbar-toolbar-host] Zero-footprint host that owns the navigation
@@ -205,6 +206,7 @@ struct ChatToolbarHost<Title: View, Trailing: View>: View, Equatable {
             if lhs.key.showUltrafast != rhs.key.showUltrafast { diffs.append("showUltrafast") }
             if lhs.key.keepAwakeEnabled != rhs.key.keepAwakeEnabled { diffs.append("keepAwakeEnabled") }
             if lhs.key.screenSaverNowEnabled != rhs.key.screenSaverNowEnabled { diffs.append("screenSaverNowEnabled") }
+            if lhs.key.canStartLiveCall != rhs.key.canStartLiveCall { diffs.append("canStartLiveCall") }
             NavbarEvalStats.logger.info("[NavbarEval] host == FALSE diffs=[\(diffs.joined(separator: ","))]")
         }
         #endif
@@ -279,6 +281,8 @@ struct ChatTrailingMenu: View, Equatable {
     let keepAwakeEnabled: Bool
     /// [T-always-on-now] "Use Screen Saver" is on for this chat.
     let screenSaverNowEnabled: Bool
+    let canStartLiveCall: Bool
+    let onLiveCall: () -> Void
 
     let onNewChat: () -> Void
     let onCompact: () -> Void
@@ -320,6 +324,7 @@ struct ChatTrailingMenu: View, Equatable {
             && lhs.showUltrafast == rhs.showUltrafast
             && lhs.keepAwakeEnabled == rhs.keepAwakeEnabled
             && lhs.screenSaverNowEnabled == rhs.screenSaverNowEnabled
+            && lhs.canStartLiveCall == rhs.canStartLiveCall
     }
 
     var body: some View {
@@ -332,6 +337,11 @@ struct ChatTrailingMenu: View, Equatable {
         return Menu {
             Button { onNewChat() } label: {
                 Label(LKey("New Chat"), systemImage: CompatSymbol.resolve("square.and.pencil"))
+            }
+            if canStartLiveCall {
+                Button(action: onLiveCall) {
+                    Label(R20UIStrings.text("实时通话", "Voice call"), systemImage: "phone")
+                }
             }
             Button(action: onShare) {
                 Label(LKey("Share Chat…"), systemImage: CompatSymbol.resolve("square.and.arrow.up"))
@@ -539,6 +549,8 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     let keepAwakeEnabled: Bool
     /// [T-always-on-now] "Use Screen Saver" is on for this chat.
     let screenSaverNowEnabled: Bool
+    let canStartLiveCall: Bool
+    let onLiveCall: () -> Void
 
     let onNewChat: () -> Void
     let onCompact: () -> Void
@@ -575,6 +587,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                          showEnhancedCacheToggle: showEnhancedCacheToggle, enhancedCacheEnabled: enhancedCacheEnabled,
                          showFastModeToggle: showFastModeToggle, speedTier: speedTier, showUltrafast: showUltrafast,
                          keepAwakeEnabled: keepAwakeEnabled, screenSaverNowEnabled: screenSaverNowEnabled,
+                         canStartLiveCall: canStartLiveCall, onLiveCall: onLiveCall,
                          onNewChat: onNewChat, onCompact: onCompact, onClearChat: onClearChat,
                          onForceSync: onForceSync, onForcePull: onForcePull, onOpenTerminal: onOpenTerminal,
                          onOpenBrowser: onOpenBrowser, onBrowseFiles: onBrowseFiles, onSkills: onSkills,
@@ -601,6 +614,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
         let showUltrafast: Bool
         let keepAwakeEnabled: Bool
         let screenSaverNowEnabled: Bool
+        let canStartLiveCall: Bool
     }
 
     fileprivate var key: Key {
@@ -614,7 +628,8 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
             speedTier: speedTier,
             showUltrafast: showUltrafast,
             keepAwakeEnabled: keepAwakeEnabled,
-            screenSaverNowEnabled: screenSaverNowEnabled)
+            screenSaverNowEnabled: screenSaverNowEnabled,
+            canStartLiveCall: canStartLiveCall)
     }
 
     final class Coordinator {
@@ -686,6 +701,12 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
 
     fileprivate static func buildMenu(key: Key, coordinator: Coordinator) -> UIMenu {
         var groups: [UIMenuElement] = []
+        if key.canStartLiveCall {
+            groups.append(UIAction(title: R20UIStrings.text("实时通话", "Voice call"),
+                                   image: UIImage(systemName: "phone")) { _ in
+                coordinator.parent.onLiveCall()
+            })
+        }
 
         groups.append(UIMenu(options: .displayInline, children: [
             UIAction(title: AppLocalized("New Chat"),

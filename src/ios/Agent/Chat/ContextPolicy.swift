@@ -1322,11 +1322,28 @@ enum AutoCompactSetting {
     static let idleFixedKey = "agent.context.idle.fixed"
     static let idlePercentKey = "agent.context.idle.percent"
     static let idleTokenKey = "agent.context.idle.tokens"
+    static let rangeTokenKey = "agent.context.range.tokens"
     static let defaultTokens = 64_000
     // Previously saved exact counts remain valid; new edits start at 60k.
     static let minimumTokens = 16_000
     static let minimumNewTokens = 60_000
     static let maximumTokens = 100_000_000
+
+    /// Maximum estimated history tokens to summarize, not a trigger. Zero means
+    /// automatic. Clamp per actual session; never rewrite a larger saved value.
+    static func rangeLimit(window: Int, waitLine: Int, idleLine: Int?, tokens: Int) -> Int? {
+        guard window > 1, waitLine > 1, waitLine <= window else { return nil }
+        let ceiling = min(waitLine, idleLine ?? waitLine)
+        guard ceiling > 1 else { return nil }
+        let requested = (1_000...maximumTokens).contains(tokens) ? tokens : window / 2
+        return min(requested, ceiling - 1)
+    }
+
+    static func editedRange(thousands: String, before ceiling: Int?) -> Int? {
+        guard let k = Int(thousands), (1...maximumTokens / 1_000).contains(k),
+              k * 1_000 < (ceiling ?? Int.max) else { return nil }
+        return k * 1_000
+    }
 
     /// Idle summaries are the only compaction work that runs after a reply.
     /// Keep their headroom policy pure so Settings preview and the scheduler

@@ -1911,6 +1911,35 @@ final class ProviderConfigStore: ObservableObject {
         entry(for: ref)?.id ?? ref
     }
 
+    /// Configuration may precede the first successful catalog request. This draft
+    /// is for the settings UI only; routing still requires an actual stored instance.
+    static func regionalInstance(_ region: R25Region) -> ProviderInstance {
+        let title = region == .cn ? R20UIStrings.text("WorkBuddy 国内版", "WorkBuddy China")
+                                  : R20UIStrings.text("WorkBuddy 国际版", "WorkBuddy Global")
+        return ProviderInstance(id: R26Pool.instanceID(region), label: title, providerType: .openAI,
+            credentialType: .apiKey, customBaseURL: R25Buddy.base(region), appendV1Suffix: false)
+    }
+
+    func settingsInstance(for id: String) -> ProviderInstance? {
+        Self.settingsInstance(for: id, existing: instance(for: id))
+    }
+
+    static func settingsInstance(for id: String, existing: ProviderInstance?) -> ProviderInstance? {
+        if let existing { return existing.id == id ? existing : nil }
+        guard let region = R26Pool.region(id) else { return nil }
+        return regionalInstance(region)
+    }
+
+    /// Only called by explicit settings edits. Subscription addInstance never
+    /// seeds built-in models, starts discovery, or writes a credential.
+    func saveSettingsInstance(_ updated: ProviderInstance) {
+        if instance(for: updated.id) != nil {
+            updateInstance(updated)
+        } else if R26Pool.region(updated.id) != nil {
+            addInstance(updated)
+        }
+    }
+
     /// Add a model entry, deduplicating by providerInstanceId + baseModel.id across all entries.
     /// Returns `false` if a duplicate already exists.
     @discardableResult
@@ -1920,10 +1949,7 @@ final class ProviderConfigStore: ObservableObject {
         }) else { return false }
         if instance(for: entry.providerInstanceId) == nil,
            let accountRegion = R26Pool.region(entry.providerInstanceId) {
-            let title = accountRegion == .cn ? R20UIStrings.text("WorkBuddy 国内版", "WorkBuddy China")
-                                              : R20UIStrings.text("WorkBuddy 国际版", "WorkBuddy Global")
-            config.instances.append(ProviderInstance(id: entry.providerInstanceId, label: title, providerType: .openAI,
-                credentialType: .apiKey, customBaseURL: R25Buddy.base(accountRegion), appendV1Suffix: false))
+            config.instances.append(Self.regionalInstance(accountRegion))
         }
         let inferredModel = entry.baseModel.withInferredModality()
         // Stamp userModifiedAt — addEntry is only called when the user explicitly
@@ -1951,10 +1977,7 @@ final class ProviderConfigStore: ObservableObject {
         }
         guard enabled else { return nil }
         if instance(for: id) == nil {
-            let title = region == .cn ? R20UIStrings.text("WorkBuddy 国内版", "WorkBuddy China")
-                                      : R20UIStrings.text("WorkBuddy 国际版", "WorkBuddy Global")
-            config.instances.append(ProviderInstance(id: id, label: title, providerType: .openAI,
-                credentialType: .apiKey, customBaseURL: R25Buddy.base(region), appendV1Suffix: false))
+            config.instances.append(Self.regionalInstance(region))
         }
         let row = ModelEntry(providerInstanceId: id, model: model,
                              isCustom: false, userModifiedAt: Date())

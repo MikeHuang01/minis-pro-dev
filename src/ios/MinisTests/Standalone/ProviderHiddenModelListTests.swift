@@ -54,7 +54,10 @@ func read(_ rel: String) -> String {
 }
 let view = read("Views/Providers/ProviderInstanceDetailView.swift")
 let store = read("Providers/ProviderConfigStore.swift")
-let row = view.components(separatedBy: "private func modelEntryRow").dropFirst().first ?? ""
+let shared = read("R20UI/R30ModelRow.swift")
+let row = shared.components(separatedBy: "struct R30ModelRow:").last ?? ""
+let wiring = view.components(separatedBy: "private func modelEntryRow").dropFirst().first?.components(separatedBy: "// MARK: - Actions").first ?? ""
+check("ordinary and subscription lists use the same model controls", wiring.contains("R30ModelRow(") && read("R20UI/R25Accounts/R25AccountsView.swift").contains("R30ModelRow("))
 check("the previous detail search field and state are removed", !view.contains("modelListSearch") && !view.contains("provider-model-search"))
 check("hidden rows are omitted while collapsed and included when explicitly expanded", view.contains("if hiddenModelsExpanded {\n                ForEach(hiddenEntries)"))
 check("visibility action passes both instance and entry identity", view.contains("setModelEntryHidden(!entry.isHidden, entryId: entry.id, instanceId: entry.providerInstanceId)"))
@@ -65,17 +68,18 @@ check("row has three sibling native buttons and no custom drag/tap gesture", {
         && !row.contains("settingsRowPressFeedback")
         && !row.contains("onTapGesture")
 }())
-check("main edit action covers content and chevron with at least 44pt height", row.contains("editingModelEntry = entry") && row.contains(".frame(minHeight: 44)") && row.contains("chevron.right"))
+check("main edit action covers content and chevron with at least 44pt height", wiring.contains("editingModelEntry = entry") && row.contains("edit()") && row.contains(".frame(minHeight: 44)") && row.contains("chevron.right"))
 check("model name and ID are stacked with no extra vertical spacing", row.contains("VStack(alignment: .leading, spacing: 0)"))
 check("main content stays leading-aligned at Bot's 20pt inset", row.contains(".padding(.leading, 20)"))
 check("eye and delete controls have at least 32pt hit areas", row.components(separatedBy: ".frame(minWidth: 32, minHeight: 32)").count >= 3)
-check("context menu remains attached to the row", row.contains(".contextMenu"))
-let disclosure = view.components(separatedBy: "if !hiddenEntries.isEmpty {").last?.components(separatedBy: "if hiddenModelsExpanded {").first ?? ""
+check("context menu remains attached to the row", wiring.contains(".contextMenu"))
+let disclosure = shared.components(separatedBy: "struct R30ModelRow:").first ?? ""
+check("hidden toggle updates this provider", view.contains("R30HiddenModelsToggle(count: hiddenEntries.count, expanded: $hiddenModelsExpanded)"))
 check("hidden model row has one full-height hit target without extra Form insets",
       disclosure.contains(".padding(.horizontal, 20)") && disclosure.contains(".listRowInsets(EdgeInsets())")
-      && disclosure.contains(".frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)\n                .contentShape(Rectangle())")
+      && disclosure.contains(".frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)\n            .contentShape(Rectangle())")
       && !disclosure.contains(".padding(.vertical"))
-check("hidden entry puts a secondary eye.slash before adjacent title/count and chevron after spacer", view.contains("eye.slash") && view.contains("Hidden models (%d)") && view.contains("Spacer(minLength: 0)") && view.contains("chevron.up"))
+check("hidden entry puts a secondary eye.slash before adjacent title/count and chevron after spacer", disclosure.contains("eye.slash") && disclosure.contains("Hidden models (%d)") && disclosure.contains("Spacer(minLength: 0)") && disclosure.contains("chevron.up"))
 check("Add Custom Model is a blue full-row native button with 20pt inset", view.contains("Button(AppLocalized(\"Add Custom Model\"))") && view.contains(".foregroundColor(.accentColor)") && view.contains(".padding(.horizontal, 20)"))
 check("no global navigation notification is posted by eye toggle", !row.contains("minisSettingsNavigationResolved"))
 

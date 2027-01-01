@@ -166,6 +166,7 @@ extension ChatStore {
             R29soul41SessionSelection.removeSessions(Array(idsToNotify))
             for id in idsToNotify {
                 R26Pool.removeSessionBindings(sessionID: id)
+                R30WindowRegistry.shared.remove(sessionID: id)
                 UserDefaults.standard.removeObject(forKey: AIChatViewModel.readOnlyMemoryKey(id))
             }
         }
@@ -237,7 +238,10 @@ extension ChatStore {
             throw error
         }
         if let committedGeneration { mutationGenerations[sessionID] = committedGeneration }
-        Task { @MainActor in R26Pool.removeSessionBindings(sessionID: sessionID) }
+        Task { @MainActor in
+            R26Pool.removeSessionBindings(sessionID: sessionID)
+            R30WindowRegistry.shared.remove(sessionID: sessionID)
+        }
         if let committedGeneration { ComposerOutbox.clear(sessionID, before: committedGeneration) }
         closingMutationSessions.remove(sessionID)
         invalidateSessionListCache(sessionId: sessionID)

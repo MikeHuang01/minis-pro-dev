@@ -122,13 +122,22 @@ extension AIChatView {
                 readAloudToolbarToggle
                 Spacer()
             }
-            if !voiceInputActive, vm.editingMessageIndex == nil, !r20UsesPrivateUI,
-               remoteDeviceId == nil, !vm.isHelper, vm.inputText.isEmpty {
-                Button { inputFocused = false; showLiveCall = true } label: {
-                    Image(systemName: "phone").font(.system(size: 16, weight: .medium))
-                        .frame(width: 34, height: 34).background(Color.secondary.opacity(0.1), in: Circle())
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel(R20UIStrings.text("实时通话", "Voice call"))
+            if canStartLiveCallFromMenu {
+                Button {
+                    guard canStartLiveCallFromMenu, !showLiveCall else { return }
+                    inputFocused = false
+                    showLiveCall = true
+                } label: {
+                    Image(systemName: "phone")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(ChatColors.secondaryText)
+                        .frame(width: 34, height: 34)
+                        .background(ChatColors.inputIconBg)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(PressHighlightButtonStyle(shape: Circle()))
+                .accessibilityLabel(R20UIStrings.text("实时通话", "Voice call"))
             }
             micButtonContainer
             sendButton

@@ -214,6 +214,9 @@ struct ContextManagementView: View {
     @AppStorage(AutoCompactSetting.idlePercentKey) private var idlePercent = 0
     @AppStorage(AutoCompactSetting.idleTokenKey) private var idleTokens = 0
     @AppStorage("agent.compaction.modelSource") private var compactionModelSource = "follow"
+    @AppStorage(AutoCompactSetting.rangeTokenKey) private var rangeTokens = 0
+    @State private var rangeEdit = ""
+    @State private var editingRange = false
     @State private var model: AutoCompactSetting.Preview?
     @State private var resolved = false
     @State private var edit = ""
@@ -231,6 +234,7 @@ struct ContextManagementView: View {
             compactionModel
             trigger
             if selected == .seamless { idleSummary }
+            compactionRange
             preview
         }
         .navigationTitle(AppLocalized("Context Management"))
@@ -250,6 +254,14 @@ struct ContextManagementView: View {
             Button(AppLocalized("Save")) { if let n = validLimit { tokens = n } }
                 .disabled(validLimit == nil)
         } message: { Text(AppLocalized("Enter thousands of tokens (60–100,000). For example, 892 means 892,000 tokens.")) }
+        .alert(rangeTitle, isPresented: $editingRange) {
+            TextField("1 – 100000", text: $rangeEdit).keyboardType(.numberPad)
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(AppLocalized("Save")) { if let validRange { rangeTokens = validRange } }
+                .disabled(validRange == nil)
+        } message: {
+            Text(R20UIStrings.text("以千 Token 为单位输入，例如 32 表示 32,000。范围须低于后台开始点或压缩触发点。", "Enter thousands of tokens. For example, 32 means 32,000. Stay below the background start or compaction trigger."))
+        }
         .alert(AppLocalized("Background Start Token Count"), isPresented: $editingIdleLimit) {
             TextField("60 – 100000", text: $idleEdit).keyboardType(.numberPad)
             Button(AppLocalized("Cancel"), role: .cancel) {}
@@ -380,29 +392,120 @@ struct ContextManagementView: View {
             waitLine: waitLine)
     }
 
+    private let followTitle = R20UIStrings.text("跟随当前会话模型或模型组", "Follow Session Model or Group")
+    private let rangeTitle = R20UIStrings.text("压缩范围", "Compaction Range")
+
     private var compactionModel: some View {
-        Section {
-            Picker(AppLocalized("Summary Model"), selection: $compactionModelSource) {
-                Text(AppLocalized("Follow Current Model")).tag("follow")
-                ForEach(store.config.modelGroups) { group in
-                    Text("\(AppLocalized("Group")) · \(group.name)").tag("group:\(group.id)")
+        let choices = compactionProviders
+        let groups = store.conversationModelGroups
+        return Section {
+            Menu {
+                compactionChoice(followTitle, source: "follow")
+                if !groups.isEmpty {
+                    Menu(R20UIStrings.text("模型组", "Model Groups")) {
+                        ForEach(groups) { group in
+                            compactionChoice(group.name, source: "group:\(group.id)")
+                        }
+                    }
                 }
-                ForEach(compactionAvailableEntries) { entry in
-                    Text(entry.model.displayName).tag("entry:\(entry.id)")
+                ForEach(choices) { provider in
+                    Menu(provider.title) {
+                        ForEach(provider.entries) { entry in
+                            compactionChoice(entry.model.displayName, source: "entry:\(entry.id)")
+                        }
+                    }
                 }
-            }.pickerStyle(.menu)
-        } header: {
-            Text(AppLocalized("Summary Model"))
+            } label: {
+                LabeledContent(R20UIStrings.text("压缩模型", "Compaction Model")) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: selectedSourceLabel).multilineTextAlignment(.trailing)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption)
+                    }.foregroundColor(.secondary)
+                }.foregroundColor(.primary)
+            }
         } footer: {
-            Text(R20UIStrings.text("摘要会使用此处选中的模型或模型组，不会改变聊天模型。选中模型组时，按组内顺序回退，之后可回到当前会话模型；单独选择模型时不向无关默认组回退。对话内容会发送给所选模型提供方。", "Summaries use this model or group independently of the chat model. A selected group tries members in configured order, then may return to the current session model; a selected individual model does not fall back to unrelated default groups. Conversation content is sent to the selected provider."))
+            Text(R20UIStrings.text("压缩模型将较早的对话整理为摘要。选择独立模型或模型组后，待摘要内容只会发给所选模型的服务商或组内服务商，不会改换聊天模型。", "The compaction model summarizes earlier messages. An explicit choice sends this content only to the selected model or group members and does not change the chat model."))
         }
     }
 
-    private var compactionAvailableEntries: [ModelEntry] {
-        store.config.modelEntries.filter { entry in
-            guard !entry.isHidden,
-                  let instance = store.instance(for: entry.providerInstanceId) else { return false }
-            return instance.isEnabled && instance.hasAnyCredential
+    private func compactionChoice(_ label: String, source: String) -> some View {
+        Button { compactionModelSource = source } label: {
+            if compactionModelSource == source { Label(label, systemImage: "checkmark") }
+            else { Text(verbatim: label) }
+        }
+    }
+
+    private var selectedSourceLabel: String {
+        if compactionModelSource == "follow" { return followTitle }
+        if compactionModelSource.hasPrefix("group:"),
+           let group = store.group(for: String(compactionModelSource.dropFirst(6))) {
+            return R20UIStrings.text("模型组", "Group") + " · " + group.name
+        }
+        if compactionModelSource.hasPrefix("entry:"),
+           let entry = store.entry(for: String(compactionModelSource.dropFirst(6))),
+           let instance = store.instance(for: entry.providerInstanceId), instance.isEnabled,
+            (R26Pool.region(instance.id) != nil || instance.hasAnyCredential), !entry.isHidden, !entry.isUnavailableFromProvider {
+            return instance.label + " · " + entry.model.displayName
+        }
+        return R20UIStrings.text("原选择不可用", "Selection Unavailable")
+    }
+
+    private struct CompactionProvider: Identifiable {
+        let id: String
+        let title: String
+        let entries: [ModelEntry]
+    }
+
+    private var compactionProviders: [CompactionProvider] {
+        var seen = Set<String>()
+        let available = store.config.modelEntries.filter {
+            !$0.isHidden && !$0.isUnavailableFromProvider && seen.insert($0.id).inserted
+        }
+        let grouped = Dictionary(grouping: available, by: \.providerInstanceId)
+        return store.instances.compactMap { instance in
+            guard instance.isEnabled, let entries = grouped[instance.id],
+                  R26Pool.region(instance.id) != nil || instance.hasAnyCredential else { return nil }
+            return CompactionProvider(id: instance.id, title: instance.label,
+                                      entries: ProviderConfigStore.sortedByReleaseRank(entries))
+        }
+    }
+
+    private var rangeCeiling: Int? {
+        if selected == .seamless, let idleStart { return idleStart }
+        return waitLine > 0 ? waitLine : nil
+    }
+
+    private var validRange: Int? {
+        AutoCompactSetting.editedRange(thousands: rangeEdit, before: rangeCeiling)
+    }
+
+    private var effectiveRange: Int? {
+        AutoCompactSetting.rangeLimit(window: model?.window ?? 0, waitLine: waitLine,
+                                      idleLine: selected == .seamless ? idleStart : nil, tokens: rangeTokens)
+    }
+
+    private var compactionRange: some View {
+        Section {
+            Picker(rangeTitle, selection: Binding(get: { rangeTokens > 0 }, set: { isFixed in
+                if isFixed {
+                    rangeEdit = String(max(1, (effectiveRange ?? 32_000) / 1_000))
+                    editingRange = true
+                } else { rangeTokens = 0 }
+            })) {
+                Text(requestPercent(0, automatic: 50)).tag(false)
+                Text(AppLocalized("Fixed Token Count")).tag(true)
+            }.pickerStyle(.segmented)
+            if rangeTokens > 0 {
+                Button {
+                    rangeEdit = String(rangeTokens / 1_000)
+                    editingRange = true
+                } label: {
+                    LabeledContent(rangeTitle, value: AutoCompactSetting.tokenLabel(rangeTokens))
+                        .foregroundColor(.primary)
+                }
+            }
+        } header: { Text(rangeTitle) } footer: {
+            Text(R20UIStrings.text("自动压缩从最早的消息开始，默认最多取上下文窗口的 50%。超出范围的一整轮保留原文。实际范围会限制在后台开始点或触发点以下，不影响手动指定的压缩位置。", "Automatic compaction starts with the oldest messages, up to 50% of the context window by default. A turn that does not fit stays intact. The range stays below the background start or trigger and does not override manual anchors."))
         }
     }
 
@@ -468,6 +571,8 @@ struct ContextManagementView: View {
                              effective: idleStart.map { triggerDescription($0, window) }
                                  ?? (window > 0 ? AppLocalized("Automatic background summaries are unavailable for this context window or wait line.") : "—"))
             }
+            thresholdRow(rangeTitle, request: rangeTokens > 0 ? AutoCompactSetting.tokenLabel(rangeTokens) : requestPercent(0, automatic: 50),
+                         effective: triggerDescription(effectiveRange ?? 0, window))
         } header: { Text(AppLocalized("Default Model")) } footer: {
             if resolved && model == nil {
                 Text(AppLocalized("No default model available"))

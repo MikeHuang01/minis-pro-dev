@@ -351,8 +351,17 @@ extension AIChatViewModel {
     @discardableResult
     func r20BurnNow() async -> Bool {
         guard !r22KeepingChat, !r21PurgeInProgress, r20Domain == .ephemeral, let store = r20EphemeralStore else { return false }
-        let handle = r20SessionHandle
-        guard handle.isEphemeral else { return false }
+        // The first attempt revokes the write epoch even if physical removal
+        // fails. A retry must use the original handle, never the new epoch.
+        let current = r20SessionHandle
+        let handle: SessionHandle
+        if let record = r20BurnRecord, record.state == .closing {
+            handle = record.handle
+        } else {
+            // Clear may have advanced the live epoch since the last turn.
+            handle = current
+        }
+        guard handle.isEphemeral, handle.id == current.id else { return false }
         r21PurgeInProgress = true
         r22ForgetPrivateMemory(handle.id)
         ProviderConfigStore.shared.forgetPrivateRoute(handle.id)
@@ -361,10 +370,15 @@ extension AIChatViewModel {
         let started = ProcessInfo.processInfo.systemUptime
         r20DeadlineWatcher?.cancel()
         r20DeadlineWatcher = nil
-        if r20BurnRecord?.handle == handle { r20BurnRecord?.state = .closing }
+        if r20BurnRecord?.rootID == handle.id {
+            r20BurnRecord?.handle = handle
+            r20BurnRecord?.state = .closing
+        }
         r20BurnDeadline = nil
         r20PolicyNotice = AppLocalized("This conversation is being deleted from this device.")
-        let next = SessionGenerationStore.shared.advance(domain: .ephemeral, id: handle.id)
+        if handle == current {
+            SessionGenerationStore.shared.advance(domain: .ephemeral, id: handle.id)
+        }
         NotificationCenter.default.post(name: .r24PrivateLineChanged, object: handle.id)
         resetStreamingDisplayState(reason: "burn", sessionHandle: handle)
         idleSummaryTask?.cancel()
@@ -396,7 +410,11 @@ extension AIChatViewModel {
                     DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { c.resume() }
                 }
             }
-            guard self.sessionId == handle.id || self.sessionId == nil else { return false }
+            // Other windows must learn of success even if this VM switched
+            // while waiting for storage or the burn cover. Never reset a new draft.
+            defer { NotificationCenter.default.post(name: .r20EphemeralSessionDidPurge, object: handle.id) }
+            guard r20Domain == .ephemeral, r20EphemeralStore === store,
+                  r20SessionHandle.id == handle.id else { return true }
             r20BurnEnabled = false
             r20BurnRecord = nil
             r20BurnDeadline = nil
@@ -405,10 +423,7 @@ extension AIChatViewModel {
             if self.sessionId == handle.id { self.sessionId = nil }
             self.r20ResetVolatilePresentation()
             r20DraftIdentity = UUID().uuidString.lowercased()
-            self.r20BurnEnabled = false
-            _ = next
             r20InvalidateFrozenPromptForPolicy()
-            NotificationCenter.default.post(name: .r20EphemeralSessionDidPurge, object: handle.id)
             return true
         } catch {
             r20PolicyNotice = AppLocalized("Could not delete all local files yet. Access stays closed and cleanup will retry.")
@@ -487,6 +502,23 @@ extension AIChatViewModel {
             r20ScheduleBurnReminder(record: self.r20BurnRecord)
         } catch {
             await r20PurgeEphemeralIfNeeded()
+        }
+    }
+}
+
+extension R20SweepReport {
+    /// Only completed removals dismiss a conversation. A denied deadline may
+    /// still have a pending journal, so revoke its route but do not signal success.
+    @MainActor func applyPrivateCleanup() {
+        for id in Set(deniedExpired + finalized) {
+            ProviderConfigStore.shared.forgetPrivateRoute(id)
+        }
+        for id in Set(finalized) {
+            let identifier = "r21.burn." + id
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            NotificationCenter.default.post(name: .r20EphemeralSessionDidPurge, object: id)
         }
     }
 }

@@ -16,7 +16,14 @@ import UIKit
 struct MinisAudioPreviewView: View {
     let fileURL: URL
     @Environment(\.presentationMode) private var presentationMode
-    @ObservedObject private var player = GlobalAudioPlayer.shared
+    @ObservedObject private var player: GlobalAudioPlayer
+    private let minimize: (() -> Void)?
+
+    @MainActor init(fileURL: URL, scopedPlayer: GlobalAudioPlayer? = nil, minimize: (() -> Void)? = nil) {
+        self.fileURL = fileURL
+        self.player = scopedPlayer ?? .shared
+        self.minimize = minimize
+    }
     @State private var showShareSheet = false
     @State private var showSavePicker = false
     @State private var artworkImage: UIImage? = nil
@@ -296,6 +303,7 @@ struct MinisAudioPreviewView: View {
             Spacer()
 
             Button {
+                if let minimize { minimize(); return }
                 player.activatePiP()
                 presentationMode.wrappedValue.dismiss()
             } label: {

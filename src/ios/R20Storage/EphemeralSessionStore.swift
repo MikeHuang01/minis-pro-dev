@@ -78,6 +78,7 @@ actor R20EphemeralStore {
     /// before access and sweep discovers pending work across launches.
     private var closedRootIDs = Set<String>()
     private var pendingFinalization: [String: R20CleanupEntry] = [:]
+    private var cleanupFlights: [String: (lifecycle: SessionHandle, task: Task<R20CleanupEntry, Error>)] = [:]
     private var purgedLifecycleGenerations: [String: UInt64] = [:]
     private var retiredWriteGenerations: [String: UInt64] = [:]
     private var provisionalWriteHandle: SessionHandle?
@@ -159,6 +160,14 @@ actor R20EphemeralStore {
     }
 
     private func createAndInstallLease(requestedID id: String, durationSeconds: TimeInterval, at time: Date) async throws -> R20EphemeralLease {
+        // Expiry can be detected by storage before the VM’s deadline watcher
+        // fires. Keep that watcher valid, but never reissue a retired epoch.
+        if let retired = retiredWriteGenerations[id], purgedLifecycleGenerations[id] != nil,
+           SessionGenerationStore.shared.current(domain: .ephemeral, id: id).generation <= retired {
+            guard SessionGenerationStore.shared.advance(domain: .ephemeral, id: id).generation > retired else {
+                throw R20StorageError.generationStale
+            }
+        }
         let rootLease = try await authority.prepareNewSession(requestedID: id, durationSeconds: durationSeconds, at: time)
         return try await installLease(rootLease, id: id, at: time)
     }
@@ -253,7 +262,7 @@ actor R20EphemeralStore {
         let lifecycleHandle = SessionHandle(domain: .ephemeral, id: handle.id, generation: root.lifecycleGeneration)
         guard SessionGenerationStore.shared.isCurrent(root.writeHandle) else { throw R20StorageError.generationStale }
         if let deadline = root.record.expiresAt, time >= deadline {
-            try await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: .expired, at: time, handleError: true)
+            try await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: .expired, at: time)
             throw R20StorageError.expired
         }
         do {
@@ -271,7 +280,7 @@ actor R20EphemeralStore {
             return root.lease
         } catch let error as R20StorageError {
             if error == .expired {
-                try? await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: .expired, at: time, handleError: false)
+                try? await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: .expired, at: time)
             }
             throw error
         } catch {
@@ -419,7 +428,7 @@ actor R20EphemeralStore {
               SessionGenerationStore.shared.isCurrent(handle),
               handle.id == root.writeHandle.id else { throw R20StorageError.generationStale }
         guard let deadline = root.record.expiresAt, time < deadline else {
-            _ = try? await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: .expired, at: time, handleError: false)
+            _ = try? await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: .expired, at: time)
             throw R20StorageError.expired
         }
         let lifecycle = SessionHandle(domain: .ephemeral, id: handle.id, generation: root.lifecycleGeneration)
@@ -706,81 +715,81 @@ actor R20EphemeralStore {
         guard handle.domain == .ephemeral else { throw R20StorageError.invalidArgument("wrong domain for private store") }
         let time = suppliedNow ?? now()
         if let root = active[handle.id] {
-            guard !root.closing else { throw R20StorageError.sessionClosed }
             guard handle == root.writeHandle else { throw R20StorageError.generationStale }
-            return try await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: reason, at: time, handleError: true)
+            return try await requestDeletionInternal(rootID: handle.id, lifecycleGeneration: root.lifecycleGeneration, reason: reason, at: time)
         }
-        if let retired = retiredWriteGenerations[handle.id], retired >= handle.generation {
-            var ticket = pendingFinalization[handle.id]
-            if ticket == nil {
-                ticket = (try? await authority.pendingCleanup())?.first(where: { $0.rootID == handle.id })
-            }
-            if let ticket { return ticket }
-        }
-        if let ticket = pendingFinalization[handle.id], ticket.generation == handle.generation || ticket.generation == handle.generation - 1 {
-            return ticket
-        }
-        if purgedLifecycleGenerations[handle.id].map({ $0 >= handle.generation }) == true {
-            return R20CleanupEntry(rootID: handle.id, generation: handle.generation, reason: reason, enqueuedAt: time)
-        }
-        throw R20StorageError.generationStale
+        // A pending ticket is not evidence of a completed removal. Only an
+        // already purged, matching write epoch is an idempotent success.
+        guard let generation = purgedLifecycleGenerations[handle.id],
+              pendingFinalization[handle.id] == nil, !closedRootIDs.contains(handle.id), creating[handle.id] == nil,
+              retiredWriteGenerations[handle.id] == handle.generation else { throw R20StorageError.generationStale }
+        return R20CleanupEntry(rootID: handle.id, generation: generation, reason: reason, enqueuedAt: time)
     }
 
     @discardableResult
-    private func requestDeletionInternal(rootID: String, lifecycleGeneration: UInt64, reason: R20CleanupReason, at time: Date, handleError: Bool) async throws -> R20CleanupEntry {
-        guard var root = active[rootID], root.lifecycleGeneration == lifecycleGeneration else {
-            if let ticket = pendingFinalization[rootID], ticket.generation == lifecycleGeneration { return ticket }
-            if active[rootID] != nil { throw R20StorageError.generationStale }
-            return R20CleanupEntry(rootID: rootID, generation: lifecycleGeneration, reason: reason, enqueuedAt: time)
+    private func requestDeletionInternal(rootID: String, lifecycleGeneration: UInt64, reason: R20CleanupReason, at time: Date) async throws -> R20CleanupEntry {
+        try await reclaim(R20CleanupEntry(rootID: rootID, generation: lifecycleGeneration, reason: reason, enqueuedAt: time), at: time)
+    }
+
+    /// Manual deletion, expiry and sweep join one operation per incarnation.
+    /// Install the fence before yielding; a cancelled presenter must not cancel cleanup.
+    private func reclaim(_ entry: R20CleanupEntry, at time: Date) async throws -> R20CleanupEntry {
+        let id = entry.rootID
+        let lifecycle = SessionHandle(domain: .ephemeral, id: id, generation: entry.generation)
+        if let flight = cleanupFlights[id] {
+            guard flight.lifecycle == lifecycle else { throw R20StorageError.generationStale }
+            return try await flight.task.value
         }
-        let lifecycleHandle = SessionHandle(domain: .ephemeral, id: rootID, generation: lifecycleGeneration)
-        let writeHandle = root.writeHandle
-        // Fence before any await. New withStore requests are now rejected.
-        root.closing = true
-        active[rootID] = root
+        if let root = active[id] {
+            guard root.lifecycleGeneration == entry.generation else { throw R20StorageError.generationStale }
+            active[id]?.closing = true
+        }
+        closedRootIDs.insert(id)
+        let task = Task {
+            defer { self.cleanupFlights[id] = nil }
+            return try await self.finishReclamation(entry, lifecycle: lifecycle, at: time)
+        }
+        cleanupFlights[id] = (lifecycle, task)
+        return try await task.value
+    }
+
+    private func finishReclamation(_ entry: R20CleanupEntry, lifecycle: SessionHandle, at time: Date) async throws -> R20CleanupEntry {
+        let id = entry.rootID
+        let writeHandle = active[id]?.writeHandle ?? SessionGenerationStore.shared.current(domain: .ephemeral, id: id)
+        // If the journal write itself fails, retain intent in memory as well.
+        // The next sweep must retry beginClosing, never finalize unjournalled work.
+        pendingFinalization[id] = entry
         let ticket: R20CleanupEntry
         do {
-            ticket = try await authority.beginClosing(handle: lifecycleHandle, reason: reason, at: time)
-            pendingFinalization[rootID] = ticket
+            ticket = try await authority.beginClosing(handle: lifecycle, reason: entry.reason, at: time)
+            pendingFinalization[id] = ticket
         } catch {
-            closedRootIDs.insert(rootID)
-            if active[rootID]?.activeOperations == 0 {
-                await closeAndDiscard(rootID: rootID, lifecycleGeneration: lifecycleGeneration)
-            }
-            if handleError { throw error }
-            return R20CleanupEntry(rootID: rootID, generation: lifecycleGeneration, reason: reason, enqueuedAt: time)
+            await drainAndClose(lifecycle)
+            throw error
         }
-        if active[rootID]?.activeOperations ?? 0 > 0 {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                active[rootID]?.closeWaiters.append(continuation)
-            }
-        }
-        await closeAndDiscard(rootID: rootID, lifecycleGeneration: lifecycleGeneration)
-        do {
-            try await authority.finalizeCleanup(ticket, at: time)
-            if active[rootID]?.lifecycleGeneration == lifecycleGeneration { active[rootID] = nil }
-            pendingFinalization[rootID] = nil
-            closedRootIDs.remove(rootID)
-            purgedLifecycleGenerations[rootID] = max(purgedLifecycleGenerations[rootID] ?? 0, lifecycleGeneration)
-            retiredWriteGenerations[rootID] = max(retiredWriteGenerations[rootID] ?? 0, writeHandle.generation)
-            if handleError { pendingFinalization.removeValue(forKey: rootID) }
-        } catch {
-            closedRootIDs.insert(rootID)
-            if handleError { throw error }
-        }
+        await drainAndClose(lifecycle)
+        try await authority.finalizeCleanup(ticket, at: time)
+        if active[id]?.lifecycleGeneration == lifecycle.generation { active[id] = nil }
+        pendingFinalization[id] = nil
+        closedRootIDs.remove(id)
+        purgedLifecycleGenerations[id] = lifecycle.generation
+        retiredWriteGenerations[id] = writeHandle.generation
         return ticket
     }
 
-    private func closeAndDiscard(rootID: String, lifecycleGeneration: UInt64) async {
-        guard let root = active[rootID], root.lifecycleGeneration == lifecycleGeneration, root.activeOperations == 0 else { return }
+    private func drainAndClose(_ lifecycle: SessionHandle) async {
+        let id = lifecycle.id
+        if let root = active[id], root.lifecycleGeneration == lifecycle.generation, root.activeOperations > 0 {
+            await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+                active[id]?.closeWaiters.append(waiter)
+            }
+        }
+        guard let root = active[id], root.lifecycleGeneration == lifecycle.generation else { return }
         await root.lease.store.closeDatabase()
-        // Keep the closed, fenced root until the durable pending file and
-        // directory are both reclaimed. A later pass can retry idempotently.
     }
 
-    /// Detects deadlines before returning control and reclaims every private
-    /// pending root. Only the private roots directory and its content-free
-    /// index are inspected; ordinary DB/media/backup roots are never touched.
+    /// The authority plans only verified private roots. A failed first journal
+    /// write is visible only to this process until a later pass succeeds.
     @discardableResult
     func sweep(at suppliedNow: Date? = nil) async -> R20SweepReport {
         let time = suppliedNow ?? now()
@@ -789,31 +798,20 @@ actor R20EphemeralStore {
             let excluding = Set(active.values.filter { !$0.closing && ($0.record.expiresAt.map { time < $0 } ?? false) }.map(\.lease.handle.id))
             let plan = try await authority.planCleanup(at: time, excludingRoots: excluding)
             report.deniedExpired = plan.expired
-            for entry in plan.tickets {
-                let live = active[entry.rootID]
-                if let root = live, root.lifecycleGeneration == entry.generation {
-                    // Fence live root before awaiting its active critical section.
-                    active[entry.rootID]?.closing = true
-                    if root.activeOperations > 0 {
-                        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                            active[entry.rootID]?.closeWaiters.append(continuation)
-                        }
-                    }
-                    await closeAndDiscard(rootID: entry.rootID, lifecycleGeneration: entry.generation)
-                }
+            let planned = Set(plan.tickets.map(\.rootID))
+            let retries = pendingFinalization.values.filter { !planned.contains($0.rootID) }
+            for entry in plan.tickets + retries {
+                let id = entry.rootID
+                // Another caller owns the success notification. A prior plan
+                // may also have completed while this sweep was suspended.
+                guard cleanupFlights[id] == nil, creating[id] == nil,
+                      purgedLifecycleGenerations[id] != entry.generation || entry.reason == .orphan else { continue }
                 do {
-                    try await authority.finalizeCleanup(entry, at: time)
-                    if active[entry.rootID]?.lifecycleGeneration == entry.generation { active[entry.rootID] = nil }
-                    let retired = max(active[entry.rootID]?.writeHandle.generation ?? 0, SessionGenerationStore.shared.current(domain: .ephemeral, id: entry.rootID).generation)
-                    pendingFinalization[entry.rootID] = nil
-                    purgedLifecycleGenerations[entry.rootID] = max(purgedLifecycleGenerations[entry.rootID] ?? 0, entry.generation)
-                    retiredWriteGenerations[entry.rootID] = max(retiredWriteGenerations[entry.rootID] ?? 0, retired)
-                    closedRootIDs.remove(entry.rootID)
-                    report.finalized.append(entry.rootID)
+                    _ = try await reclaim(entry, at: time)
+                    report.finalized.append(id)
                 } catch {
                     report.remaining.append(entry)
-                    report.failed[entry.rootID] = error.localizedDescription
-                    closedRootIDs.insert(entry.rootID)
+                    report.failed[id] = error.localizedDescription
                 }
             }
         } catch {

@@ -124,14 +124,16 @@ struct R29TinyASRView: View {
     }
 
     private func modelRow(_ pack: R29TinyASR.Pack) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(packName(pack))
-            let isInstalled = installed.contains(pack.id)
-            HStack {
+        let isInstalled = installed.contains(pack.id)
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(packName(pack))
                 Text(isInstalled ? t("已下载", "Installed") : byteSize(pack.downloadBytes))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 12) {
                 if work == .download(pack.id) {
                     ProgressView()
                         .accessibilityLabel(t("正在下载并校验模型", "Downloading and verifying models"))

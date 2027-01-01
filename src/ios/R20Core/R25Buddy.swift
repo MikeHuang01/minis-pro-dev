@@ -209,7 +209,7 @@ enum R25Buddy {
     private static let catalogPath = "/v3/config"
     private static let cnLegacyCatalogPath = "/v2/enterprises/personal/models"
 
-    private static func metadataRequest(_ account: R25Account, path: String, post: Bool = false) throws -> URLRequest {
+    private static func metadataRequest(_ account: R25Account, path: String, post: Bool = false, userAgent: String? = nil) throws -> URLRequest {
         var query = try authorized(account, path: path)
         query.httpMethod = post ? "POST" : "GET"
         if path == catalogPath {
@@ -217,6 +217,10 @@ enum R25Buddy {
             if account.region == .global {
                 // The issuer is data, never an endpoint. Do not forward CN or unverified domains.
                 query.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+                if !account.isAPIKey, let org = R25Account.organization(account.enterpriseID) {
+                    query.setValue(org, forHTTPHeaderField: "X-Enterprise-Id")
+                    query.setValue(org, forHTTPHeaderField: "X-Tenant-Id")
+                }
                 if let issuer = account.transferDomain, R25Transfer.region(ofDomain: issuer) == .global {
                     let host = issuer.lowercased().replacingOccurrences(of: "https://", with: "")
                         .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -224,6 +228,14 @@ enum R25Buddy {
                     query.setValue(host, forHTTPHeaderField: "X-Domain")
                 }
             }
+        }
+        if let userAgent {
+            let trimmed = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.utf8.count <= 512,
+                  !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                throw Failure.invalid
+            }
+            query.setValue(trimmed, forHTTPHeaderField: "User-Agent")
         }
         query.setValue("application/json", forHTTPHeaderField: "Accept")
         if post {
@@ -280,20 +292,34 @@ enum R25Buddy {
             if Task.isCancelled || failure == .cancelled { throw CancellationError() }
             throw failure
         }
-        return try await catalog(account)
+        return try await configuredCatalog(account, instance: instanceID(account))
     }
 
+    // Regional screens share a configuration, never a fixed account’s overrides.
     static func catalog(_ account: R25Account) async throws -> [LLMModel] {
-        try await catalog(account) { try await metadata(account, query: $0) }
+        try await configuredCatalog(account, instance: R26Pool.instanceID(account.region))
+    }
+
+    @MainActor static func catalogUserAgent(for id: String) -> String? {
+        guard let instance = ProviderConfigStore.shared.instance(for: id),
+              instance.supportsCustomUserAgent else { return nil }
+        return instance.effectiveCustomUserAgent
+    }
+
+    private static func configuredCatalog(_ account: R25Account, instance: String) async throws -> [LLMModel] {
+        let ua = await catalogUserAgent(for: instance)
+        let models = try await catalog(account, userAgent: ua) { try await metadata(account, query: $0) }
+        guard await catalogUserAgent(for: instance) == ua else { throw CancellationError() }
+        return models
     }
 
     // Injection seam for offline tests; production always uses the regional metadata transport.
-    static func catalog(_ account: R25Account,
+    static func catalog(_ account: R25Account, userAgent: String? = nil,
                         load: (URLRequest) async throws -> (status: Int, body: Data)) async throws -> [LLMModel] {
         func fetch(_ path: String) async throws -> (status: Int, body: Data) {
             try Task.checkCancellation()
             let reply: (status: Int, body: Data)
-            do { reply = try await load(metadataRequest(account, path: path)) }
+            do { reply = try await load(metadataRequest(account, path: path, userAgent: userAgent)) }
             catch {
                 let failure = classify(error)
                 if Task.isCancelled || failure == .cancelled { throw CancellationError() }

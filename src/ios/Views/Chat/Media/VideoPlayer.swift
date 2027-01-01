@@ -19,6 +19,7 @@ struct MinisVideoPlayerView: View {
     let fileURL: URL
     @State private var thumbnail: UIImage?
     @State private var showPlayer = false
+    @Environment(\.chatSessionId) private var ownerID
     @State private var fileReady = false
     // [T-attachment-size-invalidate] Guard against re-posting on cell
     // reconfigure / view rebuild. Two separate transitions can grow the
@@ -94,7 +95,10 @@ struct MinisVideoPlayerView: View {
             await loadThumbnail()
         }
         .fullScreenCover(isPresented: $showPlayer) {
-            MinisVideoFullscreenPlayer(fileURL: fileURL)
+            let vm = R30WindowRegistry.shared.visible
+            R30WindowRules.preview(.video(fileURL), vm: vm?.sessionId == ownerID ? vm : nil) {
+                MinisVideoFullscreenPlayer(fileURL: fileURL)
+            }
         }
     }
 
@@ -158,7 +162,10 @@ struct MinisVideoFullscreenPlayer: View {
     @State private var showShareSheet = false
     @State private var saveStatus: SaveStatus = .idle
 
-    init(fileURL: URL, externalPlayer: AVPlayer? = nil) {
+    private let isMinimized: (() -> Bool)?
+
+    init(fileURL: URL, externalPlayer: AVPlayer? = nil, isMinimized: (() -> Bool)? = nil) {
+        self.isMinimized = isMinimized
         self.fileURL = fileURL
         self.externalPlayer = externalPlayer
     }
@@ -405,7 +412,7 @@ struct MinisVideoFullscreenPlayer: View {
             rateObservation?.invalidate()
             rateObservation = nil
             hideTask?.cancel()
-            player?.pause()
+            if isMinimized?() != true { player?.pause() }
             player = nil
         }
         .sheet(isPresented: $showShareSheet) {

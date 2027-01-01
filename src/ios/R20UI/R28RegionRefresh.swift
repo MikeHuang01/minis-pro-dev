@@ -34,7 +34,11 @@ final class R28RegionRefresh: ObservableObject {
 
     @Published private var snapshots: [R25Region: Snapshot] = [:]
     // Metadata only, in memory. Freshness gates reuse, not display of the last good value.
-    private var catalogs: [String: Cached<[LLMModel]>] = [:]
+    private struct Directory {
+        let models: [LLMModel]
+        let userAgent: String?
+    }
+    private var catalogs: [String: Cached<Directory>] = [:]
     private var balances: [String: Cached<String>] = [:]
     private var queue: [R25Region] = []
     private var pending: Set<R25Region> = []
@@ -47,7 +51,9 @@ final class R28RegionRefresh: ObservableObject {
     func snapshot(for region: R25Region) -> Snapshot? { snapshots[region] }
 
     func cachedCatalog(for account: R25Account, freshOnly: Bool = false) -> [LLMModel]? {
-        catalogs[account.id]?.read(freshOnly: freshOnly)
+        guard let directory = catalogs[account.id]?.read(freshOnly: freshOnly),
+              directory.userAgent == R25Buddy.catalogUserAgent(for: R26Pool.instanceID(account.region)) else { return nil }
+        return directory.models
     }
 
     func cachedBalance(for account: R25Account, freshOnly: Bool = false) -> String? {
@@ -56,12 +62,13 @@ final class R28RegionRefresh: ObservableObject {
 
     // Bound both number of accounts and full model descriptors. Evicting UI
     // metadata must not revoke pool permissions or remove persisted settings.
-    private func cacheCatalog(_ models: [LLMModel], id: String) {
-        catalogs[id] = Cached(value: models)
-        var total = catalogs.values.reduce(0) { $0 + $1.value.count }
+    private func cacheCatalog(_ models: [LLMModel], for account: R25Account) {
+        let ua = R25Buddy.catalogUserAgent(for: R26Pool.instanceID(account.region))
+        catalogs[account.id] = Cached(value: Directory(models: models, userAgent: ua))
+        var total = catalogs.values.reduce(0) { $0 + $1.value.models.count }
         while catalogs.count > 64 || total > 4096 {
             guard let oldest = catalogs.min(by: { $0.value.freshUntil < $1.value.freshUntil }) else { break }
-            total -= oldest.value.value.count
+            total -= oldest.value.value.models.count
             catalogs.removeValue(forKey: oldest.key)
         }
     }
@@ -69,7 +76,7 @@ final class R28RegionRefresh: ObservableObject {
     func storeCatalog(_ models: [LLMModel], for account: R25Account) {
         let safe = Self.safeCatalog(models, for: account)
         guard !safe.isEmpty else { return }
-        cacheCatalog(safe, id: account.id)
+        cacheCatalog(safe, for: account)
     }
 
     func storeBalance(_ balance: String, for account: R25Account) {
@@ -140,7 +147,7 @@ final class R28RegionRefresh: ObservableObject {
         if !invalidated.contains(account.id),
            let safe = try? await Self.loadCatalog(account),
            !safe.isEmpty, !invalidated.contains(account.id) {
-            cacheCatalog(safe, id: account.id)
+            cacheCatalog(safe, for: account)
             // Confirm directory capabilities without changing pool membership or bindings.
             R26Pool.recordCatalog(Set(safe.map { $0.id }), accountID: account.id)
             catalogSucceeded = true

@@ -878,179 +878,32 @@ struct ProviderInstanceDetailView: View {
         }
 
         ForEach(visibleEntries) { entry in
-            modelEntryRow(entry, isHidden: entry.isHidden)
+            modelEntryRow(entry)
         }
 
         if !hiddenEntries.isEmpty {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    hiddenModelsExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: CompatSymbol.resolve("eye.slash"))
-                        .font(.subheadline)
-                        .frame(minWidth: 30)
-                        .foregroundColor(.secondary)
-                    Text(String(format: AppLocalized("Hidden models (%d)"), hiddenEntries.count))
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    Spacer(minLength: 0)
-                    Image(systemName: CompatSymbol.resolve(hiddenModelsExpanded ? "chevron.up" : "chevron.down"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 20)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets())
-            .accessibilityIdentifier("provider-hidden-models-toggle")
-            .accessibilityValue("\(hiddenEntries.count)")
+            R30HiddenModelsToggle(count: hiddenEntries.count, expanded: $hiddenModelsExpanded)
 
             if hiddenModelsExpanded {
                 ForEach(hiddenEntries) { entry in
-                    modelEntryRow(entry, isHidden: entry.isHidden)
+                    modelEntryRow(entry)
                 }
             }
         }
     }
 
-    private func modelEntryRow(_ entry: ModelEntry, isHidden: Bool) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                editingModelEntry = entry
-            } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 5) {
-                            Text(entry.model.displayName)
-                                .font(.subheadline)
-                                .foregroundColor(isHidden || entry.isUnavailableFromProvider ? .secondary : .primary)
-                            modalityIcons(for: entry.model)
-                        }
-                        HStack(spacing: 4) {
-                            Text(entry.model.id)
-                                .font(.caption2)
-                                .foregroundColor(Color(UIColor.tertiaryLabel))
-                            if entry.isCustom {
-                                Text(AppLocalized("Custom"))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundColor(.orange)
-                            }
-                            // [T-model-absence-grace] The provider stopped listing this
-                            // model. The entry (and its overrides) is kept for the grace
-                            // window; explain its secondary styling without removing it.
-                            if entry.isUnavailableFromProvider {
-                                Text(AppLocalized("Not listed by provider"))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundColor(.orange)
-                            }
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: CompatSymbol.resolve("chevron.right"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(Color(UIColor.tertiaryLabel))
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .accessibilityLabel(String(format: AppLocalized("Edit Model: %@"), entry.model.displayName))
-
-            Button {
-                store.setModelEntryHidden(!entry.isHidden, entryId: entry.id, instanceId: entry.providerInstanceId)
-            } label: {
-                Image(systemName: CompatSymbol.resolve(entry.isHidden ? "eye.slash" : "eye"))
-                    .font(.caption)
-                    .foregroundColor(entry.isHidden ? Color(UIColor.tertiaryLabel) : .accentColor)
-            }
-            .buttonStyle(.plain)
-            .frame(minWidth: 32, minHeight: 32)
-            .accessibilityLabel(AppLocalized(entry.isHidden ? "Show model" : "Hide model"))
-            .accessibilityIdentifier("provider-model-visibility-\(entry.id)")
-
-            Button {
-                pendingDeleteModelEntry = entry
-            } label: {
-                Image(systemName: CompatSymbol.resolve("trash"))
-                    .font(.caption)
-                    .foregroundColor(.red)
-            }
-            .buttonStyle(.plain)
-            .frame(minWidth: 32, minHeight: 32)
-            .accessibilityLabel(String(format: AppLocalized("Delete Model: %@"), entry.model.displayName))
-        }
-        .padding(.leading, 20)
-        .padding(.trailing, 12)
-        .listRowInsets(EdgeInsets())
+    private func modelEntryRow(_ entry: ModelEntry) -> some View {
+        R30ModelRow(model: entry.model, entry: entry, edit: {
+            editingModelEntry = entry
+        }, toggleVisibility: {
+            store.setModelEntryHidden(!entry.isHidden, entryId: entry.id, instanceId: entry.providerInstanceId)
+        }, delete: { pendingDeleteModelEntry = $0 })
         .contextMenu {
             Button {
                 UIPasteboard.general.string = "entry:\(entry.compositeKey)"
                 MinisToast.show(AppLocalized("Copied: \(entry.model.displayName)"))
             } label: {
                 Label(LKey("Copy Shortcut Model ID"), systemImage: CompatSymbol.resolve("link"))
-            }
-        }
-    }
-
-    private func modalityIcons(for model: LLMModel) -> some View {
-        let modality = model.modalityOverride ?? model.capabilities.supportedModalities
-        // [T-ios-model-capability-output-tags] The list only
-        // rendered INPUT modalities (image/pdf/audio/video _input) — output
-        // modalities were never iterated, so a generator like gpt-image-2
-        // (image_output) or an audio_output model showed no capability badge.
-        // Render both directions. Output badges use a "generate"-style glyph
-        // (arrow.up.* / *.badge.plus) + tint so they read distinctly from the
-        // muted input badges. Accessibility labels are localized.
-        return HStack(spacing: 3) {
-            // Input modalities (muted/secondary).
-            if modality.contains(.imageInput) {
-                Image(systemName: CompatSymbol.resolve("photo"))
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .accessibilityLabel(LKey("Image input"))
-            }
-            if modality.contains(.pdfInput) {
-                Image(systemName: CompatSymbol.resolve("doc"))
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .accessibilityLabel(LKey("PDF input"))
-            }
-            if modality.contains(.audioInput) {
-                Image(systemName: CompatSymbol.resolve("waveform"))
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .accessibilityLabel(LKey("Audio input"))
-            }
-            if modality.contains(.videoInput) {
-                Image(systemName: CompatSymbol.resolve("video"))
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .accessibilityLabel(LKey("Video input"))
-            }
-            // Output modalities (tinted, generate-style glyphs).
-            if modality.contains(.imageOutput) {
-                Image(systemName: CompatSymbol.resolve("photo.badge.plus"))
-                    .font(.caption2)
-                    .foregroundColor(.accentColor)
-                    .accessibilityLabel(LKey("Image output"))
-            }
-            if modality.contains(.audioOutput) {
-                Image(systemName: CompatSymbol.resolve("speaker.wave.2"))
-                    .font(.caption2)
-                    .foregroundColor(.accentColor)
-                    .accessibilityLabel(LKey("Audio output"))
-            }
-            if modality.contains(.videoOutput) {
-                Image(systemName: CompatSymbol.resolve("video.badge.plus"))
-                    .font(.caption2)
-                    .foregroundColor(.accentColor)
-                    .accessibilityLabel(LKey("Video output"))
             }
         }
     }

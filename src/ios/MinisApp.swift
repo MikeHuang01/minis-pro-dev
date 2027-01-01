@@ -625,9 +625,7 @@ struct MinisApp: App {
                 // foreground UI resumes. The store excludes live unexpired
                 // leases and never inspects ordinary chat/media storage.
                 let sweep = await R20EphemeralStore.shared.sweep()
-                for id in Set(sweep.deniedExpired + sweep.finalized) {
-                    ProviderConfigStore.shared.forgetPrivateRoute(id)
-                }
+                sweep.applyPrivateCleanup()
 
                 // E2: background status timers are only valid while an OS
                 // background grant is active. Cancel all cached VMs on return.
@@ -796,9 +794,7 @@ struct MinisApp: App {
             backgroundEntryDate = Date()
             Task { @MainActor in
                 let sweep = await R20EphemeralStore.shared.sweep()
-                for id in Set(sweep.deniedExpired + sweep.finalized) {
-                    ProviderConfigStore.shared.forgetPrivateRoute(id)
-                }
+                sweep.applyPrivateCleanup()
             }
             let remaining = UIApplication.shared.backgroundTimeRemaining
             lifecycleLog.info("[Lifecycle] → Background (remaining: \(Self.formatTimeRemaining(remaining)))")

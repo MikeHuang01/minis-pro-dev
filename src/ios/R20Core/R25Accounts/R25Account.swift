@@ -21,6 +21,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
     var webAuthorized: Bool? = nil
     var transferDomain: String?
     var transferUIN: String?
+    var enterpriseID: String?
     var transferRefreshExpiresAt: Date?
 
     init(region: R25Region, uid: String, label: String, accessToken: String, refreshToken: String?, expiresAt: Date?, isAPIKey: Bool) {
@@ -37,7 +38,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
     // Derive id again on decode; a document cannot supply or spoof it.
     private enum CodingKeys: String, CodingKey {
         case region, uid, label, accessToken, refreshToken, expiresAt, isAPIKey
-        case transferDomain, transferUIN, transferRefreshExpiresAt, webAuthorized
+        case transferDomain, transferUIN, transferRefreshExpiresAt, webAuthorized, enterpriseID
     }
 
     init(from decoder: Decoder) throws {
@@ -53,8 +54,17 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
         )
         webAuthorized = try c.decodeIfPresent(Bool.self, forKey: .webAuthorized)
         transferDomain = try c.decodeIfPresent(String.self, forKey: .transferDomain)
+        enterpriseID = Self.organization(try c.decodeIfPresent(String.self, forKey: .enterpriseID))
         transferUIN = try c.decodeIfPresent(String.self, forKey: .transferUIN)
         transferRefreshExpiresAt = try c.decodeIfPresent(Date.self, forKey: .transferRefreshExpiresAt)
+    }
+
+    /// Optional account metadata, not part of the stable identity or a routing destination.
+    static func organization(_ raw: String?) -> String? {
+        guard let raw, (1...128).contains(raw.utf8.count), raw.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 95].contains($0)
+        }) else { return nil }
+        return raw
     }
 
     static func normalizedUID(_ uid: String) -> String {

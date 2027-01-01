@@ -4,6 +4,44 @@ import Combine
 
 enum R29VoiceCallState: Equatable { case idle, connecting, active, paused, ended, failed }
 
+/// Audio deltas may arrive much faster than the speaker plays them. Count idle
+/// time from hardware playback completion, not the last network packet.
+struct R30CallIdleClock {
+    static let options = [60, 120, 300]
+    let timeout: Int
+    private var lastActivity: TimeInterval = 0
+    private var generation: UInt64 = 0
+    private var pending = 0
+
+    init(seconds: Int) { timeout = Self.options.contains(seconds) ? seconds : 120 }
+
+    mutating func touch(_ now: TimeInterval) { lastActivity = now }
+
+    mutating func scheduled() -> UInt64 {
+        pending += 1
+        return generation
+    }
+
+    mutating func played(_ token: UInt64, at now: TimeInterval) {
+        guard generation == token, pending > 0 else { return }
+        pending -= 1
+        if pending == 0 { touch(now) }
+    }
+
+    mutating func interrupt(at now: TimeInterval) {
+        generation &+= 1
+        pending = 0
+        touch(now)
+    }
+
+    func remaining(at now: TimeInterval) -> TimeInterval {
+        // A pending buffer can only extend the deadline. Recheck no earlier
+        // than one full timeout rather than polling the audio engine.
+        guard pending == 0 else { return TimeInterval(timeout) }
+        return max(0, TimeInterval(timeout) - (now - lastActivity))
+    }
+}
+
 /// A live call backed only by an official OpenAI provider instance. Transcript data is memory-only.
 @MainActor
 final class R29LiveVoiceSession: ObservableObject {
@@ -21,7 +59,6 @@ final class R29LiveVoiceSession: ObservableObject {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var observers: [NSObjectProtocol] = []
-    private var pendingAudio: [Data] = []
     private var responseText = ""
     private var completedTranscript = ""
     private var shuttingDown = false
@@ -32,8 +69,9 @@ final class R29LiveVoiceSession: ObservableObject {
     private let volume: Float
     private let pauseWhenIdle: Bool
     private var idleTask: Task<Void, Never>?
-    private var lastActivity = ProcessInfo.processInfo.systemUptime
-    init(instanceID: String, model: String, voice: String, language: String, tone: String, volume: Float, pauseWhenIdle: Bool) {
+    private var idleClock: R30CallIdleClock
+    init(instanceID: String, model: String, voice: String, language: String, tone: String, volume: Float, pauseWhenIdle: Bool, idleSeconds: Int = 120) {
+        self.idleClock = R30CallIdleClock(seconds: idleSeconds)
         self.instanceID = instanceID; self.model = model
         self.voice = voice; self.language = language; self.tone = tone
         self.volume = min(1, max(0, volume)); self.pauseWhenIdle = pauseWhenIdle
@@ -41,12 +79,13 @@ final class R29LiveVoiceSession: ObservableObject {
     private func trackSilence() {
         guard pauseWhenIdle else { return }
         idleTask?.cancel()
-        lastActivity = ProcessInfo.processInfo.systemUptime
+        idleClock.touch(ProcessInfo.processInfo.systemUptime)
         idleTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
-                guard let self, self.state == .active else { return }
-                if ProcessInfo.processInfo.systemUptime - self.lastActivity >= 120 { self.pause(); return }
+            while !Task.isCancelled, self?.state == .active {
+                guard let delay = self?.idleClock.remaining(at: ProcessInfo.processInfo.systemUptime) else { return }
+                guard delay > 0 else { self?.pause(); return }
+                do { try await Task.sleep(nanoseconds: UInt64((delay * 1_000_000_000).rounded(.up))) }
+                catch { return }
             }
         }
     }
@@ -134,7 +173,11 @@ final class R29LiveVoiceSession: ObservableObject {
         engine = nil; player = nil; transport = nil; responseText = ""
         removeObservers(); shuttingDown = false
     }
-    func interrupt() { player?.stop(); if state == .active { player?.play() } }
+    func interrupt() {
+        idleClock.interrupt(at: ProcessInfo.processInfo.systemUptime)
+        player?.stop()
+        if state == .active { player?.play() }
+    }
     func toggleMute() { isMuted.toggle(); transport?.setMuted(isMuted || state != .active) }
     func toggleSpeaker() {
         speakerEnabled.toggle()
@@ -163,8 +206,13 @@ final class R29LiveVoiceSession: ObservableObject {
     }
     private func receive(_ event: [String: Any]) {
         guard state == .active else { return }
-        lastActivity = ProcessInfo.processInfo.systemUptime
-        switch event["type"] as? String ?? "" {
+        let type = event["type"] as? String ?? ""
+        // Transport bookkeeping (e.g. rate-limit updates) is not conversation.
+        if type.hasPrefix("response.") || type.hasPrefix("input_audio_buffer.speech_") ||
+            type == "conversation.item.input_audio_transcription.completed" {
+            idleClock.touch(ProcessInfo.processInfo.systemUptime)
+        }
+        switch type {
         case "response.output_audio.delta", "response.audio.delta":
             if let encoded = event["delta"] as? String, let bytes = Data(base64Encoded: encoded) { playPCM(bytes) }
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
@@ -195,7 +243,14 @@ final class R29LiveVoiceSession: ObservableObject {
             }
         }
         buffer.frameLength = count
-        player.scheduleBuffer(buffer)
+        guard pauseWhenIdle else { player.scheduleBuffer(buffer); return }
+        let token = idleClock.scheduled()
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .active || self.state == .paused else { return }
+                self.idleClock.played(token, at: ProcessInfo.processInfo.systemUptime)
+            }
+        }
     }
     private func installObservers() {
         let center = NotificationCenter.default

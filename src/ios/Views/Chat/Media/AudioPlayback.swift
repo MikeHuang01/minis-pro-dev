@@ -18,7 +18,11 @@ private let logger = AppLogger(category: "AudioPlayback")
 @MainActor
 class GlobalAudioPlayer: ObservableObject {
     static let shared = GlobalAudioPlayer()
-    private init() {
+    static func forPreview() -> GlobalAudioPlayer { GlobalAudioPlayer(scoped: true) }
+    private static weak var focus: GlobalAudioPlayer?
+    private var loadID: UUID?
+    private init(scoped: Bool = false) {
+        guard !scoped else { return }
         // Observe AVAudioSession interruptions so we can log when playback
         // is paused by an external audio source (call, Siri, another media
         // app). The actual decision to resume lives elsewhere — this is a
@@ -81,24 +85,20 @@ class GlobalAudioPlayer: ObservableObject {
         }
         // Stop any current playback
         stopInternal()
-        // Suspend silent audio so media gets full volume
-        let preCount = BackgroundKeepAliveManager.shared.silentAudioSuspendCount
-        logger.info("[AudioPlayback] play: url=\(url.lastPathComponent) suspendSilentAudio → count will be \(preCount + 1)")
-        BackgroundKeepAliveManager.shared.suspendSilentAudioForMedia()
+        let request = UUID()
+        loadID = request
+        Self.focus?.pauseForPreview()
+        Self.focus = self
         // Load new file
         let loadURL = url
-        Task.detached(priority: .userInitiated) {
-            guard let p = try? AVAudioPlayer(contentsOf: loadURL) else {
-                await MainActor.run {
-                    BackgroundKeepAliveManager.shared.resumeSilentAudioForMedia()
-                }
-                return
-            }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let p = try? AVAudioPlayer(contentsOf: loadURL) else { return }
             p.prepareToPlay()
             p.enableRate = true
             let dur = p.duration
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.loadID == request, Self.focus === self else { return }
+                self.loadID = nil
                 self.player = p
                 self.activeFileURL = loadURL
                 self.fileName = loadURL.deletingPathExtension().lastPathComponent
@@ -108,27 +108,46 @@ class GlobalAudioPlayer: ObservableObject {
                 self.rate = 1.0
                 // Start playing immediately. Declaring `.mediaAttachment` preempts
                 // reply TTS (mutually exclusive) and applies the playback profile.
-                AudioSessionCoordinator.shared.begin(.mediaAttachment)
-                p.play()
-                self.isPlaying = true
-                self.startTimer()
+                self.startPlayback(p)
             }
+        }
+    }
+
+    private var ownsAudioIntent = false
+
+    private func startPlayback(_ p: AVAudioPlayer) {
+        if Self.focus !== self { Self.focus?.pauseForPreview() }
+        Self.focus = self
+        if !ownsAudioIntent {
+            ownsAudioIntent = true
+            BackgroundKeepAliveManager.shared.suspendSilentAudioForMedia()
+            AudioSessionCoordinator.shared.begin(.mediaAttachment)
+        }
+        p.rate = rate
+        guard p.play() else { pauseForPreview(); return }
+        isPlaying = true
+        startTimer()
+    }
+
+    /// Release the current audio intent without losing the playback position.
+    /// A decode finishing after a chat change must never start playing.
+    func pauseForPreview() {
+        loadID = nil
+        if Self.focus === self { Self.focus = nil }
+        player?.pause()
+        isPlaying = false
+        timer?.invalidate()
+        timer = nil
+        if ownsAudioIntent {
+            ownsAudioIntent = false
+            AudioSessionCoordinator.shared.end(.mediaAttachment)
+            BackgroundKeepAliveManager.shared.resumeSilentAudioForMedia()
         }
     }
 
     func togglePlayPause() {
         guard let p = player else { return }
-        if p.isPlaying {
-            p.pause()
-            isPlaying = false
-            timer?.invalidate()
-        } else {
-            AudioSessionCoordinator.shared.begin(.mediaAttachment)
-            p.play()
-            p.rate = rate
-            isPlaying = true
-            startTimer()
-        }
+        if p.isPlaying { pauseForPreview() } else { startPlayback(p) }
     }
 
     func seek(to time: TimeInterval) {
@@ -178,9 +197,9 @@ class GlobalAudioPlayer: ObservableObject {
     }
 
     private func stopInternal() {
-        let wasLoaded = isLoaded
-        timer?.invalidate()
-        timer = nil
+        pauseForPreview()
+        seekWorkItem?.cancel()
+        seekWorkItem = nil
         player?.stop()
         player = nil
         activeFileURL = nil
@@ -189,15 +208,6 @@ class GlobalAudioPlayer: ObservableObject {
         currentTime = 0
         duration = 0
         isLoaded = false
-        // End the media-attachment intent — coordinator re-applies the next intent
-        // or deactivates. Note: TTS is NOT auto-resumed (per plan scenario 1).
-        AudioSessionCoordinator.shared.end(.mediaAttachment)
-        // Resume silent audio keep-alive if we had suspended it
-        if wasLoaded {
-            let preCount = BackgroundKeepAliveManager.shared.silentAudioSuspendCount
-            logger.info("[AudioPlayback] stopInternal: resumeSilentAudio → count will be \(max(0, preCount - 1))")
-            BackgroundKeepAliveManager.shared.resumeSilentAudioForMedia()
-        }
     }
 
     private func startTimer() {
@@ -205,13 +215,9 @@ class GlobalAudioPlayer: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, let p = self.player else { return }
             DispatchQueue.main.async {
+                guard self.player === p else { return }
                 self.currentTime = p.currentTime
-                if !p.isPlaying {
-                    self.isPlaying = false
-                    self.timer?.invalidate()
-                    // Natural end → release the media-attachment intent.
-                    AudioSessionCoordinator.shared.end(.mediaAttachment)
-                }
+                if !p.isPlaying { self.pauseForPreview() }
             }
         }
     }
@@ -359,6 +365,7 @@ struct MinisAudioPlayerView: View {
     @ObservedObject private var player = GlobalAudioPlayer.shared
     @State private var fileReady = false
     @State private var showPreview = false
+    @Environment(\.chatSessionId) private var ownerID
 
     /// Fixed height for both placeholder and controls to prevent layout jumps.
     private let controlsHeight: CGFloat = 70
@@ -441,9 +448,12 @@ struct MinisAudioPlayerView: View {
         .background(ChatColors.secondaryBg)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .sheet(isPresented: $showPreview) {
-            MinisAudioPreviewView(fileURL: fileURL)
-                .compatDetents([.large])
-                .compatDragIndicator(.hidden)
+            let vm = R30WindowRegistry.shared.visible
+            R30WindowRules.preview(.audio(fileURL), vm: vm?.sessionId == ownerID ? vm : nil) {
+                MinisAudioPreviewView(fileURL: fileURL)
+                    .compatDetents([.large])
+                    .compatDragIndicator(.hidden)
+            }
         }
     }
 

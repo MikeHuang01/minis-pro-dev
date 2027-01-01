@@ -19,9 +19,11 @@ extension AIChatViewModel {
         if source == "follow" { return resolveCurrentEntry() }
         if source.hasPrefix("entry:") {
             let id = String(source.dropFirst("entry:".count))
-            guard let entry = store.entry(for: id), !entry.isHidden,
-                  let instance = store.instance(for: entry.providerInstanceId),
-                  instance.isEnabled, instance.hasAnyCredential else { return nil }
+            guard let entry = store.entry(for: id), !entry.isHidden, !entry.isUnavailableFromProvider,
+                  let instance = store.instance(for: entry.providerInstanceId), instance.isEnabled else { return nil }
+            if let region = R26Pool.region(instance.id) {
+                guard R26Pool.eligibilityFailure(region, modelID: entry.model.id, sessionID: sessionId) == nil else { return nil }
+            } else if !instance.hasAnyCredential { return nil }
             return entry
         }
         if source.hasPrefix("group:") {
@@ -31,13 +33,63 @@ extension AIChatViewModel {
                     sessionId: sessionId ?? "compaction", store: store) else { return nil }
             return store.entry(for: entryId)
         }
-        return resolveCurrentEntry()
+        return nil
     }
 
     /// Default seamless start: 75%, capped at ten percentage points before
     /// the wait line. Existing explicit idle values are read unchanged.
     private func seamlessSummaryLine(window: Int, waitLine: Int) -> Int? {
         AutoCompactSetting.idleTrigger().line(window: window, waitLine: waitLine)
+    }
+
+    private func automaticRange(window: Int, waitLine: Int) -> Int? {
+        let idleLine = AutoCompactSetting.mode() == .seamless
+            ? seamlessSummaryLine(window: window, waitLine: waitLine) : nil
+        return AutoCompactSetting.rangeLimit(window: window, waitLine: waitLine, idleLine: idleLine,
+            tokens: UserDefaults.standard.integer(forKey: AutoCompactSetting.rangeTokenKey))
+    }
+
+    /// First message not already covered by the current summary.
+    private static func incrementalStart(_ history: [AgentMessage], after marker: CompactMarker?) -> Int? {
+        guard let marker else { return 0 }
+        let v2 = marker.version >= 2
+        let key = v2 ? marker.lastCompactedMessageId : (marker.firstKeptMessageId ?? marker.boundaryMessageId)
+        guard let key, let index = history.lastIndex(where: { $0.dbMessageId == key }) else { return nil }
+        return v2 ? index + 1 : index
+    }
+
+    /// Return an exclusive upper bound. A cut must be after a persisted reply,
+    /// never inside a tool transaction or between a user and their response.
+    /// The in-flight round is not complete merely because it reaches the tail.
+    static func automaticCompactEnd(in history: [AgentMessage], from start: Int, through last: Int,
+                                    budget: Int, persisted: Set<String>?, inFlight: Bool) -> Int? {
+        guard budget > 0, start >= 0, start <= last, last < history.count else { return nil }
+        var remaining = budget
+        var pending = Set<String>()
+        var accepted: Int?
+        for index in start...last {
+            let message = history[index]
+            let cost = ContextSizeMeter.estimateTokens(message: message)
+            guard cost <= remaining else { break }
+            remaining -= cost
+            for part in message.parts {
+                switch part {
+                case .toolUse(let id, _, _, _):
+                    let key = pairingKey(id)
+                    guard message.role == .assistant, !key.isEmpty, pending.insert(key).inserted else { return accepted }
+                case .toolResult(let id, _, _, _, _, _, _, _, _):
+                    guard message.role == .user, pending.remove(pairingKey(id)) != nil else { return accepted }
+                default: break
+                }
+            }
+            guard pending.isEmpty, message.role == .assistant, !message.isInterrupted, !message.parts.isEmpty,
+                  let id = message.dbMessageId, persisted?.contains(id) != false else { continue }
+            let next = index + 1
+            if next < history.count ? R29continuity41Dispatch.isUserInput(history[next]) : !inFlight {
+                accepted = next
+            }
+        }
+        return accepted
     }
 
     // MARK: - Context Compaction
@@ -56,11 +108,12 @@ extension AIChatViewModel {
               cachedLatestMarker?.lastCompactedMessageId != anchor,
                let context = currentContextPolicy(), context.policy.compactThreshold > 0 else { return }
         guard let idleLine = seamlessSummaryLine(window: context.window,
-                                                 waitLine: context.policy.compactThreshold) else { return }
+                                                 waitLine: context.policy.compactThreshold),
+              let range = automaticRange(window: context.window, waitLine: context.policy.compactThreshold) else { return }
         guard let chatEntry = resolveCurrentEntry() else { return }
         let plan = IdleSummaryPlan(session: sid, entry: chatEntry.id, summaryEntry: entry.id, source: compactionSource, marker: cachedLatestMarker?.id,
                                    anchor: anchor, trigger: idleLine,
-                                   waitTrigger: context.policy.compactThreshold)
+                                   waitTrigger: context.policy.compactThreshold, range: range)
         idleSummaryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.idleSummaryTask = nil }
@@ -82,6 +135,7 @@ extension AIChatViewModel {
         let anchor: String
         let trigger: Int
         let waitTrigger: Int
+        let range: Int
     }
 
     private func acceptsIdleSummary(_ plan: IdleSummaryPlan) -> Bool {
@@ -94,6 +148,7 @@ extension AIChatViewModel {
         compactionPrimaryEntry()?.id == plan.summaryEntry else { return false }
         guard let context = currentContextPolicy(),
               context.policy.compactThreshold == plan.waitTrigger,
+              automaticRange(window: context.window, waitLine: plan.waitTrigger) == plan.range,
               seamlessSummaryLine(window: context.window, waitLine: plan.waitTrigger) == plan.trigger else { return false }
         return true
     }
@@ -494,13 +549,13 @@ extension AIChatViewModel {
 
     /// [T-ctx-trim-collapse-first] Estimated raw tokens an in-loop compaction
     /// would remove from the request now (negative when the summary costs
-    /// more than it frees), without a model call: the same slicing as the real
-    /// one - anchor on the newest message, the last real user turns kept, the
+    /// more than it frees), without a model call. Simulate the bounded anchor,
+    /// the last real user turns kept and
     /// warm-up prune - with a `summaryTokens`-sized placeholder summary.
     /// Reasoning is left out on both sides; the ladder handles it either way.
     /// nil when the newest message has no id to anchor on.
     static func simulatedSummaryGain(history: [AgentMessage], current: CompactMarker?,
-                                     warmUpDrop: [String: Int], summaryTokens: Int) -> Int? {
+                                     warmUpDrop: [String: Int], proposedAnchor: String? = nil, summaryTokens: Int) -> Int? {
         guard let anchorId = history.last?.dbMessageId else { return nil }
         let helpers = EffectiveHistoryHelpers(
             walkBack: { walkBackUserTurnsBounded(in: history, anchorIdx: $0, maxUserTextTurns: $1, maxMessages: $2) },
@@ -510,7 +565,7 @@ extension AIChatViewModel {
                                       summary: String(repeating: "\u{6458}", count: summaryTokens),
                                       firstKeptSortOrder: 0, compactedCount: 0, createdAt: Date(timeIntervalSince1970: 0),
                                       uiBoundarySortOrder: nil, boundaryMessageId: nil, firstKeptMessageId: nil,
-                                      lastCompactedMessageId: anchorId, version: 2)
+                                      lastCompactedMessageId: proposedAnchor ?? anchorId, version: 2)
         var dropNow = warmUpDrop, dropAfter: [String: Int] = [:]
         let now = effectiveHistory(history, marker: current, warmUpDrop: &dropNow, helpers: helpers)
         let after = effectiveHistory(history, marker: simulated, warmUpDrop: &dropAfter, helpers: helpers)
@@ -521,9 +576,14 @@ extension AIChatViewModel {
     /// must lose to reach the target (see ContextTrimPlanner.summaryFreesLittle).
     /// False when nothing can be simulated, so the loop compacts as before.
     func summaryWouldFreeLittle(measured: Int) -> Bool {
-        guard let wm = currentWatermarks(),
-              let raw = Self.simulatedSummaryGain(history: agentHistory, current: cachedLatestMarker,
-                                                  warmUpDrop: warmUpDropByMarker,
+        guard let wm = currentWatermarks(), let context = currentContextPolicy(),
+              let range = automaticRange(window: context.window, waitLine: context.policy.compactThreshold),
+              let start = Self.incrementalStart(agentHistory, after: cachedLatestMarker) else { return false }
+        guard let end = Self.automaticCompactEnd(in: agentHistory, from: start, through: agentHistory.count - 1,
+                  budget: range, persisted: nil, inFlight: true),
+              let anchor = agentHistory[end - 1].dbMessageId else { return true }
+        guard let raw = Self.simulatedSummaryGain(history: agentHistory, current: cachedLatestMarker,
+                                                  warmUpDrop: warmUpDropByMarker, proposedAnchor: anchor,
                                                   summaryTokens: ContextTrimPlanner.simulatedSummaryTokens) else { return false }
         let gain = ContextSizeMeter.calibrated(raw, ratio: contextCalibrationRatio())
         let needed = measured - wm.target
@@ -1206,6 +1266,7 @@ extension AIChatViewModel {
             return
         }
         guard let sessionId else { return }
+        let scope = compactScope
         // R19.5 P2: compact boundaries are agentHistory indexes — await the
         // complete model history first (fast no-op once loaded).
         guard await ensureModelHistoryLoaded(reason: "compactBefore") else {
@@ -1216,7 +1277,7 @@ extension AIChatViewModel {
         // quota an hour ago may be fine now, so the burn list must not persist
         // across compactions. `isCompacting` above makes runs non-overlapping,
         // so a plain reset here is safe.
-        if idle == nil { Self.compactFailedEntryIds.removeAll() }
+        compactFailedEntryIds.removeAll()
 
         // Find the boundary UI message.
         guard let boundaryIndex = messages.firstIndex(where: { $0.id == chatMessageId }) else { return }
@@ -1249,6 +1310,8 @@ extension AIChatViewModel {
         // the marker, but we still need to locate the boundary in agentHistory to
         // size the compacted range.
         let allRaw = await ChatStore.shared.loadMessages(sessionId: sessionId)
+        guard !Task.isCancelled, scope == compactScope, !isCompacting, r20CanUseGenericTools,
+              !r20WillUsePrivateStorage, allowDuringProcessing || !isProcessing else { return }
         if let idle, !acceptsIdleSummary(idle) { return }
         var firstKeptMessageId: String? = nil
         if let retainedTurn {
@@ -1288,9 +1351,9 @@ extension AIChatViewModel {
         if let fkmId = firstKeptMessageId,
            let idx = agentHistory.firstIndex(where: { $0.dbMessageId == fkmId }) {
             boundaryIdx = idx
-        } else if includesBoundary {
+        } else if includesBoundary, !agentHistory.isEmpty {
             // compactAll: no boundary needed — compact the entire history.
-            boundaryIdx = agentHistory.count
+            boundaryIdx = agentHistory.count - 1
             logger.info("[Compact] compactAll with no resolvable boundary — compacting full agentHistory (\(self.agentHistory.count) entries)")
         } else {
             logger.error("[Compact] firstKeptMessageId=\(firstKeptMessageId?.prefix(8) ?? "nil") not present in agentHistory (count=\(self.agentHistory.count))")
@@ -1298,49 +1361,27 @@ extension AIChatViewModel {
             return
         }
 
-        // ───── v2 anchor calculation ─────
-        //
-        // anchorIdx = the agentHistory index of the message that becomes this
-        // marker's anchor. Semantics: "everything from the previous marker's
-        // anchor (exclusive) up to and including agentHistory[anchorIdx] is
-        // folded into this marker's summary."
-        //
-        // - compactBefore(X, includesBoundary: false): user long-pressed X
-        //   meaning "fold everything up through this point." anchor = X.
-        //   (Old code treated X as "first kept"; v2 unifies on "anchor is the
-        //   last compacted message" so summary timing is consistent with
-        //   compactAll.)
-        // - compactAll: walk back N user-text turns; the message strictly
-        //   before that point is the anchor (everything before/including it
-        //   is folded; the last N user-text turns + their replies stay live).
-        // v2 unified semantics: marker.anchor = the message the caller pointed
-        // at (`chatMessageId`). Everything from session-start (or the previous
-        // marker's anchor + 1) up to and including this message is folded.
-        // `includesBoundary` is accepted for ABI compatibility but no longer
-        // changes anchor calculation — both /compact (compactAll → last active
-        // message) and long-press → "compact from here" go through the same
-        // code path.
-        let anchorIdx = boundaryIdx
-        logger.info("[Compact] anchorIdx=\(anchorIdx) (caller-supplied message becomes the marker anchor; includesBoundary=\(includesBoundary) ignored in v2)")
-        let endExclusive = anchorIdx + 1   // [start, anchorIdx] inclusive
-        let fkmId: String = firstKeptMessageId ?? ""
-
-        // Resolve compact range START.
-        //
-        // Merge strategy: always start from 0 so the LLM sees a contiguous
-        // replay of all history (plus the previous summary) and produces a single
-        // coherent new summary. Previous marker's range is implicitly re-processed,
-        // but `previousSummaryText` is passed into generateCompactSummaryWithSplitting
-        // so the LLM uses the compact form of old content and only reads the new
-        // increment in full detail.
-        let startIdx = 0
-
-        guard startIdx < endExclusive else {
-            logger.info("[Compact] empty range — aborting (startIdx=\(startIdx) endExclusive=\(endExclusive))")
-            return
+        // Resolve the incremental start once for both the request and the marker.
+        // v2 anchors are inclusive; legacy firstKept references are exclusive.
+        let automatic = (idle != nil || allowDuringProcessing || compactOrigin == .beforeSend)
+            && retainedTurn == nil && continuityEntryID == nil
+        let incremental = Self.incrementalStart(agentHistory, after: cachedLatestMarker)
+        guard !automatic || incremental != nil else { return }
+        let start = incremental ?? 0
+        guard start <= boundaryIdx, boundaryIdx < agentHistory.count else { return }
+        let markerID = cachedLatestMarker?.id
+        let endExclusive: Int
+        if automatic {
+            guard let context = currentContextPolicy(),
+                  let range = automaticRange(window: context.window, waitLine: context.policy.compactThreshold),
+                  let end = Self.automaticCompactEnd(in: agentHistory, from: start, through: boundaryIdx,
+                    budget: range, persisted: Set(allRaw.map(\.id)), inFlight: allowDuringProcessing) else { return }
+            endExclusive = end
+        } else {
+            endExclusive = boundaryIdx + 1
         }
-
-        logger.info("[Compact] range: startIdx=\(startIdx) endExclusive=\(endExclusive) historyCount=\(endExclusive - startIdx)")
+        let plannedAnchor = agentHistory[endExclusive - 1].dbMessageId
+        let firstRetained = endExclusive < agentHistory.count ? agentHistory[endExclusive].anchorId : nil
 
         // Prepare silently *before* acquiring the foreground lock. A regular
         // send can proceed normally while this single, pinned request runs.
@@ -1351,16 +1392,9 @@ extension AIChatViewModel {
             guard acceptsIdleSummary(idle), firstKeptMessageId == idle.anchor,
                   allRaw.contains(where: { $0.id == idle.anchor }),
                    let entry = compactionPrimaryEntry(), entry.id == idle.summaryEntry else { return }
-            var start = 0
-            if let previous = cachedLatestMarker {
-                guard previous.version >= 2, let oldAnchor = previous.lastCompactedMessageId,
-                      let index = agentHistory.firstIndex(where: { $0.dbMessageId == oldAnchor }) else { return }
-                start = index + 1
-            }
-            // The v2 marker is inclusive. effectiveHistory replays the last
-            // three user turns as warm-up; a second offset would duplicate
-            // the retained tail. Skip if nothing predates that warm-up.
-            guard start < endExclusive, endExclusive == agentHistory.count,
+            // A bounded summary may end before the scheduling anchor. The tail
+            // stays unmodified; idle.anchor still guards the complete snapshot.
+            guard boundaryIdx + 1 == agentHistory.count,
                   let firstKept = indexOfNthFromLastUserText(Self.compactKeepRecentUserTurns),
                   firstKept > start else { return }
             var text = buildConversationTextForSummary(Array(agentHistory[start..<endExclusive]))
@@ -1368,7 +1402,7 @@ extension AIChatViewModel {
                 text = "Previous context summary:\n\(previous)\n\nNew conversation to merge:\n\(text)"
             }
             guard let result = try? await generateCompactSummaryOnce(conversationText: text,
-                          entry: entry, overallStartedAt: Date(), idle: idle),
+                          entry: entry, overallStartedAt: Date(), scope: scope, idle: idle),
                   !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   acceptsIdleSummary(idle), messages.last?.id == chatMessageId else { return }
             prepared = result
@@ -1412,50 +1446,7 @@ extension AIChatViewModel {
             compactTask = nil
         }
 
-        // Slice to compact. Skip messages already folded by the previous
-        // marker (its anchor + everything before).
-        //
-        // v2 semantics: prev.lastCompactedMessageId IS the anchor, and the
-        // prev marker covers [0, prevAnchorIdx] inclusive — so our new range
-        // must start at prevAnchorIdx + 1.
-        //
-        // v1 fallback: prev.firstKeptMessageId points to the FIRST KEPT
-        // (post-compact) message, so v1 range starts AT that index (it was
-        // exclusive on the right side of the compacted range).
-        var effectiveStartIdx = startIdx
-        if let prev = cachedLatestMarker {
-            let prevAnchorOrFirstKept: String?
-            let v1FallbackStartAtPrevIdx: Bool
-            if prev.version >= 2, let anchor = prev.lastCompactedMessageId {
-                prevAnchorOrFirstKept = anchor
-                v1FallbackStartAtPrevIdx = false   // v2: start AFTER prev anchor
-            } else {
-                prevAnchorOrFirstKept = prev.firstKeptMessageId ?? prev.boundaryMessageId
-                v1FallbackStartAtPrevIdx = true     // v1: prev.firstKept IS our start
-            }
-            if let prevId = prevAnchorOrFirstKept,
-               let prevIdx = agentHistory.firstIndex(where: { $0.dbMessageId == prevId }) {
-                let proposedStart = v1FallbackStartAtPrevIdx ? prevIdx : (prevIdx + 1)
-                if proposedStart < endExclusive {
-                    effectiveStartIdx = proposedStart
-                    logger.info("[Compact] prev marker found (v\(prev.version)); effectiveStartIdx=\(effectiveStartIdx) (prevAnchor/firstKept=\(prevId.prefix(8)) at idx=\(prevIdx))")
-                } else {
-                    logger.info("[Compact] prev marker (id=\(prevId.prefix(8))) at idx=\(prevIdx) already covers our range (proposedStart=\(proposedStart) >= endExclusive=\(endExclusive)) — aborting")
-                    statusMsg.content = "Already compacted up to this point."
-                    statusMsg.isCompactLoading = false
-                    return
-                }
-            }
-        }
-
-        guard effectiveStartIdx < endExclusive else {
-            logger.info("[Compact] empty effective range — aborting (effectiveStartIdx=\(effectiveStartIdx) endExclusive=\(endExclusive))")
-            statusMsg.content = "Nothing to compact."
-            statusMsg.isCompactLoading = false
-            return
-        }
-
-        let toCompact = Array(agentHistory[effectiveStartIdx..<endExclusive])
+        let toCompact = Array(agentHistory[start..<endExclusive])
         let historyCount = toCompact.count
 
         // Merge-strategy previousSummary: the old summary (from the cached marker) is passed
@@ -1472,11 +1463,14 @@ extension AIChatViewModel {
                 summary = try await generateCompactSummaryWithSplitting(
                     messages: toCompact,
                     statusMsg: statusMsg,
+                    scope: scope,
                     previousSummary: previousSummaryText,
                     pinned: continuityEntryID.map { (session: sessionId, entry: $0) }
                 )
             }
             try Task.checkCancellation()
+            guard scope == compactScope, !r20WillUsePrivateStorage, r20CanUseGenericTools,
+                  !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CancellationError() }
         } catch is CancellationError {
             logger.info("[Compact] Cancelled by user")
             statusMsg.content = "Compaction cancelled."
@@ -1526,6 +1520,16 @@ extension AIChatViewModel {
         // that already has a persisted dbMessageId AND is present in DB. This
         // avoids the past failure mode where lcmId pointed at a transient
         // row id that was never persisted (or was deleted by a later prune).
+        if automatic {
+            guard self.sessionId == sessionId, cachedLatestMarker?.id == markerID,
+                  !r20WillUsePrivateStorage, !Task.isCancelled,
+                  endExclusive <= agentHistory.count,
+                  agentHistory[endExclusive - 1].dbMessageId == plannedAnchor else {
+                statusMsg.isCompactLoading = false
+                statusMsg.content = AppLocalized("Compaction cancelled.")
+                return
+            }
+        }
         var lcmIdResolved: String? = nil
         var lcmHistoryIdx: Int? = nil
         do {
@@ -1653,8 +1657,12 @@ extension AIChatViewModel {
             // R19.6 P2: stable persisted message id first.
             dividerInsertIdx = uiIdx + 1
         } else if let lcmRaw = allRaw.first(where: { $0.id == lastCompactedMessageId }),
-           let uiIdx = messages.firstIndex(where: { $0.sourceSortOrder == lcmRaw.sortOrder }) {
+                  let uiIdx = Self.uiIndexForAnchorRaw(lcmRaw, in: messages) {
             dividerInsertIdx = uiIdx + 1
+        } else if automatic, let firstRetained {
+            // In-session rows may not yet have sort orders. Never gray messages
+            // after the marker by falling back to the original (later) target.
+            dividerInsertIdx = messages.firstIndex { $0.historyAnchorId == firstRetained } ?? 0
         } else if let bIdx = messages.firstIndex(where: { $0.id == chatMessageId }) {
             // Anchor's UI row not yet present (in-session messages without
             // sourceSortOrder). Fall back to the user-clicked boundary +1
@@ -1685,7 +1693,7 @@ extension AIChatViewModel {
         let keptUIMessages = messages.filter { !$0.isCompactedHistory && $0.role != .compactDivider && $0.role != .systemInfo }
         logger.info("[Compact] ━━━ COMPLETE ━━━")
         logger.info("[Compact] Summary: \(summary.count) chars, \(historyCount) history entries compacted")
-        logger.info("[Compact] UI: \(toCompactUI.count) messages compacted (grayed), \(keptUIMessages.count) active messages kept")
+        logger.info("[Compact] UI: \(grayedCount) messages compacted (grayed), \(keptUIMessages.count) active messages kept")
         logger.info("[Compact] History (Phase B): \(self.agentHistory.count) entries total (unchanged, summary synthesized via effectiveAgentHistory)")
         logger.info("[Compact] DB: v2 marker anchorMessageId=\(lastCompactedMessageId.prefix(8)) (legacy fields nil)")
 
@@ -1772,10 +1780,26 @@ extension AIChatViewModel {
         return lines.joined(separator: "\n")
     }
 
+    /// Keep the original destination across retries, split requests and provider setup.
+    private struct CompactScope: Equatable {
+        let session: String?
+        let generation: UInt64
+        let source: String
+        let config: UInt
+        let auth: UInt
+    }
+
+    private var compactScope: CompactScope {
+        let store = ProviderConfigStore.shared
+        return CompactScope(session: sessionId, generation: sessionGeneration, source: compactionSource,
+                            config: store.configRevision, auth: store.authRevision)
+    }
+
     /// Summarize messages, automatically splitting into chunks if conversation is too large.
     private func generateCompactSummaryWithSplitting(
         messages: [AgentMessage],
         statusMsg: ChatMessage,
+        scope: CompactScope,
         previousSummary: String? = nil,
         depth: Int = 0,
         allowsStreamRetry: Bool = true,
@@ -1793,14 +1817,15 @@ extension AIChatViewModel {
 
         do {
             try Task.checkCancellation()
+            guard scope == compactScope, !r20WillUsePrivateStorage, r20CanUseGenericTools else { throw CancellationError() }
             if let pinned {
                 guard sessionId == pinned.session, r20CanUseGenericTools,
                       let current = resolveCurrentEntry(), current.id == pinned.entry else { throw CancellationError() }
                 return try await generateCompactSummaryOnce(conversationText: conversationText, entry: current,
-                                                            overallStartedAt: Date())
+                                                            overallStartedAt: Date(), scope: scope)
             }
             return try await generateCompactSummary(conversationText: conversationText, statusMsg: statusMsg,
-                                                    allowsStreamRetry: allowsStreamRetry)
+                                                    scope: scope, allowsStreamRetry: allowsStreamRetry)
         } catch let error where Self.isSegmentRetryableError(error) && messages.count >= 2 && depth < 3 {
             // Only explicit input overflows justify more requests for an optional budget.
             if pinned != nil && !ContextSizeMeter.isContextOverflow(error.localizedDescription) { throw error }
@@ -1837,10 +1862,10 @@ extension AIChatViewModel {
             statusMsg.content = "Retry segments \(firstHalf.count)+\(secondHalf.count)..."
 
             let summary1 = try await generateCompactSummaryWithSplitting(messages: firstHalf, statusMsg: statusMsg,
-                                                                         depth: depth + 1, allowsStreamRetry: false, pinned: pinned)
+                                                                         scope: scope, depth: depth + 1, allowsStreamRetry: false, pinned: pinned)
             try Task.checkCancellation()
             let summary2 = try await generateCompactSummaryWithSplitting(messages: secondHalf, statusMsg: statusMsg,
-                                                                         depth: depth + 1, allowsStreamRetry: false, pinned: pinned)
+                                                                         scope: scope, depth: depth + 1, allowsStreamRetry: false, pinned: pinned)
             try Task.checkCancellation()
 
             // Join the partial summaries textually — the caller stores a single
@@ -1867,7 +1892,7 @@ extension AIChatViewModel {
             // internally coherent because it was summarised under the full
             // system prompt. A little repeated background beats losing the
             // whole summary to a failed merge.
-            if pinned != nil, let previousSummary, !previousSummary.isEmpty {
+            if let previousSummary, !previousSummary.isEmpty {
                 return [previousSummary, summary1, summary2].joined(separator: "\n\n")
             }
             return summary1 + "\n\n" + summary2
@@ -1924,6 +1949,7 @@ extension AIChatViewModel {
             }
         }
         let ns = error as NSError
+        if ns.domain == "Compact" && ns.code == -1 { return false }
         if ns.domain == NSURLErrorDomain {
             // URLError covers offline / DNS / TLS / timeout — all payload-size
             // independent. `.cancelled` also arrives here when a stream is torn
@@ -1935,14 +1961,6 @@ extension AIChatViewModel {
 
     // MARK: - [T-ios-compact-model-fallback] Model fallback for compaction
 
-    /// Entries whose compact call has already failed in THIS compaction run.
-    ///
-    /// Two jobs. It stops the fallback loop cycling back onto a model that just
-    /// returned 429/402/5xx, and — because it outlives the loop for the
-    /// duration of the run — it also stops a re-resolve (the user switching
-    /// group mid-compact, or the split path re-entering) from picking the same
-    /// dead entry again. Cleared at the start of every compaction.
-    private static var compactFailedEntryIds: Set<String> = []
 
     /// Candidate entries to try for a compact call, best first.
     ///
@@ -1968,7 +1986,7 @@ extension AIChatViewModel {
             // the member count instead of trusting it to terminate.
             for _ in 0..<max(1, group.memberEntryIds.count) {
                 guard let nextId = ModelGroupRouter.nextFallback(
-                    group: group, currentEntryId: cursor, store: store) else { break }
+                    group: group, currentEntryId: cursor, store: store, excluding: seen, sessionId: sessionId) else { break }
                 cursor = nextId
                 if seen.contains(nextId) { continue }
                 guard let e = store.entry(for: nextId) else { continue }
@@ -1980,24 +1998,17 @@ extension AIChatViewModel {
         let source = compactionSource
         if source.hasPrefix("group:") {
             appendGroupMembers(String(source.dropFirst("group:".count)))
-            if let current = resolveCurrentEntry(), seen.insert(current.id).inserted {
-                ordered.append(current)
+        } else if source == "follow" {
+            if let sid = sessionId, let binding = store.binding(for: sid),
+               case .group(let groupId, _) = binding.primarySource {
+                appendGroupMembers(groupId)
+            } else {
+                appendGroupMembers(store.defaultPrimaryGroupId)
             }
-        } else if source.hasPrefix("entry:") {
-            // A one-model choice may fall back to this conversation’s own model,
-            // never to an unrelated default group.
-            if let current = resolveCurrentEntry(), seen.insert(current.id).inserted {
-                ordered.append(current)
-            }
-        } else if let sid = sessionId, let binding = store.binding(for: sid),
-           case .group(let groupId, _) = binding.primarySource {
-            appendGroupMembers(groupId)
-        } else {
-            // Direct entry (or no binding): borrow the default primary group.
-            appendGroupMembers(store.defaultPrimaryGroupId)
         }
+        // A direct selection has no other permissible destination.
 
-        let usable = ordered.filter { !Self.compactFailedEntryIds.contains($0.id) }
+        let usable = ordered.filter { !compactFailedEntryIds.contains($0.id) }
         // Never return empty: if every candidate is burned, let the caller try
         // the primary once more and surface its real error rather than a
         // synthetic "no model" that hides what actually happened.
@@ -2041,15 +2052,7 @@ extension AIChatViewModel {
     }
 
     private func generateCompactSummary(conversationText: String, statusMsg: ChatMessage? = nil,
-                                        allowsStreamRetry: Bool = true) async throws -> String {
-        // Resolve the model entry the same way the chat path does — this falls back to the
-        // default group when the session has no binding (e.g. sessions synced from iCloud on
-        // another device, whose provider binding doesn't travel with the CloudKit record).
-        //
-        // [T-ios-compact-model-fallback] Resolved fresh on every call, and the
-        // resolve cache is keyed on `configRevision` / `authRevision`, so a
-        // model or group the user switches to mid-compact is picked up
-        // immediately rather than served from a stale entry (requirement 3).
+                                        scope: CompactScope, allowsStreamRetry: Bool = true) async throws -> String {
         guard let primary = compactionPrimaryEntry() else {
             throw NSError(domain: "Compact", code: -1, userInfo: [NSLocalizedDescriptionKey: "No model available for summarization"])
         }
@@ -2071,9 +2074,11 @@ extension AIChatViewModel {
             var retryAttempt = 0
             while true {
                 do {
+                    guard scope == compactScope else { throw CancellationError() }
                     let summary = try await generateCompactSummaryOnce(
                         conversationText: conversationText, entry: entry, statusMsg: statusMsg,
-                        overallStartedAt: summaryStartedAt)
+                        overallStartedAt: summaryStartedAt, scope: scope)
+                    guard scope == compactScope else { throw CancellationError() }
                     if idx > 0 && compactionSource == "follow" {
                         // Requirement 2: a fallback that SUCCEEDS becomes the
                         // session's effective model, exactly as the agent loop does
@@ -2087,7 +2092,8 @@ extension AIChatViewModel {
                     if Task.isCancelled { throw CancellationError() }
                     // Quota/auth/capacity failures exhaust this candidate;
                     // do not reinterpret them as a size or stream retry.
-                    Self.compactFailedEntryIds.insert(entry.id)
+                    guard scope == compactScope else { throw CancellationError() }
+                    compactFailedEntryIds.insert(entry.id)
                     lastError = error
                     logger.warning("[Compact] candidate \(entry.model.id) failed (fallbackable): \(error.localizedDescription)")
                     break
@@ -2172,6 +2178,7 @@ extension AIChatViewModel {
         entry: ModelEntry,
         statusMsg: ChatMessage? = nil,
         overallStartedAt: Date,
+        scope: CompactScope? = nil,
         idle: IdleSummaryPlan? = nil,
         providerOverride: (any LLMProvider)? = nil,
         ownership: (session: String, generation: UInt64)? = nil
@@ -2238,10 +2245,8 @@ extension AIChatViewModel {
         // was then treated as segment-retryable, multiplying one doomed
         // request into as many as eight.
         //
-        // Compaction is uniquely prone to this: it replays the full history
-        // (see the `startIdx = 0` note in compactBefore) plus any accumulated
-        // previous summary, so the compact request is systematically LARGER
-        // than the chat request whose size triggered it.
+        // The selected summary model may have a smaller window than the
+        // chat model; the previous summary is also merged into this request.
         //
         // Reserve `compactOutputReserve` for the summary the model must still
         // produce; if the input cannot fit alongside it, throw a size error.
@@ -2295,6 +2300,7 @@ extension AIChatViewModel {
         #endif
 
         try Task.checkCancellation()
+        if let scope, scope != compactScope || !r20CanUseGenericTools || r20WillUsePrivateStorage { throw CancellationError() }
         if let idle, !acceptsIdleSummary(idle) { throw CancellationError() }
         let stream = try await provider.streamMessage(
             messages: [LLMMessage(role: .user, content: compactUserMessage)],

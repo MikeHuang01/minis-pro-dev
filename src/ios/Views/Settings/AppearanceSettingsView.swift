@@ -194,6 +194,7 @@ struct AppearanceSettingsView: View {
     @AppStorage("appIconMode") private var appIconMode: Int = 0
     @AppStorage("appLanguage") private var appLanguage: String = ""
     @AppStorage("launchScreen") private var launchScreen: Int = 0  // 0=Auto, 1=Last Session, 2=New Chat, 3=Home
+    @AppStorage(R30WindowRules.preferenceKey) private var floatingWindows = true
     @AppStorage("toolPreviewEnabled") private var toolPreviewEnabled: Bool = true
     @AppStorage(FloatingToolBar.toolBarKey) private var toolStatusBarEnabled: Bool = true
     /// 0 = Return inserts a newline (default), 1 = Return sends the message.
@@ -313,6 +314,15 @@ struct AppearanceSettingsView: View {
                 Text("Grouping")
             } footer: {
                 Text("When a chat's title is first generated, also file it into a matching existing group. Runs once per chat, only uses groups you already created, and leaves the chat ungrouped when nothing matches.")
+            }
+
+            Section {
+                Toggle(R20UIStrings.text("悬浮窗", "Floating Windows"), isOn: $floatingWindows)
+                    .onChange(of: floatingWindows) { enabled in
+                        if !enabled { R30WindowRegistry.shared.removeAll() }
+                    }
+            } footer: {
+                Text(R20UIStrings.text("下拉预览顶部把手，将网页、图片、视频和音频收成小窗，浮在所属会话上方。离开会话暂停播放。关闭后始终打开普通预览。", "Pull down the preview handle to minimize web pages, images, videos and audio in their chat. Playback pauses when you leave the chat. Turn off for standard previews."))
             }
 
             Section {

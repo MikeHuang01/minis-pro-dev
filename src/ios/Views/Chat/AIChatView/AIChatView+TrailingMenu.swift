@@ -24,6 +24,12 @@ import WebKit
 extension AIChatView {
     // MARK: - Toolbar Trailing Menu
 
+    var canStartLiveCallFromMenu: Bool {
+        !voiceInputActive && vm.editingMessageIndex == nil && vm.inputText.isEmpty &&
+        !r20UsesPrivateUI && !vm.r20WillUsePrivateStorage && remoteDeviceId == nil &&
+        vm.remoteDeviceId == nil && !vm.isHelper
+    }
+
     @ViewBuilder
     var trailingMenu: some View {
         trailingMenuButton
@@ -60,6 +66,12 @@ extension AIChatView {
             showUltrafast: activeModelSupportsUltrafast,
             keepAwakeEnabled: keepAwakeThisChat,
             screenSaverNowEnabled: screenSaverNowThisChat,
+            canStartLiveCall: canStartLiveCallFromMenu,
+            onLiveCall: {
+                guard canStartLiveCallFromMenu, !showLiveCall else { return }
+                inputFocused = false
+                showLiveCall = true
+            },
             onNewChat: { requestNewChatFromMenu() },
             // [T-chat-menu-compact-entry] Same effect as the /compact slash
             // command (AIChatViewModel+SlashCommands case "compact").

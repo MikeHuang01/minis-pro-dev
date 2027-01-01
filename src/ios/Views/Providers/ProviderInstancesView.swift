@@ -232,6 +232,7 @@ struct ProviderInstancesView: View {
             ForEach(R25Region.allCases, id: \.self) { region in
                 R26SubscriptionRegionLink(region: region, accountCount: accountCounts[region],
                                           modelCount: store.visibleEntryCount(for: R26Pool.instanceID(region)),
+                                          instanceEnabled: store.instance(for: R26Pool.instanceID(region))?.isEnabled == true,
                                           onNavigate: onNavigate)
             }
             if !legacy.isEmpty {

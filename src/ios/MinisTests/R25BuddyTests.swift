@@ -191,6 +191,26 @@ final class R25BuddyTests: XCTestCase {
         }
     }
 
+    func testOrganizationHeadersRequireMatchingInternationalAccount() async throws {
+        for (domain, uid, org, expected) in [("workbuddy.ai", "demo", "org-42", true),
+                                              ("workbuddy.ai", "other", "org-42", false),
+                                              ("workbuddy.ai", "demo", "org\nx", false),
+                                              ("workbuddy.cn", "demo", "org-42", false)] {
+            let fields: [String: Any] = ["uid": "demo", "domain": domain, "access_token": "test-only",
+                "auth_raw": ["account": ["uid": uid, "enterpriseId": org]]]
+            let data = try JSONSerialization.data(withJSONObject: [fields])
+            let account = try XCTUnwrap(R25Transfer.decode(data).first)
+            let restored = try JSONDecoder().decode(R25Account.self, from: JSONEncoder().encode(account))
+            XCTAssertEqual(account.id, restored.id)
+            _ = try await R25Buddy.catalog(restored) { request in
+                for header in ["X-Enterprise-Id", "X-Tenant-Id"] {
+                    XCTAssertEqual(request.value(forHTTPHeaderField: header), expected ? org : nil)
+                }
+                return (200, Data(#"{"models":[{"id":"m"}]}"#.utf8))
+            }
+        }
+    }
+
     func testInternationalFormatRejectionDoesNotSwitchRegion() async throws {
         var calls = 0
         do {
@@ -218,6 +238,24 @@ final class R25BuddyTests: XCTestCase {
             XCTAssertEqual(requests.count, 1)
             XCTAssertEqual(requests.first?.url?.host, "www.workbuddy.ai")
             XCTAssertEqual(requests.first?.url?.path, "/v3/config")
+        }
+    }
+
+    func testCatalogAppliesOnlyExplicitValidatedUserAgent() async throws {
+        var seen: URLRequest?
+        _ = try await R25Buddy.catalog(fixture(.global), userAgent: "MinisPro/1.10") { request in
+            seen = request
+            return (200, Data(#"{"models":[{"id":"m"}]}"#.utf8))
+        }
+        XCTAssertEqual(seen?.value(forHTTPHeaderField: "User-Agent"), "MinisPro/1.10")
+        for invalid in ["", String(repeating: "x", count: 513), "bad\nua"] {
+            do {
+                _ = try await R25Buddy.catalog(fixture(.global), userAgent: invalid) { _ in
+                    XCTFail("Invalid User-Agent must not reach transport")
+                    return (200, Data())
+                }
+                XCTFail("Expected invalid User-Agent")
+            } catch { XCTAssertEqual(error as? R25Buddy.Failure, .invalid) }
         }
     }
 

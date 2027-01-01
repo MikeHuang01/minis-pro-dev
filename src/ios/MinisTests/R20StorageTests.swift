@@ -450,6 +450,69 @@ final class R20StorageTests: XCTestCase {
         _ = ordinarySession
     }
 
+    @MainActor
+    func testBurnRetriesFencedOriginalWriteHandle() async throws {
+        let failure = R30CleanupFault()
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("burn-retry"),
+            hooks: R20StorageHooks(beforeRootRemoval: { _ in try failure.check() }))
+        let id = UUID().uuidString
+        let lease = try await service.ensureSession(requestedID: id, durationSeconds: 1800)
+        let vm = AIChatViewModel()
+        await vm.r20RecoverEphemeralLease(lease, service: service)
+        XCTAssertEqual(vm.r20SessionHandle, lease.handle)
+        let first = await vm.r20BurnNow()
+        XCTAssertFalse(first)
+        XCTAssertTrue(fm.fileExists(atPath: lease.rootURL.path))
+        XCTAssertNil(vm.r20LeasedEphemeralStore)
+        XCTAssertFalse(SessionGenerationStore.shared.isCurrent(lease.handle))
+        do { _ = try await service.authorize(lease.handle); XCTFail("failed removal must stay fenced") } catch {}
+        failure.allow()
+        let second = await vm.r20BurnNow()
+        XCTAssertTrue(second)
+        XCTAssertNil(vm.sessionId)
+        XCTAssertFalse(fm.fileExists(atPath: lease.rootURL.path))
+        let pending = try await service.pendingCleanup()
+        XCTAssertTrue(pending.isEmpty)
+        await service.shutdownForTests()
+    }
+
+    @MainActor
+    func testSweepRetriesFailedJournalAndPublishesOnlyCompletedRemovals() async throws {
+        let failure = R30CleanupFault()
+        let service = R20EphemeralStore(baseURL: root.appendingPathComponent("journal-retry"),
+            hooks: R20StorageHooks(beforePendingWrite: { _ in try failure.check() }))
+        let id = UUID().uuidString
+        let lease = try await service.ensureSession(requestedID: id, durationSeconds: 1800, at: now)
+        do { _ = try await service.requestDeletion(lease.handle, at: now); XCTFail("pending write must fail") } catch {}
+        let failed = await service.sweep(at: now)
+        XCTAssertTrue(failed.finalized.isEmpty)
+        XCTAssertEqual(failed.remaining.map(\.rootID), [id])
+        XCTAssertTrue(fm.fileExists(atPath: lease.rootURL.path))
+        let received = expectation(description: "sweep notifies all windows only after removal")
+        received.assertForOverFulfill = true
+        let observer = NotificationCenter.default.addObserver(forName: .r20EphemeralSessionDidPurge, object: nil, queue: .main) { note in
+            guard (note.object as? String) == id else { return }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: lease.rootURL.path))
+            received.fulfill()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        failed.applyPrivateCleanup()
+        failure.allow()
+        let sweepTime = now
+        async let first = service.sweep(at: sweepTime)
+        async let second = service.sweep(at: sweepTime)
+        let reports = await [first, second]
+        XCTAssertEqual(reports.flatMap(\.finalized), [id])
+        for report in reports { report.applyPrivateCleanup() }
+        await fulfillment(of: [received], timeout: 2)
+        let renewed = try await service.ensureSession(requestedID: id, durationSeconds: 1800, at: now)
+        XCTAssertNotEqual(renewed.handle, lease.handle)
+        do { _ = try await service.requestDeletion(lease.handle, at: now); XCTFail("an old handle cannot remove a new incarnation") } catch {}
+        _ = try await service.authorize(renewed.handle, at: now)
+        _ = try await service.requestDeletion(renewed.handle, at: now)
+        await service.shutdownForTests()
+    }
+
     func testCleanupFailureStaysPendingAndExpiredHandleNeverRecovers() async throws {
         let id = UUID().uuidString
         let lock = NSLock()
@@ -725,7 +788,10 @@ final class R20StorageTests: XCTestCase {
         let b = try await second
         XCTAssertEqual(a.handle, b.handle)
         XCTAssertTrue(a.store === b.store)
-        _ = try await service.requestDeletion(a.handle, at: now)
+        async let firstDeletion = service.requestDeletion(a.handle, at: fixedNow)
+        async let secondDeletion = service.requestDeletion(b.handle, at: fixedNow)
+        let tickets = try await [firstDeletion, secondDeletion]
+        XCTAssertEqual(tickets.first, tickets.last)
         _ = try await service.requestDeletion(a.handle, at: now)
         XCTAssertFalse(fm.fileExists(atPath: a.rootURL.path))
         await service.shutdownForTests()
@@ -909,6 +975,16 @@ final class R20StorageTests: XCTestCase {
         XCTAssertTrue(executable.contains("PRAGMA temp_store=FILE"),
                       "explicit SQLite temp storage policy must remain")
         XCTAssertTrue(executable.contains("createDirectory(at: temporary"))
+    }
+}
+
+private final class R30CleanupFault: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failing = true
+    func allow() { lock.lock(); failing = false; lock.unlock() }
+    func check() throws {
+        lock.lock(); defer { lock.unlock() }
+        if failing { throw R20StorageError.io("injected private cleanup failure") }
     }
 }
 

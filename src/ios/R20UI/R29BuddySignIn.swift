@@ -88,6 +88,7 @@ enum R29BuddySignIn {
             let label = nickname.contains(access) || nickname.utf8.count > 128 ? "" : nickname
             var account = R25Account(region: region, uid: uid, label: label, accessToken: access, refreshToken: nil, expiresAt: expiry, isAPIKey: false)
             account.transferDomain = host(region)
+            if region == .global { account.enterpriseID = R25Account.organization(value(profile, ["enterpriseId"])) }
             account.webAuthorized = true
             try Task.checkCancellation()
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw Failure.expired }

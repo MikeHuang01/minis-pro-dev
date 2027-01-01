@@ -232,7 +232,10 @@ struct MessageImageGallery: View {
 
     private enum SaveStatus { case idle, saving, saved, failed }
 
-    init(items: [GalleryItem], startIndex: Int) {
+    private let onExit: ((Int, UIImage?) -> Void)?
+
+    init(items: [GalleryItem], startIndex: Int, onExit: ((Int, UIImage?) -> Void)? = nil) {
+        self.onExit = onExit
         self.items = items
         self.startIndex = startIndex
         // Clamp in case the caller passes a stale/out-of-range index.
@@ -304,6 +307,7 @@ struct MessageImageGallery: View {
             .animation(.easeInOut(duration: 0.2), value: chromeVisible)
             .zIndex(10)
         }
+        .onDisappear { onExit?(currentIndex, currentImage) }
         .onChange(of: currentIndex) { _ in
             // Reset per-image chrome state when swiping between pages so the
             // new image starts in an untouched state.

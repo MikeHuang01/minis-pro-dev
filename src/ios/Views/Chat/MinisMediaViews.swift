@@ -1150,10 +1150,10 @@ struct MinisHTMLPreviewView: View {
 
     @State private var showFullPath = false
 
-    init(fileURL: URL, onExpand: ((WebViewHolder) -> Void)? = nil) {
+    init(fileURL: URL, existingHolder: WebViewHolder? = nil, onExpand: ((WebViewHolder) -> Void)? = nil) {
         self.fileURL = fileURL
         self.onExpand = onExpand
-        _holder = StateObject(wrappedValue: WebViewHolder(url: fileURL, localFile: true))
+        _holder = StateObject(wrappedValue: existingHolder ?? WebViewHolder(url: fileURL, localFile: true))
     }
 
     var body: some View {

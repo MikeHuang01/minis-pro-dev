@@ -700,8 +700,8 @@ struct MinisSafariView: View {
 
     @State private var showShareSheet: Bool = false
 
-    init(url: URL, localFile: Bool, onCollapse: (() -> Void)? = nil) {
-        _holder = StateObject(wrappedValue: WebViewHolder(url: url, localFile: localFile))
+    init(url: URL, localFile: Bool, existingHolder: WebViewHolder? = nil, onCollapse: (() -> Void)? = nil) {
+        _holder = StateObject(wrappedValue: existingHolder ?? WebViewHolder(url: url, localFile: localFile))
         self.shareURL = url
         self.isLocalFile = localFile
         self.onCollapse = onCollapse
@@ -832,6 +832,7 @@ struct MinisSafariView: View {
 struct MinisLinkPreviewView: View {
     let url: URL
     let browserPool: BrowserTabPool?
+    var existingHolder: WebViewHolder? = nil
     var onExpand: ((WebViewHolder) -> Void)? = nil
 
     @ViewBuilder var body: some View {
@@ -839,7 +840,7 @@ struct MinisLinkPreviewView: View {
         // StateObject, rather than attaching a private URL and hiding the UI.
         if let browserPool {
             if browserPool.browserPrivacyMode.isOrdinary && browserPool.allowsBrowserAction(.navigate) {
-                OrdinaryLinkPreview(url: url, onExpand: onExpand).id(browserPool.poolID)
+                OrdinaryLinkPreview(url: url, existingHolder: existingHolder, onExpand: onExpand).id(browserPool.poolID)
             } else {
                 Text("Link preview is unavailable for this session.")
             }
@@ -858,10 +859,10 @@ private struct OrdinaryLinkPreview: View {
     @State private var showShareSheet = false
     @State private var desktopMode: Bool = false
 
-    init(url: URL, onExpand: ((WebViewHolder) -> Void)?) {
+    init(url: URL, existingHolder: WebViewHolder? = nil, onExpand: ((WebViewHolder) -> Void)?) {
         self.url = url
         self.onExpand = onExpand
-        _holder = StateObject(wrappedValue: WebViewHolder(url: url, localFile: false))
+        _holder = StateObject(wrappedValue: existingHolder ?? WebViewHolder(url: url, localFile: false))
     }
 
     var body: some View {

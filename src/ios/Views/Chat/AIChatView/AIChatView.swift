@@ -816,6 +816,10 @@ struct AIChatView: View {
                     .allowsHitTesting(false)
                 }
                 .compatOverlay {
+                    R30WindowOverlay(vm: vm, remote: remoteDeviceId != nil, top: topBannersHeight,
+                                     bottom: inputBarHeight + floatingBarHeight)
+                }
+                .compatOverlay {
                     SessionLockGateOverlay(sessionId: vm.sessionId)
                 }
                 .onChange(of: vm.isLoadingSession) { newValue in
@@ -1077,7 +1081,9 @@ struct AIChatView: View {
             imageGallery = presentation
         })
         .fullScreenCover(item: $previewImageFile) { fileURL in
-            MinisImageFilePreviewView(fileURL: fileURL)
+            R30WindowRules.preview(.image(fileURL), vm: remoteDeviceId == nil ? vm : nil) {
+                MinisImageFilePreviewView(fileURL: fileURL)
+            }
         }
         .compatAlert(
             AppLocalized("File Not Found"),
@@ -1093,7 +1099,9 @@ struct AIChatView: View {
             }
         }
         .fullScreenCover(item: $imageGallery) { presentation in
-            MessageImageGallery(items: presentation.items, startIndex: presentation.startIndex)
+            R30WindowRules.preview(.gallery(presentation), vm: remoteDeviceId == nil ? vm : nil) {
+                MessageImageGallery(items: presentation.items, startIndex: presentation.startIndex)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: MarkdownImageTapRouter.tappedNotification)) { note in
             handleMarkdownImageTap(note)
@@ -1114,12 +1122,16 @@ struct AIChatView: View {
         .modifier(ChatSearchHostModifier(search: vm.chatSearch, isActive: $isChatSearchActive,
                                          inputFocused: $inputFocused))
         .fullScreenCover(item: $previewVideoFile) { fileURL in
-            MinisVideoFullscreenPlayer(fileURL: fileURL)
+            R30WindowRules.preview(.video(fileURL), vm: remoteDeviceId == nil ? vm : nil) {
+                MinisVideoFullscreenPlayer(fileURL: fileURL)
+            }
         }
         .sheet(item: $previewAudioFile) { fileURL in
-            MinisAudioPreviewView(fileURL: fileURL)
-                .compatDetents([.large])
-                .compatDragIndicator(.hidden)
+            R30WindowRules.preview(.audio(fileURL), vm: remoteDeviceId == nil ? vm : nil) {
+                MinisAudioPreviewView(fileURL: fileURL)
+                    .compatDetents([.large])
+                    .compatDragIndicator(.hidden)
+            }
         }
         .sheet(item: $previewTextFile) { fileURL in
             MinisTextPreviewView(fileURL: fileURL)
@@ -1143,14 +1155,16 @@ struct AIChatView: View {
             MinisShareSheet(url: fileURL)
         }
         .sheet(item: $safariURL) { url in
-            MinisLinkPreviewView(url: url, browserPool: vm.browserTabPool, onExpand: { _ in
-                fullBrowserIsLocal = false
-                let targetURL = url
-                safariURL = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    fullBrowserURL = targetURL
-                }
-            })
+            R30WindowRules.preview(.web(url, local: false), vm: remoteDeviceId == nil ? vm : nil) {
+                MinisLinkPreviewView(url: url, browserPool: vm.browserTabPool, onExpand: { _ in
+                    fullBrowserIsLocal = false
+                    let targetURL = url
+                    safariURL = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        fullBrowserURL = targetURL
+                    }
+                })
+            }
         }
         // Auto-present the in-app preview when a shell tool's stdout emits
         // an OSC MinisOpenURL marker (via /usr/local/bin/minis-open).
@@ -1183,14 +1197,16 @@ struct AIChatView: View {
             MinisOpenURLBroker.shared.consume()
         }
         .sheet(item: $previewHTMLFile) { fileURL in
-            MinisHTMLPreviewView(fileURL: fileURL, onExpand: { _ in
-                fullBrowserIsLocal = true
-                let targetURL = fileURL
-                previewHTMLFile = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    fullBrowserURL = targetURL
-                }
-            })
+            R30WindowRules.preview(.web(fileURL, local: true), vm: remoteDeviceId == nil ? vm : nil) {
+                MinisHTMLPreviewView(fileURL: fileURL, onExpand: { _ in
+                    fullBrowserIsLocal = true
+                    let targetURL = fileURL
+                    previewHTMLFile = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        fullBrowserURL = targetURL
+                    }
+                })
+            }
         }
         .fullScreenCover(item: $fullBrowserURL) { url in
             let wasLocal = fullBrowserIsLocal

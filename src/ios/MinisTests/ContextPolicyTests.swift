@@ -2,6 +2,61 @@ import XCTest
 @testable import Minis
 
 final class ContextPolicyTests: XCTestCase {
+    func testCompactionRangeIsBoundedPerWindowAndNotATrigger() {
+        XCTAssertEqual(AutoCompactSetting.rangeLimit(window: 128_000, waitLine: 108_000, idleLine: 95_200, tokens: 0), 64_000)
+        XCTAssertEqual(AutoCompactSetting.rangeLimit(window: 128_000, waitLine: 108_000, idleLine: 50_000, tokens: 0), 49_999)
+        XCTAssertEqual(AutoCompactSetting.rangeLimit(window: 128_000, waitLine: 108_000, idleLine: nil, tokens: 120_000), 107_999)
+        XCTAssertEqual(AutoCompactSetting.rangeLimit(window: 200_000, waitLine: 170_000, idleLine: 150_000, tokens: 120_000), 120_000)
+        XCTAssertNil(AutoCompactSetting.rangeLimit(window: 32_000, waitLine: 0, idleLine: nil, tokens: 0))
+        XCTAssertEqual(AutoCompactSetting.editedRange(thousands: "32", before: 32_001), 32_000)
+        XCTAssertNil(AutoCompactSetting.editedRange(thousands: "32", before: 32_000))
+        for bad in ["", "0", "1.5", "-1", "100001", String(Int.max)] {
+            XCTAssertNil(AutoCompactSetting.editedRange(thousands: bad, before: nil))
+        }
+    }
+
+    @MainActor func testAutomaticCompactRangeKeepsOversizeToolTurnAndRestoresTail() throws {
+        let history = [
+            AgentMessage(role: .user, parts: [.text("first")], dbMessageId: "u1"),
+            AgentMessage(role: .assistant, parts: [.text("done")], dbMessageId: "a1"),
+            AgentMessage(role: .user, parts: [.text("keep this request")], dbMessageId: "u2"),
+            AgentMessage(role: .assistant, parts: [.toolUse(id: "c", name: "t", input: [:])], dbMessageId: "call"),
+            AgentMessage(role: .user, parts: [.toolResult(id: "c", name: "t", content: "OK", isError: false)], dbMessageId: "result"),
+            AgentMessage(role: .assistant, parts: [.text("second done")], dbMessageId: "a2")
+        ]
+        let persisted = Set(history.compactMap(\.dbMessageId))
+        let budget = ContextSizeMeter.estimateTokens(history)
+        let end = try XCTUnwrap(AIChatViewModel.automaticCompactEnd(in: history, from: 0, through: 5,
+            budget: budget - 1, persisted: persisted, inFlight: false))
+        XCTAssertEqual(end, 2)
+        XCTAssertEqual(AIChatViewModel.automaticCompactEnd(in: history, from: 0, through: 5,
+            budget: budget, persisted: persisted, inFlight: true), 2)
+        XCTAssertEqual(AIChatViewModel.automaticCompactEnd(in: history, from: 2, through: 5,
+            budget: budget, persisted: persisted, inFlight: false), 6)
+        XCTAssertNil(AIChatViewModel.automaticCompactEnd(in: history, from: 0, through: 5,
+            budget: 1, persisted: persisted, inFlight: false))
+        XCTAssertNil(AIChatViewModel.automaticCompactEnd(in: history, from: 0, through: 5,
+            budget: budget, persisted: [], inFlight: false))
+        var broken = history
+        broken.remove(at: 4)
+        XCTAssertEqual(AIChatViewModel.automaticCompactEnd(in: broken, from: 0, through: 4,
+            budget: budget, persisted: persisted, inFlight: false), 2)
+        let marker = CompactMarker(id: "marker", sessionId: "s", summary: "FIRST SUMMARY", firstKeptSortOrder: 0,
+            compactedCount: end, createdAt: Date(), uiBoundarySortOrder: nil, boundaryMessageId: nil,
+            firstKeptMessageId: nil, lastCompactedMessageId: history[end - 1].dbMessageId, version: 2)
+        let helpers = AIChatViewModel.EffectiveHistoryHelpers(
+            walkBack: { AIChatViewModel.walkBackUserTurnsBounded(in: history, anchorIdx: $0, maxUserTextTurns: $1, maxMessages: $2) },
+            nthFromLastUserText: { AIChatViewModel.indexOfNthFromLastUserText($0, upToIncluding: history.count - 1, in: history) },
+            trimWarmUp: { _, _, _ in ([], true) })
+        var drop: [String: Int] = [:]
+        let restored = AIChatViewModel.effectiveHistory(history, marker: marker, warmUpDrop: &drop, helpers: helpers)
+        XCTAssertEqual(restored.map(\.anchorId), history[end...].map(\.anchorId))
+        let parts = try XCTUnwrap(restored.first).parts
+        XCTAssertTrue(parts.contains { if case .text(let v) = $0 { return v.contains("FIRST SUMMARY") }; return false })
+        XCTAssertTrue(parts.contains { if case .text(let v) = $0 { return v == "keep this request" }; return false })
+        XCTAssertEqual(history[end].parts.count, 1)
+    }
+
     func testIdleSummaryAutomaticAndWaitMargin() {
         let model = AutoCompactSetting.Preview(name: "Large", native: 1_050_000, groupLimit: nil)
         XCTAssertEqual(model.threshold(.percent(0)), 892_500)

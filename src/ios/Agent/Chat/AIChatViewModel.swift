@@ -1937,6 +1937,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     // task so cancel() can stop it. [T-compact-queued-drain]
     var currentTask: Task<Void, Never>?
     var compactTask: Task<Void, Never>?
+    // Per-chat, never shared by overlapping compactions in different windows.
+    var compactFailedEntryIds: Set<String> = []
 
     /// [T-ios-compact-task-binding] Which entry point started the compaction
     /// `compactTask` is currently holding.

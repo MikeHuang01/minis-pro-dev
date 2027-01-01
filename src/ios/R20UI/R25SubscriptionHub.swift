@@ -22,6 +22,7 @@ struct R26SubscriptionRegionLink: View {
     let region: R25Region
     let accountCount: Int?
     let modelCount: Int
+    let instanceEnabled: Bool
     let onNavigate: (SettingsDestination) -> Void
     @ObservedObject private var refresh = R28RegionRefresh.shared
     @State private var members = 0
@@ -30,12 +31,17 @@ struct R26SubscriptionRegionLink: View {
         "WorkBuddy · " + (region == .cn ? R20UIStrings.text("国内版", "China") : R20UIStrings.text("国际版", "Global"))
     }
 
+    static func isActive(enabled: Bool, members: Int, modelCount: Int) -> Bool {
+        enabled && members > 0 && modelCount > 0
+    }
+
     var body: some View {
         let snapshot = refresh.snapshot(for: region)
         let total = accountCount.map { "/" + String($0) } ?? ""
         ProviderSettingsLink { onNavigate(.regionalSubscription(region: region)) } label: {
             HStack(spacing: 12) {
-                Circle().fill(members > 0 && modelCount > 0 ? Color.green : Color(UIColor.quaternaryLabel))
+                Circle().fill(Self.isActive(enabled: instanceEnabled, members: members, modelCount: modelCount)
+                    ? Color.green : Color(UIColor.quaternaryLabel))
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(Self.title(for: region)).font(.body.weight(.medium))

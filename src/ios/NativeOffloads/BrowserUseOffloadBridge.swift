@@ -213,7 +213,7 @@ import Foundation
         // dictionary read, so it keeps that property.
         let caller = ISHExecutionCoordinator.callerSessionId(fsContext: fsContext)
         let sid = caller.sid ?? Self.unmountedSentinel
-        logger.info("[BridgeTiming] enter action=\(input.action.rawValue) tab_id=\(input.tabId.map(String.init) ?? "nil") url=\(input.url?.prefix(80) ?? "nil") sid=\(sid.prefix(8)) via=\(caller.source)")
+        logger.info("[BridgeTiming] enter action=\(input.action.rawValue) tab_id=\(input.tabId.map(String.init) ?? "nil") urlBytes=\(BrowserLogSanitizer.urlBytes(input.url)) sid=\(sid.prefix(8)) via=\(caller.source)")
 
         inFlightLock.lock()
         let invocation = nextInvocation
@@ -253,7 +253,7 @@ import Foundation
                 completion(encoded)
             } catch {
                 let totalMs = Int((CFAbsoluteTimeGetCurrent() - bridgeStart) * 1000)
-                logger.info("[BridgeTiming] error elapsed=\(totalMs)ms action=\(input.action.rawValue) error=\(error.localizedDescription.prefix(120))")
+                logger.info("[BridgeTiming] error elapsed=\(totalMs)ms action=\(input.action.rawValue) error=\(BrowserLogSanitizer.error(error))")
                 completion([
                     "text": "Error: \(error.localizedDescription)",
                     "success": false,

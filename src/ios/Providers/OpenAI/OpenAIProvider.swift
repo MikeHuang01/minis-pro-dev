@@ -873,6 +873,7 @@ final class OpenAIProvider: LLMProvider {
                     var hasText = false
                     var hasReasoning = false
                     var finishReason: String?
+                    var didFinish = false
                     for try await line in byteStream.lines {
                         let effectiveLine = try definitionStream?.transform(line: line) ?? line
                         // Tolerate `data:` with or without the optional space
@@ -884,7 +885,8 @@ final class OpenAIProvider: LLMProvider {
                         if payload == "[DONE]" {
                             if self.isWorkBuddy, let failure = R25Buddy.outputFailure(
                                 hasText: hasText, hasReasoning: hasReasoning, finishReason: finishReason) { throw failure }
-                            continuation.yield(.finished(stopReason: subscription ? finishReason : nil))
+                            didFinish = true
+                            continuation.yield(.finished(stopReason: finishReason))
                             byteStream.cancel()
                             break
                         }
@@ -914,10 +916,12 @@ final class OpenAIProvider: LLMProvider {
                                 if self.isWorkBuddy { hasText = hasText || !text.isEmpty }
                                 continuation.yield(.text(text))
                             }
-                            if self.isWorkBuddy, let type = event["type"] as? String {
+                            if let type = event["type"] as? String {
                                 if type == "response.completed",
                                    let response = event["response"] as? [String: Any] {
                                     finishReason = (response["status"] as? String) == "incomplete" ? "length" : "completed"
+                                } else if type == "response.failed" {
+                                    finishReason = "failed"
                                 } else if type == "response.incomplete" {
                                     finishReason = "length"
                                 } else if type == "response.refusal.delta" {
@@ -932,6 +936,7 @@ final class OpenAIProvider: LLMProvider {
                     if self.isWorkBuddy, let failure = R25Buddy.outputFailure(
                         hasText: hasText, hasReasoning: hasReasoning, finishReason: finishReason) { throw failure }
                     _ = try definitionStream?.finish()
+                    if !didFinish, let finishReason { continuation.yield(.finished(stopReason: finishReason)) }
                     continuation.finish()
                 } catch {
                     byteStream.cancel()

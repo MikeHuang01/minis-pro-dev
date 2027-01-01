@@ -403,9 +403,10 @@ enum R25Buddy {
             guard let item = item as? [String: Any], let id = safeText(item["id"], byteLimit: 256),
                   selection?.contains(id) ?? true, seen.insert(id).inserted else { return nil }
             var name = safeText(item["name"], byteLimit: 256) ?? id
-            if let price = safeText(item["credits"], byteLimit: 32) {
-                name += " · " + price
+            let price = safeText(item["credits"], byteLimit: 32) ?? (item["credits"] as? NSNumber).flatMap {
+                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue.isFinite && $0.doubleValue >= 0 ? $0.stringValue : nil
             }
+            if let price { name += " · " + price }
             let reasoning = item["reasoning"] as? [String: Any]
             let efforts = (reasoning?["supportedEfforts"] as? [Any])?.prefix(16).compactMap { safeText($0, byteLimit: 32) }
                 ?? safeText(reasoning?["effort"], byteLimit: 32).map { [$0] }
@@ -414,6 +415,7 @@ enum R25Buddy {
             var model = LLMModel(id: id, displayName: name, provider: "OpenAI", modalityOverride: mode,
                 contextWindow: limit(item["maxInputTokens"]), maxOutputTokens: limit(item["maxOutputTokens"]),
                 supportsReasoning: truth(item["supportsReasoning"]), reasoningEffortValues: efforts)
+            model.subscriptionZeroRate = price.map { isReportedFree($0) }
             if model.contextWindow != nil || model.maxOutputTokens != nil { model.limitsReportedByEndpoint = true }
             return model
         }
@@ -441,10 +443,8 @@ enum R25Buddy {
     }
 
     /// Only a current, numeric zero price qualifies; never infer from a model ID.
-    static func isReportedFree(_ displayName: String) -> Bool {
-        guard let split = displayName.range(of: " · ", options: .backwards) else { return false }
-        let rate = displayName[split.upperBound...].lowercased()
-        return rate.range(of: "^[x×]?0([.]0+)?$", options: .regularExpression) != nil
+    static func isReportedFree(_ price: String) -> Bool {
+        price.lowercased().range(of: "^[x×]?0([.]0+)?$", options: .regularExpression) != nil
     }
 
     static func remaining(_ payload: [String: Any]) -> String? {

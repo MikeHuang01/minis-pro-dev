@@ -48,22 +48,25 @@ final class R29voice41Transport: @unchecked Sendable {
         socket = session.webSocketTask(with: request)
     }
 
-    func connect() async throws {
+    func connect(voice: String, language: String, tone: String) async throws {
         socket.resume()
         try await waitForSessionReady()
-        receiveLoop()
-        try await send(["type": "session.update", "session": [
+        let languageRule = language == "auto" ? "Match the speaker’s language." : "Speak in " + language + "."
+        let update: [String: Any] = ["type": "session.update", "session": [
             "type": "realtime",
-            "instructions": "You are a helpful voice assistant. Respond naturally and concisely.",
+            "instructions": "You are a voice assistant. You cannot operate this device. Never claim to have executed a task. " + languageRule + " Use a " + tone + " speaking style.",
             "output_modalities": ["audio"],
             "audio": [
                 "input": ["format": ["type": "audio/pcm", "rate": 24000], "transcription": ["model": "gpt-4o-mini-transcribe"], "turn_detection": ["type": "server_vad", "create_response": true, "interrupt_response": true]],
-                "output": ["format": ["type": "audio/pcm", "rate": 24000], "voice": "alloy"]
+                "output": ["format": ["type": "audio/pcm", "rate": 24000], "voice": voice]
             ]
-        ]])
+        ]]
+        try await send(update)
+        try await waitForSessionReady("session.updated")
+        receiveLoop()
     }
 
-    private func waitForSessionReady() async throws {
+    private func waitForSessionReady(_ expected: String = "session.created") async throws {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             try Task.checkCancellation()
@@ -71,7 +74,7 @@ final class R29voice41Transport: @unchecked Sendable {
             guard case .string(let text) = message, let data = text.data(using: .utf8),
                   let event = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = event["type"] as? String else { continue }
-            if type == "session.created" { return }
+            if type == expected { return }
             if type == "error" {
                 let detail = "实时通话请求被拒绝，请检查模型权限和余额。"
                 throw R29voice41TransportError.server(detail)

@@ -26,7 +26,30 @@ final class R29LiveVoiceSession: ObservableObject {
     private var completedTranscript = ""
     private var shuttingDown = false
 
-    init(instanceID: String, model: String) { self.instanceID = instanceID; self.model = model }
+    private let voice: String
+    private let language: String
+    private let tone: String
+    private let volume: Float
+    private let pauseWhenIdle: Bool
+    private var idleTask: Task<Void, Never>?
+    private var lastActivity = ProcessInfo.processInfo.systemUptime
+    init(instanceID: String, model: String, voice: String, language: String, tone: String, volume: Float, pauseWhenIdle: Bool) {
+        self.instanceID = instanceID; self.model = model
+        self.voice = voice; self.language = language; self.tone = tone
+        self.volume = min(1, max(0, volume)); self.pauseWhenIdle = pauseWhenIdle
+    }
+    private func trackSilence() {
+        guard pauseWhenIdle else { return }
+        idleTask?.cancel()
+        lastActivity = ProcessInfo.processInfo.systemUptime
+        idleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+                guard let self, self.state == .active else { return }
+                if ProcessInfo.processInfo.systemUptime - self.lastActivity >= 120 { self.pause(); return }
+            }
+        }
+    }
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
     func startFromUI() async {
@@ -63,12 +86,13 @@ final class R29LiveVoiceSession: ObservableObject {
             transport = wire
             wire.onEvent = { [weak self] event in Task { @MainActor in self?.receive(event) } }
             wire.onFailure = { [weak self] error in Task { @MainActor in self?.fail(error) } }
-            try await wire.connect()
+            try await wire.connect(voice: voice, language: language, tone: tone)
             try Task.checkCancellation()
             guard state == .connecting, transport === wire else { wire.close(); return }
             try startAudioEngine()
             state = .active
             startedAt = Date()
+            trackSilence()
             let expectedID = callID
             R29CallControlBridge.install(callID: expectedID) { [weak self] action in
                 guard let self, self.callID == expectedID else { return }
@@ -86,6 +110,7 @@ final class R29LiveVoiceSession: ObservableObject {
 
     func pause() {
         guard state == .active else { return }
+        idleTask?.cancel()
         transport?.setMuted(true)
         state = .paused; engine?.pause(); player?.pause()
         if #available(iOS 16.1, *) { Task { await updateActivity(.paused) } }
@@ -94,12 +119,13 @@ final class R29LiveVoiceSession: ObservableObject {
         guard state == .paused else { return }
         do {
             guard AudioSessionCoordinator.shared.beginAndWait(.liveCall), AudioSessionCoordinator.lastApplyError == nil else { throw R29voice41TransportError.server("音频会话恢复失败。") }
-            try engine?.start(); player?.play(); state = .active; transport?.setMuted(isMuted)
+            try engine?.start(); player?.play(); state = .active; transport?.setMuted(isMuted); trackSilence()
             if #available(iOS 16.1, *) { Task { await updateActivity(.active) } }
         } catch { fail(error) }
     }
     func stop() {
         guard state != .ended, !shuttingDown else { return }
+        idleTask?.cancel()
         shuttingDown = true; state = .ended
         engine?.inputNode.removeTap(onBus: 0); engine?.stop(); player?.stop(); transport?.close()
         AudioSessionCoordinator.shared.end(.liveCall)
@@ -132,10 +158,12 @@ final class R29LiveVoiceSession: ObservableObject {
         input.installTap(onBus: 0, bufferSize: 960, format: format) { [weak wire] buffer, _ in
             wire?.capture(buffer)
         }
+        output.volume = volume
         try audio.start(); output.play(); engine = audio; player = output
     }
     private func receive(_ event: [String: Any]) {
         guard state == .active else { return }
+        lastActivity = ProcessInfo.processInfo.systemUptime
         switch event["type"] as? String ?? "" {
         case "response.output_audio.delta", "response.audio.delta":
             if let encoded = event["delta"] as? String, let bytes = Data(base64Encoded: encoded) { playPCM(bytes) }
@@ -183,6 +211,7 @@ final class R29LiveVoiceSession: ObservableObject {
     private func removeObservers() { observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll() }
     private func fail(_ error: Error) {
         guard state != .ended else { return }
+        idleTask?.cancel()
         errorMessage = error.localizedDescription; state = .failed
         engine?.inputNode.removeTap(onBus: 0); engine?.stop(); player?.stop(); transport?.close()
         AudioSessionCoordinator.shared.end(.liveCall); R29CallControlBridge.uninstall(callID: callID); removeObservers()

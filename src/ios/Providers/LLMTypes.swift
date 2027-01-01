@@ -126,6 +126,8 @@ struct LLMModel: Equatable, Hashable, Identifiable, Sendable, Codable {
     /// catalog keeps winning, as before); set after init and carried across
     /// `ModelEntry.model`'s rebuild by hand, like `voiceRole`.
     var limitsReportedByEndpoint: Bool?
+    /// A hint on a fresh subscription directory row only. Never infer cost from a display name.
+    var subscriptionZeroRate: Bool? = nil
 
     init(id: String, displayName: String, provider: String, modalityOverride: ModelModality? = nil,
          contextWindow: Int? = nil, maxOutputTokens: Int? = nil,

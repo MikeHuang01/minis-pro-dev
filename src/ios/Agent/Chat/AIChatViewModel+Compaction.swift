@@ -2332,6 +2332,7 @@ extension AIChatViewModel {
         let consumeTask = Task { @MainActor () -> String in
             var text = ""
             var didTag = false
+            var finished = false
             for try await chunk in stream {
                 try Task.checkCancellation()
                 await progress.touch()
@@ -2352,9 +2353,16 @@ extension AIChatViewModel {
                     text += delta
                     if !delta.isEmpty { await progress.recordText() }
                     statusMsg?.content = "Compacting conversation... (\(text.count) chars)"
-                case .finished, .usage, .started:
-                    break
+                case .finished(let reason):
+                    finished = true
+                    if let reason, ["length", "max_tokens", "max_output_tokens", "content_filter", "failed", "incomplete"].contains(reason.lowercased()) {
+                        throw NSError(domain: "Compact", code: -22, userInfo: [NSLocalizedDescriptionKey: "Incomplete summary"])
+                    }
+                case .usage, .started: break
                 }
+            }
+            if ownership != nil && !finished {
+                throw NSError(domain: "Compact", code: -23, userInfo: [NSLocalizedDescriptionKey: "Summary stream interrupted"])
             }
             return text
         }

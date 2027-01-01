@@ -3,10 +3,19 @@ import SwiftUI
 /// Never infer the audio endpoint from a chat relay. Starting a call is explicit.
 @MainActor struct R29CallSheet: View {
     @ObservedObject var vm: AIChatViewModel
-    let owner: SessionHandle
+    @State private var owner: SessionHandle
+    init(vm: AIChatViewModel, owner: SessionHandle) {
+        self.vm = vm
+        _owner = State(initialValue: owner)
+    }
     @Environment(\.dismiss) private var dismiss
     @State private var session: R29LiveVoiceSession?
-    @State private var model = "gpt-realtime"
+    @AppStorage("r29.call.model") private var model = "gpt-realtime"
+    @AppStorage("r29.call.voice") private var voice = "alloy"
+    @AppStorage("r29.call.language") private var language = "auto"
+    @AppStorage("r29.call.tone") private var tone = "natural"
+    @AppStorage("r29.call.pause") private var pauseWhenIdle = true
+    @AppStorage("r29.call.volume") private var volume = 0.85
     @ObservedObject private var store = ProviderConfigStore.shared
 
     private var providers: [ProviderInstance] {
@@ -36,6 +45,25 @@ import SwiftUI
                                 Text("GPT Realtime").tag("gpt-realtime")
                                 Text("GPT Realtime Mini").tag("gpt-realtime-mini")
                             }
+                            Picker(t("声音", "Voice"), selection: $voice) {
+                                ForEach(["alloy", "ash", "coral", "echo", "sage", "shimmer", "marin", "cedar"], id: \.self) { voice in
+                                    Text(voice.capitalized).tag(voice)
+                                }
+                            }
+                            Picker(t("语言", "Language"), selection: $language) {
+                                Text(t("自动", "Automatic")).tag("auto")
+                                Text("普通话").tag("Mandarin Chinese")
+                                Text("粤语").tag("Cantonese")
+                                Text("English").tag("English")
+                            }
+                            Picker(t("说话风格", "Speaking style"), selection: $tone) {
+                                Text(t("自然", "Natural")).tag("natural")
+                                Text(t("简短", "Concise")).tag("concise")
+                                Text(t("细致", "Detailed")).tag("detailed")
+                            }
+                            HStack { Image(systemName: "speaker.fill"); Slider(value: $volume, in: 0...1); Image(systemName: "speaker.wave.3.fill") }
+                                .accessibilityLabel(t("通话音量", "Call volume"))
+                            Toggle(t("静默两分钟后暂停", "Pause after two minutes of silence"), isOn: $pauseWhenIdle)
                         }
                         Section {
                             if providers.isEmpty {
@@ -44,7 +72,7 @@ import SwiftUI
                             ForEach(providers, id: \.id) { item in
                                 Button {
                                     guard allowed, session == nil else { return }
-                                    session = R29LiveVoiceSession(instanceID: item.id, model: model)
+                                    session = R29LiveVoiceSession(instanceID: item.id, model: model, voice: voice, language: language, tone: tone, volume: Float(volume), pauseWhenIdle: pauseWhenIdle)
                                 } label: { Label(item.label, systemImage: "phone.fill") }
                             }
                         } header: { Text(t("选择服务商并开始通话", "Select a provider to call")) } footer: {

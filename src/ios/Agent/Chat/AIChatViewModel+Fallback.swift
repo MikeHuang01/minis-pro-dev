@@ -476,6 +476,8 @@ extension AIChatViewModel {
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 if error is RequestBudgetExhausted || !requestBudget.canAttempt { throw error }
+                // A subscription refusal is not a reason to spend from a second account.
+                if error is R25Buddy.Failure { throw error }
                 // Check if group uses "always" fallback strategy — if so, treat all
                 // errors as immediately fallbackable (skip auto-retry on current model).
                 let groupFallbackStrategy = activeGroupId

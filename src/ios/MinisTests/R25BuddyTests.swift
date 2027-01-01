@@ -8,12 +8,31 @@ final class R25BuddyTests: XCTestCase {
                    refreshToken: nil, expiresAt: nil, isAPIKey: key)
     }
 
+    func testInteractiveLoginIsRegionAndAttemptBound() throws {
+        let nonce = UUID().uuidString
+        let cn = try R29BuddySignIn.browserURL(nil, region: .cn, state: nonce)
+        let global = try R29BuddySignIn.browserURL(nil, region: .global, state: nonce)
+        XCTAssertEqual(cn.host, "www.codebuddy.cn")
+        XCTAssertEqual(global.host, "www.workbuddy.ai")
+        XCTAssertThrowsError(try R29BuddySignIn.browserURL(cn.absoluteString, region: .global, state: nonce))
+        XCTAssertThrowsError(try R29BuddySignIn.browserURL(global.absoluteString, region: .global, state: UUID().uuidString))
+        XCTAssertThrowsError(try R29BuddySignIn.browserURL(cn.absoluteString + "&state=second", region: .cn, state: nonce))
+        XCTAssertThrowsError(try R29BuddySignIn.browserURL("https://invalid.example/login", region: .cn, state: nonce))
+    }
+
     func testFreeTestModelRequiresExplicitZero() {
-        XCTAssertTrue(R25Buddy.isReportedFree("model · x0.00"))
-        XCTAssertTrue(R25Buddy.isReportedFree("model · ×0"))
+        XCTAssertTrue(R25Buddy.isReportedFree("x0.00"))
+        XCTAssertTrue(R25Buddy.isReportedFree("×0"))
         XCTAssertFalse(R25Buddy.isReportedFree("model:free"))
-        XCTAssertFalse(R25Buddy.isReportedFree("model · x0.01"))
-        XCTAssertFalse(R25Buddy.isReportedFree("model · —"))
+        XCTAssertFalse(R25Buddy.isReportedFree("x0.01"))
+        XCTAssertFalse(R25Buddy.isReportedFree("—"))
+    }
+
+    func testFreePriceNeverComesFromAnAlias() throws {
+        let data = Data(#"{"models":[{"id":"a","name":"alias · x0.00"},{"id":"b","credits":"x0.00"},{"id":"c","credits":false}]}"#.utf8)
+        let models = try R25Buddy.decodeCatalog(data)
+        XCTAssertEqual(models.count, 3)
+        XCTAssertEqual(models.filter { $0.subscriptionZeroRate == true }.map { $0.id }, ["b"])
     }
 
     func testIsolation() throws {

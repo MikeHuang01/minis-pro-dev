@@ -132,6 +132,11 @@ enum R27ProviderTemplate {
     var body: some View {
         Form {
             if let statusMessage { Section { Text(statusMessage).font(.footnote) } }
+            if let region, accountImport == nil, providerPreview == nil {
+                R29BuddyLoginRow(region: region) { _ in
+                    statusMessage = R20UIStrings.text("已添加到当前区域。请在账号池中勾选要用于新会话的账号。", "Added to this region. Select the account in the pool to use it for new chats.")
+                }.disabled(isReading || isSaving)
+            }
             Section {
                 Button { selectingFile = true } label: {
                     Label(R20UIStrings.text("选择本人导出的 JSON 文件", "Choose Your Exported JSON File"),

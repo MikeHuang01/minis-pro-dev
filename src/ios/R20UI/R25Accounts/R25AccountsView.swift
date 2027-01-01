@@ -39,6 +39,8 @@ struct R25AccountsView: View {
     @State private var replacementKey = ""
     @State private var showingKeyEditor = false
     @State private var updatingFromFile: R25Account?
+    @State private var renewal: R25Account?
+    @State private var importAfterDismiss = false
     @State private var replacementAccount: R25Account?
     @State private var testTask: Task<Void, Never>?
 
@@ -127,6 +129,26 @@ struct R25AccountsView: View {
             Button(t("保存", "Save"), action: saveAlias)
             Button(t("取消", "Cancel"), role: .cancel) { editingAlias = nil; aliasDraft = "" }
         } message: { Text(t("不要输入手机号、邮箱或凭据。", "Do not enter a phone number, email, or credentials.")) }
+        .sheet(item: $renewal, onDismiss: {
+            if importAfterDismiss { importAfterDismiss = false; choosingImport = true }
+        }) { account in
+            CompatNavigationStack {
+                Form {
+                    R29BuddyLoginRow(region: region, replacing: account.id) { id in
+                        clearAccountResults(id)
+                        renewal = nil
+                        Task { await reload() }
+                    }
+                    Section {
+                        Button {
+                            updatingFromFile = account
+                            importAfterDismiss = true
+                            renewal = nil
+                        } label: { Label(t("从 JSON 文件更新", "Update from JSON"), systemImage: "square.and.arrow.down") }
+                    }
+                }.navigationTitle(t("更新授权", "Renew authorization")).navigationBarTitleDisplayMode(.inline)
+            }
+        }
         .sheet(item: $detailEntry) { ModelEntryDetailSheet(entry: $0) }
         .alert(t("移除模型配置？", "Remove this model configuration?"), isPresented: Binding(
             get: { pendingModelDelete != nil }, set: { if !$0 { pendingModelDelete = nil } })) {
@@ -253,7 +275,7 @@ struct R25AccountsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: Self.safeAlias(account) ?? String(id.prefix(8)).uppercased())
                     .font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                Text((account.isAPIKey ? "API Key" : t("迁移账号", "Migration")) + " · " + String(id.prefix(8)).uppercased())
+                Text((account.isAPIKey ? "API Key" : account.webAuthorized == true ? t("网页登录", "Web") : t("文件导入", "Import")) + " · " + String(id.prefix(8)).uppercased())
                     .font(.caption2).foregroundStyle(.tertiary)
                 HStack(spacing: 4) {
                     Circle().fill(testing ? Color.secondary : color).frame(width: 7, height: 7)
@@ -290,8 +312,7 @@ struct R25AccountsView: View {
                                 replacementKey = ""
                                 showingKeyEditor = true
                             } else {
-                                updatingFromFile = account
-                                choosingImport = true
+                                renewal = account
                             }
                         } label: { Label(t("更新授权", "Update"), systemImage: "arrow.triangle.2.circlepath") }.tint(.blue)
                         Button { requestDelete(account) } label: {
@@ -733,9 +754,9 @@ struct R25AccountsView: View {
                 if let modelID {
                     chosen = available.first { $0.id == modelID }
                 } else {
-                    let fresh = regionRefresh.cachedCatalog(for: account, freshOnly: true) ?? []
+                    let fresh = catalogErrors[id] == nil ? (regionRefresh.cachedCatalog(for: account, freshOnly: true) ?? []) : []
                     chosen = available.first { candidate in
-                        fresh.contains { $0.id == candidate.id && R25Buddy.isReportedFree($0.displayName) }
+                        fresh.contains { $0.id == candidate.id && $0.subscriptionZeroRate == true }
                     }
                 }
                 if let chosen, R26Pool.isLocallyUsable(account, region: region) {

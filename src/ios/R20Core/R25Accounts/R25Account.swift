@@ -18,6 +18,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
 
     // Preserve only the public transfer schema fields needed to round-trip an OAuth account.
     // Global issuers are not interchangeable. Never derive an endpoint from arbitrary input.
+    var webAuthorized: Bool? = nil
     var transferDomain: String?
     var transferUIN: String?
     var transferRefreshExpiresAt: Date?
@@ -36,7 +37,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
     // Derive id again on decode; a document cannot supply or spoof it.
     private enum CodingKeys: String, CodingKey {
         case region, uid, label, accessToken, refreshToken, expiresAt, isAPIKey
-        case transferDomain, transferUIN, transferRefreshExpiresAt
+        case transferDomain, transferUIN, transferRefreshExpiresAt, webAuthorized
     }
 
     init(from decoder: Decoder) throws {
@@ -50,6 +51,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
             expiresAt: c.decodeIfPresent(Date.self, forKey: .expiresAt),
             isAPIKey: c.decode(Bool.self, forKey: .isAPIKey)
         )
+        webAuthorized = try c.decodeIfPresent(Bool.self, forKey: .webAuthorized)
         transferDomain = try c.decodeIfPresent(String.self, forKey: .transferDomain)
         transferUIN = try c.decodeIfPresent(String.self, forKey: .transferUIN)
         transferRefreshExpiresAt = try c.decodeIfPresent(Date.self, forKey: .transferRefreshExpiresAt)

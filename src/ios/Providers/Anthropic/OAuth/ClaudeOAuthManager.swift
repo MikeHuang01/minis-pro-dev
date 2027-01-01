@@ -698,14 +698,14 @@ final class OAuthCallbackServer: @unchecked Sendable {
             let errorMsg = denied ? "access_denied" : "Authorization was not completed"
             logger.error("[Server] Authorization failed")
             finish(.failure(LLMError.providerError(message: "OAuth error: \(errorMsg)"))) {
-                sendErrorPage(fd: fd, message: errorMsg)
+                self.sendErrorPage(fd: fd, message: errorMsg)
             }
             return
         }
 
         // Claim the outcome before Safari can close on the success page.
         finish(.success(OAuthCallbackResult(code: code, state: state))) {
-            sendSuccessPage(fd: fd)
+            self.sendSuccessPage(fd: fd)
         }
     }
 

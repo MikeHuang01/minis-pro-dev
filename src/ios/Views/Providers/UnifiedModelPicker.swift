@@ -412,6 +412,12 @@ struct UnifiedModelPicker: View {
 
     private var isMulti: Bool { config.mode == .multi }
 
+    // ModelGroupDetailView uses this configuration for "Add Models".
+    private var showsRegionalSubscriptions: Bool {
+        guard isMulti, !config.showGroups, case .single(.some(_)) = config.groupScope else { return false }
+        return true
+    }
+
     // MARK: - Candidate Filtering
 
     private func matchesPreference(_ modality: ModelModality, prefs: [ModelModality]) -> Bool {
@@ -567,6 +573,8 @@ struct UnifiedModelPicker: View {
             // are opaque gguf paths that share no substring with it — so
             // searching the provider name found nothing at all.
             if matchScore(item.instance.label, query: query) > 0 { return item }
+            if showsRegionalSubscriptions, let region = R26Pool.region(item.instance.id),
+               matchesSubscriptionRegion(region, query: query) { return item }
             // [T-picker-search-relevance] Score once per entry, then sort by it
             // (GH#272). Ties fall back to `releaseRankOrder`, which is the order
             // the list already uses when nothing is being searched — so equal
@@ -694,8 +702,26 @@ struct UnifiedModelPicker: View {
         }
     }
 
+    private func subscriptionTitle(_ region: R25Region) -> String {
+        "WorkBuddy · " + (region == .cn
+            ? R20UIStrings.text("国内版", "China")
+            : R20UIStrings.text("国际版", "Global"))
+    }
+
+    private func matchesSubscriptionRegion(_ region: R25Region, query: String) -> Bool {
+        query.isEmpty || matchScore(subscriptionTitle(region), query: query) > 0
+            || matchScore(R20UIStrings.text("订阅", "Subscriptions"), query: query) > 0
+    }
+
     private var pickerList: some View {
-        List {
+        let items = cappedEntriesByInstance
+        let regionalItems = showsRegionalSubscriptions
+            ? items.filter { R26Pool.region($0.instance.id) != nil } : []
+        let regions = showsRegionalSubscriptions ? R25Region.allCases.filter { region in
+            matchesSubscriptionRegion(region, query: debouncedSearch.lowercased())
+                || regionalItems.contains { $0.instance.id == R26Pool.instanceID(region) }
+        } : []
+        return List {
             if let note = config.headerNote {
                 Section {
                     HStack(alignment: .top, spacing: 8) {
@@ -751,8 +777,15 @@ struct UnifiedModelPicker: View {
 
             // [T-picker-search-cap] Render the capped list; the footer below
             // says so when matches were truncated.
-            ForEach(cappedEntriesByInstance, id: \.instance.id) { item in
-                instanceSection(item)
+            ForEach(regions, id: \.self) { region in
+                regionalSubscriptionSection(region, entries: regionalItems.first {
+                    $0.instance.id == R26Pool.instanceID(region)
+                }?.entries ?? [])
+            }
+            ForEach(items, id: \.instance.id) { item in
+                if !showsRegionalSubscriptions || R26Pool.region(item.instance.id) == nil {
+                    instanceSection(item)
+                }
             }
             if !debouncedSearch.isEmpty, totalSearchMatches > Self.maxSearchResults {
                 Section {
@@ -783,7 +816,7 @@ struct UnifiedModelPicker: View {
                     }
                     .padding(.vertical, 8)
                 }
-            } else if visibleGroups.isEmpty && cappedEntriesByInstance.isEmpty {
+            } else if visibleGroups.isEmpty && items.isEmpty && regions.isEmpty {
                 emptySection
             }
 
@@ -865,7 +898,13 @@ struct UnifiedModelPicker: View {
             // user returns to the picker with their place kept. Edits land in the
             // store and the picker rebuilds from `configRevision`.
             CompatNavigationStack {
-                ProviderInstanceDetailView(instanceId: target.id)
+                Group {
+                    if let region = R26Pool.region(target.id) {
+                        R25AccountsView(region: region, start: R26SubscriptionStart.accounts.rawValue)
+                    } else {
+                        ProviderInstanceDetailView(instanceId: target.id)
+                    }
+                }
                     .toolbar {
                         // Leading: the detail page's own action owns the trailing slot.
                         ToolbarItem(placement: .cancellationAction) {
@@ -996,6 +1035,23 @@ struct UnifiedModelPicker: View {
 
     // MARK: - Toolbar
 
+    private var addableSelectedEntryIds: Set<String> {
+        guard showsRegionalSubscriptions else { return selectedEntryIds }
+        let existing = config.existingIds?() ?? []
+        let prefs = config.effectivePreferModality ?? []
+        // The user can switch a regional model off in the detail sheet while
+        // its selection is still held by this picker. Read the current store,
+        // not the cached list or the active search results.
+        return selectedEntryIds.filter { id in
+            guard let instanceId = id.split(separator: "/", maxSplits: 1).first.map(String.init),
+                  R26Pool.region(instanceId) != nil else { return true }
+            guard !existing.contains(id), let entry = store.entry(for: id), !entry.isHidden, !entry.isUnavailableFromProvider,
+                  store.instance(for: instanceId)?.isEnabled == true,
+                  config.candidateFilter?(entry) != false, config.isDisabled?(entry) != true else { return false }
+            return prefs.isEmpty || matchesPreference(entry.model.capabilities.supportedModalities, prefs: prefs)
+        }
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         // [ios14] `ToolbarContentBuilder` only gained `if`/`else` in iOS 16;
@@ -1007,12 +1063,15 @@ struct UnifiedModelPicker: View {
         }
         ToolbarItemGroup(placement: .compatTopBarTrailing) {
             if isMulti {
-                Button("Add (\(selectedEntryIds.count))") {
-                    config.onAddMulti?(selectedEntryIds)
+                let count = addableSelectedEntryIds.count
+                Button("Add (\(count))") {
+                    let ids = addableSelectedEntryIds
+                    guard !ids.isEmpty else { return }
+                    config.onAddMulti?(ids)
                     presentationMode.wrappedValue.dismiss()
                 }
                 .font(.body.weight(.semibold))
-                .disabled(selectedEntryIds.isEmpty)
+                .disabled(count == 0)
             } else {
                 Button(AppLocalized("Done")) { presentationMode.wrappedValue.dismiss() }
             }
@@ -1521,6 +1580,33 @@ struct UnifiedModelPicker: View {
                 // tap would also fall through to the row behind it.
                 .buttonStyle(.borderless)
                 .accessibilityLabel(LKey("Remove from group"))
+            }
+        }
+    }
+
+    // MARK: - Regional Subscription Sections
+
+    private func regionalSubscriptionSection(_ region: R25Region, entries: [ModelEntry]) -> some View {
+        Section {
+            Button {
+                editingProvider = ProviderEditTarget(id: R26Pool.instanceID(region))
+            } label: {
+                Label(R20UIStrings.text("管理订阅", "Manage Subscription"),
+                      systemImage: CompatSymbol.resolve(region == .cn ? "person.crop.circle" : "globe"))
+            }
+            .accessibilityIdentifier("picker.subscription.\(region.rawValue)")
+
+            ForEach(entries, id: \.pickerLocation) { entry in
+                entryRow(entry)
+            }
+        } header: {
+            Text(subscriptionTitle(region))
+        } footer: {
+            if sections != nil && entries.isEmpty && debouncedSearch.isEmpty {
+                Text(R20UIStrings.text(
+                    "没有可添加的模型。请在订阅详情中检查账号和已启用的模型。",
+                    "No models to add. Open the subscription to check its accounts and enabled models."
+                ))
             }
         }
     }

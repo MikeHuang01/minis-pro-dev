@@ -38,6 +38,7 @@ enum R25Buddy {
 
     enum Failure: LocalizedError, Equatable {
         case missing, expired, rejected, invalid, noModels, unsupported, unavailable
+        case badRequest(Int), invalidIdentity, invalidEndpoint
         case unauthorized, rateLimited, timedOut, network, cancelled, invalidResponse, catalogUnavailable
         var errorDescription: String? { R25Buddy.userMessage(self) }
     }
@@ -50,7 +51,10 @@ enum R25Buddy {
         case .expired: copy = ("WorkBuddy 授权已过期，请重新授权。", "WorkBuddy authorization expired. Reauthorize the account.")
         case .unauthorized: copy = ("WorkBuddy 未接受授权，请检查账号。", "WorkBuddy did not accept the authorization. Check the account.")
         case .rejected: copy = ("WorkBuddy 拒绝了请求，请检查账号权限和套餐。", "WorkBuddy denied the request. Check the account permissions and plan.")
-        case .invalid: copy = ("WorkBuddy 账号或请求格式无效。", "The WorkBuddy account or request is invalid.")
+        case .invalid: copy = ("无法生成请求，请核对模型参数。", "Could not prepare the request. Check model parameters.")
+        case .invalidIdentity: copy = ("本机账号标识格式异常，请重新核对导入文件。", "Check the imported account identifier.")
+        case .invalidEndpoint: copy = ("无法使用当前服务地址。", "Invalid service endpoint.")
+        case .badRequest(let status): copy = ("服务不接受此请求（HTTP \(status)），不代表账号已过期。", "The service rejected the request format (HTTP \(status)). This does not indicate an expired account.")
         case .noModels: copy = ("WorkBuddy 未返回可用模型。请保留现有列表或手动添加模型 ID。", "WorkBuddy returned no available models. Keep the current list or enter a model ID manually.")
         case .unsupported: copy = ("此 WorkBuddy 账号的签发区域不受支持。", "The issuing region of this WorkBuddy account is not supported.")
         case .rateLimited: copy = ("WorkBuddy 请求过于频繁，请稍后再试。", "WorkBuddy rate limit reached. Try again later.")
@@ -85,11 +89,11 @@ enum R25Buddy {
     }
 
     static func authorized(_ account: R25Account, path: String) throws -> URLRequest {
-        guard R25Account.validToken(account.accessToken),
-              let root = URL(string: base(account.region)),
+        guard R25Account.validToken(account.accessToken) else { throw Failure.unauthorized }
+        guard let root = URL(string: base(account.region)),
               let endpoint = URL(string: path, relativeTo: root)?.absoluteURL,
               endpoint.host == root.host, endpoint.scheme == "https", endpoint.port == nil,
-              endpoint.user == nil, endpoint.password == nil else { throw Failure.invalid }
+              endpoint.user == nil, endpoint.password == nil else { throw Failure.invalidEndpoint }
         if let expiry = account.expiresAt, expiry <= Date() { throw Failure.expired }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.httpShouldHandleCookies = false
@@ -98,7 +102,7 @@ enum R25Buddy {
             request.setValue(account.accessToken, forHTTPHeaderField: "X-API-Key")
             request.setValue("anonymous_" + String(account.accessToken.suffix(8)), forHTTPHeaderField: "X-User-Id")
         } else {
-            guard R25Account.validToken(account.uid) else { throw Failure.invalid }
+            guard R25Account.validToken(account.uid) else { throw Failure.invalidIdentity }
             if let domain = account.transferDomain {
                 guard R25Transfer.region(ofDomain: domain) == account.region,
                       !domain.lowercased().contains("codebuddy.ai") else { throw Failure.unsupported }
@@ -164,6 +168,7 @@ enum R25Buddy {
     private static func metadataRequest(_ account: R25Account, path: String, post: Bool = false) throws -> URLRequest {
         var query = try authorized(account, path: path)
         query.httpMethod = post ? "POST" : "GET"
+        if path == catalogPath { query.setValue("SaaS", forHTTPHeaderField: "X-Product") }
         query.setValue("application/json", forHTTPHeaderField: "Accept")
         if post {
             query.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -176,7 +181,7 @@ enum R25Buddy {
         switch status {
         case 200: return nil
         case 204 where isCatalog: return .noModels
-        case 400, 422: return .invalid
+        case 400, 422: return .badRequest(status)
         case 401: return .unauthorized
         case 403: return .rejected
         case 404 where isCatalog: return .catalogUnavailable
@@ -246,6 +251,11 @@ enum R25Buddy {
             return try decodeCatalog(reply.body)
         }
         let primary = try await fetch(catalogPath)
+        // Only a transport-level request-format mismatch qualifies. Never
+        // retry a business denial inside a 200 response or a chat request.
+        if account.region == .cn, primary.status == 400 || primary.status == 422 {
+            return try decode(await fetch(cnLegacyCatalogPath))
+        }
         do { return try decode(primary) }
         catch let failure as Failure where account.region == .cn &&
             (failure == .catalogUnavailable || failure == .invalidResponse) {

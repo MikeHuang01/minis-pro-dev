@@ -1,6 +1,6 @@
 name: r18-build
 
-# Minis Pro R26 candidate builds.
+# Minis Pro R27 candidate builds.
 #
 # Security boundary:
 #   * manual dispatch only; no push/tag/cron trigger;
@@ -40,12 +40,12 @@ env:
   EXPECTED_GO: go1.25.5
   EXPECTED_XCODE: Xcode 26.3
   EXPECTED_SDK: '26.2'
-  EXPECTED_VERSION: '1.10.13'
-  EXPECTED_BUILD: '38'
+  EXPECTED_VERSION: '1.10.14'
+  EXPECTED_BUILD: '39'
 
 jobs:
   build:
-    name: Verify source gate and build R26 TIPA candidate
+    name: Verify source gate and build R27 TIPA candidate
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 360
     permissions:
@@ -68,6 +68,11 @@ jobs:
           set -o pipefail
           bash scripts/r17_run_standalone_tests.sh
 
+      - name: Verify callback cancellation and timeout on loopback
+        timeout-minutes: 3
+        working-directory: src/ios/MinisTests/Standalone
+        run: swift OAuthCallbackServerTests.swift
+
       - name: Verify official repository refresh verdicts
         run: python3 scripts/tests/test_device_package_refresh.py
 
@@ -78,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R26-${{ github.run_id }}-standalone-test-logs
+          name: MinisPro-R27-${{ github.run_id }}-standalone-test-logs
           path: test-logs/
           if-no-files-found: warn
           retention-days: 30
@@ -580,7 +585,7 @@ jobs:
               print("TIPA CRC and all four ARM64 bundles OK:", len(z.namelist()))
           PY
           {
-            echo "### Minis Pro R26 $EXPECTED_VERSION ($EXPECTED_BUILD) candidate"
+            echo "### Minis Pro R27 $EXPECTED_VERSION ($EXPECTED_BUILD) candidate"
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -617,7 +622,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R26-${{ github.run_id }}-dSYMs
+          name: MinisPro-R27-${{ github.run_id }}-dSYMs
           path: build/Minis.xcarchive/dSYMs
           if-no-files-found: error
           retention-days: 30
@@ -626,7 +631,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R26-${{ github.run_id }}-xcodebuild-log
+          name: MinisPro-R27-${{ github.run_id }}-xcodebuild-log
           path: xcodebuild.log
           if-no-files-found: warn
           retention-days: 30

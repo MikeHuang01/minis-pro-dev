@@ -136,53 +136,30 @@ struct AIDataSharingConsentView: View {
 
 /// Preselected configurations for the subscription hub. No credentials travel in the shortcut.
 enum R26ProviderShortcut: String, CaseIterable, Identifiable {
-    case codex, gemini, kimi, claude, glm
+    case codex, kimi, claude
 
     var id: Self { self }
 
     var providerType: ProviderType {
         switch self {
-        case .codex, .glm: return .openAI
-        case .gemini: return .gemini
+        case .codex: return .openAI
         case .kimi: return .kimiCode
         case .claude: return .anthropic
         }
     }
 
-    var credential: ProviderCredential {
-        switch self {
-        case .codex, .kimi, .claude: return .oauth
-        case .gemini, .glm: return .apiKey
-        }
-    }
+    var credential: ProviderCredential { .oauth }
 
     var title: String {
         switch self {
         case .codex: return "ChatGPT / Codex"
-        case .gemini: return "Gemini"
         case .kimi: return "Kimi Code"
         case .claude: return "Claude Code"
-        case .glm: return R20UIStrings.text("智谱 GLM", "Zhipu GLM")
         }
     }
 
-    var subtitle: String {
-        switch self {
-        case .codex, .kimi, .claude:
-            return R20UIStrings.text("账号授权", "Account authorization")
-        case .gemini:
-            return R20UIStrings.text("API Key · Google AI Studio", "API Key · Google AI Studio")
-        case .glm:
-            return R20UIStrings.text("API Key · 智谱开放平台", "API Key · Zhipu Open Platform")
-        }
-    }
-
-    // GLM uses Chat Completions with the versioned base verbatim.
-    var fixedBaseURL: String? {
-        self == .glm ? "https://open.bigmodel.cn/api/paas/v4" : nil
-    }
+    var subtitle: String { R20UIStrings.text("账号授权", "Account authorization") }
 }
-
 /// Flow to add a new provider instance: pick type → credential → enter key/OAuth → done.
 struct AddProviderView: View {
     @ObservedObject private var store = ProviderConfigStore.shared
@@ -225,11 +202,11 @@ struct AddProviderView: View {
     @State private var pendingInstanceId = UUID().uuidString
     @State private var pendingOAuthDone = false
     @State private var oauthMaskedToken: String?
-    // [T-kimi-oauth] Present the device-code login sheet (user code +
-    // verification URL + polling) for Kimi's RFC 8628 flow.
-    @State private var showKimiLogin = false
-    /// [T-copilot-provider] Same device-code shape as Kimi's.
-    @State private var showCopilotLogin = false
+    private struct DeviceLoginAttempt: Identifiable {
+        let id = UUID().uuidString
+        let isCopilot: Bool
+    }
+    @State private var deviceLogin: DeviceLoginAttempt?
     @State private var oauthAuthTime: Date?
     @State private var showDataSharingConsent = false
     @State private var showImportFile = false
@@ -238,7 +215,11 @@ struct AddProviderView: View {
     @State private var importSucceeded = false
     // [T-add-provider-unsaved-exit-confirm]
     @State private var showUnsavedExitDialog = false
-    @State private var isAuthorizing = false
+    @State private var browserAttempt: String?
+    @State private var oauthTask: Task<Void, Never>?
+    @State private var oauthTimeoutTask: Task<Void, Never>?
+
+    private var isAuthorizing: Bool { browserAttempt != nil }
 
     init(shortcut: R26ProviderShortcut? = nil) {
         self.shortcut = shortcut
@@ -246,8 +227,7 @@ struct AddProviderView: View {
         _selectedCredential = State(initialValue: shortcut?.credential)
         _configuringVendorName = State(initialValue: shortcut?.title)
         _labelInput = State(initialValue: shortcut?.title ?? "")
-        _customBaseURLInput = State(initialValue: shortcut?.fixedBaseURL ?? "")
-        _appendV1SuffixInput = State(initialValue: shortcut?.fixedBaseURL == nil)
+
     }
 
     /// Whether the data-sharing consent has been accepted (persisted in UserDefaults).
@@ -289,7 +269,7 @@ struct AddProviderView: View {
         if !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if !manualOAuthTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if labelEdited && !labelInput.trimmingCharacters(in: .whitespaces).isEmpty { return true }
-        if shortcut?.fixedBaseURL == nil, !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return false
     }
 
@@ -334,7 +314,7 @@ struct AddProviderView: View {
 
     /// Exit intent chokepoint: confirm when input would be lost, else leave.
     private func requestExit() {
-        guard !isAuthorizing else { return }
+        cancelBrowserAuthorization()
         if hasUnsavedInput {
             showUnsavedExitDialog = true
         } else {
@@ -354,10 +334,8 @@ struct AddProviderView: View {
             ToolbarItem(placement: .compatTopBarLeading) {
                 if shortcut != nil || selectedType == nil {
                     Button(AppLocalized("Cancel")) { requestExit() }
-                        .disabled(isAuthorizing)
                 } else {
                     Button(AppLocalized("Back")) { goBack() }
-                        .disabled(isAuthorizing)
                 }
             }
             // [T-add-provider-unsaved-exit-confirm] Explicit close affordance
@@ -374,7 +352,6 @@ struct AddProviderView: View {
                         Image(systemName: CompatSymbol.resolve("xmark"))
                     }
                     .accessibilityLabel(Text(AppLocalized("Cancel")))
-                    .disabled(isAuthorizing)
                 }
             }
         }
@@ -412,27 +389,16 @@ struct AddProviderView: View {
             )
             .compat14InteractiveDismissDisabled()
         }
-        .sheet(isPresented: $showKimiLogin) {
-            // [T-kimi-oauth] RFC 8628 device-code login. On success, mark the
-            // OAuth step done + surface the masked token, matching startOAuth().
-            KimiDeviceLoginSheet(instanceId: pendingInstanceId) { success in
-                if success {
-                    oauthAuthTime = Date()
-                    oauthMaskedToken = loadMaskedToken(type: .kimiCode)
-                    pendingOAuthDone = true
+        .sheet(item: $deviceLogin) { attempt in
+            // Use each device-code sheet's explicit Cancel so its poll is cancelled.
+            Group {
+                if attempt.isCopilot {
+                    CopilotDeviceLoginSheet(instanceId: attempt.id) { finishDeviceLogin(attempt, success: $0) }
+                } else {
+                    KimiDeviceLoginSheet(instanceId: attempt.id) { finishDeviceLogin(attempt, success: $0) }
                 }
             }
-        }
-        .sheet(isPresented: $showCopilotLogin) {
-            // [T-copilot-provider] Device-code login, gated behind the risk
-            // notice inside the sheet.
-            CopilotDeviceLoginSheet(instanceId: pendingInstanceId) { success in
-                if success {
-                    oauthAuthTime = Date()
-                    oauthMaskedToken = loadMaskedToken(type: .githubCopilot)
-                    pendingOAuthDone = true
-                }
-            }
+            .compat14InteractiveDismissDisabled()
         }
         .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json]) { result in
             handleImport(result)
@@ -923,15 +889,11 @@ struct AddProviderView: View {
                     Text(AppLocalized("Your key is stored securely in the iOS Keychain and never leaves the device."))
                 }
 
-            if let fixedBaseURL = shortcut?.fixedBaseURL {
-                Section {
-                    LabeledContent(R20UIStrings.text("API 地址", "API Endpoint"), value: fixedBaseURL)
-                }
-            } else if selectedType != .antigravity {
+            if selectedType != .antigravity {
                 customBaseURLSection
             }
 
-            // API Format picker for OpenAI provider (hidden for fixed and voice-only endpoints).
+            // API Format picker for OpenAI provider (hidden for voice-only endpoints).
             if shortcut == nil, !enteredViaVoiceTemplate, selectedType == .openAI || selectedType == .openAIResponses {
                 Section {
                     Picker(AppLocalized("API Format"), selection: $useResponsesAPI) {
@@ -1004,14 +966,11 @@ struct AddProviderView: View {
                 }
             } else {
                 Button {
-                    // Kimi uses a device-code sheet (RFC 8628); every other
-                    // provider drives its redirect/PKCE flow inline via startOAuth.
-                    if selectedType == .kimiCode {
-                        showKimiLogin = true
-                    } else if selectedType == .githubCopilot {
-                        showCopilotLogin = true
+                    if selectedType == .kimiCode || selectedType == .githubCopilot {
+                        errorMessage = nil
+                        deviceLogin = DeviceLoginAttempt(isCopilot: selectedType == .githubCopilot)
                     } else {
-                        Task { await startOAuth() }
+                        startOAuth()
                     }
                 } label: {
                     HStack {
@@ -1023,6 +982,11 @@ struct AddProviderView: View {
                     }
                 }
                 .disabled(isAuthorizing)
+                if isAuthorizing {
+                    Button(R20UIStrings.text("取消登录", "Cancel Sign-In"), role: .cancel) {
+                        cancelBrowserAuthorization()
+                    }
+                }
             }
         } header: {
             Text(shortcut == nil ? AppLocalized("OAuth") : R20UIStrings.text("账号授权", "Account Authorization"))
@@ -1216,32 +1180,110 @@ struct AddProviderView: View {
     }
 
     @MainActor
-    private func startOAuth() async {
+    private func startOAuth() {
         guard !isAuthorizing, let type = selectedType else { return }
-        isAuthorizing = true
-        defer { isAuthorizing = false }
-        errorMessage = nil
-        do {
-            switch type {
-            case .anthropic: try await ClaudeOAuthManager.shared.login(instanceId: pendingInstanceId)
-            case .gemini: try await GeminiOAuthManager.shared.login(instanceId: pendingInstanceId)
-            case .openAI: try await CodexOAuthManager.shared.login(instanceId: pendingInstanceId)
-            case .antigravity: try await AntigravityOAuthManager.shared.login(instanceId: pendingInstanceId)
-            case .openRouter: try await OpenRouterOAuthManager.shared.login(instanceId: pendingInstanceId)
-            case .openAIResponses: break // API key only, no OAuth
-            case .xAI: try await XAIOAuthManager.shared.login(instanceId: pendingInstanceId)
-            case .kimiCode: break // device-code flow runs in KimiDeviceLoginSheet, not here
-            // [T-copilot-provider] Same shape — the device flow lives in
-            // CopilotDeviceLoginSheet so the risk notice is shown before it starts.
-            case .githubCopilot: break
-            case .unsupported: break // free / unsupported — no OAuth
-            }
-            oauthAuthTime = Date()
-            oauthMaskedToken = loadMaskedToken(type: type)
-            pendingOAuthDone = true
-        } catch {
-            errorMessage = error.localizedDescription
+        // Other entry points share these native managers. Do not start over
+        // while a cancelled attempt is still unwinding its token exchange.
+        guard !isBrowserLoginRunning(type) else {
+            errorMessage = R20UIStrings.text("登录正在结束。请稍后重试。", "Sign-in is still closing. Try again shortly.")
+            return
         }
+        let attempt = UUID().uuidString
+        browserAttempt = attempt
+        errorMessage = nil
+        oauthTask = Task { @MainActor in
+            do {
+                try Task.checkCancellation()
+                switch type {
+                case .anthropic: try await ClaudeOAuthManager.shared.login(instanceId: attempt)
+                case .gemini: try await GeminiOAuthManager.shared.login(instanceId: attempt)
+                case .openAI: try await CodexOAuthManager.shared.login(instanceId: attempt)
+                case .antigravity: try await AntigravityOAuthManager.shared.login(instanceId: attempt)
+                case .openRouter: try await OpenRouterOAuthManager.shared.login(instanceId: attempt)
+                case .xAI: try await XAIOAuthManager.shared.login(instanceId: attempt)
+                case .openAIResponses, .kimiCode, .githubCopilot, .unsupported:
+                    finishBrowserAuthorization()
+                    return
+                }
+                guard browserAttempt == attempt else {
+                    Self.deletePendingAuthorization(instanceId: attempt, type: type)
+                    return
+                }
+                acceptAuthorization(instanceId: attempt, type: type)
+                finishBrowserAuthorization()
+            } catch {
+                Self.deletePendingAuthorization(instanceId: attempt, type: type)
+                guard browserAttempt == attempt else { return }
+                finishBrowserAuthorization()
+                switch error {
+                case is CancellationError, LLMError.providerError(message: OAuthCallbackServer.cancellationMessage):
+                    break
+                case LLMError.providerError(message: OAuthCallbackServer.timeoutMessage):
+                    showAuthorizationTimeout()
+                default:
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+        oauthTimeoutTask = Task { @MainActor in
+            // Bound the full attempt, including the exchange after a redirect.
+            do { try await Task.sleep(nanoseconds: 300_000_000_000) } catch { return }
+            guard browserAttempt == attempt else { return }
+            cancelBrowserAuthorization()
+            showAuthorizationTimeout()
+        }
+    }
+
+    @MainActor
+    private func isBrowserLoginRunning(_ type: ProviderType) -> Bool {
+        switch type {
+        case .anthropic: return ClaudeOAuthManager.shared.isAuthenticating
+        case .gemini: return GeminiOAuthManager.shared.isAuthenticating
+        case .openAI: return CodexOAuthManager.shared.isAuthenticating
+        case .antigravity: return AntigravityOAuthManager.shared.isAuthenticating
+        case .openRouter: return OpenRouterOAuthManager.shared.isAuthenticating
+        case .xAI: return XAIOAuthManager.shared.isAuthenticating
+        case .openAIResponses, .kimiCode, .githubCopilot, .unsupported: return false
+        }
+    }
+
+    private func finishBrowserAuthorization() {
+        browserAttempt = nil
+        oauthTimeoutTask?.cancel()
+        oauthTimeoutTask = nil
+        oauthTask = nil
+    }
+
+    private func cancelBrowserAuthorization() {
+        oauthTask?.cancel()
+        finishBrowserAuthorization()
+    }
+
+    private func showAuthorizationTimeout() {
+        errorMessage = R20UIStrings.text("登录已超时。请重试。", "Sign-in timed out. Try again.")
+    }
+
+    private func finishDeviceLogin(_ attempt: DeviceLoginAttempt, success: Bool) {
+        let type: ProviderType = attempt.isCopilot ? .githubCopilot : .kimiCode
+        guard deviceLogin?.id == attempt.id, selectedType == type else {
+            if pendingInstanceId != attempt.id {
+                Self.deletePendingAuthorization(instanceId: attempt.id, type: type)
+            }
+            return
+        }
+        deviceLogin = nil
+        if success {
+            acceptAuthorization(instanceId: attempt.id, type: type)
+        } else {
+            Self.deletePendingAuthorization(instanceId: attempt.id, type: type)
+        }
+    }
+
+    private func acceptAuthorization(instanceId: String, type: ProviderType) {
+        pendingInstanceId = instanceId
+        oauthAuthTime = Date()
+        oauthMaskedToken = loadMaskedToken(type: type)
+        pendingOAuthDone = true
     }
 
     /// Loads the access token from Keychain and masks the middle third.
@@ -1277,6 +1319,7 @@ struct AddProviderView: View {
     }
 
     private func goBack() {
+        cancelBrowserAuthorization()
         // Voice-template entry skipped the credential step, so Back returns
         // all the way to the type list (and clears the prefilled fields) rather
         // than dropping the user onto a credential picker they never saw.
@@ -1296,14 +1339,7 @@ struct AddProviderView: View {
         if selectedCredential != nil {
             // If we started OAuth but haven't saved, clean up the pending token
             if selectedCredential == .oauth && pendingOAuthDone {
-                ProviderKeychainHelper.deleteOAuthToken(instanceId: pendingInstanceId)
-                ProviderKeychainHelper.deleteOAuthString(instanceId: pendingInstanceId, account: "oauth-email")
-                ProviderKeychainHelper.deleteOAuthString(instanceId: pendingInstanceId, account: "oauth-gcp-project")
-                ProviderKeychainHelper.deleteOAuthString(instanceId: pendingInstanceId, account: "manual-oauth-token")
-                // OpenRouter OAuth stores a permanent API key, not an OAuth token
-                if selectedType == .openRouter {
-                    ProviderKeychainHelper.deleteAPIKey(instanceId: pendingInstanceId)
-                }
+                Self.deletePendingAuthorization(instanceId: pendingInstanceId, type: selectedType)
                 pendingOAuthDone = false
                 oauthMaskedToken = nil
                 oauthAuthTime = nil
@@ -1322,17 +1358,22 @@ struct AddProviderView: View {
     }
 
     private func cleanupAndDismiss() {
-        // If we started OAuth but never saved, clean up
+        cancelBrowserAuthorization()
         if pendingOAuthDone {
-            ProviderKeychainHelper.deleteOAuthToken(instanceId: pendingInstanceId)
-            ProviderKeychainHelper.deleteOAuthString(instanceId: pendingInstanceId, account: "oauth-email")
-            ProviderKeychainHelper.deleteOAuthString(instanceId: pendingInstanceId, account: "oauth-gcp-project")
-            if selectedType == .openRouter {
-                ProviderKeychainHelper.deleteAPIKey(instanceId: pendingInstanceId)
-            }
-            ProviderKeychainHelper.deleteOAuthString(instanceId: pendingInstanceId, account: "manual-oauth-token")
+            Self.deletePendingAuthorization(instanceId: pendingInstanceId, type: selectedType)
         }
         presentationMode.wrappedValue.dismiss()
+    }
+
+    private static func deletePendingAuthorization(instanceId: String, type: ProviderType?) {
+        ProviderKeychainHelper.deleteOAuthToken(instanceId: instanceId)
+        ProviderKeychainHelper.deleteOAuthString(instanceId: instanceId, account: "oauth-email")
+        ProviderKeychainHelper.deleteOAuthString(instanceId: instanceId, account: "oauth-gcp-project")
+        ProviderKeychainHelper.deleteOAuthString(instanceId: instanceId, account: "oauth-base-url")
+        ProviderKeychainHelper.deleteOAuthString(instanceId: instanceId, account: "manual-oauth-token")
+        if type == .openRouter {
+            ProviderKeychainHelper.deleteAPIKey(instanceId: instanceId)
+        }
     }
 
     // MARK: - Helpers
@@ -1354,7 +1395,7 @@ struct AddProviderView: View {
     }
 
     private var keyPlaceholder: String {
-        if shortcut == .glm { return "API Key" }
+
         guard let type = selectedType else { return "API Key" }
         switch type {
         case .anthropic: return "sk-ant-..."

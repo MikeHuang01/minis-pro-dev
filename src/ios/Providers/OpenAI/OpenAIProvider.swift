@@ -823,6 +823,7 @@ final class OpenAIProvider: LLMProvider {
                 if statusCode == 401 { throw R25Buddy.Failure.unauthorized }
                 if statusCode == 403 { throw R25Buddy.Failure.rejected }
                 if statusCode == 429 { throw R25Buddy.Failure.rateLimited }
+                if statusCode == 400 || statusCode == 422 { throw R25Buddy.Failure.badRequest(statusCode) }
                 throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
             }
             let body = try await Self.readStreamError(byteStream)
@@ -1222,6 +1223,7 @@ final class OpenAIProvider: LLMProvider {
                 if statusCode == 401 { throw R25Buddy.Failure.unauthorized }
                 if statusCode == 403 { throw R25Buddy.Failure.rejected }
                 if statusCode == 429 { throw R25Buddy.Failure.rateLimited }
+                if statusCode == 400 || statusCode == 422 { throw R25Buddy.Failure.badRequest(statusCode) }
                 throw mapHTTPError(statusCode: statusCode, body: "", url: request.url)
             }
             let body = try await Self.readStreamError(byteStream)

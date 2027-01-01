@@ -81,6 +81,10 @@ enum R26Pool {
 
     /// Explicit local configuration, not evidence of upstream support.
     @discardableResult
+    static func knownModel(_ id: String, accountID: String) -> Bool {
+        state.supports(id, accountID: accountID)
+    }
+
     static func addManualModel(_ modelID: String, accountID: String) -> Bool {
         state.addManualModel(modelID, accountID: accountID)
     }
@@ -269,7 +273,7 @@ enum R26Pool {
             balances.removeValue(forKey: accountID)
         }
 
-        private func supports(_ modelID: String, accountID: String) -> Bool {
+        func supports(_ modelID: String, accountID: String) -> Bool {
             modelIDs(.catalog)[accountID]?.contains(modelID) == true || modelIDs(.manual)[accountID]?.contains(modelID) == true
         }
 

@@ -45,6 +45,35 @@ enum R25ContinuityPolicy {
         var isOff: Bool { tokenLimit == nil && countLimit == nil }
     }
 
+    /// A blank field is unset, not a suggested limit. Invalid nonempty fields block saving.
+    struct CustomDraft {
+        var countBasis: CountBasis = .userRounds
+        var count = ""
+        var tokens = ""
+        var preference: Preference = .balanced
+
+        init(budget: Budget? = nil) {
+            guard let budget else { return }
+            countBasis = budget.countBasis
+            count = budget.countLimit.map { String($0) } ?? ""
+            tokens = budget.tokenLimit.map { String($0) } ?? ""
+            preference = budget.preference
+        }
+
+        var budget: Budget? {
+            let count = self.count.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokens = self.tokens.trimmingCharacters(in: .whitespacesAndNewlines)
+            let countValue = Int(count), tokenValue = Int(tokens)
+            guard countValue != nil || tokenValue != nil,
+                  count.isEmpty || countValue.map(R25ContinuityPolicy.countRange.contains) == true,
+                  tokens.isEmpty || tokenValue.map(R25ContinuityPolicy.tokenRange.contains) == true else { return nil }
+            return Budget(tokenLimit: tokenValue,
+                          userRoundLimit: countBasis == .userRounds ? countValue : nil,
+                          estimatedModelRequestLimit: countBasis == .estimatedModelRequests ? countValue : nil,
+                          preference: preference)
+        }
+    }
+
     struct Resolution: Equatable {
         let scope: Scope
         let budget: Budget
@@ -76,12 +105,30 @@ enum R25ContinuityPolicy {
         else { defaults.removeObject(forKey: preference) }
     }
 
+    /// Remove only cleanup rules and limit detection, including rules for no-longer-listed scopes.
+    static func resetSettings(defaults: UserDefaults = .standard) {
+        let scopes = ["provider.", "model.", "session."]
+        let fields = ["tokens", "rounds", "estimatedRequests", "preference"]
+        let globalKeys = fields.map { key(.global, $0) }
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            let rule = key.dropFirst(prefix.count)
+            if globalKeys.contains(key) ||
+                (scopes.contains(where: { rule.hasPrefix($0) }) && fields.contains(where: { rule.hasSuffix("." + $0) })) {
+                defaults.removeObject(forKey: key)
+            }
+        }
+        defaults.removeObject(forKey: R25LimitHint.detectionKey)
+    }
+
+    /// `replacing` previews a pending edit without writing it; a nil budget previews inheritance.
     static func effective(sessionID: String? = nil, entryID: String? = nil, providerID: String? = nil,
+                          replacing: (scope: Scope, budget: Budget?)? = nil,
                           defaults: UserDefaults = .standard) -> Resolution? {
         let scopes: [Scope?] = [sessionID.map { .session(sessionID: $0) }, entryID.map { .model(entryID: $0) },
                                 providerID.map { .provider(instanceID: $0) }, .global]
         for case let scope? in scopes {
-            if let budget = read(scope, defaults: defaults) { return Resolution(scope: scope, budget: budget) }
+            let budget = replacing?.scope == scope ? replacing?.budget : read(scope, defaults: defaults)
+            if let budget { return Resolution(scope: scope, budget: budget) }
         }
         return nil
     }

@@ -89,6 +89,9 @@ case "successThenStop":
     usleep(1_500_000)
     server.stop()
     usleep(300_000)
+case "timeoutWithoutCallback":
+    _ = done.wait(timeout: .now() + 3)
+    server.stop()
 case "stopWhileWaiting":
     server.stop()
     _ = done.wait(timeout: .now() + 3)
@@ -132,6 +135,9 @@ let (s2, o2) = scenario("successThenStop")
 check("success callback, then stop(): no crash, code delivered", s2 == 0 && o2.contains("OUTCOME ok:abc"))
 let (s3, o3) = scenario("stopWhileWaiting")
 check("stop() while waiting: no crash, waiter cancelled", s3 == 0 && o3.contains("OUTCOME err:") && o3.contains("cancelled"))
+
+let (s5, o5) = scenario("timeoutWithoutCallback")
+check("timeout completes while no browser callback is pending", s5 == 0 && o5.contains("OUTCOME err:") && o5.contains("timeout"))
 
 let (s4, o4) = scenario("callbackBeforeWait")
 check("callback before the flow waits: delivered, not lost (was: hang until stop)", s4 == 0 && o4.contains("OUTCOME ok:early"))

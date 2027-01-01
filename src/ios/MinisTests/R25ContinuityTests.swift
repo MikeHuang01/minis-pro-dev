@@ -37,6 +37,111 @@ final class R25ContinuityTests: XCTestCase {
         XCTAssertEqual(Policy.resolve(sessionID: nil, entryID: "other/model", providerID: "other", defaults: defaults)?.tokenLimit, 320_000)
     }
 
+    func testDraftPreviewMatchesSaveWithoutChangingStoredRules() throws {
+        let suite = "R25ContinuityTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let global = Policy.Budget(userRoundLimit: 20)
+        let provider = Policy.Scope.provider(instanceID: "service")
+        let model = Policy.Scope.model(entryID: "service/model")
+        let modelBudget = Policy.Budget(tokenLimit: 32_000)
+        Policy.write(global, scope: .global, defaults: defaults)
+        Policy.write(modelBudget, scope: model, defaults: defaults)
+        func preview(_ scope: Policy.Scope, _ budget: Policy.Budget?) -> Policy.Resolution? {
+            Policy.effective(sessionID: "chat", entryID: "service/model", providerID: "service",
+                             replacing: (scope: scope, budget: budget), defaults: defaults)
+        }
+        XCTAssertEqual(preview(model, nil), .init(scope: .global, budget: global))
+        XCTAssertEqual(preview(model, .init()), .init(scope: model, budget: .init()))
+        XCTAssertEqual(preview(provider, .init()), .init(scope: model, budget: modelBudget))
+        let session = Policy.Scope.session(sessionID: "chat")
+        let draft = Policy.Budget(estimatedModelRequestLimit: 12)
+        let pending = preview(session, draft)
+        XCTAssertEqual(pending, .init(scope: session, budget: draft))
+        XCTAssertNil(Policy.read(session, defaults: defaults))
+        XCTAssertNil(Policy.read(provider, defaults: defaults))
+        XCTAssertEqual(Policy.read(model, defaults: defaults), modelBudget)
+        Policy.write(draft, scope: session, defaults: defaults)
+        XCTAssertEqual(Policy.effective(sessionID: "chat", entryID: "service/model", providerID: "service", defaults: defaults), pending)
+        XCTAssertNil(Policy.effective(replacing: (scope: .global, budget: nil), defaults: defaults))
+        XCTAssertEqual(Policy.read(.global, defaults: defaults), global)
+    }
+
+    func testCustomDraftStartsBlankAndStoresOnlyEnteredConditions() {
+        var draft = Policy.CustomDraft()
+        XCTAssertTrue(draft.count.isEmpty)
+        XCTAssertTrue(draft.tokens.isEmpty)
+        XCTAssertNil(draft.budget)
+        XCTAssertNil(Policy.CustomDraft(budget: .init()).budget)
+        draft.tokens = "32000"
+        XCTAssertEqual(draft.budget, .init(tokenLimit: 32_000))
+        XCTAssertTrue(Policy.CustomDraft(budget: draft.budget).count.isEmpty)
+        draft.count = "2"
+        draft.countBasis = .estimatedModelRequests
+        draft.preference = .quality
+        XCTAssertEqual(draft.budget, .init(tokenLimit: 32_000, estimatedModelRequestLimit: 2, preference: .quality))
+        draft.tokens = ""
+        draft.countBasis = .userRounds
+        XCTAssertEqual(draft.budget?.userRoundLimit, 2)
+        XCTAssertNil(draft.budget?.tokenLimit)
+        let saved = Policy.CustomDraft(budget: .init(userRoundLimit: 100))
+        XCTAssertEqual(saved.count, "100") // A previously saved limit is not changed by the new blank default.
+    }
+
+    func testDraftRejectsOutOfRangeOrMalformedFieldsEvenWithAnotherValidLimit() {
+        var draft = Policy.CustomDraft()
+        draft.count = " 2 "
+        for tokens in ["1024", "100000000"] {
+            draft.tokens = tokens
+            XCTAssertNotNil(draft.budget)
+        }
+        for tokens in ["1023", "100000001", "abc", "9999999999999999999999"] {
+            draft.tokens = tokens
+            XCTAssertNil(draft.budget)
+        }
+        draft.tokens = "1024"
+        draft.count = "100000"
+        XCTAssertEqual(draft.budget?.countLimit, 100_000)
+        for count in ["1", "100001", "2.5"] {
+            draft.count = count
+            XCTAssertNil(draft.budget)
+        }
+    }
+
+    func testResetClearsAllCleanupRulesAndDetectionWithoutTouchingOtherData() throws {
+        let suite = "R25ContinuityTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = Policy.Scope.provider(instanceID: "former.provider")
+        let model = Policy.Scope.model(entryID: "former.provider/model.v2")
+        let session = Policy.Scope.session(sessionID: "old.session")
+        Policy.write(.init(userRoundLimit: 20), scope: .global, defaults: defaults)
+        Policy.write(.init(), scope: provider, defaults: defaults)
+        Policy.write(.init(tokenLimit: 32_000, estimatedModelRequestLimit: 8, preference: .quality), scope: model, defaults: defaults)
+        Policy.write(.init(userRoundLimit: 7), scope: session, defaults: defaults)
+        defaults.set(35, forKey: "r25.continuity.session.legacy.rounds")
+        defaults.set(R25LimitHint.Detection.automatic.rawValue, forKey: R25LimitHint.detectionKey)
+        let unchanged = ["test.chatHistory", "r25.continuity.session.old.session.unrelated"]
+        for key in unchanged { defaults.set("keep", forKey: key) }
+        defaults.set(AutoCompactSetting.Mode.standard.rawValue, forKey: AutoCompactSetting.modeKey)
+        defaults.set(64_000, forKey: AutoCompactSetting.tokenKey)
+
+        Policy.resetSettings(defaults: defaults)
+        Policy.resetSettings(defaults: defaults) // Idempotent.
+
+        for scope in [Policy.Scope.global, provider, model, session, .session(sessionID: "legacy")] {
+            XCTAssertNil(Policy.read(scope, defaults: defaults))
+        }
+        XCTAssertNil(defaults.object(forKey: R25LimitHint.detectionKey))
+        let resolution = Policy.effective(sessionID: "old.session", entryID: "former.provider/model.v2",
+                                          providerID: "former.provider", defaults: defaults)
+        XCTAssertNil(resolution)
+        XCTAssertFalse(Policy.shouldCompact(measuredTokens: 1_000_000, realUserRoundsAfterMarker: 500, budget: resolution?.budget))
+        for key in unchanged { XCTAssertEqual(defaults.string(forKey: key), "keep") }
+        XCTAssertEqual(defaults.string(forKey: AutoCompactSetting.modeKey), AutoCompactSetting.Mode.standard.rawValue)
+        XCTAssertEqual(defaults.integer(forKey: AutoCompactSetting.tokenKey), 64_000)
+    }
+
     func testLegacyKeysReadUnchangedAndNewCountChoicesClearObsoleteKeys() throws {
         let suite = "R25ContinuityTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

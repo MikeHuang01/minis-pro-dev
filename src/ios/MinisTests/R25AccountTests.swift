@@ -3,6 +3,20 @@ import XCTest
 @testable import Minis
 
 final class R25AccountTests: XCTestCase {
+    func testTemplateDoesNotCopyProviderCredentialsOrHeaders() throws {
+        let instance = ProviderInstance(id: "local-id", label: "Sample", providerType: .openAI,
+            credentialType: .apiKey, customBaseURL: "https://private.invalid", appendV1Suffix: true)
+        let entry = ModelEntry(providerInstanceId: instance.id, model: LLMModel(id: "m", displayName: "Example", provider: "OpenAI"),
+                               overrides: ModelOverrides(customHeaders: ["Private": "not-exported"]), isCustom: true)
+        let encoded = try R27ProviderTemplate.export(instance, entries: [entry])
+        let text = try R27ProviderTemplate.validate(encoded)
+        XCTAssertTrue(text.contains("Example"))
+        for forbidden in ["private.invalid", "not-exported", "local-id", "oauthToken", "apiKey\":", "customHeaders"] {
+            XCTAssertFalse(text.contains(forbidden))
+        }
+        XCTAssertThrowsError(try R27ProviderTemplate.validate(Data("{}".utf8)))
+    }
+
     func testStableIdentitySeparatesRegionsAndNormalizesUID() {
         let composed = R25Account(region: .cn, uid: "ué", label: "Personal", accessToken: "synthetic-cn-token", refreshToken: nil, expiresAt: nil, isAPIKey: false)
         let decomposed = R25Account(region: .cn, uid: "ué", label: "Personal", accessToken: "different", refreshToken: nil, expiresAt: nil, isAPIKey: false)

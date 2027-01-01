@@ -140,6 +140,40 @@ final class R25BuddyTests: XCTestCase {
         }
     }
 
+    func testMigratedCatalogAndFormatFallbackAreRegionScoped() async throws {
+        for (domain, region) in [("www.codebuddy.cn", R25Region.cn), ("workbuddy.ai", .global)] {
+            let blob = try JSONSerialization.data(withJSONObject: ["accounts": [[
+                "uid": "fixture-id", "domain": domain, "access_token": "fake-value-for-test"
+            ]]])
+            let account = try XCTUnwrap(R25Transfer.decode(blob).first)
+            XCTAssertEqual(account.region, region)
+            var count = 0
+            let models = try await R25Buddy.catalog(account) { request in
+                count += 1
+                XCTAssertEqual(request.url?.host, region == .cn ? "copilot.tencent.com" : "www.workbuddy.ai")
+                if count == 1 {
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "X-Product"), "SaaS")
+                    if region == .cn { return (400, Data()) }
+                }
+                return (200, Data(#"{"code":0,"data":{"models":[{"id":"m"}]}}"#.utf8))
+            }
+            XCTAssertEqual(count, region == .cn ? 2 : 1)
+            XCTAssertEqual(models.first?.id, "m")
+        }
+    }
+
+    func testInternationalFormatRejectionDoesNotSwitchRegion() async throws {
+        var calls = 0
+        do {
+            _ = try await R25Buddy.catalog(fixture(.global, key: false)) { _ in
+                calls += 1
+                return (422, Data())
+            }
+            XCTFail("Expected a format error")
+        } catch { XCTAssertEqual(error as? R25Buddy.Failure, .badRequest(422)) }
+        XCTAssertEqual(calls, 1)
+    }
+
     func testNetworkDiagnosticsUseCodeAndHideUnderlyingDetails() async {
         let error = NSError(domain: NSURLErrorDomain, code: URLError.Code.timedOut.rawValue,
                             userInfo: [NSLocalizedDescriptionKey: "private-fixture https://example.org/query"])

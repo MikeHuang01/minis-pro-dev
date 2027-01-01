@@ -86,8 +86,6 @@ final class ClaudeOAuthManager: NSObject, ObservableObject {
 
         let (verifier, challenge) = generatePKCE()
         let state = generateState()
-        logger.info("PKCE generated — verifier length: \(verifier.count), challenge: \(challenge.prefix(16))...")
-        logger.info("State: \(state.prefix(16))...")
 
         // 1. Start local HTTP server
         let server = OAuthCallbackServer(port: callbackPort)
@@ -107,7 +105,6 @@ final class ClaudeOAuthManager: NSObject, ObservableObject {
             URLQueryItem(name: "state", value: state),
         ]
         let authorizationURL = components.url!
-        logger.info("Authorization URL: \(authorizationURL.absoluteString)")
 
         // 3. Open in-app Safari
         presentSafariViewController(url: authorizationURL)
@@ -116,11 +113,10 @@ final class ClaudeOAuthManager: NSObject, ObservableObject {
         // 4. Wait for callback (5 min timeout)
         logger.info("Waiting for callback...")
         let result = try await server.waitForCallback(timeout: 300)
-        logger.info("Callback received — code length: \(result.code.count), state match: \(result.state == state)")
 
         // 5. Validate state
         guard result.state == state else {
-            logger.error("State mismatch! expected=\(state.prefix(16))... got=\(result.state?.prefix(16) ?? "nil")")
+            logger.error("OAuth state mismatch")
             throw LLMError.providerError(message: "OAuth state mismatch")
         }
 
@@ -129,7 +125,7 @@ final class ClaudeOAuthManager: NSObject, ObservableObject {
         let token = try await exchangeCode(result.code, verifier: verifier, state: state)
         #if DEBUG
         // [T-log-redaction] Length only - never a token prefix.
-        logger.info("Token exchange successful — access_token \(LogRedaction.secret(token.accessToken))")
+        logger.info("Token exchange successful")
         #else
         logger.info("Token exchange successful")
         #endif
@@ -398,16 +394,9 @@ final class ClaudeOAuthManager: NSObject, ObservableObject {
         let responseBody = String(data: data, encoding: .utf8) ?? "<binary>"
 
         logger.info("\(context) Response status: \(statusCode)")
-        #if DEBUG
-        logger.info("\(context) Response body: \(responseBody.prefix(500))")
-        #endif
 
         guard (200..<300).contains(statusCode) else {
-            #if DEBUG
-            logger.error("\(context) FAILED — status \(statusCode): \(responseBody)")
-            #else
             logger.error("\(context) FAILED — status \(statusCode)")
-            #endif
             // [T-oauth-refresh-race-classify] Embed the real HTTP status so
             // isRefreshTokenInvalid classifies structurally, not by scraping
             // digits/substrings out of the body.
@@ -467,15 +456,15 @@ final class OAuthCallbackServer: @unchecked Sendable {
     /// Lowercased hosts allowed to trigger a CORS preflight (OPTIONS) reply.
     /// Empty set → OPTIONS requests are answered with 404 (legacy behavior).
     private let optionsCORSAllowedHosts: Set<String>
-    private var listenSocket: Int32 = -1
-    private var continuation: CheckedContinuation<OAuthCallbackResult, Error>?
+    static let cancellationMessage = "OAuth callback cancelled"
+    static let timeoutMessage = "OAuth callback timeout"
+
     private let queue = DispatchQueue(label: "oauth.callback.server")
-    private var stopped = false
-    /// [T-oauth-callback-double-resume] The waiter is resumed at most once.
-    /// `finish` is the only place it happens; `finished` + `pendingResult`
-    /// (a result that arrived before anyone waited) live under `stateLock`.
-    /// A lock, not `queue`: the accept loop occupies `queue` while it blocks
-    /// in accept(), so waitForCallback cannot sync onto it.
+    // All socket references and the one-shot result are protected by stateLock.
+    // The accept loop owns the descriptors; cancellation only shuts them down.
+    private var listenSocket: Int32 = -1
+    private var clientSocket: Int32 = -1
+    private var continuation: CheckedContinuation<OAuthCallbackResult, Error>?
     private let stateLock = NSLock()
     private var finished = false
     private var pendingResult: Result<OAuthCallbackResult, Error>?
@@ -520,128 +509,119 @@ final class OAuthCallbackServer: @unchecked Sendable {
             throw LLMError.providerError(message: "Failed to listen on port \(port)")
         }
 
-        self.listenSocket = fd
-        logger.info("[Server] Listening on port \(self.port)")
-
-        queue.async { [weak self] in
-            self?.acceptLoop()
+        stateLock.lock()
+        guard !finished, listenSocket < 0 else {
+            stateLock.unlock()
+            close(fd)
+            throw LLMError.providerError(message: Self.cancellationMessage)
         }
+        listenSocket = fd
+        stateLock.unlock()
+        logger.info("[Server] Listening on port (self.port)")
+
+        queue.async { self.acceptLoop(fd) }
     }
 
     func waitForCallback(timeout: TimeInterval) async throws -> OAuthCallbackResult {
-        try await withCheckedThrowingContinuation { cont in
-            stateLock.lock()
-            if let pending = pendingResult {
-                // The callback (or a stop) landed before we started waiting.
-                pendingResult = nil
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                stateLock.lock()
+                if let pending = pendingResult {
+                    pendingResult = nil
+                    stateLock.unlock()
+                    cont.resume(with: pending)
+                    return
+                }
+                guard !finished, continuation == nil else {
+                    stateLock.unlock()
+                    cont.resume(throwing: LLMError.providerError(message: Self.cancellationMessage))
+                    return
+                }
+                continuation = cont
                 stateLock.unlock()
-                cont.resume(with: pending)
-                return
-            }
-            if finished {
-                stateLock.unlock()
-                cont.resume(throwing: LLMError.providerError(message: "OAuth callback cancelled"))
-                return
-            }
-            self.continuation = cont
-            stateLock.unlock()
 
-            // Note: this runs on `queue`, which the accept loop holds while it
-            // blocks in accept(), so in practice it fires once the loop exits
-            // (a callback, or stop() closing the socket). It used to resume
-            // the captured `cont` whenever `stopped` was false — and an error
-            // callback resumed the waiter WITHOUT setting `stopped`, so the
-            // overdue timeout resumed it a second time when stop() freed the
-            // queue: SIGTRAP "continuation misuse" (1.15 build 3, MCP sign-in).
-            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self,
-                      self.finish(.failure(LLMError.providerError(message: "OAuth callback timeout"))) else { return }
-                logger.error("[Server] Callback timeout after \(timeout)s")
+                // The listener queue may be blocked in accept() or read().
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    self?.finish(.failure(LLMError.providerError(message: Self.timeoutMessage)), abortConnection: true)
+                }
             }
+        } onCancel: {
+            self.finish(.failure(CancellationError()), abortConnection: true)
         }
     }
 
-    /// [T-oauth-callback-double-resume] Deliver the flow's outcome exactly
-    /// once; every later call is a no-op and returns false. Safe from any
-    /// thread. With no waiter yet, the result is kept for waitForCallback.
-    @discardableResult
-    private func finish(_ result: Result<OAuthCallbackResult, Error>) -> Bool {
+    /// Publish exactly one outcome, including when it arrives before the waiter.
+    /// Shut down (rather than close) descriptors to wake blocking I/O without
+    /// racing a reused descriptor. Do not interrupt a callback that already won.
+    private func finish(
+        _ result: Result<OAuthCallbackResult, Error>,
+        abortConnection: Bool = false,
+        beforeResume: (() -> Void)? = nil
+    ) {
         stateLock.lock()
         guard !finished else {
             stateLock.unlock()
-            return false
+            return
         }
         finished = true
-        stopped = true
+        if listenSocket >= 0 { _ = shutdown(listenSocket, SHUT_RDWR) }
+        if abortConnection, clientSocket >= 0 { _ = shutdown(clientSocket, SHUT_RDWR) }
         let cont = continuation
         continuation = nil
         if cont == nil { pendingResult = result }
         stateLock.unlock()
+        beforeResume?()
         cont?.resume(with: result)
-        return true
     }
 
     func stop() {
-        // Close the listen socket OUTSIDE queue.sync. acceptLoop runs on
-        // `queue` and blocks inside accept() until a connection arrives —
-        // taking queue.sync from the outside while accept() is blocked
-        // would deadlock the caller. Closing listenSocket here makes
-        // accept() return -1 immediately, the loop's `!stopped &&
-        // listenSocket >= 0` predicate fails, and the queue becomes free
-        // for stop()'s critical section to run.
-        let fdToClose = listenSocket
-        listenSocket = -1
-        if fdToClose >= 0 {
-            close(fdToClose)
-            logger.info("[Server] Stopped (listen socket closed)")
-        }
-
-        // Now serialize against handleCallback / waitForCallback's timeout,
-        // both of which run on `queue`. Without this, the
-        // SFSafariViewControllerDelegate path can race the in-flight
-        // handleCallback: Safari dismisses itself the instant it follows
-        // the redirect to http://127.0.0.1/.../callback, didFinish fires
-        // on the main thread before the accept loop's handleCallback has
-        // had a chance to set `stopped` and clear `continuation`, and
-        // stop()'s wasStopped check sees stopped=false / continuation=set
-        // so we throw "OAuth callback cancelled" even though the callback
-        // actually succeeded. Running the rest of stop() inside queue.sync
-        // forces it to wait until any in-flight handleCallback has
-        // finished before reading the state
-        // (T-oauth-status-premature-and-redirect).
-        queue.sync {
-            // Resume any in-flight `waitForCallback` so the caller's defer
-            // runs immediately (e.g. resetting `isAuthenticating`) instead of
-            // hanging until the 5-minute timeout fires. Without this, a user
-            // who dismisses Safari mid-flow leaves the manager in a stuck
-            // "login in progress" state and the re-entrancy guard blocks
-            // every subsequent button tap (T-xai-oauth-stop-resume).
-            // No-op when a callback or the timeout already finished the flow.
-            finish(.failure(LLMError.providerError(message: "OAuth callback cancelled")))
-        }
+        finish(.failure(LLMError.providerError(message: Self.cancellationMessage)), abortConnection: true)
     }
 
     // MARK: - Private
 
-    private func acceptLoop() {
-        while !stopped && listenSocket >= 0 {
+    private func acceptLoop(_ fd: Int32) {
+        defer {
+            stateLock.lock()
+            listenSocket = -1
+            close(fd)
+            stateLock.unlock()
+        }
+        while true {
             var clientAddr = sockaddr_in()
             var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-
             let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    accept(listenSocket, sockPtr, &addrLen)
+                    accept(fd, sockPtr, &addrLen)
                 }
             }
+            guard clientFd >= 0 else { return }
 
-            guard clientFd >= 0 else { break }
+            stateLock.lock()
+            guard !finished else {
+                stateLock.unlock()
+                close(clientFd)
+                return
+            }
+            clientSocket = clientFd
+            stateLock.unlock()
+
+            // Cancellation may close the peer while a response is being sent.
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             logger.info("[Server] Accepted connection")
             handleConnection(clientFd)
+
+            stateLock.lock()
+            clientSocket = -1
+            close(clientFd)
+            let done = finished
+            stateLock.unlock()
+            if done { return }
         }
     }
 
     private func handleConnection(_ fd: Int32) {
-        defer { close(fd) }
 
         var buffer = [UInt8](repeating: 0, count: 4096)
         let bytesRead = read(fd, &buffer, buffer.count)
@@ -650,7 +630,6 @@ final class OAuthCallbackServer: @unchecked Sendable {
         let requestString = String(bytes: buffer[0..<bytesRead], encoding: .utf8) ?? ""
         let lines = requestString.split(separator: "\r\n", omittingEmptySubsequences: false)
         guard let firstLine = lines.first else { return }
-        logger.info("[Server] Request: \(String(firstLine))")
 
         let parts = firstLine.split(separator: " ")
         guard parts.count >= 2 else { return }
@@ -717,15 +696,17 @@ final class OAuthCallbackServer: @unchecked Sendable {
 
         guard let code, !code.isEmpty else {
             let errorMsg = queryItems.first(where: { $0.name == "error" })?.value ?? "No code"
-            logger.error("[Server] Callback error: \(errorMsg)")
-            sendErrorPage(fd: fd, message: errorMsg)
-            finish(.failure(LLMError.providerError(message: "OAuth error: \(errorMsg)")))
+            logger.error("[Server] Authorization failed")
+            finish(.failure(LLMError.providerError(message: "OAuth error: \(errorMsg)"))) {
+                sendErrorPage(fd: fd, message: errorMsg)
+            }
             return
         }
 
-        sendSuccessPage(fd: fd)
-
-        finish(.success(OAuthCallbackResult(code: code, state: state)))
+        // Claim the outcome before Safari can close on the success page.
+        finish(.success(OAuthCallbackResult(code: code, state: state))) {
+            sendSuccessPage(fd: fd)
+        }
     }
 
     private func sendSuccessPage(fd: Int32) {

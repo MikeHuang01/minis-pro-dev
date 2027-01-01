@@ -59,9 +59,10 @@ final class CodexOAuthManager: NSObject, ObservableObject {
 
     func login(instanceId: String) async throws {
         logger.info("=== Codex OAuth login started (instance: \(instanceId)) ===")
-        // Defensive cleanup: stop any leftover server from a previous failed attempt
-        callbackServer?.stop()
-        callbackServer = nil
+        try Task.checkCancellation()
+        guard !isAuthenticating else {
+            throw LLMError.providerError(message: R20UIStrings.text("登录正在进行。", "Sign-in is already in progress."))
+        }
         isAuthenticating = true
         defer {
             isAuthenticating = false
@@ -73,7 +74,6 @@ final class CodexOAuthManager: NSObject, ObservableObject {
 
         let (verifier, challenge) = generatePKCE()
         let state = generateState()
-        logger.info("PKCE generated — verifier length: \(verifier.count), challenge: \(challenge.prefix(16))...")
 
         // 1. Start local HTTP server
         let server = OAuthCallbackServer(port: callbackPort, callbackPath: "/auth/callback")
@@ -96,15 +96,14 @@ final class CodexOAuthManager: NSObject, ObservableObject {
             URLQueryItem(name: "originator", value: "codex_cli_rs"),
         ]
         let authorizationURL = components.url!
-        logger.info("Authorization URL: \(authorizationURL.absoluteString)")
 
         // 3. Open in-app Safari
-        presentSafariViewController(url: authorizationURL)
+        try presentSafariViewController(url: authorizationURL)
 
         // 4. Wait for callback (5 min timeout)
         logger.info("Waiting for callback...")
         let result = try await server.waitForCallback(timeout: 300)
-        logger.info("Callback received — code length: \(result.code.count), state match: \(result.state == state)")
+        try Task.checkCancellation()
 
         // 5. Validate state
         guard result.state == state else {
@@ -115,6 +114,7 @@ final class CodexOAuthManager: NSObject, ObservableObject {
         // 6. Exchange code for token
         logger.info("Exchanging code for token...")
         let token = try await exchangeCode(result.code, verifier: verifier)
+        try Task.checkCancellation()
         logger.info("Token exchange successful")
 
         ProviderKeychainHelper.saveOAuthToken(token, instanceId: instanceId)
@@ -304,11 +304,7 @@ final class CodexOAuthManager: NSObject, ObservableObject {
         logger.info("\(context) Response status: \(statusCode)")
 
         guard (200..<300).contains(statusCode) else {
-            #if DEBUG
-            logger.error("\(context) FAILED — status \(statusCode): \(responseBody)")
-            #else
             logger.error("\(context) FAILED — status \(statusCode)")
-            #endif
             // [T-oauth-refresh-race-classify] Embed real HTTP status structurally.
             throw LLMError.providerError(message: "\(context) failed: " + OAuthRefreshErrorClassifier.makeErrorMessage(status: statusCode, body: responseBody))
         }
@@ -377,15 +373,29 @@ final class CodexOAuthManager: NSObject, ObservableObject {
 
     // MARK: - In-App Safari
 
-    private func presentSafariViewController(url: URL) {
+    private func presentSafariViewController(url: URL) throws {
         guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first,
-              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else { return }
+            .compactMap({ $0 as? UIWindowScene }).first(where: { $0.windows.contains(where: \.isKeyWindow) }),
+              let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController else {
+            throw LLMError.providerError(message: R20UIStrings.text("无法打开登录页面。请重试。", "Could not open the sign-in page. Try again."))
+        }
         var topVC = root
         while let presented = topVC.presentedViewController { topVC = presented }
         let vc = SFSafariViewController(url: url)
+        vc.delegate = self
+        safariVC = vc
         topVC.present(vc, animated: true)
-        self.safariVC = vc
+    }
+}
+
+extension CodexOAuthManager: SFSafariViewControllerDelegate {
+    nonisolated func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        Task { @MainActor [weak self] in
+            guard let self, self.safariVC === controller else { return }
+            self.safariVC = nil
+            // A callback that already won is not cancelled by closing Safari.
+            self.callbackServer?.stop()
+        }
     }
 }
 

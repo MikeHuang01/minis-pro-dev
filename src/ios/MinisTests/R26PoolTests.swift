@@ -209,6 +209,8 @@ final class R26PoolTests: XCTestCase {
         let fresh = R26Pool.State(defaults: defaults)
         let confirmed = try XCTUnwrap(defaults.data(forKey: "r26.workbuddy.catalog.v1"))
         XCTAssertEqual(try JSONDecoder().decode([String: Set<String>].self, from: confirmed), [a: ["new-confirmed-model"]])
+        XCTAssertTrue(fresh.supports("explicit-model", accountID: a))
+        XCTAssertFalse(fresh.supports("explicit-model", accountID: b))
         let actual = try await fresh.select(.cn, modelID: "explicit-model", sessionID: "manual-model") { [a] }
         XCTAssertEqual(actual, a)
         XCTAssertTrue(fresh.addManualModel("explicit-model", accountID: b))

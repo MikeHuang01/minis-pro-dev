@@ -27,91 +27,68 @@ struct R26SubscriptionRegionLink: View {
 struct R25SubscriptionHub: View {
     let openRegionalAction: (R25Region, R26SubscriptionStart) -> Void
     @State private var providerShortcut: R26ProviderShortcut?
+    @State private var importing = false
+    @State private var exporting = false
+    @State private var add = false
+    @State private var transferMode: R27ProviderTransfer.Mode?
 
     var body: some View {
         List {
-            subscriptionsSection
-            commonProvidersSection
+            Section {
+                ForEach(R25Region.allCases, id: \.self) { region in
+                    R26SubscriptionRegionLink(region: region)
+                }
+                ForEach(R26ProviderShortcut.allCases) { shortcut in
+                    Button { providerShortcut = shortcut } label: {
+                        Label {
+                            Text(shortcut.title).foregroundStyle(.primary).padding(.bottom, 2)
+                        } icon: { Image(systemName: "person.crop.circle") }
+                    }
+                    .accessibilityIdentifier("subscriptions.provider.\(shortcut.rawValue)")
+                }
+            } header: { Text(R20UIStrings.text("常用订阅服务", "Subscription services")) }
             gatewaySection
-            accountActionsSection
+            Section {
+                action(R20UIStrings.text("添加账号", "Add Account"), "person.badge.plus") { add = true }
+                action(R20UIStrings.text("导入", "Import"), "square.and.arrow.down") { importing = true }
+                action(R20UIStrings.text("导出", "Export"), "square.and.arrow.up") { exporting = true }
+            } footer: {
+                Text(R20UIStrings.text("支持 WorkBuddy 迁移文件和 Minis 服务商配置。API Key 请在 AI 服务商中添加。", "Supports WorkBuddy transfers and Minis provider files. Manage API keys in AI Providers."))
+            }
         }
         .compatInsetGroupedList()
         .navigationTitle(R20UIStrings.text("订阅与网关", "Subscriptions & Gateway"))
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $providerShortcut) { shortcut in
-            CompatNavigationStack {
-                AddProviderView(shortcut: shortcut)
-            }
-        }
-    }
-
-    private var subscriptionsSection: some View {
-        Section {
+        .confirmationDialog(R20UIStrings.text("添加账号", "Add account"), isPresented: $add, titleVisibility: .visible) {
             ForEach(R25Region.allCases, id: \.self) { region in
-                R26SubscriptionRegionLink(region: region)
+                Button("WorkBuddy · " + R26SubscriptionRegionLink.title(for: region)) { openRegionalAction(region, .add) }
             }
-        } header: {
-            Text(R20UIStrings.text("订阅", "Subscriptions"))
-        }
-    }
-
-    private var accountActionsSection: some View {
-        Section {
-            regionalAction(.add, title: R20UIStrings.text("添加账号", "Add Account"), icon: "key")
-            // Import determines the region from each record, not from this default route value.
-            NavigationLink(value: SettingsDestination.regionalSubscription(region: .cn, start: .import)) {
-                Label(R20UIStrings.text("导入账号", "Import Accounts"),
-                      systemImage: CompatSymbol.resolve("square.and.arrow.down"))
+            ForEach(R26ProviderShortcut.allCases) { item in
+                Button(item.title) { providerShortcut = item }
             }
-            .accessibilityIdentifier("subscriptions.import")
-            regionalAction(.export, title: R20UIStrings.text("导出账号", "Export Accounts"), icon: "square.and.arrow.up")
-        } header: {
-            Text(R20UIStrings.text("WorkBuddy 账号操作", "WorkBuddy Account Actions"))
         }
-    }
-
-    private func regionalAction(_ start: R26SubscriptionStart, title: String, icon: String) -> some View {
-        Menu {
+        .confirmationDialog(R20UIStrings.text("导入文件类型", "Import format"), isPresented: $importing, titleVisibility: .visible) {
+            Button(R20UIStrings.text("WorkBuddy 账号", "WorkBuddy accounts")) { openRegionalAction(.cn, .import) }
+            Button(R20UIStrings.text("Minis 服务商配置", "Minis provider configuration")) { presentTransfer(.importFile) }
+        }
+        .confirmationDialog(R20UIStrings.text("选择导出内容", "Export"), isPresented: $exporting, titleVisibility: .visible) {
             ForEach(R25Region.allCases, id: \.self) { region in
-                Button(R26SubscriptionRegionLink.title(for: region)) {
-                    openRegionalAction(region, start)
-                }
+                Button("WorkBuddy · " + R26SubscriptionRegionLink.title(for: region)) { openRegionalAction(region, .export) }
             }
-        } label: {
-            HStack {
-                Label(title, systemImage: CompatSymbol.resolve(icon))
-                Spacer()
-                Image(systemName: CompatSymbol.resolve("chevron.up.chevron.down"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
-            .contentShape(Rectangle())
+            Button(R20UIStrings.text("Minis 服务商配置", "Minis provider configuration")) { presentTransfer(.exportFile) }
         }
-        .accessibilityIdentifier("subscriptions.\(start.rawValue)")
+        .sheet(item: $providerShortcut) { item in
+            CompatNavigationStack { AddProviderView(shortcut: item) }
+        }
+        .sheet(item: $transferMode) { R27ProviderTransfer(mode: $0) }
     }
 
-    private var commonProvidersSection: some View {
-        Section {
-            ForEach(R26ProviderShortcut.allCases) { shortcut in
-                Button { providerShortcut = shortcut } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(shortcut.title).foregroundStyle(.primary)
-                            Text(shortcut.subtitle).font(.caption).foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: CompatSymbol.resolve(shortcut.credential == .oauth ? "person.crop.circle" : "key"))
-                    }
-                }
-                .accessibilityIdentifier("subscriptions.provider.\(shortcut.rawValue)")
-            }
-        } header: {
-            Text(R20UIStrings.text("常用服务", "Common Providers"))
-        } footer: {
-            Text(R20UIStrings.text("账号授权使用服务商的登录流程；API Key 需从服务商的开发者平台获取，不等同于订阅登录。",
-                                   "Account authorization uses the provider’s sign-in flow. API keys come from its developer platform and do not sign you in to a subscription."))
-        }
+    private func action(_ title: String, _ icon: String, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) { Label(title, systemImage: CompatSymbol.resolve(icon)).foregroundColor(.accentColor) }
+    }
+
+    private func presentTransfer(_ mode: R27ProviderTransfer.Mode) {
+        transferMode = mode
     }
 
     private var gatewaySection: some View {

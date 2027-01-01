@@ -26,6 +26,9 @@ struct R26SubscriptionRegionLink: View {
 
 struct R25SubscriptionHub: View {
     let openRegionalAction: (R25Region, R26SubscriptionStart) -> Void
+    // The system Label anchors its symbol to the first line. Keep the native
+    // title column and move only the glyph by half the subtitle line + gap.
+    @ScaledMetric(relativeTo: .caption) private var subtitleLine: CGFloat = 14
     @State private var providerShortcut: R26ProviderShortcut?
     @State private var importing = false
     @State private var exporting = false
@@ -41,8 +44,15 @@ struct R25SubscriptionHub: View {
                 ForEach(R26ProviderShortcut.allCases) { shortcut in
                     Button { providerShortcut = shortcut } label: {
                         Label {
-                            Text(shortcut.title).foregroundStyle(.primary).padding(.bottom, 2)
-                        } icon: { Image(systemName: "person.crop.circle") }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(shortcut.title).foregroundStyle(.primary)
+                                Text(R20UIStrings.text("账号授权", "Account authorization"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: CompatSymbol.resolve("person.crop.circle"))
+                                .offset(y: (subtitleLine + 2) / 2)
+                        }
                     }
                     .accessibilityIdentifier("subscriptions.provider.\(shortcut.rawValue)")
                 }

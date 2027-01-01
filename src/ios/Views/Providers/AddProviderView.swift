@@ -152,11 +152,11 @@ struct AddProviderView: View {
     /// re-touching the provider type silently overwrote whatever they
     /// had typed.
     @State private var labelEdited = false
-    /// [T-provider-label-stale-type] True for the duration of a programmatic
-    /// `labelInput` seed, so the field's `onChange` can tell our own write from
-    /// the user typing. Without it the seed marked the label user-edited and
-    /// froze it at the first provider type picked.
-    @State private var isSeedingLabel = false
+    @State private var selectedPreset: R31ProviderPreset?
+    @State private var presetEndpoint: R31ProviderPreset.Endpoint?
+    @State private var isLocalPreset = false
+    @State private var voiceTemplateBaseURL = ""
+    @State private var voiceTemplateNote: String?
     /// True when the configure step was entered via a Voice Chat Provider
     /// template (credential picker was skipped). Back should then return
     /// straight to the type list, not to a credential step the user never saw.
@@ -195,9 +195,9 @@ struct AddProviderView: View {
         UserDefaults.standard.bool(forKey: aiDataSharingConsentKey)
     }
 
-    private enum Step: Int { case type = 0, credential = 1, configure = 2 }
+    private enum Step { case type, preset, credential, configure }
     private var currentStep: Step {
-        if selectedType == nil { return .type }
+        if selectedType == nil { return selectedPreset == nil ? .type : .preset }
         if selectedCredential == nil { return .credential }
         return .configure
     }
@@ -206,7 +206,11 @@ struct AddProviderView: View {
     private var steppedContent: some View {
         Group {
             if selectedType == nil {
-                typePickerSection
+                if let preset = selectedPreset {
+                    presetOptionsSection(preset)
+                } else {
+                    typePickerSection
+                }
             } else if selectedCredential == nil {
                 credentialPickerSection
             } else {
@@ -229,7 +233,11 @@ struct AddProviderView: View {
         if !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if !manualOAuthTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if labelEdited && !labelInput.trimmingCharacters(in: .whitespaces).isEmpty { return true }
-        if !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if usesPresetForm {
+            let seededBase = isLocalPreset ? "" : (presetEndpoint?.baseURL ?? voiceTemplateBaseURL)
+            return trimmedBaseInput != seededBase
+        }
+        if !trimmedBaseInput.isEmpty { return true }
         return false
     }
 
@@ -242,9 +250,9 @@ struct AddProviderView: View {
     /// relays commonly need no key. Mirrors ProviderInstance.allowsEmptyAPIKey —
     /// OAuth flows and official endpoints keep requiring a credential.
     private var emptyKeyAllowedForCurrentInput: Bool {
-        guard selectedCredential == .apiKey,
-              !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard selectedCredential == .apiKey, !trimmedBaseInput.isEmpty,
               let type = selectedType else { return false }
+        if usesPresetForm { return isLocalPreset }
         switch type {
         case .openAI, .openAIResponses, .anthropic:
             return true
@@ -253,19 +261,41 @@ struct AddProviderView: View {
         }
     }
 
+    private var trimmedBaseInput: String {
+        customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedKeyInput: String {
+        apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var usesPresetForm: Bool { presetEndpoint != nil || enteredViaVoiceTemplate }
+
+    private var presetBaseForSave: String? {
+        if let endpoint = presetEndpoint {
+            return endpoint.normalizedBase(trimmedBaseInput, local: isLocalPreset)
+        }
+        guard enteredViaVoiceTemplate else { return nil }
+        return R31ProviderPreset.checkedURL(trimmedBaseInput, allowHTTP: false)?.string
+    }
+
+    private var canSaveAPIKey: Bool {
+        guard selectedCredential == .apiKey, !isSaving,
+              !trimmedKeyInput.isEmpty || emptyKeyAllowedForCurrentInput else { return false }
+        guard usesPresetForm else { return true }
+        guard let base = presetBaseForSave else { return false }
+        // Do not send a local server token over unencrypted HTTP.
+        return !isLocalPreset || R31ProviderPreset.canUseLocalKey(trimmedKeyInput, at: base)
+    }
+
     private var canSaveCurrentInput: Bool {
-        if pendingOAuthDone { return true }
-        if selectedCredential == .apiKey,
-           !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || emptyKeyAllowedForCurrentInput { return true }
-        if !manualOAuthTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        return false
+        pendingOAuthDone || canSaveAPIKey || !manualOAuthTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func saveCurrentInputAndExit() {
         if pendingOAuthDone {
             saveOAuthInstance()
-        } else if selectedCredential == .apiKey,
-                  !apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || emptyKeyAllowedForCurrentInput {
+        } else if canSaveAPIKey {
             saveApiKeyInstance()
         } else if !manualOAuthTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             saveManualOAuthInstance()
@@ -292,7 +322,7 @@ struct AddProviderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .compatTopBarLeading) {
-                if selectedType == nil {
+                if currentStep == .type {
                     Button(AppLocalized("Cancel")) { requestExit() }
                 } else {
                     Button(AppLocalized("Back")) { goBack() }
@@ -305,7 +335,7 @@ struct AddProviderView: View {
             // is the visible path to the save/discard choice — the same
             // pattern as Mail's compose sheet.
             ToolbarItem(placement: .compatTopBarTrailing) {
-                if selectedType != nil {
+                if currentStep != .type {
                     Button {
                         requestExit()
                     } label: {
@@ -414,6 +444,8 @@ struct AddProviderView: View {
             return AppLocalized("Configure \(configuringDisplayName)")
         } else if selectedType != nil {
             return AppLocalized("Auth Method")
+        } else if let preset = selectedPreset {
+            return preset.displayName
         }
         return AppLocalized("Add Provider")
     }
@@ -458,19 +490,9 @@ struct AddProviderView: View {
         Section {
             ForEach(visibleProviderTypes, id: \.self) { type in
                 Button {
+                    resetAPIKeyDraft()
                     selectedType = type
-                    // Only seed the label when the user hasn't typed
-                    // their own. Without this guard, switching back and
-                    // forth between provider types silently overwrites
-                    // a Chinese / custom label the user just entered.
-                    if !labelEdited {
-                        // [T-provider-label-stale-type] Suppress the onChange
-                        // that this assignment triggers, so seeding does not
-                        // mark the field as user-edited. Set before the write
-                        // and cleared by the observer.
-                        isSeedingLabel = true
-                        labelInput = defaultLabel(for: type)
-                    }
+                    if !labelEdited { labelInput = defaultLabel(for: type) }
                 } label: {
                     HStack(spacing: 12) {
                         providerIcon(type)
@@ -525,6 +547,8 @@ struct AddProviderView: View {
             }
         } header: { Text(R20UIStrings.text("号池", "Account pools")) }
 
+        cloudPresetSection
+        localPresetSection
         voiceProviderSection
 
         Section {
@@ -539,73 +563,177 @@ struct AddProviderView: View {
         }
     }
 
-    /// Voice-specialised vendor templates. Tapping one preseeds the standard
-    /// add-provider flow (underlying type + base URL) and jumps to the key step.
-    @ViewBuilder
-    private var voiceProviderSection: some View {
-        let templates = VoiceProviderTemplate.all
-        let notes = templates.compactMap { $0.note }
+    private var cloudPresetSection: some View {
         Section {
-            ForEach(templates) { template in
-                Button {
-                    applyVoiceTemplate(template)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: CompatSymbol.resolve(template.symbol))
-                            .font(.body)
-                            .foregroundColor(template.tint)
-                            .frame(width: 32, height: 32)
-                            .background(template.tint.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+            ForEach(R31ProviderPreset.cloud) { preset in
+                presetRow(preset, local: false)
+            }
+        } header: {
+            Text(R20UIStrings.text("云端服务商", "Cloud Providers"))
+        } footer: {
+            Text(R20UIStrings.text("兼容范围因模型和地区而异。选择协议和地区后，使用该端点对应的密钥。", "Compatibility varies by model and region. Choose a protocol and region, then use a key for that endpoint."))
+        }
+    }
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(template.name)
-                                .font(.body.weight(.medium))
-                                .foregroundColor(Color(UIColor.label))
-                            Text(template.capability)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
+    @MainActor
+    private var localPresetSection: some View {
+        Section {
+            ForEach(R31ProviderPreset.local) { preset in
+                presetRow(preset, local: true)
+            }
+            NavigationLink { R29TinyASRView() } label: {
+                providerChoiceRow("TinyASR",
+                                  subtitle: R20UIStrings.text("本机离线语音识别设置", "On-device speech recognition settings"),
+                                  symbol: "mic", tint: .green, chevron: false)
+            }
+        } header: {
+            Text(R20UIStrings.text("本地服务与本机识别", "Local Servers & On-Device Speech"))
+        } footer: {
+            Text(R20UIStrings.text("Ollama 和 LM Studio 需在你自己的设备上运行。Minis 不会在手机上启动它们。", "Run Ollama or LM Studio on your own device. Minis does not start them on this iPhone."))
+        }
+    }
 
-                        Spacer()
+    private func presetRow(_ preset: R31ProviderPreset, local: Bool) -> some View {
+        Button {
+            clearPresetDraft()
+            selectedPreset = preset
+            isLocalPreset = local
+            if preset.endpoints.count == 1, preset.voiceTemplateID == nil, let endpoint = preset.endpoints.first {
+                applyPreset(preset, endpoint: endpoint)
+            }
+        } label: {
+            let singleEndpoint = preset.endpoints.count == 1 && preset.voiceTemplateID == nil
+            providerChoiceRow(preset.displayName,
+                              subtitle: local ? R20UIStrings.text("自有服务器 · OpenAI 兼容", "Your server · OpenAI-compatible")
+                                  : (singleEndpoint ? preset.endpoints.first?.title ?? "" : R20UIStrings.text("选择协议、地区或语音", "Choose a protocol, region or voice service")),
+                              symbol: local ? "desktopcomputer" : "cloud", tint: local ? .green : .blue)
+        }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
+    }
 
-                        Image(systemName: CompatSymbol.resolve("chevron.right"))
-                            .font(.caption)
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
-                    }
+    private func presetOptionsSection(_ preset: R31ProviderPreset) -> some View {
+        Section {
+            ForEach(preset.endpoints) { endpoint in
+                Button { applyPreset(preset, endpoint: endpoint) } label: {
+                    providerChoiceRow(endpoint.title, subtitle: endpoint.baseURL, symbol: "globe", tint: .blue)
                 }
                 .buttonStyle(SettingsRowButtonStyle())
                 .listRowInsets(EdgeInsets())
             }
+            if let voice = VoiceProviderTemplate.all.first(where: { $0.id == preset.voiceTemplateID }) {
+                voiceTemplateRow(voice, name: R20UIStrings.text("原生语音", "Native Voice"))
+            }
         } header: {
-            Text(AppLocalized("Voice Chat Providers"))
+            Text(R20UIStrings.text("选择端点", "Choose Endpoint"))
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text(AppLocalized("Speech-to-text and text-to-speech vendors. The provider type and base URL are prefilled — just add your API key."))
-                ForEach(notes, id: \.self) { note in
-                    Text(note)
+                Text(R20UIStrings.text("每个端点使用单独的新配置；不会读取已有密钥。", "Each endpoint uses a new configuration. Existing keys are not reused."))
+                if preset.id == "dashscope" {
+                    Text(R20UIStrings.text("其他地区请填写控制台提供的区域或工作空间地址。", "For other regions, enter the regional or workspace URL from your console."))
                 }
             }
         }
     }
 
-    /// Preseed the flow from a voice template: pick the underlying protocol,
-    /// prefill the base URL / label, and advance straight to the configure step.
-    private func applyVoiceTemplate(_ template: VoiceProviderTemplate) {
-        selectedType = template.providerType
-        customBaseURLInput = template.baseURL
-        appendV1SuffixInput = template.appendV1
-        if !labelEdited {
-            labelInput = template.name
-            labelEdited = true   // keep the vendor name from being overwritten by defaultLabel
+    private var voiceProviderSection: some View {
+        let combinedIDs = Set(R31ProviderPreset.cloud.compactMap { $0.voiceTemplateID })
+        let templates = VoiceProviderTemplate.all.filter { !combinedIDs.contains($0.id) }
+        Section {
+            ForEach(templates) { voice in
+                voiceTemplateRow(voice, name: voice.name)
+            }
+        } header: {
+            Text(AppLocalized("Voice Chat Providers"))
+        } footer: {
+            Text(R20UIStrings.text("MiniMax、百炼、豆包和 MiMo 的原生语音入口已合并到各自的云端服务商。", "Find native voice options for MiniMax, Alibaba Model Studio, Doubao and MiMo under their cloud provider rows."))
         }
+    }
+
+    private func voiceTemplateRow(_ template: VoiceProviderTemplate, name: String) -> some View {
+        Button { applyVoiceTemplate(template) } label: {
+            providerChoiceRow(name, subtitle: template.capability, symbol: template.symbol, tint: template.tint)
+        }
+        .buttonStyle(SettingsRowButtonStyle())
+        .listRowInsets(EdgeInsets())
+    }
+
+    private func providerChoiceRow(_ title: String, subtitle: String, symbol: String, tint: Color, chevron: Bool = true) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: CompatSymbol.resolve(symbol))
+                .font(.body)
+                .foregroundColor(tint)
+                .frame(width: 32, height: 32)
+                .background(tint.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.body.weight(.medium)).foregroundColor(Color(UIColor.label))
+                Text(subtitle).font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            if chevron {
+                Image(systemName: CompatSymbol.resolve("chevron.right"))
+                    .font(.caption)
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func resetAPIKeyDraft() {
+        apiKeyInput = ""
+        manualOAuthTokenInput = ""
+        customBaseURLInput = ""
+        showApiKeyPlaintext = false
+        appendV1SuffixInput = true
+        useResponsesAPI = false
+        errorMessage = nil
+    }
+
+    private func clearPresetDraft(keepPicker: Bool = false) {
+        resetAPIKeyDraft()
+        selectedType = nil
+        selectedCredential = nil
+        configuringVendorName = nil
+        enteredViaVoiceTemplate = false
+        voiceTemplateBaseURL = ""
+        voiceTemplateNote = nil
+        presetEndpoint = nil
+        labelInput = ""
+        labelEdited = false
+        if !keepPicker {
+            selectedPreset = nil
+            isLocalPreset = false
+        }
+    }
+
+    private func applyPreset(_ preset: R31ProviderPreset, endpoint: R31ProviderPreset.Endpoint) {
+        resetAPIKeyDraft()
+        presetEndpoint = endpoint
+        selectedType = endpoint.format.type
         selectedCredential = .apiKey
-        enteredViaVoiceTemplate = true
-        // [T-ios-voice-provider-title] This is the one place that knows which
-        // vendor was tapped — `template.providerType` is only the protocol it
-        // speaks. Hand the name to the configure step rather than letting it
-        // guess from the type.
+        configuringVendorName = preset.displayName
+        labelInput = preset.displayName
+        if let region = endpoint.region, let englishRegion = endpoint.englishRegion {
+            labelInput += " · " + R20UIStrings.text(region, englishRegion)
+        }
+        customBaseURLInput = isLocalPreset ? "" : endpoint.baseURL
+        appendV1SuffixInput = endpoint.appendV1Suffix
+    }
+
+    /// Native voice uses the existing adapter template, not the cloud text endpoint.
+    private func applyVoiceTemplate(_ template: VoiceProviderTemplate) {
+        resetAPIKeyDraft()
+        selectedType = template.providerType
+        selectedCredential = .apiKey
         configuringVendorName = template.name
+        labelInput = template.name
+        labelEdited = false
+        customBaseURLInput = template.baseURL
+        voiceTemplateBaseURL = template.baseURL
+        voiceTemplateNote = template.note
+        appendV1SuffixInput = template.appendV1
+        enteredViaVoiceTemplate = true
     }
 
     // MARK: - Step 2: Pick Credential Type
@@ -658,63 +786,14 @@ struct AddProviderView: View {
     private var configureSection: some View {
         Group {
             Section(header: Text(LKey("Label"))) {
-                TextField(AppLocalized("Provider label"), text: $labelInput)
-                    // [T-provider-label-keyboard] Declare the keyboard EXPLICITLY.
-                    // A TextField that sets no keyboardType does not get a
-                    // guaranteed default — UIKit reuses the type from the input
-                    // session that was active a moment ago, so arriving here right
-                    // after a numeric field (Context Window / Max Output Tokens,
-                    // both `.numberPad`) or a credential field could raise a number
-                    // pad on what is plain prose. Saying `.default` costs nothing
-                    // and removes the dependence on whatever was focused before.
-                    .keyboardType(.default)
-                    // [T-provider-label-keyboard] `.none` alone did NOT fix the
-                    // reported "Label opens the password keyboard": AutoFill
-                    // decides the username/password pairing from the PASSWORD
-                    // field, so the real opt-out lives on the SecureField in
-                    // `apiKeySection` (and the Bearer Token one). Kept here as
-                    // the matching half, paired with `.username` being explicitly
-                    // NOT used, so nothing re-associates it.
-                    //
-                    // [issue #364] Upgraded from `.none` to `.nickname`. `.none`
-                    // compiles to nil — byte identical to declaring nothing — so it
-                    // only withheld an explicit type and left the heuristic free to
-                    // guess. A positive non-credential marker states what the field
-                    // is. Defence in depth: the credential-side `.oneTimeCode`
-                    // below remains the load-bearing half, but #364 was reported on
-                    // iOS 27 against a build that already had it, so the Label side
-                    // should not merely be silent.
-                    .textContentType(.nickname)
-                    // A label is a proper noun the user is naming, and AutoFill
-                    // must never offer to save it as a credential.
-                    .autocorrectionDisabled()
-                    .compat14TextInputAutocapitalization(.words)
-                    .onChange(of: labelInput) { _ in
-                        // Mark the field as user-edited so subsequent
-                        // provider-type taps no longer clobber it.
-                        //
-                        // [T-provider-label-stale-type] This must ignore OUR OWN
-                        // writes. `onChange` cannot tell typing from a
-                        // programmatic assignment, and the type-tap handler
-                        // assigns `labelInput` too — so seeding marked the field
-                        // "edited" immediately, and every LATER type tap was
-                        // refused by the `!labelEdited` guard. Result: pick
-                        // Anthropic, go back, pick GitHub Copilot, and the label
-                        // still read "Anthropic 5" under a "GitHub Copilot" title
-                        // — then saved the instance under that wrong name.
-                        //
-                        // An explicit flag rather than comparing the new value
-                        // against `defaultLabel`: a user who deliberately types
-                        // the default text ("GitHub Copilot") means it, and
-                        // value-comparison would read that as not-edited and let
-                        // the next type tap overwrite it — the very clobbering
-                        // `labelEdited` exists to prevent.
-                        if isSeedingLabel {
-                            isSeedingLabel = false
-                            return
-                        }
-                        labelEdited = true
-                    }
+                TextField(AppLocalized("Provider label"), text: Binding(
+                    get: { labelInput },
+                    set: { labelInput = $0; labelEdited = true }
+                ))
+                .keyboardType(.default)
+                .textContentType(.nickname)
+                .autocorrectionDisabled()
+                .compat14TextInputAutocapitalization(.words)
             }
 
             if selectedCredential == .apiKey {
@@ -805,17 +884,21 @@ struct AddProviderView: View {
                         .accessibilityLabel(AppLocalized("Paste"))
                     }
                 } header: {
-                    Text(AppLocalized("API Key"))
+                    Text(isLocalPreset ? R20UIStrings.text("API 密钥（可选）", "API Key (Optional)") : AppLocalized("API Key"))
                 } footer: {
-                    Text(AppLocalized("Your key is stored securely in the iOS Keychain and never leaves the device."))
+                    if usesPresetForm {
+                        Text(R20UIStrings.text("请使用该服务和地区的密钥。保存只写入钥匙串；刷新或使用模型时才会发送到配置的端点。", "Use a key for this service and region. Saving only stores it in Keychain; model refresh or use sends it to the configured endpoint."))
+                    } else {
+                        Text(AppLocalized("Your key is stored securely in the iOS Keychain and never leaves the device."))
+                    }
                 }
 
             if selectedType != .antigravity {
                 customBaseURLSection
             }
 
-            // API Format picker for OpenAI provider (hidden for voice-only endpoints).
-            if !enteredViaVoiceTemplate, selectedType == .openAI || selectedType == .openAIResponses {
+            // Presets use the format selected with their endpoint, never detection or a second picker.
+            if !usesPresetForm, selectedType == .openAI || selectedType == .openAIResponses {
                 Section {
                     Picker(AppLocalized("API Format"), selection: $useResponsesAPI) {
                         Text(AppLocalized("Chat Completions")).tag(false)
@@ -844,7 +927,11 @@ struct AddProviderView: View {
                         Spacer()
                     }
                 }
-                .disabled((apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !emptyKeyAllowedForCurrentInput) || isSaving)
+                .disabled(!canSaveAPIKey)
+            } footer: {
+                if usesPresetForm {
+                    Text(R20UIStrings.text("保存不会联网。请在服务商详情页刷新模型，或手动添加模型 ID。", "Saving does not connect. In provider details, refresh models or add a model ID manually."))
+                }
             }
         }
     }
@@ -978,17 +1065,29 @@ struct AddProviderView: View {
 
     private var customBaseURLSection: some View {
         Section {
-            TextField(defaultBaseURL, text: $customBaseURLInput)
+            TextField(presetEndpoint?.baseURL ?? defaultBaseURL, text: Binding(
+                get: { customBaseURLInput },
+                set: { newBase in
+                    guard newBase != customBaseURLInput else { return }
+                    // An edited address may be a different recipient. Require the
+                    // user to enter that destination’s key after choosing the URL.
+                    if usesPresetForm {
+                        apiKeyInput = ""
+                        showApiKeyPlaintext = false
+                    }
+                    customBaseURLInput = newBase
+                }
+            ))
                 .font(.system(.body, design: .monospaced))
                 .foregroundColor(.secondary)
                 .compat14TextInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
 
-            if !enteredViaVoiceTemplate, selectedType != .gemini {
+            if !usesPresetForm, selectedType != .gemini {
                 Toggle(AppLocalized("Auto Append \"/v1\""), isOn: $appendV1SuffixInput)
             }
-            if !enteredViaVoiceTemplate, let type = selectedType,
+            if !usesPresetForm, let type = selectedType,
                let detected = ProviderEndpointDetector.resolve(
                    chosen: (type == .openAI && useResponsesAPI) ? .openAIResponses : type,
                    baseURL: customBaseURLInput) {
@@ -999,10 +1098,29 @@ struct AddProviderView: View {
                     .foregroundColor(.blue)
             }
         } header: {
-            Text(AppLocalized("Custom API Base (Optional)"))
+            Text(usesPresetForm ? R20UIStrings.text("API 基础地址", "API Base URL") : AppLocalized("Custom API Base (Optional)"))
         } footer: {
             if enteredViaVoiceTemplate {
-                Text(AppLocalized("The voice service endpoint URL."))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(AppLocalized("The voice service endpoint URL."))
+                    if let voiceTemplateNote { Text(voiceTemplateNote) }
+                }
+            } else if let endpoint = presetEndpoint {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(endpoint.title)
+                    if isLocalPreset {
+                        Text(R20UIStrings.text("填入你自己的服务器地址。未填路径时默认使用 /v1；如需密钥，请使用 HTTPS。", "Enter your own server URL. A bare server URL uses /v1; use HTTPS if a key is needed."))
+                    } else if endpoint.format == .messages {
+                        Text(R20UIStrings.text("使用该服务的 HTTPS 地址；应用会加上 /v1/messages。", "Use the service’s HTTPS base URL. The app adds /v1/messages."))
+                    } else {
+                        Text(R20UIStrings.text("使用该服务的 HTTPS 基础地址，保留版本路径；保存后按所选接口路径拼接。", "Use the HTTPS base URL with its version path; saving preserves it for the selected API route."))
+                    }
+                    if !trimmedBaseInput.isEmpty && presetBaseForSave == nil {
+                        Text(R20UIStrings.text("地址无效，或与所选协议不符。", "The URL is invalid or conflicts with the selected protocol.")).foregroundColor(.red)
+                    } else if isLocalPreset, let base = presetBaseForSave, !R31ProviderPreset.canUseLocalKey(trimmedKeyInput, at: base) {
+                        Text(R20UIStrings.text("只有 HTTPS 地址可使用密钥。", "An API key requires an HTTPS address.")).foregroundColor(.red)
+                    }
+                }
             } else if selectedType == .gemini {
                 Text(AppLocalized("Leave empty to use the default Google endpoint. Enter the full base URL including version path."))
             } else {
@@ -1030,27 +1148,24 @@ struct AddProviderView: View {
     // MARK: - Actions
 
     private func saveApiKeyInstance() {
-        guard let type = selectedType else { return }
-        let trimmedKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSaveAPIKey, let type = selectedType else { return }
+        let trimmedKey = trimmedKeyInput
         let trimmedLabel = labelInput.trimmingCharacters(in: .whitespaces)
-        let trimmedBase = customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        // [T-empty-key-compat-endpoints] Empty key is allowed for third-party
-        // compatible endpoints (see emptyKeyAllowedForCurrentInput).
-        guard !trimmedKey.isEmpty || emptyKeyAllowedForCurrentInput else { return }
+        let trimmedBase = trimmedBaseInput
 
         // Map OpenAI + Responses API format to .openAIResponses provider type
         var effectiveType: ProviderType = (type == .openAI && useResponsesAPI) ? .openAIResponses : type
 
         isSaving = true
-        var base = trimmedBase.isEmpty ? nil : trimmedBase
+        var base = usesPresetForm ? presetBaseForSave : (trimmedBase.isEmpty ? nil : trimmedBase)
         // [T-provider-endpoint-detect] The URL decides the format when it names
         // one (e.g. an Anthropic-compatible endpoint saved as OpenAI-compatible).
-        if let detected = ProviderEndpointDetector.resolve(chosen: effectiveType, baseURL: base) {
+        if !usesPresetForm, let detected = ProviderEndpointDetector.resolve(chosen: effectiveType, baseURL: base) {
             effectiveType = detected.type
             base = detected.baseURL
         }
         let instance = ProviderInstance(
-            label: trimmedLabel.isEmpty ? defaultLabel(for: effectiveType) : trimmedLabel,
+            label: trimmedLabel.isEmpty ? (configuringVendorName ?? defaultLabel(for: effectiveType)) : trimmedLabel,
             providerType: effectiveType,
             credentialType: .apiKey,
             customBaseURL: base,
@@ -1061,7 +1176,11 @@ struct AddProviderView: View {
         if !trimmedKey.isEmpty {
             ProviderKeychainHelper.saveAPIKey(trimmedKey, instanceId: instance.id)
         }
-        store.addInstance(instance)
+        if usesPresetForm {
+            store.addInstance(instance, refreshModelsOnAdd: false)
+        } else {
+            store.addInstance(instance)
+        }
         isSaving = false
         presentationMode.wrappedValue.dismiss()
     }
@@ -1242,20 +1361,9 @@ struct AddProviderView: View {
 
     private func goBack() {
         cancelBrowserAuthorization()
-        // Voice-template entry skipped the credential step, so Back returns
-        // all the way to the type list (and clears the prefilled fields) rather
-        // than dropping the user onto a credential picker they never saw.
-        if enteredViaVoiceTemplate {
-            enteredViaVoiceTemplate = false
-            configuringVendorName = nil
-            selectedType = nil
-            selectedCredential = nil
-            apiKeyInput = ""
-            customBaseURLInput = ""
-            appendV1SuffixInput = true
-            labelInput = ""
-            labelEdited = false
-            errorMessage = nil
+        if usesPresetForm || currentStep == .preset {
+            let hasOptions = (selectedPreset?.endpoints.count ?? 0) > 1 || selectedPreset?.voiceTemplateID != nil
+            clearPresetDraft(keepPicker: usesPresetForm && hasOptions)
             return
         }
         if selectedCredential != nil {
@@ -1268,11 +1376,7 @@ struct AddProviderView: View {
                 pendingInstanceId = UUID().uuidString
             }
             selectedCredential = nil
-            useResponsesAPI = false
-            apiKeyInput = ""
-            customBaseURLInput = ""
-            manualOAuthTokenInput = ""
-            errorMessage = nil
+            resetAPIKeyDraft()
         } else {
             selectedType = nil
             selectedCredential = nil
@@ -1317,7 +1421,7 @@ struct AddProviderView: View {
     }
 
     private var keyPlaceholder: String {
-
+        if usesPresetForm { return AppLocalized("API Key") }
         guard let type = selectedType else { return "API Key" }
         switch type {
         case .anthropic: return "sk-ant-..."

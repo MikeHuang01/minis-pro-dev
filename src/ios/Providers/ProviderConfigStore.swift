@@ -1100,7 +1100,25 @@ final class ProviderConfigStore: ObservableObject {
 
     var instances: [ProviderInstance] { config.instances }
 
+    // Device-local opt-in: saving a new API preset is not a directory request.
+    static func discoveryDeferred(_ id: String, defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: "r31.deferCatalog." + id)
+    }
+
+    static func setDiscoveryDeferred(_ value: Bool, for id: String, defaults: UserDefaults = .standard) {
+        let key = "r31.deferCatalog." + id
+        if value { defaults.set(true, forKey: key) } else { defaults.removeObject(forKey: key) }
+    }
+
     func addInstance(_ instance: ProviderInstance) {
+        addInstance(instance, refreshModelsOnAdd: true)
+    }
+
+    /// API-key presets can defer discovery. OAuth sign-in retains its existing flow.
+    func addInstance(_ instance: ProviderInstance, refreshModelsOnAdd: Bool) {
+        if !refreshModelsOnAdd && instance.credentialType == .apiKey {
+            Self.setDiscoveryDeferred(true, for: instance.id)
+        }
         config.instances.append(instance)
         // Subscription keys live only in the device vault. Do not query the
         // generic endpoint or overwrite the explicit selection at creation.
@@ -1158,7 +1176,7 @@ final class ProviderConfigStore: ObservableObject {
             }
         } else if Self.hasElevenLabsCatalog(instance) {
             // The account catalog, not the static template, owns this list.
-            Task { await refreshModels(for: instance) }
+            if refreshModelsOnAdd { Task { await refreshModels(for: instance) } }
         } else if !VoiceProviderTemplate.mockEntries(for: instance).isEmpty {
             let mock = VoiceProviderTemplate.mockEntries(for: instance)
             config.modelEntries.append(contentsOf: mock)
@@ -1166,10 +1184,10 @@ final class ProviderConfigStore: ObservableObject {
             // Dual-purpose providers (MiMo, DashScope) also serve text models
             // via /v1/models. Fetch them now; replaceEntries preserves the
             // voice seeds above (T-mimo-shadow-voice guard).
-            if instance.credentialType == .apiKey {
+            if refreshModelsOnAdd && instance.credentialType == .apiKey {
                 Task { await refreshModels(for: instance) }
             }
-        } else {
+        } else if refreshModelsOnAdd {
             Task { await refreshModels(for: instance) }
         }
         save()
@@ -1309,6 +1327,7 @@ final class ProviderConfigStore: ObservableObject {
     }
 
     func removeInstance(_ instanceId: String) {
+        Self.setDiscoveryDeferred(false, for: instanceId)
         // Collect entry UUIDs to remove from groups before deleting entries
         let removedEntryIds = Set(config.modelEntries.filter { $0.providerInstanceId == instanceId }.map(\.id))
         // Capture groups that go empty as a side effect of this removal so we
@@ -3496,6 +3515,7 @@ final class ProviderConfigStore: ObservableObject {
     /// shared launch budget. Returns immediately with no work when the budget
     /// is cancelled while waiting; `refreshModels` itself never throws.
     private func refreshModelsInBackground(for instance: ProviderInstance, caller: String) async {
+        guard !Self.discoveryDeferred(instance.id) else { return }
         _ = try? await LaunchTaskBudget.shared.run(.background) { [weak self] in
             await self?.refreshModels(for: instance, caller: caller)
         }
@@ -3626,7 +3646,7 @@ final class ProviderConfigStore: ObservableObject {
             clearPersistedModelRefreshDates()
         }
 
-        let enabledInstances = config.instances.filter(\.isEnabled)
+        let enabledInstances = config.instances.filter { $0.isEnabled && !Self.discoveryDeferred($0.id) }
         guard !enabledInstances.isEmpty else {
             logger.info("[ModelList] refreshAllModelsIfNeeded: SKIP — no enabled instances")
             return

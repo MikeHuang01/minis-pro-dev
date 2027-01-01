@@ -37,9 +37,14 @@ final class R28RegionRefresh: ObservableObject {
     private struct Directory {
         let models: [LLMModel]
         let userAgent: String?
+        let authorizationVersion: UUID?
     }
     private var catalogs: [String: Cached<Directory>] = [:]
-    private var balances: [String: Cached<String>] = [:]
+    private struct Balance {
+        let value: String
+        let authorizationVersion: UUID?
+    }
+    private var balances: [String: Cached<Balance>] = [:]
     private var queue: [R25Region] = []
     private var pending: Set<R25Region> = []
     private var isDraining = false
@@ -52,19 +57,22 @@ final class R28RegionRefresh: ObservableObject {
 
     func cachedCatalog(for account: R25Account, freshOnly: Bool = false) -> [LLMModel]? {
         guard let directory = catalogs[account.id]?.read(freshOnly: freshOnly),
+              directory.authorizationVersion == account.authorizationVersion,
               directory.userAgent == R25Buddy.catalogUserAgent(for: R26Pool.instanceID(account.region)) else { return nil }
         return directory.models
     }
 
     func cachedBalance(for account: R25Account, freshOnly: Bool = false) -> String? {
-        balances[account.id]?.read(freshOnly: freshOnly)
+        guard let balance = balances[account.id]?.read(freshOnly: freshOnly),
+              balance.authorizationVersion == account.authorizationVersion else { return nil }
+        return balance.value
     }
 
     // Bound both number of accounts and full model descriptors. Evicting UI
     // metadata must not revoke pool permissions or remove persisted settings.
     private func cacheCatalog(_ models: [LLMModel], for account: R25Account) {
         let ua = R25Buddy.catalogUserAgent(for: R26Pool.instanceID(account.region))
-        catalogs[account.id] = Cached(value: Directory(models: models, userAgent: ua))
+        catalogs[account.id] = Cached(value: Directory(models: models, userAgent: ua, authorizationVersion: account.authorizationVersion))
         var total = catalogs.values.reduce(0) { $0 + $1.value.models.count }
         while catalogs.count > 64 || total > 4096 {
             guard let oldest = catalogs.min(by: { $0.value.freshUntil < $1.value.freshUntil }) else { break }
@@ -81,7 +89,7 @@ final class R28RegionRefresh: ObservableObject {
 
     func storeBalance(_ balance: String, for account: R25Account) {
         guard Self.balanceAmount(balance, for: account) != nil else { return }
-        balances[account.id] = Cached(value: balance)
+        balances[account.id] = Cached(value: Balance(value: balance, authorizationVersion: account.authorizationVersion))
     }
 
     func invalidate(_ accountID: String) {
@@ -160,7 +168,7 @@ final class R28RegionRefresh: ObservableObject {
         if !invalidated.contains(account.id),
            let balance = try? await R25Buddy.balance(account),
            !invalidated.contains(account.id), let amount = Self.balanceAmount(balance, for: account) {
-            balances[account.id] = Cached(value: balance)
+            balances[account.id] = Cached(value: Balance(value: balance, authorizationVersion: account.authorizationVersion))
             R26Pool.recordBalance(amount, accountID: account.id)
             balanceSucceeded = true
         }

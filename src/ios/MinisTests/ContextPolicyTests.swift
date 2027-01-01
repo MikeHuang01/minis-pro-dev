@@ -2,6 +2,16 @@ import XCTest
 @testable import Minis
 
 final class ContextPolicyTests: XCTestCase {
+    func testPercentageRangeHonorsSavedTokenModeAndEffectiveIdleLimit() {
+        func limit(_ percent: Int, tokens: Int = 0) -> Int? {
+            AutoCompactSetting.rangeLimit(window: 100_003, waitLine: 85_000, idleLine: 75_000, tokens: tokens, percent: percent)
+        }
+        XCTAssertEqual(limit(40), 40_001)
+        XCTAssertEqual(limit(90), 74_999)
+        XCTAssertEqual(limit(40, tokens: 33_000), 33_000)
+        XCTAssertEqual(limit(Int.max), 50_001)
+    }
+
     func testCompactionRangeIsBoundedPerWindowAndNotATrigger() {
         XCTAssertEqual(AutoCompactSetting.rangeLimit(window: 128_000, waitLine: 108_000, idleLine: 95_200, tokens: 0), 64_000)
         XCTAssertEqual(AutoCompactSetting.rangeLimit(window: 128_000, waitLine: 108_000, idleLine: 50_000, tokens: 0), 49_999)

@@ -16,33 +16,85 @@ struct R28AdvancedSections: View {
 /// The subscription grants chat access, not the right to forward account tokens to a search API.
 @MainActor private struct R29RegionalSearch: View {
     let instanceID: String
-    @State private var choice = "automatic"
-    @State private var enabled = false
-    @State private var configured = false
-    private func sync() {
-        let stored = WebSearchSettings.adapterOverride(providerId: instanceID)
-        choice = WebSearchPolicy.independentAdapters.contains(stored) ? stored : "automatic"
-        configured = WebSearchSettings.isConfigured && WebSearchSettings.provider.rawValue == choice
-        enabled = WebSearchSettings.isProviderEnabled(providerId: instanceID)
+    @ObservedObject private var store = ProviderConfigStore.shared
+    @AppStorage(AgentToolSwitch.webSearch.key) private var globalEnabled = AgentToolSwitch.webSearch.defaultValue
+    @State private var override = "automatic"
+    @State private var explicitEnabled: Bool?
+    @State private var configuredProvider: String?
+    @State private var showSettings = false
+
+    private var choice: String {
+        if override.isEmpty || override == "automatic" { return "automatic" }
+        return WebSearchPolicy.independentAdapters.contains(override) ? override : "off"
     }
+    private var adapter: String {
+        WebSearchPolicy.regionalAdapter(override: override, configuredProvider: configuredProvider,
+                                        explicitEnabled: explicitEnabled)
+    }
+    private var providerEnabled: Bool { store.settingsInstance(for: instanceID)?.isEnabled != false }
+
+    private func sync() {
+        override = WebSearchSettings.adapterOverride(providerId: instanceID)
+        explicitEnabled = WebSearchSettings.explicitProviderEnabled(providerId: instanceID)
+        configuredProvider = WebSearchSettings.configuredIndependentProvider
+    }
+
+    private func setEnabled(_ enabled: Bool) {
+        if enabled {
+            if !enableIfConfigured() { showSettings = true }
+        } else {
+            WebSearchSettings.setProviderEnabled(false, providerId: instanceID)
+            sync()
+        }
+    }
+
+    private func enableIfConfigured() -> Bool {
+        sync()
+        guard let selected = WebSearchPolicy.regionalActivationOverride(choice: choice,
+                                                                       configuredProvider: configuredProvider,
+                                                                       globalEnabled: globalEnabled,
+                                                                       providerEnabled: providerEnabled) else { return false }
+        if selected != choice { WebSearchSettings.setAdapterOverride(selected, providerId: instanceID) }
+        WebSearchSettings.setProviderEnabled(true, providerId: instanceID)
+        sync()
+        return true
+    }
+
     var body: some View {
         Section {
-            Toggle(AppLocalized("Web Search"), isOn: Binding(get: { enabled && configured && choice != "automatic" }, set: { on in
-                WebSearchSettings.setProviderEnabled(on, providerId: instanceID)
-                sync()
-            })).disabled(!configured || choice == "automatic")
+            Toggle(AppLocalized("Web Search"), isOn: Binding(
+                get: { globalEnabled && providerEnabled && adapter != "off" }, set: setEnabled
+            )).disabled(!globalEnabled || !providerEnabled)
             Picker(AppLocalized("Search Adapter"), selection: Binding(get: { choice }, set: { selected in
                 WebSearchSettings.setAdapterOverride(selected, providerId: instanceID)
-                WebSearchSettings.setProviderEnabled(false, providerId: instanceID)
                 sync()
             })) {
-                Text(AppLocalized("Automatic (none)")).tag("automatic")
-                Text("Tavily").tag("tavily")
-                Text("Brave Search").tag("brave")
-                Text("Exa").tag("exa")
+                Text(AppLocalized("Automatic")).tag("automatic")
+                ForEach(WebSearchSettings.Provider.allCases.filter { $0 != .none }) { provider in
+                    Text(provider.title).tag(provider.rawValue)
+                }
+                Text(AppLocalized("Off")).tag("off")
             }
         } header: { Text(AppLocalized("Web Search")) } footer: {
-            Text(R20UIStrings.text("请选用与独立搜索密钥匹配的适配器。搜索不会使用 WorkBuddy 账号；总开关在可用工具中。", "Use the adapter matching your independent search key. WorkBuddy credentials are not used. The main switch is in Agent Tools."))
-        }.onAppear { sync() }
+            VStack(alignment: .leading, spacing: 4) {
+                if !globalEnabled {
+                    Text(R20UIStrings.text("网页搜索总开关已关闭。", "Web Search is turned off in Agent Tools."))
+                } else if !providerEnabled {
+                    Text(AppLocalized("This provider is disabled."))
+                } else if let provider = WebSearchSettings.Provider(rawValue: adapter) {
+                    Text(String(format: AppLocalized("Available adapter: %@"), provider.title))
+                } else if configuredProvider == nil || (WebSearchPolicy.independentAdapters.contains(choice) && configuredProvider != choice) {
+                    Text(R20UIStrings.text("请先配置匹配的独立搜索 API 和密钥。", "Configure a matching independent Search API and key first."))
+                }
+                Text(R20UIStrings.text("自动模式使用统一设置中的独立搜索 API，不使用 WorkBuddy 账号。搜索来源仍由可用工具设置决定。", "Automatic uses the configured independent Search API, never WorkBuddy credentials. The search source still follows Agent Tools settings."))
+            }
+        }
+        .onAppear { sync() }
+        .sheet(isPresented: $showSettings, onDismiss: { _ = enableIfConfigured() }) {
+            CompatNavigationStack {
+                WebSearchSettingsView()
+            }
+            .settingsNavigationResponse()
+        }
     }
 }

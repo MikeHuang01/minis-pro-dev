@@ -53,7 +53,7 @@ struct OnboardingModelSelectionView: View {
                             }
                             HStack(spacing: 12) {
                                 Button {
-                                    fetchMissingModels()
+                                    fetchMissingModels(explicit: true)
                                 } label: {
                                     Label(LKey("Retry"), systemImage: CompatSymbol.resolve("arrow.clockwise"))
                                 }
@@ -153,9 +153,17 @@ struct OnboardingModelSelectionView: View {
     /// spinner. No-op while a fetch is already running or once anything is
     /// listed — the normal path (store fetch succeeded before this page
     /// appeared) is untouched.
-    private func fetchMissingModels() {
+    private func fetchMissingModels(explicit: Bool = false) {
         guard allEntries.isEmpty, !isFetching else { return }
-        let targets = store.instances.filter { $0.isEnabled && store.visibleEntries(for: $0.id).isEmpty }
+        let empty = store.instances.filter { $0.isEnabled && store.visibleEntries(for: $0.id).isEmpty }
+        let targets = empty.filter { explicit || !ProviderConfigStore.discoveryDeferred($0.id) }
+        if !explicit && targets.isEmpty && !empty.isEmpty {
+            fetchError = R20UIStrings.text("已保存服务商。点重试获取模型目录，或手动添加模型。", "Providers saved. Tap Retry to fetch their catalogs or add a model manually.")
+            return
+        }
+        if explicit {
+            for target in targets { ProviderConfigStore.setDiscoveryDeferred(false, for: target.id) }
+        }
         guard !targets.isEmpty else {
             // Nothing to fetch and nothing listed (every provider disabled):
             // a spinner would never end, so show the failure state straight

@@ -173,7 +173,7 @@ enum R26Pool {
 
     struct Settings: Codable, Equatable, Sendable {
         var members: Set<String> = []
-        var policy: Policy = .roundRobin
+        var policy: Policy = .smart
         var preferred: String?
     }
 

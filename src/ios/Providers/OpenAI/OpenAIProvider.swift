@@ -278,6 +278,7 @@ final class OpenAIProvider: LLMProvider {
         }
     }
     var subscriptionSession: (@Sendable () -> String?)?
+    var subscriptionTestAccount: R25Account?
     private var oneOffSubscriptionID: String?
     var isWorkBuddy: Bool {
         guard let id = providerInstanceId else { return false }
@@ -291,6 +292,7 @@ final class OpenAIProvider: LLMProvider {
         guard let instance = providerInstanceId, let data = request.httpBody else { throw R25Buddy.Failure.invalid }
         try Task.checkCancellation()
         let account: String
+        let expectedAccount: R25Account?
         var reservation: R26Pool.Reservation?
         if let region = R26Pool.region(instance) {
             let current = subscriptionSession?()
@@ -300,12 +302,14 @@ final class OpenAIProvider: LLMProvider {
             let pending = try await R26Pool.reserve(region, modelID: model.id, sessionID: session, persist: persist)
             reservation = pending
             account = pending.accountID
+            expectedAccount = nil
         } else if let id = R25Buddy.accountID(instance) {
             account = id
+            expectedAccount = subscriptionTestAccount
         } else { throw R25Buddy.Failure.missing }
         do {
             try Task.checkCancellation()
-            var authorized = try await R25Buddy.request(accountID: account, body: data)
+            var authorized = try await R25Buddy.request(accountID: account, body: data, expectedAccount: expectedAccount)
             if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,
                userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {
                 authorized.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -315,6 +319,10 @@ final class OpenAIProvider: LLMProvider {
             if let reservation { await R26Pool.cancel(reservation) }
             throw error
         }
+    }
+
+    private func isInternationalSubscription(_ request: URLRequest) -> Bool {
+        isWorkBuddy && request.url?.absoluteString == R25Buddy.base(.global) + "/chat/completions"
     }
     /// When true, always use the Responses API format (/v1/responses) regardless of auth mode.
     /// Used by the "Responses API" provider type for third-party Responses-compatible endpoints.
@@ -819,6 +827,7 @@ final class OpenAIProvider: LLMProvider {
         if isWorkBuddy, let longer = ResponseIdleTimeoutSetting.requestTimeout(forIdleSeconds: idle) { request.timeoutInterval = longer }
         let streamIdleTimeout = TimeInterval(idle)
         let subscription = isWorkBuddy
+        let international = isInternationalSubscription(request)
         let byteStream: Compat14AsyncBytes
         let response: URLResponse
         do {
@@ -836,6 +845,9 @@ final class OpenAIProvider: LLMProvider {
         } catch {
             if let reservation { await R26Pool.cancel(reservation) }
             session.finishTasksAndInvalidate()
+            if international, !(error is R26Pool.Failure), R25Buddy.classify(error) != .cancelled {
+                R31BuddyDiagnostics.record(.connect)
+            }
             throw error
         }
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -848,6 +860,7 @@ final class OpenAIProvider: LLMProvider {
             defer { session.finishTasksAndInvalidate() }
             if isWorkBuddy {
                 byteStream.cancel()
+                if international { R31BuddyDiagnostics.record(.http, status: statusCode) }
                 throw R25Buddy.streamFailure(statusCode) ?? R25Buddy.Failure.unavailable
             }
             let body = try await Self.readStreamError(byteStream)
@@ -941,6 +954,7 @@ final class OpenAIProvider: LLMProvider {
                 } catch {
                     byteStream.cancel()
                     definitionStream?.cancel()
+                    if international, R25Buddy.classify(error) != .cancelled { R31BuddyDiagnostics.record(.stream) }
                     if let failure = error as? R25Buddy.Failure { continuation.finish(throwing: failure) }
                     else { continuation.finish(throwing: self.mapError(error)) }
                 }
@@ -1269,6 +1283,7 @@ final class OpenAIProvider: LLMProvider {
         // `makeStreamingSession()`. This is the agent loop's request path — the
         // one the 22:11 stall happened on.
         let session = makeStreamingSession(tag: networkTag, delegate: isWorkBuddy ? R25Buddy.NoRedirect() : nil)
+        let international = isInternationalSubscription(request)
         let byteStream: Compat14AsyncBytes
         let response: URLResponse
         do {
@@ -1286,6 +1301,9 @@ final class OpenAIProvider: LLMProvider {
         } catch {
             if let reservation { await R26Pool.cancel(reservation) }
             session.finishTasksAndInvalidate()
+            if international, !(error is R26Pool.Failure), R25Buddy.classify(error) != .cancelled {
+                R31BuddyDiagnostics.record(.connect)
+            }
             throw error
         }
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -1299,6 +1317,7 @@ final class OpenAIProvider: LLMProvider {
             defer { session.finishTasksAndInvalidate() }
             if isWorkBuddy {
                 byteStream.cancel()
+                if international { R31BuddyDiagnostics.record(.http, status: statusCode) }
                 throw R25Buddy.streamFailure(statusCode) ?? R25Buddy.Failure.unavailable
             }
             let body = try await Self.readStreamError(byteStream)
@@ -1326,6 +1345,7 @@ final class OpenAIProvider: LLMProvider {
                 } catch {
                     byteStream.cancel()
                     definitionStream?.cancel()
+                    if international, R25Buddy.classify(error) != .cancelled { R31BuddyDiagnostics.record(.stream) }
                     continuation.finish(throwing: error)
                 }
             }

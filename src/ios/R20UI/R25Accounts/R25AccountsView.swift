@@ -13,16 +13,40 @@ struct R25AccountsView: View {
     @State private var testingAccount: R25Account?
     @State private var testModelChoice = "auto"
     @State private var completedCount = 0
+    @State private var sentCount = 0
+    @State private var passedCount = 0
+    @State private var testTotal = 0
     @State private var editingAlias: R25Account?
     @State private var aliasDraft = ""
     @State private var showingAliasEditor = false
     @State private var members: Set<String> = []
-    @State private var policy: R26Pool.Policy = .roundRobin
+    @State private var policy: R26Pool.Policy = .smart
     @State private var preferred: String?
     @ObservedObject private var store = ProviderConfigStore.shared
     @State private var confirmingBatch = false
     @State private var directoryTask: Task<Void, Never>?
-    @AppStorage("r26.workbuddy.autoMetadata") private var autoMetadata = false
+    @State private var metadataTask: Task<Void, Never>?
+    @AppStorage(R31TestPolicy.autoMetadataKey) private var autoMetadata = false
+    @State private var accountEditMode: EditMode = .inactive
+    @State private var accountOrder: [String] = []
+    @State private var authorizedTests: Set<R31TestPolicy.Scope> = []
+    @State private var legacyAuthorizations: [R31TestPolicy.Scope: R25Account] = [:]
+    @State private var pendingTest: TestPlan?
+    private static var activeTestRegions: Set<R25Region> = []
+
+    private struct TestItem {
+        let account: R25Account
+        let model: LLMModel
+        let price: R31TestPolicy.Price
+        var scope: R31TestPolicy.Scope {
+            .init(region: account.region, accountID: account.id, authorizationVersion: account.authorizationVersion, modelID: model.id)
+        }
+    }
+
+    private struct TestPlan {
+        let items: [TestItem]
+        let batch: Bool
+    }
     @State private var catalogErrors: [String: String] = [:]
     @State private var balanceErrors: [String: String] = [:]
     @State private var attemptedAutoRefresh: [String: TimeInterval] = [:]
@@ -34,6 +58,7 @@ struct R25AccountsView: View {
         var reason: String? = nil
         var modelID: String? = nil
         var maxOutputTokens: Int? = nil
+        var authorizationVersion: UUID? = nil
     }
     @State private var editingKey: R25Account?
     @State private var replacementKey = ""
@@ -48,10 +73,15 @@ struct R25AccountsView: View {
         self.start = start
     }
 
-    private var regionalAccounts: [R25Account] { accounts.filter { $0.region == region } }
+    private var regionalAccounts: [R25Account] {
+        let local = accounts.filter { $0.region == region }
+        let byID = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0) })
+        return R31TestPolicy.orderedIDs(current: local.map(\.id), saved: accountOrder).compactMap { byID[$0] }
+    }
     @State private var pendingDelete: R25Account?
     @State private var confirmingDelete = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
     @State private var writingAccounts = false
     @State private var status: String?
 
@@ -61,7 +91,10 @@ struct R25AccountsView: View {
 
     private enum AccountOperation: Equatable { case catalog, balance, testCatalog, testModel }
     @State private var accountOperations: [String: AccountOperation] = [:]
-    private var regionBusy: Bool { directoryTask != nil || testTask != nil || writingAccounts || regionRefresh.snapshot(for: region)?.isRefreshing == true }
+    private var regionBusy: Bool {
+        directoryTask != nil || metadataTask != nil || testTask != nil || writingAccounts ||
+            regionRefresh.snapshot(for: region)?.isRefreshing == true
+    }
     private var accountsBusy: Bool { !accountOperations.isEmpty }
     private func accountBusy(_ id: String) -> Bool { accountOperations[id] != nil }
 
@@ -93,10 +126,17 @@ struct R25AccountsView: View {
                 Section { R26ManualModelRow(region: region, accounts: regionalAccounts) }
             }
         }
+        .environment(\.editMode, $accountEditMode)
         .navigationTitle(pageTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .task { await reload(); await refreshStaleAccounts() }
-        .onChange(of: autoMetadata) { enabled in if enabled { Task { await refreshStaleAccounts() } } }
+        .task {
+            if start == "accounts" { R31TestPolicy.migrateAutoMetadata(in: .standard) }
+            await reload()
+            if !Task.isCancelled { startAutoMetadata() }
+        }
+        .onChange(of: autoMetadata) { enabled in
+            if enabled { startAutoMetadata() } else { metadataTask?.cancel() }
+        }
         .onChange(of: testModelChoice) { UserDefaults.standard.set($0, forKey: preferenceKey + ".model") }
         .fileImporter(isPresented: $choosingImport, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
             acceptImport(result)
@@ -105,12 +145,12 @@ struct R25AccountsView: View {
             Button(t("取消", "Cancel"), role: .cancel) {}
             Button(t("继续保存", "Continue to Save"), role: .destructive, action: prepareExport)
         } message: { Text(t("文件未加密，仅包含所选迁移账号。请妥善保管。", "The file is unencrypted and includes only the selected migration accounts. Keep it private.")) }
-        .confirmationDialog(t("确认测试", "Confirm test"), isPresented: $confirmingBatch, titleVisibility: .visible) {
-            Button(testingAccount == nil ? t("全部刷新", "Refresh All") : t("测试", "Test")) {
-                startTest(testingAccount.map { [$0] } ?? regionalAccounts, refresh: testingAccount == nil)
-            }
-            Button(t("取消", "Cancel"), role: .cancel) {}
-        } message: { Text(testWarning) }
+        .confirmationDialog(t("确认可能收费的测试", "Confirm potentially billable tests"),
+                            isPresented: $confirmingBatch, titleVisibility: .visible, presenting: pendingTest) { plan in
+            Button(t("授权并测试", "Authorize and Test")) { approveTests(plan) }
+            Button(t("取消", "Cancel"), role: .cancel) { cancelTestConfirmation() }
+        } message: { plan in Text(testWarning(plan)) }
+        .onChange(of: confirmingBatch) { presented in if !presented { cancelTestConfirmation() } }
         .alert(t("更新 API Key", "Update API key"), isPresented: $showingKeyEditor) {
             SecureField(t("新 API Key", "New API key"), text: $replacementKey)
             Button(t("保存", "Save"), action: updateKey)
@@ -157,6 +197,10 @@ struct R25AccountsView: View {
         .onDisappear {
             testTask?.cancel()
             directoryTask?.cancel()
+            metadataTask?.cancel()
+            confirmingBatch = false
+            pendingTest = nil
+            legacyAuthorizations = [:]
         }
         .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json, defaultFilename: "workbuddy-accounts") { result in
             switch result {
@@ -186,26 +230,38 @@ struct R25AccountsView: View {
         } else {
             Section {
                 ForEach(regionalAccounts) { accountSection($0) }
+                    .onMove(perform: moveAccounts)
             } header: {
                 HStack {
                     Text(t("账号池 · ", "Account pool · ") + String(regionalAccounts.filter { members.contains($0.id) }.count) + " / " + String(regionalAccounts.count))
                     Spacer()
-                    if testTask != nil, testingAccount == nil {
-                        Text("\(completedCount) / \(regionalAccounts.count)").monospacedDigit()
-                    }
                     Button {
-                        if let task = testTask { task.cancel() }
-                        else { testingAccount = nil; confirmingBatch = true }
+                        accountEditMode = accountEditMode.isEditing ? .inactive : .active
                     } label: {
-                        Image(systemName: CompatSymbol.resolve(testTask == nil ? "arrow.clockwise" : "xmark.circle"))
+                        Text(accountEditMode.isEditing ? t("完成", "Done") : t("排序", "Reorder"))
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel(Text(testTask == nil ? t("全部刷新", "Refresh All") : t("停止测试", "Stop testing")))
-                    .accessibilityIdentifier("workbuddy-pool-refresh")
-                    .disabled(testTask == nil && (regionBusy || accountsBusy))
-                }
+                    .disabled(!accountEditMode.isEditing && (regionBusy || accountsBusy || regionalAccounts.count < 2))
+                    if let testTask {
+                        if testingAccount == nil {
+                            Text("\(completedCount) / \(testTotal)").monospacedDigit()
+                        }
+                        ProgressView().compatControlSize(.small)
+                        Button { testTask.cancel() } label: { Image(systemName: "xmark.circle") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(t("停止测试", "Stop testing"))
+                    } else {
+                        Button { prepareTests(regionalAccounts, batch: true) } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(t("全部测试", "Test All"))
+                        .accessibilityIdentifier("workbuddy-pool-refresh")
+                        .disabled(regionBusy || accountsBusy || pendingTest != nil || accountEditMode.isEditing)
+                    }
+                }.textCase(nil)
             } footer: {
-                Text(t("勾选用于新会话。长按改名，左滑更新授权或删除。右上角刷新会测试所有账号，可能消耗积分。", "Select for new chats. Hold to rename or swipe to update or delete. The refresh button above tests all accounts and may cost credits."))
+                Text(t("勾选用于新会话。长按中间改名，左滑更新授权或删除。排序只调整显示顺序。全部测试会按下方模型设置发送轻量请求。", "Select for new chats. Hold the center to rename or swipe left to update or delete. Reordering only changes display order. Test All sends lightweight requests using the model setting below."))
             }
         }
     }
@@ -213,12 +269,12 @@ struct R25AccountsView: View {
     private func poolSection(_ regionalModels: [LLMModel]) -> some View {
         Section {
             Picker(t("分配方式", "Assignment"), selection: $policy) {
-                Text(t("轮换", "Round Robin")).tag(R26Pool.Policy.roundRobin)
                 Text(t("智能", "Smart")).tag(R26Pool.Policy.smart)
+                Text(t("轮换", "Round Robin")).tag(R26Pool.Policy.roundRobin)
                 Text(t("手选", "Manual")).tag(R26Pool.Policy.manual)
             }.onChange(of: policy) { R26Pool.setPolicy($0, region: region) }
-            if policy == .manual {
-                Picker(t("手选账号", "Manual Account"), selection: $preferred) {
+            if policy != .roundRobin {
+                Picker(policy == .manual ? t("手选账号", "Manual Account") : t("首选账号", "Preferred Account"), selection: $preferred) {
                     Text(t("未选择", "Not selected")).tag(nil as String?)
                     ForEach(regionalAccounts.filter { members.contains($0.id) }) { account in
                         Text(safeLabel(account)).tag(Optional(account.id))
@@ -232,12 +288,25 @@ struct R25AccountsView: View {
                 if testModelChoice.hasPrefix("id:"), !regionalModels.contains(where: { "id:" + $0.id == testModelChoice }) {
                     Text(t("已选模型不可用", "Selected model unavailable")).tag(testModelChoice)
                 }
-            }.disabled(testTask != nil)
+            }.disabled(testTask != nil || pendingTest != nil)
             Toggle(t("自动刷新余额和模型目录", "Refresh balance and models automatically"), isOn: $autoMetadata)
+            if !authorizedTests.isEmpty || !legacyAuthorizations.isEmpty {
+                Button(t("撤销本区收费测试授权", "Revoke paid test approvals for this region")) {
+                    authorizedTests.removeAll()
+                    legacyAuthorizations.removeAll()
+                    UserDefaults.standard.removeObject(forKey: authorizationKey)
+                }
+                .disabled(regionBusy || pendingTest != nil)
+            }
         } header: { Text(t("账号池设置", "Pool settings")) }
         footer: {
-            Text(t("轮换：新会话依次使用支持所选模型的入池账号。\n智能：优先使用可用的首选账号，否则优先选未分配或最久未分配的账号。\n自动刷新：进入时只更新过期的余额和模型目录，不发送测试。\n自动跟随：测试使用本区最近的会话模型，无记录时只选免费模型。",
-                   "Round Robin: assign eligible pool accounts in order.\nSmart: prefer the selected account when available, then one never assigned or assigned least recently.\nAuto refresh: update only stale balances and catalogs on entry, without testing.\nFollow chat: test the last regional chat model, or only free models if none."))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(t("智能：优先使用可用的首选账号，否则优先选未分配或最久未分配的账号。\n轮换：新会话依次使用支持所选模型的入池账号，与列表排序无关。\n手选：新会话仅使用手选账号。",
+                       "Smart: prefer the selected account when available, then one never assigned or assigned least recently.\nRound Robin: cycle through eligible pool accounts independently of display order.\nManual: use only the selected account for new chats."))
+                Text(t("自动刷新仅更新过期的余额和模型目录，不发送测试。自动跟随使用本区最近的会话模型，无记录时只选目录确认免费的模型。",
+                       "Auto refresh only updates stale balances and catalogs; it never sends tests. Follow chat uses the last regional chat model, or only catalog-confirmed free models if none."))
+                Text(t("当前测试模型：", "Current test model: ") + testTargetDescription)
+            }
         }
     }
 
@@ -253,8 +322,7 @@ struct R25AccountsView: View {
         case .testModel: label = t("正在请求模型…", "Sending model request…")
         default: label = expired ? t("授权已过期", "Authorization expired") : (result?.message ?? t("未测试", "Not tested"))
         }
-        let stale = result.map { Date().timeIntervalSince($0.date) > 86_400 } ?? true
-        let color: Color = expired ? .red : stale ? .secondary : (result?.passed == true ? .green : .orange)
+        let color: Color = expired ? .red : (result?.passed == true ? .green : (result == nil ? .secondary : .orange))
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 6))
@@ -281,11 +349,23 @@ struct R25AccountsView: View {
                             .truncationMode(.middle)
                     }
                 }.lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                HStack(spacing: 4) {
-                    Circle().fill(testing ? Color.secondary : color).frame(width: 7, height: 7)
-                    Text(label)
+                HStack(alignment: .center, spacing: 4) {
                     if let result, !testing, !expired {
-                        Text(result.date, style: .relative).lineLimit(1).layoutPriority(-1)
+                        TimelineView(.periodic(from: result.date, by: 60)) { context in
+                            let stale = R31TestPolicy.isStale(result.date, at: context.date)
+                            let age = lastTestAge(result.date, at: context.date)
+                            let ageLabel = age + (stale ? t(" · 已过时", " · Stale") : "")
+                            HStack(spacing: 4) {
+                                Circle().fill(stale ? Color.secondary : color).frame(width: 7, height: 7)
+                                Text(verbatim: label + " · ").foregroundColor(.secondary)
+                                    + Text(verbatim: ageLabel).foregroundColor(stale ? .orange : .secondary)
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(Text(verbatim: label + " · " + t("上次手测：", "Last manual test: ") + ageLabel))
+                        }
+                    } else {
+                        Circle().fill(testing ? Color.secondary : color).frame(width: 7, height: 7)
+                        Text(label)
                     }
                 }.font(.caption).foregroundStyle(.secondary)
                 if let reason = result?.reason, !testing { Text(reason).font(.caption).foregroundStyle(.secondary) }
@@ -294,17 +374,22 @@ struct R25AccountsView: View {
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
-            .simultaneousGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 10)
-                .onEnded { _ in beginRename(account) })
+            .overlay {
+                if !accountEditMode.isEditing { R31AccountRenameSurface { beginRename(account) } }
+            }
             .accessibilityElement(children: .combine)
-            .accessibilityAction(named: Text(t("修改账号名称", "Rename Account"))) { beginRename(account) }
+            .accessibilityAction(named: Text(t("修改账号名称", "Rename Account"))) {
+                if !accountEditMode.isEditing { beginRename(account) }
+            }
             VStack(alignment: .trailing, spacing: 3) {
                 if !account.isAPIKey { Text(balances[id] ?? "—").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary) }
-                if testing { ProgressView() }
+                if testing { ProgressView().compatControlSize(.small) }
                 else {
-                    Button(t("测试", "Test")) { testingAccount = account; confirmingBatch = true }
-                        .buttonStyle(.bordered).controlSize(.small).disabled(expired || disabled || accountsBusy)
+                    Button { prepareTests([account], batch: false) } label: {
+                        Text(t("测试", "Test")).frame(minHeight: 34)
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(expired || disabled || accountsBusy || pendingTest != nil)
                 }
             }
         }.padding(.vertical, 2)
@@ -321,15 +406,31 @@ struct R25AccountsView: View {
     }
 
     private func canChangeAuthorization(_ account: R25Account) -> Bool {
-        guard !regionBusy, !accountBusy(account.id) else {
+        guard !regionBusy, !accountBusy(account.id), pendingTest == nil, !accountEditMode.isEditing else {
             status = t("账号正在刷新或测试，请稍后再试。", "Account busy refreshing or testing. Try again shortly.")
             return false
         }
         return true
     }
 
+    private func moveAccounts(from offsets: IndexSet, to destination: Int) {
+        guard accountEditMode.isEditing, !regionBusy, !accountsBusy, pendingTest == nil else { return }
+        var order = regionalAccounts.map(\.id)
+        order.move(fromOffsets: offsets, toOffset: destination)
+        accountOrder = order
+        UserDefaults.standard.set(order, forKey: orderKey)
+    }
+
+    private func lastTestAge(_ date: Date, at now: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+
     private func accountSection(_ account: R25Account) -> some View {
-        accountSummary(account, disabled: regionBusy || accountBusy(account.id))
+        accountSummary(account, disabled: regionBusy || accountBusy(account.id) || accountEditMode.isEditing)
+            .moveDisabled(!accountEditMode.isEditing || regionBusy || accountsBusy || pendingTest != nil)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button { requestDelete(account) } label: {
                     Label(t("删除", "Delete"), systemImage: CompatSymbol.resolve("trash"))
@@ -379,19 +480,23 @@ struct R25AccountsView: View {
             HStack {
                 Text(t("模型", "Models"))
                 Spacer()
-                Button {
-                    if let directoryTask { directoryTask.cancel() } else { refreshDirectories() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: CompatSymbol.resolve(directoryTask == nil ? "arrow.clockwise" : "xmark"))
-                        Text(directoryTask == nil ? AppLocalized("Refresh") : AppLocalized("Cancel"))
+                if let directoryTask {
+                    ProgressView().compatControlSize(.small)
+                    Button(AppLocalized("Cancel")) { directoryTask.cancel() }.buttonStyle(.borderless)
+                } else {
+                    Button(action: refreshDirectories) {
+                        HStack(spacing: 4) {
+                            Image(systemName: CompatSymbol.resolve("arrow.clockwise"))
+                            Text(AppLocalized("Refresh"))
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .compatBackground(Color.secondary.opacity(0.15), in: Capsule())
                     }
-                    .font(.caption)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .compatBackground(Color.secondary.opacity(0.15), in: Capsule())
+                    .buttonStyle(.borderless)
+                    .disabled(regionalAccounts.isEmpty || regionBusy || accountsBusy || pendingTest != nil || accountEditMode.isEditing)
                 }
-                .disabled(directoryTask == nil && (regionalAccounts.isEmpty || regionBusy || accountsBusy))
             }.textCase(nil)
         }
     }
@@ -432,11 +537,14 @@ struct R25AccountsView: View {
                 preferred = R26Pool.preferred(region)
                 restoreCache()
                 let prefs = UserDefaults.standard
+                accountOrder = prefs.stringArray(forKey: orderKey) ?? []
+                authorizedTests = loadTestAuthorizations()
                 testModelChoice = prefs.string(forKey: preferenceKey + ".model") ?? "auto"
                 testResults = [:]
                 for account in regionalAccounts {
                     if let data = prefs.data(forKey: resultKey(account.id)),
-                       let item = try? JSONDecoder().decode(TestResult.self, from: data) { testResults[account.id] = item }
+                       let item = try? JSONDecoder().decode(TestResult.self, from: data),
+                       item.authorizationVersion == account.authorizationVersion { testResults[account.id] = item }
                 }
             }
         } catch { status = t("无法读取本机账号。请在设备解锁后重试。", "Could not read local accounts. Unlock this device and try again.") }
@@ -558,32 +666,43 @@ struct R25AccountsView: View {
         balances[id] = nil
         testResults[id] = nil
         UserDefaults.standard.removeObject(forKey: resultKey(id))
+        legacyAuthorizations = legacyAuthorizations.filter { $0.key.accountID != id }
+        authorizedTests = Set(loadTestAuthorizations().filter { $0.accountID != id })
+        persistTestAuthorizations()
         catalogErrors[id] = nil
         balanceErrors[id] = nil
         attemptedAutoRefresh[id] = nil
     }
 
     private func loadCatalog(_ account: R25Account, force: Bool = false) async throws -> [LLMModel] {
-        if !force, let cached = regionRefresh.cachedCatalog(for: account, freshOnly: true) {
-            catalogs[account.id] = cached
+        guard let live = await liveAccount(matching: account) else { throw CancellationError() }
+        if !force, let cached = regionRefresh.cachedCatalog(for: live, freshOnly: true) {
+            catalogs[live.id] = cached
             return cached
         }
+        let fetched = try await R25Buddy.catalog(live)
+        guard await liveAccount(matching: live) != nil else { throw CancellationError() }
         var seen: Set<String> = []
-        let fetched = try await R25Buddy.catalog(account)
-        try Task.checkCancellation()
         let safe = fetched.filter { safeModel($0) && seen.insert($0.id).inserted }
         guard !safe.isEmpty else { throw R25Buddy.Failure.noModels }
-        regionRefresh.storeCatalog(safe, for: account)
-        catalogs[account.id] = safe
-        R26Pool.recordCatalog(Set(safe.map(\.id)), accountID: account.id)
+        regionRefresh.storeCatalog(safe, for: live)
+        catalogs[live.id] = safe
+        R26Pool.recordCatalog(Set(safe.map(\.id)), accountID: live.id)
         return safe
     }
 
-    private func refreshStaleAccounts() async {
-        guard start == "accounts", autoMetadata, !regionBusy else { return }
-        for account in regionalAccounts {
-            guard !Task.isCancelled, autoMetadata, !regionBusy else { return }
-            if !accountBusy(account.id) { await refreshAccountMetadata(account) }
+    private func startAutoMetadata() {
+        guard start == "accounts", autoMetadata, !regionBusy, !accountsBusy,
+              !accountEditMode.isEditing, pendingTest == nil else { return }
+        let candidates = regionalAccounts
+        metadataTask = Task {
+            defer { metadataTask = nil }
+            for account in candidates {
+                guard !Task.isCancelled, autoMetadata, regionRefresh.snapshot(for: region)?.isRefreshing != true else { return }
+                if !accountBusy(account.id), R26Pool.isLocallyUsable(account, region: region) {
+                    await refreshAccountMetadata(account)
+                }
+            }
         }
     }
 
@@ -593,7 +712,8 @@ struct R25AccountsView: View {
         if let last = attemptedAutoRefresh[id], now - last < 15 * 60 { return }
         attemptedAutoRefresh[id] = now
         await refreshCatalog(account, force: false)
-        guard !Task.isCancelled, !regionBusy else { return }
+        if Task.isCancelled { attemptedAutoRefresh[id] = nil; return }
+        guard autoMetadata, regionRefresh.snapshot(for: region)?.isRefreshing != true else { return }
         await refreshBalance(account, force: false)
         if Task.isCancelled { attemptedAutoRefresh[id] = nil }
     }
@@ -607,7 +727,7 @@ struct R25AccountsView: View {
             _ = try await loadCatalog(account, force: force)
             catalogErrors[account.id] = nil
         } catch {
-            if !Task.isCancelled {
+            if !(error is CancellationError), await liveAccount(matching: account) != nil {
                 catalogErrors[id] = t("模型目录：", "Model catalog: ") + R25Buddy.userMessage(error)
             }
         }
@@ -620,7 +740,7 @@ struct R25AccountsView: View {
             defer { directoryTask = nil }
             for account in candidates {
                 if Task.isCancelled { break }
-                await refreshCatalog(account, force: true)
+                if R26Pool.isLocallyUsable(account, region: region) { await refreshCatalog(account, force: true) }
             }
         }
     }
@@ -628,103 +748,235 @@ struct R25AccountsView: View {
     private func refreshBalance(_ account: R25Account, force: Bool) async {
         let id = account.id
         guard !account.isAPIKey, !Task.isCancelled, accountOperations[id] == nil else { return }
-        if !force, let cached = regionRefresh.cachedBalance(for: account, freshOnly: true) {
+        accountOperations[id] = .balance
+        defer { accountOperations[id] = nil }
+        guard let live = await liveAccount(matching: account) else { return }
+        if !force, let cached = regionRefresh.cachedBalance(for: live, freshOnly: true) {
             balances[id] = cached
             return
         }
-        accountOperations[id] = .balance
-        defer { accountOperations[id] = nil }
         do {
-            let reported = try await R25Buddy.balance(account)
-            try Task.checkCancellation()
+            let reported = try await R25Buddy.balance(live)
+            guard await liveAccount(matching: live) != nil else { return }
             let formatter = NumberFormatter()
             formatter.numberStyle = .decimal
             let amount = formatter.number(from: reported)?.doubleValue
             let value: String
-            if let amount, amount.isFinite, amount >= 0, !containsCredential(reported, of: account) {
+            if let amount, amount.isFinite, amount >= 0, !containsCredential(reported, of: live) {
                 value = reported
-                R26Pool.recordBalance(amount, accountID: account.id)
+                R26Pool.recordBalance(amount, accountID: id)
             } else {
                 value = t("不可用", "Unavailable")
             }
-            balances[account.id] = value
-            regionRefresh.storeBalance(value, for: account)
-            balanceErrors[account.id] = nil
+            balances[id] = value
+            regionRefresh.storeBalance(value, for: live)
+            balanceErrors[id] = nil
         } catch {
-            if !Task.isCancelled { balanceErrors[account.id] = R25Buddy.userMessage(error) }
+            if await liveAccount(matching: live) != nil { balanceErrors[id] = R25Buddy.userMessage(error) }
         }
     }
 
-    private func testModels(for account: R25Account?) -> [LLMModel] {
-        guard let account else { return [] }
+    private func testModels(for account: R25Account, catalog: [LLMModel]) -> [LLMModel] {
         var byID: [String: LLMModel] = [:]
-        for model in regionRefresh.cachedCatalog(for: account) ?? []
-        where (model.modalityOverride ?? model.capabilities.supportedModalities).isSuperset(of: .textOnly) { byID[model.id] = model }
         for entry in store.entries(for: R26Pool.instanceID(account.region))
-        where !entry.isHidden && !entry.isUnavailableFromProvider && R26Pool.knownModel(entry.baseModel.id, accountID: account.id) &&
-            (entry.model.modalityOverride ?? entry.model.capabilities.supportedModalities).isSuperset(of: .textOnly) { byID[entry.model.id] = entry.model }
-        return byID.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+        where !entry.isHidden && !entry.isUnavailableFromProvider && R26Pool.knownModel(entry.baseModel.id, accountID: account.id) {
+            byID[entry.model.id] = entry.model
+        }
+        for model in catalog { byID[model.id] = model }
+        return byID.values.filter { model in
+            safeModel(model) && (model.modalityOverride ?? model.capabilities.supportedModalities).isSuperset(of: .textOnly)
+        }.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
     }
 
     private var preferenceKey: String { "r29.workbuddy.test." + region.rawValue }
+    private var orderKey: String { "r31.workbuddy.accountOrder." + region.rawValue }
+    private var authorizationKey: String { "r31.workbuddy.testAuthorization." + region.rawValue }
     private func resultKey(_ id: String) -> String { preferenceKey + ".result." + id }
-    private var targetID: String? {
-        if testModelChoice.hasPrefix("id:") { return String(testModelChoice.dropFirst(3)) }
-        return testModelChoice == "auto" ? R29CreditMeter.shared.lastModel(in: region) : nil
-    }
-    private var testWarning: String {
-        let name = targetID ?? t("仅免费模型", "Free only")
-        let count = testingAccount == nil ? regionalAccounts.count : 1
-        return "\(name) · " + t("轻量", "Light") + " × \(count)\n" + t("会发送真实请求，可能产生费用。不支持该模型的账号将跳过。", "These requests may cost credits. Unsupported accounts are skipped.")
+
+    private var testTarget: R31TestPolicy.Target {
+        .init(choice: testModelChoice, lastModel: R29CreditMeter.shared.lastModel(in: region))
     }
 
-    private func startTest(_ candidates: [R25Account], refresh: Bool) {
-        guard !regionBusy, !accountsBusy, !candidates.isEmpty else { return }
-        let modelID = targetID
-        completedCount = 0
-        status = nil
-        testTask = Task {
-            defer { testTask = nil }
-            var sent = 0, passed = 0
-            for account in candidates {
-                guard !Task.isCancelled else { return }
-                let id = account.id
-                if refresh || regionRefresh.cachedCatalog(for: account, freshOnly: true) == nil {
-                    await refreshCatalog(account, force: refresh)
-                }
-                guard !Task.isCancelled else { return }
-                let available = testModels(for: account).filter { safeModel($0) }
-                let chosen: LLMModel?
-                if let modelID {
-                    chosen = available.first { $0.id == modelID }
-                } else {
-                    let fresh = catalogErrors[id] == nil ? (regionRefresh.cachedCatalog(for: account, freshOnly: true) ?? []) : []
-                    chosen = available.first { candidate in
-                        fresh.contains { $0.id == candidate.id && $0.subscriptionZeroRate == true }
-                    }
-                }
-                if let chosen, R26Pool.isLocallyUsable(account, region: region) {
-                    sent += 1
-                    await testAccount(account, model: chosen)
-                    guard !Task.isCancelled else { return }
-                    if let result = testResults[id] {
-                        if result.passed { passed += 1 }
-                        if let data = try? JSONEncoder().encode(result) { UserDefaults.standard.set(data, forKey: resultKey(id)) }
-                    }
-                } else {
-                    let reason = catalogErrors[id] ?? t("请手动选择该账号支持的模型。", "Choose a supported model for this account.")
-                    testResults[id] = TestResult(passed: false, message: t("未发送测试", "Test skipped"), reason: reason)
-                }
-                if !Task.isCancelled { await refreshBalance(account, force: true) }
-                completedCount += 1
-            }
-            if refresh { status = t("测试通过 ", "Passed ") + "\(passed)/\(sent) · " + t("跳过 ", "Skipped ") + String(candidates.count - sent) }
+    private var testTargetDescription: String {
+        switch testTarget {
+        case .exact(let id): return validModelID(id) && !regionalAccounts.contains(where: { containsCredential(id, of: $0) }) ? id : "—"
+        case .freeOnly: return t("仅免费模型", "Free only")
         }
     }
 
-    private func testAccount(_ account: R25Account, model: LLMModel) async {
+    private func loadTestAuthorizations() -> Set<R31TestPolicy.Scope> {
+        guard let data = UserDefaults.standard.data(forKey: authorizationKey),
+              let scopes = try? JSONDecoder().decode(Set<R31TestPolicy.Scope>.self, from: data) else { return [] }
+        return R31TestPolicy.durableScopes(scopes, region: region)
+    }
+
+    private func persistTestAuthorizations() {
+        if let data = try? JSONEncoder().encode(R31TestPolicy.durableScopes(authorizedTests, region: region)) {
+            UserDefaults.standard.set(data, forKey: authorizationKey)
+        }
+    }
+
+    private func needsConfirmation(_ item: TestItem) -> Bool {
+        var grants = authorizedTests
+        if let legacy = legacyAuthorizations[item.scope], legacy.matchesAuthorization(of: item.account) {
+            grants.insert(item.scope)
+        }
+        return R31TestPolicy.needsConfirmation(price: item.price, scope: item.scope, authorized: grants)
+    }
+
+    private func testWarning(_ plan: TestPlan) -> String {
+        let models = Set(plan.items.map { $0.model.id }).sorted().joined(separator: ", ")
+        let count = String(plan.items.count)
+        return models + " · " + count + "\n" + t("这些轻量请求可能消耗积分。授权仅适用于本区、这些账号的当前授权和所列模型。授权后手动测试不再重复确认，可在号池设置撤销。旧账号的测试授权仅在当前页面有效。",
+                                                     "These lightweight requests may cost credits. Approval covers only this region, these accounts’ current authorization, and the listed model(s). Revoke approval in pool settings. For legacy accounts it lasts only on this page.")
+    }
+
+    private func prepareTests(_ candidates: [R25Account], batch: Bool) {
+        guard pendingTest == nil, !accountEditMode.isEditing, !candidates.isEmpty, canStartTests else { return }
+        let target = testTarget // Freeze Follow Chat before any suspension; never substitute another exact model.
+        authorizedTests = loadTestAuthorizations()
+        testingAccount = batch ? nil : candidates.first
+        testTotal = candidates.count
+        completedCount = 0
+        sentCount = 0
+        passedCount = 0
+        status = nil
+        runTestTask {
+            var ready: [TestItem] = [], billable: [TestItem] = []
+            for candidate in candidates {
+                guard !Task.isCancelled else { return }
+                guard let account = await liveAccount(matching: candidate) else { completedCount += 1; continue }
+                let catalog = await catalogForTest(account, force: batch)
+                guard !Task.isCancelled else { return }
+                let available = testModels(for: account, catalog: catalog ?? regionRefresh.cachedCatalog(for: account) ?? [])
+                let prices = Dictionary((catalog ?? []).map { ($0.id, R31TestPolicy.Price(reportedFree: $0.subscriptionZeroRate)) },
+                                        uniquingKeysWith: { _, _ in .unknown })
+                guard let modelID = R31TestPolicy.chooseModel(target: target, available: available.map(\.id), prices: prices),
+                      let model = available.first(where: { $0.id == modelID }) else {
+                    await refreshBalance(account, force: true)
+                    completedCount += 1
+                    continue
+                }
+                let item = TestItem(account: account, model: model, price: prices[model.id] ?? .unknown)
+                if needsConfirmation(item) { billable.append(item) } else { ready.append(item) }
+            }
+            await sendTests(ready)
+            guard !Task.isCancelled else { return }
+            if billable.isEmpty { finishTestSummary(batch: batch) }
+            else {
+                pendingTest = TestPlan(items: billable, batch: batch)
+                confirmingBatch = true
+            }
+        }
+    }
+
+    private var canStartTests: Bool {
+        !regionBusy && !accountsBusy && !readingImport && !Self.activeTestRegions.contains(region)
+    }
+
+    private func runTestTask(_ operation: @escaping @MainActor () async -> Void) {
+        Self.activeTestRegions.insert(region)
+        testTask = Task {
+            defer {
+                Self.activeTestRegions.remove(region)
+                testTask = nil
+            }
+            await operation()
+            if Task.isCancelled { status = t("测试已停止。", "Testing stopped.") }
+        }
+    }
+
+    private func cancelTestConfirmation() {
+        guard let plan = pendingTest else { return }
+        pendingTest = nil
+        if plan.batch { finishTestSummary(batch: true) }
+        else { status = t("已取消，未发送测试。", "Cancelled. No test sent.") }
+    }
+
+    private func approveTests(_ plan: TestPlan) {
+        pendingTest = nil
+        guard canStartTests else { finishTestSummary(batch: plan.batch); return }
+        status = nil
+        authorizedTests = loadTestAuthorizations()
+        runTestTask {
+            var approved: [TestItem] = []
+            for item in plan.items {
+                guard !Task.isCancelled else { return }
+                guard await liveAccount(matching: item.account) != nil else { completedCount += 1; continue }
+                if item.scope.authorizationVersion == nil { legacyAuthorizations[item.scope] = item.account }
+                else { authorizedTests.insert(item.scope) }
+                approved.append(item)
+            }
+            persistTestAuthorizations()
+            await sendTests(approved)
+            if !Task.isCancelled { finishTestSummary(batch: plan.batch) }
+        }
+    }
+
+    private func liveAccount(matching expected: R25Account) async -> R25Account? {
+        guard !Task.isCancelled, let current = try? await R25Vault.shared.accounts().first(where: { $0.id == expected.id }),
+              !Task.isCancelled, current.matchesAuthorization(of: expected), R26Pool.isLocallyUsable(current, region: region) else { return nil }
+        return current
+    }
+
+    private func catalogForTest(_ account: R25Account, force: Bool) async -> [LLMModel]? {
+        guard !Task.isCancelled, !accountBusy(account.id) else { return nil }
+        accountOperations[account.id] = .testCatalog
+        defer { accountOperations[account.id] = nil }
+        do {
+            let catalog = try await loadCatalog(account, force: force || account.authorizationVersion == nil)
+            catalogErrors[account.id] = nil
+            return catalog
+        } catch {
+            if !(error is CancellationError), await liveAccount(matching: account) != nil {
+                catalogErrors[account.id] = t("模型目录：", "Model catalog: ") + R25Buddy.userMessage(error)
+            }
+            return nil
+        }
+    }
+
+    private func sendTests(_ items: [TestItem]) async {
+        for item in items {
+            guard !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { completedCount += 1 } }
+            guard let account = await liveAccount(matching: item.account) else { continue }
+            // A stale price is not a free price. Do not send if the current directory no longer proves it.
+            if item.price == .free {
+                let cached = regionRefresh.cachedCatalog(for: account, freshOnly: true)
+                // Large batches can evict early catalog entries. Recheck evicted pricing rather than guessing.
+                let currentCatalog: [LLMModel]?
+                if let cached { currentCatalog = cached }
+                else { currentCatalog = await catalogForTest(account, force: true) }
+                guard currentCatalog?.contains(where: { $0.id == item.model.id && $0.subscriptionZeroRate == true }) == true else {
+                    await refreshBalance(account, force: true)
+                    continue
+                }
+            }
+            guard !needsConfirmation(item), !Task.isCancelled, !accountBusy(account.id) else { continue }
+            sentCount += 1
+            let result = await testAccount(account, model: item.model)
+            guard !Task.isCancelled else { return }
+            if let result, await liveAccount(matching: account) != nil {
+                testResults[account.id] = result
+                if result.passed { passedCount += 1 }
+                if let data = try? JSONEncoder().encode(result) { UserDefaults.standard.set(data, forKey: resultKey(account.id)) }
+            }
+            await refreshBalance(account, force: true)
+        }
+    }
+
+    private func finishTestSummary(batch: Bool) {
+        if batch {
+            status = t("测试通过 ", "Passed ") + "\(passedCount)/\(sentCount) · " + t("跳过 ", "Skipped ") + String(testTotal - sentCount)
+        } else if sentCount == 0 {
+            status = t("未发送测试。请选择账号支持的模型；仅免费模式要求目录明确标为免费。",
+                       "No test sent. Choose a supported model. Free-only mode requires an explicitly free catalog model.")
+        }
+    }
+
+    private func testAccount(_ account: R25Account, model: LLMModel) async -> TestResult? {
         let id = account.id
-        guard !Task.isCancelled, accountOperations[id] == nil else { return }
+        guard !Task.isCancelled, accountOperations[id] == nil else { return nil }
         defer { accountOperations[id] = nil }
         accountOperations[id] = .testModel
         do {
@@ -732,6 +984,7 @@ struct R25AccountsView: View {
             // Fixed route; no publishing, pool allocation, transcript, or session binding.
             let provider = OpenAIProvider(apiKey: "", model: model, customBaseURL: R25Buddy.base(account.region), appendV1Suffix: false)
             provider.providerInstanceId = R25Buddy.instanceID(account)
+            provider.subscriptionTestAccount = account
             provider.subscriptionSettingsID = R26Pool.instanceID(account.region)
             provider.networkTag = NetworkSessionFactory.tag(forProvider: R26Pool.instanceID(account.region))
             if let instance = store.instance(for: R26Pool.instanceID(account.region)) {
@@ -750,14 +1003,15 @@ struct R25AccountsView: View {
             sample.finish()
             let elapsed = ProcessInfo.processInfo.systemUptime - started
             guard !trimmed(sample.text).isEmpty else {
-                testResults[id] = TestResult(passed: false, message: t("模型未返回文字", "No text returned by model"), modelID: model.id, maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget)
-                return
+                return TestResult(passed: false, message: t("模型未返回文字", "No text returned by model"), modelID: model.id,
+                                  maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget, authorizationVersion: account.authorizationVersion)
             }
-            testResults[id] = TestResult(passed: true, message: t("测试通过 · ", "Test passed · " ) + String(format: "%.1f s", elapsed), modelID: model.id, maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget)
+            return TestResult(passed: true, message: t("测试通过 · ", "Test passed · ") + String(format: "%.1f s", elapsed), modelID: model.id,
+                              maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget, authorizationVersion: account.authorizationVersion)
         } catch {
-            guard !Task.isCancelled else { return }
-            testResults[id] = TestResult(passed: false, message: t("模型请求失败", "Model request failed"),
-                                         reason: R25Buddy.userMessage(error), modelID: model.id, maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget)
+            guard !Task.isCancelled, !(error is CancellationError) else { return nil }
+            return TestResult(passed: false, message: t("模型请求失败", "Model request failed"), reason: R25Buddy.userMessage(error), modelID: model.id,
+                              maxOutputTokens: QuickTestTextSample.subscriptionOutputBudget, authorizationVersion: account.authorizationVersion)
         }
     }
 

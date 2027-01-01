@@ -915,6 +915,7 @@ struct ProviderInstanceDetailView: View {
         saveCustomBaseURL(instance)
         // Re-read from store so we use the just-saved values
         guard let freshInstance = store.instance(for: instance.id) else { return }
+        ProviderConfigStore.setDiscoveryDeferred(false, for: freshInstance.id)
         isFetchingModels = true
         fetchError = nil
         refreshOutcome = nil

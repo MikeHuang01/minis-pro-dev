@@ -86,6 +86,7 @@ extension ModelEntry {
 struct ModelPickerConfig {
     var title: LocalizedStringKey = "Select Model"
     var mode: Mode = .single
+    var purpose: Purpose = .standard
 
     var explicitPreferModality: [ModelModality]?
 
@@ -131,6 +132,7 @@ struct ModelPickerConfig {
     }
 
     enum Mode { case single, multi }
+    enum Purpose { case standard, compaction }
     enum GroupScope {
         case all
         case single(String?)
@@ -407,10 +409,12 @@ struct UnifiedModelPicker: View {
         let prefs = (config.effectivePreferModality ?? []).map { String(describing: $0) }.sorted().joined(separator: ",")
         let existing = config.existingIds?().sorted().joined(separator: ",") ?? ""
         let hasFilter = config.candidateFilter != nil ? "f" : "-"
-        return "\(config.title)|\(config.mode)|\(prefs)|\(hasFilter)|\(existing.hashValue)|\(systemVoiceRoster.revision)"
+        let authKey = isCompaction ? store.authRevision : 0
+        return "\(config.title)|\(config.mode)|\(config.purpose)|\(prefs)|\(hasFilter)|\(existing.hashValue)|\(systemVoiceRoster.revision)|\(authKey)"
     }
 
     private var isMulti: Bool { config.mode == .multi }
+    private var isCompaction: Bool { config.purpose == .compaction }
 
     // ModelGroupDetailView uses this configuration for "Add Models".
     private var showsRegionalSubscriptions: Bool {
@@ -520,7 +524,9 @@ struct UnifiedModelPicker: View {
                     // T-model-release-ranking exists to prevent (OpenMinis#83 —
                     // the unusable model's 400 renders as an empty reply and
                     // reads as "the app is broken").
-                    result.append((instance, ProviderConfigStore.sortedByReleaseRank(entries)))
+                    var seenEntries = Set<String>()
+                    let distinct = isCompaction ? entries.filter { seenEntries.insert($0.id).inserted } : entries
+                    result.append((instance, ProviderConfigStore.sortedByReleaseRank(distinct)))
                 }
             }
         }
@@ -738,8 +744,12 @@ struct UnifiedModelPicker: View {
             // System now renders through the generic instanceSection loop below
             // (its synthetic instance leads entriesByInstance) — no parallel section.
 
-            if config.showGroups && !visibleGroups.isEmpty {
+            if config.showGroups && (!visibleGroups.isEmpty || (isCompaction && searchText.isEmpty)) {
                 Section {
+                    if visibleGroups.isEmpty {
+                        Text(R20UIStrings.text("没有模型组", "No model groups"))
+                            .foregroundColor(.secondary)
+                    }
                     ForEach(visibleGroups) { group in
                         groupRow(group)
                             .id(ModelPickerLocation.group(group.id))
@@ -762,7 +772,7 @@ struct UnifiedModelPicker: View {
                         .foregroundColor(.accentColor)
                     }
                 } footer: {
-                    if searchText.isEmpty {
+                    if searchText.isEmpty, !isCompaction {
                         switch config.groupScope {
                         case .all:
                             Text(AppLocalized("Bind this session to a group for automatic fallback or load balancing."))
@@ -871,6 +881,11 @@ struct UnifiedModelPicker: View {
         .onDisappear { refreshTask?.cancel() }
         .onChange(of: sections == nil) { _ in seedCollapse() }
         .onChange(of: store.configRevision) { _ in loadSections() }
+        .onChange(of: store.authRevision) { _ in
+            guard isCompaction else { return }
+            sectionsRevision = nil
+            loadSections()
+        }
         .onChange(of: systemVoiceRoster.revision) { _ in
             sectionsRevision = nil
             loadSections()
@@ -1195,7 +1210,7 @@ struct UnifiedModelPicker: View {
 
             Spacer()
 
-            if case .all = config.groupScope,
+            if !isCompaction, case .all = config.groupScope,
                store.defaultPrimaryGroupId == group.id {
                 // [T-default-badge-short] Own key, not the shared "Default":
                 // the capsule needs the shortest idiomatic form ("Predet.",
@@ -1289,6 +1304,7 @@ struct UnifiedModelPicker: View {
             return AppLocalized("Provider not found")
         }
         if !instance.isEnabled { return AppLocalized("Provider disabled") }
+        if isCompaction, R26Pool.region(instance.id) != nil { return nil }
         if !instance.hasAnyCredential { return AppLocalized("Not signed in") }
         return nil
     }
@@ -1396,9 +1412,14 @@ struct UnifiedModelPicker: View {
             .padding(.leading, 30)
             // The quota pill is itself a Button. Keep it outside the selection
             // label so checking quota never also changes the active model.
-            if !isSystem { memberQuota(entry) }
-            quickTestButton(entry)
-                .padding(.trailing, 10)
+            if isCompaction {
+                ModelQuotaHintView(instanceId: entry.providerInstanceId, modelId: entry.baseModel.id)
+                    .padding(.trailing, 10)
+            } else {
+                if !isSystem { memberQuota(entry) }
+                quickTestButton(entry)
+                    .padding(.trailing, 10)
+            }
         }
         .modifier(SelectionRowFill())
         .listRowInsets(EdgeInsets())
@@ -1662,8 +1683,12 @@ struct UnifiedModelPicker: View {
                     .truncationMode(.tail)
                 // [T-provider-quota P2] The account's balance / quota, the only
                 // place a shared pool is shown in the picker. Empty without data.
-                QuotaSectionHeaderBadge(instanceId: item.instance.id) {
-                    quotaDetailProvider = ProviderEditTarget(id: item.instance.id)
+                if isCompaction {
+                    R31CompactionBalanceBadge(instanceId: item.instance.id)
+                } else {
+                    QuotaSectionHeaderBadge(instanceId: item.instance.id) {
+                        quotaDetailProvider = ProviderEditTarget(id: item.instance.id)
+                    }
                 }
                 Spacer(minLength: 8)
                 if let target = Self.providerEditTarget(forSectionInstanceId: item.instance.id,
@@ -1735,8 +1760,10 @@ struct UnifiedModelPicker: View {
             selectionButton(entry, group: nil, selected: isSelected, disabled: disabled) {
                 entryLabel(entry, traits: traits, isSelected: isSelected, disabled: disabled)
             }
-            quickTestButton(entry)
-                .padding(.trailing, 10)
+            if !isCompaction {
+                quickTestButton(entry)
+                    .padding(.trailing, 10)
+            }
         }
         .modifier(SelectionRowFill())
         .background { selectionMarker(.entry(entry.id), selected: isSelected) }
@@ -1789,7 +1816,7 @@ struct UnifiedModelPicker: View {
                         }
                         // [T-opt-decouple] The CURRENT model row: either the
                         // direct selection or the entry a group resolves to.
-                        if isSelected, !isMulti,
+                        if isSelected, !isMulti, !isCompaction,
                            ModelOptimizationSettings.isOptimized(forModel: entry.model.id) {
                             optimizationBadge
                         }

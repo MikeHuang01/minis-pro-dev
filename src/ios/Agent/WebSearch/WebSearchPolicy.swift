@@ -29,6 +29,26 @@ enum WebSearchPolicy {
         explicitValue ?? automaticAdapterAvailable
     }
 
+    /// Regional subscriptions may only use an independently configured Search API.
+    static func regionalAdapter(override: String, configuredProvider: String?, explicitEnabled: Bool?) -> String {
+        guard explicitEnabled != false, let configuredProvider,
+              independentAdapters.contains(configuredProvider) else { return "off" }
+        if override == "automatic" || override.isEmpty {
+            return explicitEnabled == true ? configuredProvider : "off"
+        }
+        // An existing matching manual override predates the per-provider switch.
+        return override == configuredProvider ? configuredProvider : "off"
+    }
+
+    /// Returns the choice to persist only when an explicit enable can take effect.
+    static func regionalActivationOverride(choice: String, configuredProvider: String?,
+                                          globalEnabled: Bool, providerEnabled: Bool) -> String? {
+        guard globalEnabled, providerEnabled else { return nil }
+        let selected = choice == "off" ? "automatic" : choice
+        return regionalAdapter(override: selected, configuredProvider: configuredProvider,
+                               explicitEnabled: true) == "off" ? nil : selected
+    }
+
     // MARK: - Provider address facts
 
     /// Default API host for each provider type (what the chat provider uses).

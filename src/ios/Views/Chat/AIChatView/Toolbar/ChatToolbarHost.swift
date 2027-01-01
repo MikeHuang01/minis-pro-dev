@@ -147,7 +147,8 @@ struct ChatToolbarKey: Equatable {
     let keepAwakeEnabled: Bool
     /// [T-always-on-now] Checkmark of the "Use Screen Saver" row.
     let screenSaverNowEnabled: Bool
-    let canStartLiveCall: Bool
+    let callMenuState: R31CallMenuState
+    let soulMenu: R31SoulMenu?
 }
 
 /// [T-ios-navbar-toolbar-host] Zero-footprint host that owns the navigation
@@ -206,7 +207,8 @@ struct ChatToolbarHost<Title: View, Trailing: View>: View, Equatable {
             if lhs.key.showUltrafast != rhs.key.showUltrafast { diffs.append("showUltrafast") }
             if lhs.key.keepAwakeEnabled != rhs.key.keepAwakeEnabled { diffs.append("keepAwakeEnabled") }
             if lhs.key.screenSaverNowEnabled != rhs.key.screenSaverNowEnabled { diffs.append("screenSaverNowEnabled") }
-            if lhs.key.canStartLiveCall != rhs.key.canStartLiveCall { diffs.append("canStartLiveCall") }
+            if lhs.key.callMenuState != rhs.key.callMenuState { diffs.append("callMenuState") }
+            if lhs.key.soulMenu != rhs.key.soulMenu { diffs.append("soulMenu") }
             NavbarEvalStats.logger.info("[NavbarEval] host == FALSE diffs=[\(diffs.joined(separator: ","))]")
         }
         #endif
@@ -281,8 +283,10 @@ struct ChatTrailingMenu: View, Equatable {
     let keepAwakeEnabled: Bool
     /// [T-always-on-now] "Use Screen Saver" is on for this chat.
     let screenSaverNowEnabled: Bool
-    let canStartLiveCall: Bool
-    let onLiveCall: () -> Void
+    let callMenuState: R31CallMenuState
+    let soulMenu: R31SoulMenu?
+    let onSelectSoul: (String, R31SoulMenu) -> Void
+    let onLiveCall: (SessionHandle) -> Void
 
     let onNewChat: () -> Void
     let onCompact: () -> Void
@@ -324,7 +328,8 @@ struct ChatTrailingMenu: View, Equatable {
             && lhs.showUltrafast == rhs.showUltrafast
             && lhs.keepAwakeEnabled == rhs.keepAwakeEnabled
             && lhs.screenSaverNowEnabled == rhs.screenSaverNowEnabled
-            && lhs.canStartLiveCall == rhs.canStartLiveCall
+            && lhs.callMenuState == rhs.callMenuState
+            && lhs.soulMenu == rhs.soulMenu
     }
 
     var body: some View {
@@ -335,13 +340,15 @@ struct ChatTrailingMenu: View, Equatable {
         }()
         #endif
         return Menu {
+            if callMenuState != .hidden {
+                Button {
+                    if let owner = callMenuState.enabledOwner { onLiveCall(owner) }
+                } label: {
+                    Label(R20UIStrings.text("实时通话", "Voice call"), systemImage: "phone")
+                }.disabled(callMenuState.enabledOwner == nil)
+            }
             Button { onNewChat() } label: {
                 Label(LKey("New Chat"), systemImage: CompatSymbol.resolve("square.and.pencil"))
-            }
-            if canStartLiveCall {
-                Button(action: onLiveCall) {
-                    Label(R20UIStrings.text("实时通话", "Voice call"), systemImage: "phone")
-                }
             }
             Button(action: onShare) {
                 Label(LKey("Share Chat…"), systemImage: CompatSymbol.resolve("square.and.arrow.up"))
@@ -411,6 +418,18 @@ struct ChatTrailingMenu: View, Equatable {
 
             Button { onMemories() } label: {
                 Label(LKey("Memories in Session"), systemImage: CompatSymbol.resolve("brain.head.profile"))
+            }
+            if let soulMenu {
+                Menu {
+                    ForEach(soulMenu.options) { option in
+                        Button { onSelectSoul(option.id, soulMenu) } label: {
+                            if option.id == soulMenu.selected.id { Label(option.name, systemImage: "checkmark") }
+                            else { Text(option.name) }
+                        }
+                    }
+                } label: {
+                    Label(soulMenu.title, systemImage: "person.crop.circle")
+                }.disabled(!soulMenu.canChange)
             }
 
             Toggle(isOn: Binding(
@@ -514,6 +533,7 @@ struct ChatTrailingMenu: View, Equatable {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(ChatColors.primaryText)
         }
+        .menuOrder(.fixed)
         // [T-ios-voiceover-labels] Matches the label the UIKit ellipsis button
         // elsewhere in this file already sets, so both read the same.
         .accessibilityLabel(Text(LKey("More options"), comment: "VoiceOver label for the overflow menu button"))
@@ -549,8 +569,10 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     let keepAwakeEnabled: Bool
     /// [T-always-on-now] "Use Screen Saver" is on for this chat.
     let screenSaverNowEnabled: Bool
-    let canStartLiveCall: Bool
-    let onLiveCall: () -> Void
+    let callMenuState: R31CallMenuState
+    let soulMenu: R31SoulMenu?
+    let onSelectSoul: (String, R31SoulMenu) -> Void
+    let onLiveCall: (SessionHandle) -> Void
 
     let onNewChat: () -> Void
     let onCompact: () -> Void
@@ -587,7 +609,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
                          showEnhancedCacheToggle: showEnhancedCacheToggle, enhancedCacheEnabled: enhancedCacheEnabled,
                          showFastModeToggle: showFastModeToggle, speedTier: speedTier, showUltrafast: showUltrafast,
                          keepAwakeEnabled: keepAwakeEnabled, screenSaverNowEnabled: screenSaverNowEnabled,
-                         canStartLiveCall: canStartLiveCall, onLiveCall: onLiveCall,
+                         callMenuState: callMenuState, soulMenu: soulMenu, onSelectSoul: onSelectSoul, onLiveCall: onLiveCall,
                          onNewChat: onNewChat, onCompact: onCompact, onClearChat: onClearChat,
                          onForceSync: onForceSync, onForcePull: onForcePull, onOpenTerminal: onOpenTerminal,
                          onOpenBrowser: onOpenBrowser, onBrowseFiles: onBrowseFiles, onSkills: onSkills,
@@ -614,7 +636,8 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
         let showUltrafast: Bool
         let keepAwakeEnabled: Bool
         let screenSaverNowEnabled: Bool
-        let canStartLiveCall: Bool
+        let callMenuState: R31CallMenuState
+        let soulMenu: R31SoulMenu?
     }
 
     fileprivate var key: Key {
@@ -629,7 +652,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
             showUltrafast: showUltrafast,
             keepAwakeEnabled: keepAwakeEnabled,
             screenSaverNowEnabled: screenSaverNowEnabled,
-            canStartLiveCall: canStartLiveCall)
+            callMenuState: callMenuState, soulMenu: soulMenu)
     }
 
     final class Coordinator {
@@ -671,6 +694,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
         button.setImage(UIImage(systemName: CompatSymbol.resolve("ellipsis"), withConfiguration: cfg), for: .normal)
         button.tintColor = UIColor(ChatColors.primaryText)
         button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
         button.accessibilityLabel = AppLocalized("More options")
         button.menu = Self.buildMenu(key: key, coordinator: context.coordinator)
         context.coordinator.lastKey = key
@@ -682,7 +706,8 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
     /// as a plain toolbar icon (a representable otherwise accepts the full
     /// proposed width -> stretched capsule, the 2026-07-17 regression).
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
-        uiView.intrinsicContentSize
+        if #available(iOS 26.0, *) { return uiView.intrinsicContentSize }
+        return CGSize(width: HitPaddedButton.minimumTouchSize, height: HitPaddedButton.minimumTouchSize)
     }
 
     func updateUIView(_ button: UIButton, context: Context) {
@@ -701,10 +726,12 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
 
     fileprivate static func buildMenu(key: Key, coordinator: Coordinator) -> UIMenu {
         var groups: [UIMenuElement] = []
-        if key.canStartLiveCall {
+        if key.callMenuState != .hidden {
+            let owner = key.callMenuState.enabledOwner
             groups.append(UIAction(title: R20UIStrings.text("实时通话", "Voice call"),
-                                   image: UIImage(systemName: "phone")) { _ in
-                coordinator.parent.onLiveCall()
+                                   image: UIImage(systemName: "phone"),
+                                   attributes: owner == nil ? [.disabled] : []) { _ in
+                if let owner { coordinator.parent.onLiveCall(owner) }
             })
         }
 
@@ -767,6 +794,17 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
         ]
         sessionGroup.append(UIAction(title: AppLocalized("Memories in Session"),
                                      image: UIImage(systemName: CompatSymbol.resolve("brain.head.profile"))) { _ in coordinator.parent.onMemories() })
+        if let soulMenu = key.soulMenu {
+            let options = soulMenu.options.map { option in
+                UIAction(title: option.name,
+                         attributes: soulMenu.canChange ? [] : [.disabled],
+                         state: option.id == soulMenu.selected.id ? .on : .off) { _ in
+                    coordinator.parent.onSelectSoul(option.id, soulMenu)
+                }
+            }
+            sessionGroup.append(UIMenu(title: soulMenu.title, image: UIImage(systemName: "person.crop.circle"),
+                                       children: options))
+        }
         sessionGroup.append(UIAction(title: AppLocalized("Speak Responses"),
                                      image: UIImage(systemName: CompatSymbol.resolve("speaker.wave.2")),
                                      state: key.speakEnabled ? .on : .off) { _ in
@@ -882,7 +920,7 @@ struct ChatTrailingMenuButton: UIViewRepresentable {
 enum ChatNavMenuBarItem {
     static let logger = AppLogger(category: "NavMenu")
     static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: "chat.navMenu.barItem") as? Bool ?? true
+        !usesNativeSwiftUIFallback && (UserDefaults.standard.object(forKey: "chat.navMenu.barItem") as? Bool ?? true)
     }
     static var usesNativeSwiftUIFallback: Bool { UserDefaults.standard.bool(forKey: "chat.navMenu.nativeSwiftUI") }
 }
@@ -930,6 +968,7 @@ struct ChatNavMenuBarItemInstaller: UIViewRepresentable {
             // Same colour as ChatTrailingMenuButton. A bar item otherwise takes
             // the app tint; iOS 26's glass hides that, iOS 16-18 would show it.
             item.tintColor = UIColor(ChatColors.primaryText)
+            item.preferredMenuElementOrder = .fixed
             item.accessibilityLabel = AppLocalized("More options")
             item.menu = ChatTrailingMenuButton.buildMenu(key: menu.key, coordinator: inner)
             inner.lastKey = menu.key
@@ -1016,11 +1055,16 @@ struct ChatNavMenuBarItemInstaller: UIViewRepresentable {
             coordinator.item.menu = ChatTrailingMenuButton.buildMenu(key: menu.key, coordinator: coordinator.inner)
             ChatNavMenuBarItem.logger.info("[NavMenu] menu rebuilt (displayed state changed)")
         }
-        // The toolbar bridge pushes during this same update; check once it has.
-        DispatchQueue.main.async { [weak coordinator] in coordinator?.ensureInstalled(reason: "update") }
+        // The view can enter the window before its navigation host is available.
+        // Resolve it again after the toolbar bridge has finished this update.
+        DispatchQueue.main.async { [weak view, weak coordinator] in
+            guard let view, view.onWindowChange != nil else { return }
+            coordinator?.attach(from: view)
+        }
     }
 
     static func dismantleUIView(_ view: AnchorView, coordinator: Coordinator) {
+        view.onWindowChange = nil
         coordinator.detach(reason: "dismantle")
     }
 }

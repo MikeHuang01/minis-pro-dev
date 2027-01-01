@@ -13,6 +13,7 @@ import SwiftUI
 struct ProviderInstancesView: View {
     @ObservedObject private var store = ProviderConfigStore.shared
     let onNavigate: (SettingsDestination) -> Void
+    @AppStorage("providers.regionDisplayOrder") private var regionDisplayOrder = ""
     @State private var accountCounts: [R25Region: Int] = [:]
     @State private var showAddProvider = false
     @State private var transfer: R27ProviderTransfer.Mode?
@@ -129,9 +130,7 @@ struct ProviderInstancesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .compatTopBarTrailing) {
-                if !sections.providers.isEmpty {
-                    EditButton()
-                }
+                EditButton()
                 Menu {
                     Button {
                         showAddProvider = true
@@ -228,12 +227,18 @@ struct ProviderInstancesView: View {
     }
 
     private func subscriptionSection(legacy: [ProviderInstance]) -> some View {
-        Section {
-            ForEach(R25Region.allCases, id: \.self) { region in
+        let ordered = R31RegionOrder.decode(regionDisplayOrder)
+        return Section {
+            ForEach(ordered, id: \.self) { region in
                 R26SubscriptionRegionLink(region: region, accountCount: accountCounts[region],
                                           modelCount: store.visibleEntryCount(for: R26Pool.instanceID(region)),
                                           instanceEnabled: store.instance(for: R26Pool.instanceID(region))?.isEnabled == true,
                                           onNavigate: onNavigate)
+            }
+            .onMove { source, destination in
+                var reordered = ordered
+                reordered.move(fromOffsets: source, toOffset: destination)
+                regionDisplayOrder = R31RegionOrder.encode(reordered)
             }
             if !legacy.isEmpty {
                 DisclosureGroup(isExpanded: $showLegacyBindings) {

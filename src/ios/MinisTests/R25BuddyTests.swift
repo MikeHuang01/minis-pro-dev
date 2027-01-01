@@ -314,13 +314,118 @@ final class R25BuddyTests: XCTestCase {
             ["role": "assistant", "tool_calls": [["id": "call-1"]]],
             ["role": "tool", "tool_call_id": "call-1", "content": "done"]
         ] as [[String: Any]]]
-        let bytes = try R25Buddy.chatPayload(JSONSerialization.data(withJSONObject: payload))
+        let bytes = try R25Buddy.chatPayload(JSONSerialization.data(withJSONObject: payload), region: .cn)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
         XCTAssertEqual(object["stream"] as? Bool, true)
         XCTAssertEqual(object["max_tokens"] as? Int, 256)
         let messages = try XCTUnwrap(object["messages"] as? [[String: Any]])
         XCTAssertEqual(messages.first?["role"] as? String, "system")
         XCTAssertEqual(messages.last?["tool_call_id"] as? String, "call-1")
+    }
+
+    private func chatObject(_ request: URLRequest) throws -> [String: Any] {
+        let data = try XCTUnwrap(request.httpBody)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testInternationalQuickTestPayloadStartsWithSystemAndKeepsCatalogID() throws {
+        let catalog = try JSONSerialization.data(withJSONObject: ["models": [["id": "test-family/model-v2", "name": "Display label"]]])
+        let model = try XCTUnwrap(R25Buddy.decodeCatalog(catalog).first)
+        let body = try JSONSerialization.data(withJSONObject: [
+            "model": model.id, "messages": [["role": "user", "content": "Reply OK."]],
+            "max_completion_tokens": 64, "stream_options": ["include_usage": true], "stream": false
+        ] as [String: Any])
+        let account = fixture(.global)
+        let request = try R25Buddy.chatRequest(account, body: body, expectedAccount: account)
+        XCTAssertEqual(request.url?.absoluteString, "https://www.workbuddy.ai/v2/chat/completions")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertNil(request.value(forHTTPHeaderField: "User-Agent"))
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        let object = try chatObject(request)
+        XCTAssertEqual(object["model"] as? String, "test-family/model-v2")
+        XCTAssertEqual(object["stream"] as? Bool, true)
+        XCTAssertEqual(object["max_tokens"] as? Int, 64)
+        XCTAssertNil(object["max_completion_tokens"])
+        XCTAssertNil(object["stream_options"])
+        let messages = try XCTUnwrap(object["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.map { $0["role"] }, ["system", "user"])
+        XCTAssertEqual(messages.last?["content"], "Reply OK.")
+
+        let cnRequest = try R25Buddy.chatRequest(fixture(.cn), body: body)
+        XCTAssertEqual(cnRequest.url?.absoluteString, "https://copilot.tencent.com/v2/chat/completions")
+        let cnMessages = try XCTUnwrap(try chatObject(cnRequest)["messages"] as? [[String: String]])
+        XCTAssertEqual(cnMessages, [["role": "user", "content": "Reply OK."]])
+    }
+
+    func testInternationalAgentPayloadPreservesPromptToolHistoryAndModelSelection() throws {
+        let messages: [[String: Any]] = [
+            ["role": "developer", "content": "Keep this exact instruction."],
+            ["role": "user", "content": "Look up this fixture."],
+            ["role": "assistant", "tool_calls": [["id": "fixture-call"]], "reasoning_content": "fixture reasoning"],
+            ["role": "tool", "tool_call_id": "fixture-call", "content": "fixture result"]
+        ]
+        let choice: [String: Any] = ["type": "function", "function": ["name": "fixture_lookup"]]
+        let tools = [choice]
+        let payload: [String: Any] = [
+            "model": "deepseek-v4.1-flash", "messages": messages, "max_tokens": 512, "max_completion_tokens": 256,
+            "tools": tools, "tool_choice": choice,
+            "reasoning_effort": " OFF ", "temperature": 0.5
+        ]
+        func object(_ changes: [String: Any] = [:]) throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: payload.merging(changes) { _, new in new })
+            return try chatObject(R25Buddy.chatRequest(fixture(.global), body: data))
+        }
+        let request = try object()
+        XCTAssertEqual(request["model"] as? String, "deepseek-v4.1-flash")
+        XCTAssertEqual(request["max_tokens"] as? Int, 512)
+        XCTAssertNil(request["reasoning_effort"])
+        XCTAssertEqual(request["temperature"] as? Double, 0.5)
+        XCTAssertEqual(request["tool_choice"] as? String, "fixture_lookup")
+        XCTAssertNotNil(request["tools"])
+        let history = try XCTUnwrap(request["messages"] as? [[String: Any]])
+        XCTAssertEqual(history.map { $0["role"] as? String }, ["system", "user", "assistant", "tool"])
+        XCTAssertEqual(history.first?["content"] as? String, "Keep this exact instruction.")
+        XCTAssertEqual(history.last?["tool_call_id"] as? String, "fixture-call")
+        XCTAssertEqual((history[2]["tool_calls"] as? [[String: String]])?.first?["id"], "fixture-call")
+        XCTAssertEqual(history[2]["reasoning"] as? String, "fixture reasoning")
+
+        let alias = try object(["model": "default-model", "reasoning_effort": "off", "tool_choice": ["type": "auto"]])
+        XCTAssertEqual(alias["model"] as? String, "default-model")
+        XCTAssertEqual(alias["reasoning_effort"] as? String, "off")
+        XCTAssertEqual(alias["tool_choice"] as? String, "auto")
+        let none = try object(["reasoning_effort": "high", "tool_choice": "none"])
+        XCTAssertEqual(none["reasoning_effort"] as? String, "high")
+        XCTAssertNil(none["tool_choice"])
+        XCTAssertNil(none["tools"])
+    }
+
+    func testFixedProbeCancelsOnAuthorizationChange() throws {
+        let expected = fixture(.global)
+        var rotated = expected
+        rotated.accessToken = "fixture-rotated-not-a-key"
+        let body = Data() // Snapshot must be checked before throwing a format error.
+        XCTAssertThrowsError(try R25Buddy.chatRequest(rotated, body: body, expectedAccount: expected)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+    }
+
+    func testInternationalInferenceDiagnosticsOnlyExposeStageAndSafeError() throws {
+        let malformed = Data("private-fixture".utf8)
+        XCTAssertThrowsError(try R25Buddy.chatRequest(fixture(.global), body: malformed)) { error in
+            XCTAssertEqual(error as? R25Buddy.Failure, .invalid)
+            XCTAssertFalse(error.localizedDescription.contains("private-fixture"))
+        }
+        XCTAssertEqual(R31BuddyDiagnostics.message(.requestFormat), "stage=request_format")
+        XCTAssertEqual(R31BuddyDiagnostics.message(.connect), "stage=connect")
+        XCTAssertEqual(R31BuddyDiagnostics.message(.http, status: 400), "stage=http status=400")
+        XCTAssertEqual(R31BuddyDiagnostics.message(.http, status: 429), "stage=http status=429")
+        XCTAssertEqual(R31BuddyDiagnostics.message(.http, status: -1), "stage=http")
+        XCTAssertEqual(R31BuddyDiagnostics.message(.stream, status: 401), "stage=stream")
+        XCTAssertEqual(R25Buddy.streamFailure(400), .badRequest(400))
+        XCTAssertEqual(R25Buddy.streamFailure(429), .rateLimited)
+        XCTAssertEqual(R25Buddy.streamFailure(401), .unauthorized)
     }
 
     func testStreamErrorDoesNotBecomeAnEmptySuccess() {

@@ -118,14 +118,30 @@ enum R25Buddy {
         return request
     }
 
-    static func request(accountID: String, body: Data) async throws -> URLRequest {
-        let account = try await stored(accountID)
+    static func request(accountID: String, body: Data, expectedAccount: R25Account? = nil) async throws -> URLRequest {
+        let account: R25Account
+        do { account = try await stored(accountID) }
+        catch Failure.missing where expectedAccount != nil { throw CancellationError() }
+        return try chatRequest(account, body: body, expectedAccount: expectedAccount)
+    }
+
+    // Shared by fixed-account tests, pooled chats and the local bridge.
+    static func chatRequest(_ account: R25Account, body: Data, expectedAccount: R25Account? = nil) throws -> URLRequest {
+        if let expectedAccount, !expectedAccount.matchesAuthorization(of: account) { throw CancellationError() }
         var request = try authorized(account, path: "/v2/chat/completions")
         request.httpMethod = "POST"
         request.timeoutInterval = 600
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.httpBody = try chatPayload(body)
+        do {
+            request.httpBody = try chatPayload(body, region: account.region)
+        } catch {
+            if account.region == .global {
+                R31BuddyDiagnostics.record(.requestFormat)
+                throw Failure.invalid
+            }
+            throw error
+        }
         return request
     }
 
@@ -174,7 +190,7 @@ enum R25Buddy {
         }.joined()
     }
 
-    static func chatPayload(_ data: Data) throws -> Data {
+    static func chatPayload(_ data: Data, region: R25Region) throws -> Data {
         guard var payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               var messages = payload["messages"] as? [[String: Any]], !messages.isEmpty,
               let model = payload["model"] as? String, !model.isEmpty else { throw Failure.invalid }
@@ -183,7 +199,14 @@ enum R25Buddy {
         if let max = payload.removeValue(forKey: "max_completion_tokens"), payload["max_tokens"] == nil {
             payload["max_tokens"] = max
         }
-        if let choice = payload["tool_choice"] as? [String: Any] {
+        if region == .global {
+            try normalizeInternationalToolChoice(&payload)
+            if let effort = payload["reasoning_effort"] as? String,
+               effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "off",
+               internationalModelsRejectingOff.contains(model) {
+                payload.removeValue(forKey: "reasoning_effort")
+            }
+        } else if let choice = payload["tool_choice"] as? [String: Any] {
             guard let function = choice["function"] as? [String: Any],
                   let name = function["name"] as? String, !name.isEmpty else { throw Failure.invalid }
             payload["tool_choice"] = name
@@ -196,8 +219,45 @@ enum R25Buddy {
                 messages[i]["reasoning"] = reasoning
             }
         }
+        if region == .global, messages.first?["role"] as? String != "system" {
+            messages.insert(["role": "system", "content": "You are a helpful assistant."], at: 0)
+        }
         payload["messages"] = messages
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    // Exact wire IDs from the 5.43.14 parameter-compatibility table. Do not
+    // infer model names, switch aliases or strip any other effort value.
+    private static let internationalModelsRejectingOff: Set<String> = [
+        "deepseek-v4.1-flash", "deepseek-v4.1-flash-sg", "deepseek-v4-pro", "primary-model",
+        "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gemini-3.5-flash"
+    ]
+
+    private static func normalizeInternationalToolChoice(_ payload: inout [String: Any]) throws {
+        guard let choice = payload["tool_choice"] else { return }
+        let wrapper = choice as? [String: Any]
+        let type = wrapper?["type"] as? String ?? choice as? String
+        if let mode = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch mode {
+            case "none":
+                payload.removeValue(forKey: "tool_choice")
+                payload.removeValue(forKey: "tools")
+                payload.removeValue(forKey: "functions")
+                return
+            case "auto", "required":
+                payload["tool_choice"] = mode
+                return
+            default: break
+            }
+        }
+        if let wrapped = wrapper {
+            let function = wrapped["function"] as? [String: Any]
+            let rawName = function?["name"] as? String ?? wrapped["name"] as? String
+            guard let name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { throw Failure.invalid }
+            payload["tool_choice"] = name
+        } else if !(choice is String) {
+            throw Failure.invalid
+        }
     }
 
     final class NoRedirect: NSObject, URLSessionTaskDelegate {

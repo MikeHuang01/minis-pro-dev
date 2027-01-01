@@ -60,7 +60,8 @@ actor R25Vault {
         var merged = try accounts()
         let priorCount = merged.count
         var positions = Dictionary(uniqueKeysWithValues: merged.enumerated().map { ($0.element.id, $0.offset) })
-        for account in batch {
+        for var account in batch {
+            account.authorizationVersion = UUID()
             if let index = positions[account.id] {
                 if replaceExisting { merged[index] = account }
             } else {
@@ -93,6 +94,7 @@ actor R25Vault {
               current[index].isAPIKey == account.isAPIKey,
               current[index].region == account.region else { throw Failure.invalidAccount }
         var replacement = account
+        replacement.authorizationVersion = UUID()
         replacement.label = current[index].label
         current[index] = replacement
         try write(current)

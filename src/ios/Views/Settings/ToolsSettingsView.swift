@@ -213,10 +213,14 @@ struct ContextManagementView: View {
     @AppStorage(AutoCompactSetting.idleFixedKey) private var idleFixed = false
     @AppStorage(AutoCompactSetting.idlePercentKey) private var idlePercent = 0
     @AppStorage(AutoCompactSetting.idleTokenKey) private var idleTokens = 0
-    @AppStorage("agent.compaction.modelSource") private var compactionModelSource = "follow"
+    @AppStorage(R31CompactionSource.key) private var compactionModelSource = R31CompactionSource.follow.rawValue
     @AppStorage(AutoCompactSetting.rangeTokenKey) private var rangeTokens = 0
+    @AppStorage(AutoCompactSetting.rangePercentKey) private var rangePercent = 0
+    @State private var showCompactionPicker = false
     @State private var rangeEdit = ""
     @State private var editingRange = false
+    @State private var rangePercentEdit = ""
+    @State private var editingRangePercent = false
     @State private var model: AutoCompactSetting.Preview?
     @State private var resolved = false
     @State private var edit = ""
@@ -239,6 +243,10 @@ struct ContextManagementView: View {
         }
         .navigationTitle(AppLocalized("Context Management"))
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showCompactionPicker) {
+            CompatNavigationStack { R31CompactionPicker(source: $compactionModelSource) }
+                .settingsNavigationResponse()
+        }
         .task(id: [store.configRevision, store.authRevision]) {
             let next = await AIChatViewModel.contextDefaultPreview(store: store)
             guard !Task.isCancelled else { return }
@@ -261,6 +269,15 @@ struct ContextManagementView: View {
                 .disabled(validRange == nil)
         } message: {
             Text(R20UIStrings.text("以千 Token 为单位输入，例如 32 表示 32,000。范围须低于后台开始点或压缩触发点。", "Enter thousands of tokens. For example, 32 means 32,000. Stay below the background start or compaction trigger."))
+        }
+        .alert(R20UIStrings.text("自定义百分比", "Custom Percentage"), isPresented: $editingRangePercent) {
+            TextField("1 – 99", text: $rangePercentEdit).keyboardType(.numberPad)
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(AppLocalized("Save")) {
+                if let value = R31CompactionRangePercent.edited(rangePercentEdit) { rangePercent = value }
+            }.disabled(R31CompactionRangePercent.edited(rangePercentEdit) == nil)
+        } message: {
+            Text(R20UIStrings.text("输入 1–99 之间的整数百分比。", "Enter a whole percentage from 1 to 99."))
         }
         .alert(AppLocalized("Background Start Token Count"), isPresented: $editingIdleLimit) {
             TextField("60 – 100000", text: $idleEdit).keyboardType(.numberPad)
@@ -392,28 +409,20 @@ struct ContextManagementView: View {
             waitLine: waitLine)
     }
 
-    private let followTitle = R20UIStrings.text("跟随当前会话模型或模型组", "Follow Session Model or Group")
+    private let followTitle = R20UIStrings.text("跟随当前会话模型", "Follow Current Session Model")
     private let rangeTitle = R20UIStrings.text("压缩范围", "Compaction Range")
 
     private var compactionModel: some View {
-        let choices = compactionProviders
-        let groups = store.conversationModelGroups
-        return Section {
+        Section {
             Menu {
-                compactionChoice(followTitle, source: "follow")
-                if !groups.isEmpty {
-                    Menu(R20UIStrings.text("模型组", "Model Groups")) {
-                        ForEach(groups) { group in
-                            compactionChoice(group.name, source: "group:\(group.id)")
-                        }
-                    }
+                Button { compactionModelSource = R31CompactionSource.follow.rawValue } label: {
+                    if compactionSource == .follow { Label(followTitle, systemImage: "checkmark") }
+                    else { Text(verbatim: followTitle) }
                 }
-                ForEach(choices) { provider in
-                    Menu(provider.title) {
-                        ForEach(provider.entries) { entry in
-                            compactionChoice(entry.model.displayName, source: "entry:\(entry.id)")
-                        }
-                    }
+                Button { showCompactionPicker = true } label: {
+                    let title = R20UIStrings.text("选择模型或分组…", "Choose Model or Group…")
+                    if compactionSource == .follow { Text(verbatim: title) }
+                    else { Label(title, systemImage: "checkmark") }
                 }
             } label: {
                 LabeledContent(R20UIStrings.text("压缩模型", "Compaction Model")) {
@@ -428,46 +437,21 @@ struct ContextManagementView: View {
         }
     }
 
-    private func compactionChoice(_ label: String, source: String) -> some View {
-        Button { compactionModelSource = source } label: {
-            if compactionModelSource == source { Label(label, systemImage: "checkmark") }
-            else { Text(verbatim: label) }
-        }
+    private var compactionSource: R31CompactionSource? {
+        R31CompactionSource(rawValue: compactionModelSource)
     }
 
     private var selectedSourceLabel: String {
-        if compactionModelSource == "follow" { return followTitle }
-        if compactionModelSource.hasPrefix("group:"),
-           let group = store.group(for: String(compactionModelSource.dropFirst(6))) {
+        if compactionSource == .follow { return followTitle }
+        if case .group(let id)? = compactionSource, let group = store.group(for: id) {
             return R20UIStrings.text("模型组", "Group") + " · " + group.name
         }
-        if compactionModelSource.hasPrefix("entry:"),
-           let entry = store.entry(for: String(compactionModelSource.dropFirst(6))),
-           let instance = store.instance(for: entry.providerInstanceId), instance.isEnabled,
-            (R26Pool.region(instance.id) != nil || instance.hasAnyCredential), !entry.isHidden, !entry.isUnavailableFromProvider {
+        if case .entry(let id)? = compactionSource, let entry = store.entry(for: id),
+           R31CompactionSource.isCandidate(entry, store: store),
+           let instance = store.instance(for: entry.providerInstanceId) {
             return instance.label + " · " + entry.model.displayName
         }
         return R20UIStrings.text("原选择不可用", "Selection Unavailable")
-    }
-
-    private struct CompactionProvider: Identifiable {
-        let id: String
-        let title: String
-        let entries: [ModelEntry]
-    }
-
-    private var compactionProviders: [CompactionProvider] {
-        var seen = Set<String>()
-        let available = store.config.modelEntries.filter {
-            !$0.isHidden && !$0.isUnavailableFromProvider && seen.insert($0.id).inserted
-        }
-        let grouped = Dictionary(grouping: available, by: \.providerInstanceId)
-        return store.instances.compactMap { instance in
-            guard instance.isEnabled, let entries = grouped[instance.id],
-                  R26Pool.region(instance.id) != nil || instance.hasAnyCredential else { return nil }
-            return CompactionProvider(id: instance.id, title: instance.label,
-                                      entries: ProviderConfigStore.sortedByReleaseRank(entries))
-        }
     }
 
     private var rangeCeiling: Int? {
@@ -476,23 +460,37 @@ struct ContextManagementView: View {
     }
 
     private var validRange: Int? {
-        AutoCompactSetting.editedRange(thousands: rangeEdit, before: rangeCeiling)
+        if rangeTokens > 0 && rangeEdit == String(rangeTokens / 1_000) { return rangeTokens }
+        return AutoCompactSetting.editedRange(thousands: rangeEdit, before: rangeCeiling)
     }
 
     private var effectiveRange: Int? {
         AutoCompactSetting.rangeLimit(window: model?.window ?? 0, waitLine: waitLine,
-                                      idleLine: selected == .seamless ? idleStart : nil, tokens: rangeTokens)
+                                      idleLine: selected == .seamless ? idleStart : nil,
+                                      tokens: rangeTokens, percent: rangePercent)
+    }
+
+    private var selectedRangePercent: Int { R31CompactionRangePercent.normalized(rangePercent) }
+
+    private var rangePercentBinding: Binding<Int> {
+        Binding(get: { selectedRangePercent }, set: { value in
+            if value == R31CompactionRangePercent.custom {
+                rangePercentEdit = selectedRangePercent == 0 ? "" : String(selectedRangePercent)
+                editingRangePercent = true
+            } else { rangePercent = value }
+        })
     }
 
     private var compactionRange: some View {
         Section {
             Picker(rangeTitle, selection: Binding(get: { rangeTokens > 0 }, set: { isFixed in
                 if isFixed {
-                    rangeEdit = String(max(1, (effectiveRange ?? 32_000) / 1_000))
+                    let suggested = (effectiveRange ?? 32_000) / 1_000
+                    rangeEdit = String(min(AutoCompactSetting.maximumTokens / 1_000, max(1, suggested)))
                     editingRange = true
                 } else { rangeTokens = 0 }
             })) {
-                Text(requestPercent(0, automatic: 50)).tag(false)
+                Text(AppLocalized("Percentage")).tag(false)
                 Text(AppLocalized("Fixed Token Count")).tag(true)
             }.pickerStyle(.segmented)
             if rangeTokens > 0 {
@@ -500,9 +498,24 @@ struct ContextManagementView: View {
                     rangeEdit = String(rangeTokens / 1_000)
                     editingRange = true
                 } label: {
-                    LabeledContent(rangeTitle, value: AutoCompactSetting.tokenLabel(rangeTokens))
-                        .foregroundColor(.primary)
+                    HStack {
+                        Text(rangeTitle).foregroundColor(.primary)
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Text(verbatim: rangeTokens.isMultiple(of: 1_000) ? String(rangeTokens / 1_000) : rangeTokens.formatted())
+                                .foregroundColor(.primary)
+                            if rangeTokens.isMultiple(of: 1_000) { Text(verbatim: "k").foregroundColor(.secondary) }
+                        }.accessibilityElement(children: .ignore).accessibilityLabel(Text(verbatim: rangeTokens.formatted()))
+                    }
                 }
+            } else {
+                Picker(rangeTitle, selection: rangePercentBinding) {
+                    Text(requestPercent(0, automatic: 50)).tag(0)
+                    ForEach(R31CompactionRangePercent.choices(current: rangePercent), id: \.self) { value in
+                        Text(verbatim: requestPercent(value, automatic: 50)).tag(value)
+                    }
+                    Text(R20UIStrings.text("自定义…", "Custom…")).tag(R31CompactionRangePercent.custom)
+                }.pickerStyle(.menu)
             }
         } header: { Text(rangeTitle) } footer: {
             Text(R20UIStrings.text("自动压缩从最早的消息开始，默认最多取上下文窗口的 50%。超出范围的一整轮保留原文。实际范围会限制在后台开始点或触发点以下，不影响手动指定的压缩位置。", "Automatic compaction starts with the oldest messages, up to 50% of the context window by default. A turn that does not fit stays intact. The range stays below the background start or trigger and does not override manual anchors."))
@@ -571,7 +584,7 @@ struct ContextManagementView: View {
                              effective: idleStart.map { triggerDescription($0, window) }
                                  ?? (window > 0 ? AppLocalized("Automatic background summaries are unavailable for this context window or wait line.") : "—"))
             }
-            thresholdRow(rangeTitle, request: rangeTokens > 0 ? AutoCompactSetting.tokenLabel(rangeTokens) : requestPercent(0, automatic: 50),
+            thresholdRow(rangeTitle, request: rangeTokens > 0 ? AutoCompactSetting.tokenLabel(rangeTokens) : requestPercent(selectedRangePercent, automatic: 50),
                          effective: triggerDescription(effectiveRange ?? 0, window))
         } header: { Text(AppLocalized("Default Model")) } footer: {
             if resolved && model == nil {
@@ -919,26 +932,36 @@ struct ToolsSettingsView: View {
                     .onChange(of: scheduledEnabled) { enabled in
                         AgentToolSwitch.apply(enabled: enabled)
                     }
-                // [T-settings-order-bot] Burn After Reading sits directly
-                // under Scheduled Tasks in the same card, exactly where Bot
-                // keeps it, and stays visible whether or not Scheduled Tasks
-                // is on. It used to be a separate card stranded below Model
-                // Optimization, which broke the User Interaction →
-                // Scheduled Tasks → Burn After Reading order and left the
-                // burn row looking unrelated to the tool card above it.
-                NavigationLink {
-                    BurnSettingsView()
-                } label: {
-                    Label(R20UIStrings.burnTitle, systemImage: "flame.fill")
-                }
                 if scheduledEnabled {
                     Button {
                         showScheduledTasks = true
                     } label: {
-                        Label(AppLocalized("All Scheduled Tasks"), systemImage: CompatSymbol.resolve("list.bullet"))
+                        HStack {
+                            Text(AppLocalized("All Scheduled Tasks"))
+                            Spacer()
+                            Image(systemName: CompatSymbol.resolve("chevron.right"))
+                                .font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                        }
+                        .padding(.leading, 36)
                     }
                     .buttonStyle(SettingsNavigationButtonStyle())
                     .listRowInsets(EdgeInsets())
+                    NavigationLink {
+                        ScheduleWakeSettings()
+                    } label: {
+                        HStack {
+                            Text(R20UIStrings.text("唤醒与设置", "Wake & Settings"))
+                            Spacer()
+                            Text(R20UIStrings.text("提醒与前台运行", "Reminders & foreground"))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .padding(.leading, 32)
+                    }
+                }
+                NavigationLink {
+                    BurnSettingsView()
+                } label: {
+                    Label(R20UIStrings.burnTitle, systemImage: "flame")
                 }
             } footer: {
                 Text(AppLocalized("Lets the assistant schedule prompts to run later or on a schedule (minis-scheduled). When off, the assistant is not told about it, existing tasks pause (they are kept), and the Scheduled Tasks button on the chat list is hidden."))

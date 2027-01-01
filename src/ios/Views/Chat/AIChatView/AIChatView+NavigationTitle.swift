@@ -167,7 +167,8 @@ extension AIChatView {
             showUltrafast: activeModelSupportsUltrafast,
             keepAwakeEnabled: keepAwakeThisChat,
             screenSaverNowEnabled: screenSaverNowThisChat,
-            canStartLiveCall: canStartLiveCallFromMenu
+            callMenuState: callMenuState,
+            soulMenu: sessionSoulMenu
         )
     }
 

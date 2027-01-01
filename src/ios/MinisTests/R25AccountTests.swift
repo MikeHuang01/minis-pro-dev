@@ -150,6 +150,18 @@ final class R25AccountTests: XCTestCase {
         }
     }
 
+    func testTestAuthorizationMatchesOnlyCurrentAccountSnapshot() {
+        let old = R25Account(region: .global, uid: "test", label: "A", accessToken: "synthetic", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        var changed = old
+        changed.label = "B"
+        XCTAssertTrue(old.matchesAuthorization(of: changed))
+        changed.accessToken = "replacement"
+        XCTAssertFalse(old.matchesAuthorization(of: changed))
+        changed = old
+        changed.authorizationVersion = UUID()
+        XCTAssertFalse(old.matchesAuthorization(of: changed))
+    }
+
     func testVaultUpsertInsertOnlyAndLockedReadRecoveryUsingSyntheticStorage() async throws {
         let storage = R25MemoryStorage()
         let vault = R25Vault(storage: storage)
@@ -161,9 +173,14 @@ final class R25AccountTests: XCTestCase {
         XCTAssertEqual(inserted, 1)
         XCTAssertEqual(duplicates, 0)
         XCTAssertEqual(original.first?.accessToken, "synthetic-before")
+        let initialVersion = try XCTUnwrap(original.first?.authorizationVersion)
         try await vault.replaceExisting(refreshed)
+        let reauthorized = try await vault.accounts()
+        let version = try XCTUnwrap(reauthorized.first?.authorizationVersion)
+        XCTAssertNotEqual(initialVersion, version)
         try await vault.rename(id: initial.id, label: "Local alias")
         let updated = try await vault.accounts()
+        XCTAssertEqual(updated.first?.authorizationVersion, version)
         XCTAssertEqual(updated.first?.label, "Local alias")
         XCTAssertEqual(updated.first?.accessToken, "synthetic-after")
         storage.setReadable(false)

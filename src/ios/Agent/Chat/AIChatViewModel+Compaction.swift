@@ -46,7 +46,8 @@ extension AIChatViewModel {
         let idleLine = AutoCompactSetting.mode() == .seamless
             ? seamlessSummaryLine(window: window, waitLine: waitLine) : nil
         return AutoCompactSetting.rangeLimit(window: window, waitLine: waitLine, idleLine: idleLine,
-            tokens: UserDefaults.standard.integer(forKey: AutoCompactSetting.rangeTokenKey))
+            tokens: UserDefaults.standard.integer(forKey: AutoCompactSetting.rangeTokenKey),
+            percent: UserDefaults.standard.integer(forKey: AutoCompactSetting.rangePercentKey))
     }
 
     /// First message not already covered by the current summary.

@@ -1323,6 +1323,7 @@ enum AutoCompactSetting {
     static let idlePercentKey = "agent.context.idle.percent"
     static let idleTokenKey = "agent.context.idle.tokens"
     static let rangeTokenKey = "agent.context.range.tokens"
+    static let rangePercentKey = "agent.context.range.percent"
     static let defaultTokens = 64_000
     // Previously saved exact counts remain valid; new edits start at 60k.
     static let minimumTokens = 16_000
@@ -1331,11 +1332,13 @@ enum AutoCompactSetting {
 
     /// Maximum estimated history tokens to summarize, not a trigger. Zero means
     /// automatic. Clamp per actual session; never rewrite a larger saved value.
-    static func rangeLimit(window: Int, waitLine: Int, idleLine: Int?, tokens: Int) -> Int? {
+    static func rangeLimit(window: Int, waitLine: Int, idleLine: Int?, tokens: Int, percent: Int = 0) -> Int? {
         guard window > 1, waitLine > 1, waitLine <= window else { return nil }
         let ceiling = min(waitLine, idleLine ?? waitLine)
         guard ceiling > 1 else { return nil }
-        let requested = (1_000...maximumTokens).contains(tokens) ? tokens : window / 2
+        let ratio = (1...99).contains(percent) ? percent : 50
+        let portion = (window / 100) * ratio + ((window % 100) * ratio) / 100
+        let requested = (1_000...maximumTokens).contains(tokens) ? tokens : max(1, portion)
         return min(requested, ceiling - 1)
     }
 

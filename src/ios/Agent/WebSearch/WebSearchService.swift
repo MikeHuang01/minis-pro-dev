@@ -17,7 +17,11 @@ enum WebSearchSettings {
     /// (the same literal the provider factory reads).
     static let manualOAuthTokenAccount = "manual-oauth-token"
     static var isConfigured: Bool {
-        provider != .none && !(apiKey).isEmpty
+        configuredIndependentProvider != nil
+    }
+    static var configuredIndependentProvider: String? {
+        let selected = provider
+        return selected != .none && !apiKey.isEmpty ? selected.rawValue : nil
     }
     static var provider: Provider {
         Provider(rawValue: UserDefaults.standard.string(forKey: providerKey) ?? "tavily") ?? .tavily
@@ -33,17 +37,36 @@ enum WebSearchSettings {
         UserDefaults.standard.string(forKey: overridePrefix + providerId) ?? "automatic"
     }
     @MainActor static func setAdapterOverride(_ value: String, providerId: String) {
+        // Keep legacy matching manual selections enabled when an adapter is changed,
+        // including through the shared Search API settings. Never replace an explicit opt-out.
+        if WebSearchService.requiresIndependentSearch(providerId: providerId),
+           explicitProviderEnabled(providerId: providerId) == nil,
+           regionalAdapter(providerId: providerId, override: adapterOverride(providerId: providerId)) != "off" {
+            setProviderEnabled(true, providerId: providerId)
+        }
         UserDefaults.standard.set(value, forKey: overridePrefix + providerId)
         availabilityRevision &+= 1
     }
     /// Provider-level opt-out. A missing value follows the pre-existing
     /// automatic adapter result (unsupported providers default off).
     @MainActor static func isProviderEnabled(providerId: String) -> Bool {
-        let explicit = UserDefaults.standard.object(forKey: providerEnabledPrefix + providerId).map { _ in
-            UserDefaults.standard.bool(forKey: providerEnabledPrefix + providerId)
+        if WebSearchService.requiresIndependentSearch(providerId: providerId) {
+            return regionalAdapter(providerId: providerId, override: adapterOverride(providerId: providerId)) != "off"
         }
+        let explicit = explicitProviderEnabled(providerId: providerId)
         return WebSearchPolicy.providerSearchEnabled(explicitValue: explicit,
                                                       automaticAdapterAvailable: defaultProviderEnabled(providerId: providerId))
+    }
+    static func explicitProviderEnabled(providerId: String) -> Bool? {
+        let key = providerEnabledPrefix + providerId
+        return UserDefaults.standard.object(forKey: key).map { _ in UserDefaults.standard.bool(forKey: key) }
+    }
+    static func regionalAdapter(providerId: String, override: String) -> String {
+        let explicit = explicitProviderEnabled(providerId: providerId)
+        if explicit == false { return "off" }
+        return WebSearchPolicy.regionalAdapter(override: override,
+                                               configuredProvider: configuredIndependentProvider,
+                                               explicitEnabled: explicit)
     }
     @MainActor static func defaultProviderEnabled(providerId: String) -> Bool {
         guard let instance = ProviderConfigStore.shared.instance(for: providerId) else { return false }
@@ -52,7 +75,7 @@ enum WebSearchSettings {
         return adapter != "off" && adapterUsableWithoutProviderGate(adapter, instance: instance)
     }
     @MainActor private static func adapterUsableWithoutProviderGate(_ adapter: String, instance: ProviderInstance) -> Bool {
-        if WebSearchPolicy.independentAdapters.contains(adapter) { return isConfigured }
+        if WebSearchPolicy.independentAdapters.contains(adapter) { return configuredIndependentProvider == adapter }
         guard WebSearchPolicy.nativeAdapters.contains(adapter),
               WebSearchPolicy.nativeAdapterMismatchMessage(adapter: adapter,
                                                            providerType: instance.providerType.rawValue,
@@ -65,6 +88,7 @@ enum WebSearchSettings {
     @MainActor static func isAdapterRoutable(override: String, instance: ProviderInstance, modelId: String?) -> Bool {
         let adapter = WebSearchService.resolvedAdapter(override: override, instance: instance, modelId: modelId)
         guard adapter != "off", !adapter.isEmpty else { return false }
+        if WebSearchService.requiresIndependentSearch(providerId: instance.id) { return true }
         return adapterUsableWithoutProviderGate(adapter, instance: instance)
     }
     @MainActor static func setProviderEnabled(_ enabled: Bool, providerId: String) {
@@ -100,6 +124,7 @@ enum WebSearchSettings {
         // adapter (explicit override, or an address/sign-in-aware Automatic).
         if store.config.modelEntries.contains(where: { entry in
             guard let instance = store.instance(for: entry.providerInstanceId), instance.isEnabled,
+                  !WebSearchService.requiresIndependentSearch(providerId: instance.id),
                   isProviderEnabled(providerId: instance.id) else { return false }
             let resolved = WebSearchService.resolvedAdapter(override: adapterOverride(providerId: instance.id), instance: instance, modelId: entry.model.id)
             guard WebSearchPolicy.nativeAdapters.contains(resolved) else { return false }
@@ -108,7 +133,8 @@ enum WebSearchSettings {
         // Fallback for an enabled provider with no model entry yet (explicit
         // override only: Automatic needs a concrete model id).
         return store.config.instances.contains { instance in
-            guard instance.isEnabled, isProviderEnabled(providerId: instance.id) else { return false }
+            guard instance.isEnabled, !WebSearchService.requiresIndependentSearch(providerId: instance.id),
+                  isProviderEnabled(providerId: instance.id) else { return false }
             let resolved = WebSearchService.resolvedAdapter(override: adapterOverride(providerId: instance.id), instance: instance, modelId: nil)
             guard WebSearchPolicy.nativeAdapters.contains(resolved) else { return false }
             return isAdapterUsable(override: adapterOverride(providerId: instance.id), instance: instance, modelId: nil)
@@ -202,6 +228,8 @@ enum WebSearchSettings {
         guard adapter != "off", !adapter.isEmpty else {
             return String(format: AppLocalized("Web Search is off for %@."), instance.label)
         }
+        // For a subscription the resolved adapter already includes opt-in and Search API readiness.
+        if WebSearchService.requiresIndependentSearch(providerId: instance.id) { return nil }
         guard isAdapterUsable(override: override, instance: instance, modelId: entry.model.id) else {
             return String(format: AppLocalized("No usable search backend for %@. Check its API address, sign-in, provider search switch, and Search API key."), instance.label)
         }
@@ -211,6 +239,9 @@ enum WebSearchSettings {
     /// Offer only enabled, routable adapters. A relay with unknown capabilities
     /// can still be selected manually, but known endpoint mismatches cannot.
     @MainActor static func isAdapterUsable(override: String, instance: ProviderInstance, modelId: String?) -> Bool {
+        if WebSearchService.requiresIndependentSearch(providerId: instance.id) {
+            return isAdapterRoutable(override: override, instance: instance, modelId: modelId)
+        }
         guard isProviderEnabled(providerId: instance.id) else { return false }
         return isAdapterRoutable(override: override, instance: instance, modelId: modelId)
     }
@@ -279,11 +310,13 @@ enum WebSearchService {
                                          hasManualToken: hasManualOAuthToken(instance: instance))
     }
 
+    static func requiresIndependentSearch(providerId: String) -> Bool {
+        R26Pool.region(providerId) != nil || R25Buddy.accountID(providerId) != nil
+    }
+
     @MainActor static func resolvedAdapter(override: String, instance: ProviderInstance, modelId: String?) -> String {
-        if R26Pool.region(instance.id) != nil || R25Buddy.accountID(instance.id) != nil {
-            guard WebSearchPolicy.independentAdapters.contains(override),
-                  WebSearchSettings.provider.rawValue == override else { return "off" }
-            return override
+        if requiresIndependentSearch(providerId: instance.id) {
+            return WebSearchSettings.regionalAdapter(providerId: instance.id, override: override)
         }
         return WebSearchPolicy.resolvedAdapter(override: override,
                                         providerType: instance.providerType.rawValue,
@@ -342,6 +375,9 @@ enum WebSearchService {
             NetworkRuntime.shared.snapshot.route(for: NetworkSessionFactory.ambientTag).raw)
         for entry in candidates {
             do { try budget.checkCancellation() } catch { return Result(output: "Search cancelled.", success: false) }
+            guard AgentToolSwitch.webSearch.isEnabled else {
+                return Result(output: AppLocalized("Web Search is turned off."), success: false)
+            }
             guard let instance = store.instance(for: entry.providerInstanceId) else {
                 errors.append(AppLocalized("Provider is unavailable.")); continue
             }
@@ -362,7 +398,9 @@ enum WebSearchService {
                 break
             }
             if WebSearchPolicy.independentAdapters.contains(adapter) {
-                guard WebSearchSettings.isConfigured else { errors.append("\(instance.label): Search API not configured"); continue }
+                guard WebSearchSettings.configuredIndependentProvider == adapter else {
+                    errors.append("\(instance.label): Search API not configured"); continue
+                }
                 // Every independent adapter reads the same global provider and
                 // key, so a repeat here is the same paid request.
                 let key = WebSearchAttemptDeduper.key(adapter: adapter,
@@ -596,6 +634,9 @@ enum WebSearchService {
 
     private static func buildNativeRequest(query: String, count: Int, entry: ModelEntry,
                                            instance: ProviderInstance, adapter: String) async throws -> NativePrepared {
+        guard !requiresIndependentSearch(providerId: instance.id) else {
+            throw NativeSearchError(message: "Subscription providers require an independent Search API.")
+        }
         let modelId = entry.model.id
         let providerType = instance.providerType
         let customBase = instance.effectiveCustomBaseURL
@@ -747,7 +788,13 @@ enum WebSearchService {
 
     private static func searchIndependent(query: String, count: Int, provider: WebSearchSettings.Provider,
                                           budget: WebSearchBudget, sessionId: String?) async -> AttemptResult {
+        guard AgentToolSwitch.webSearch.isEnabled else {
+            return .failure(AppLocalized("Web Search is turned off."))
+        }
         let key = WebSearchSettings.apiKey
+        guard WebSearchSettings.provider == provider, !key.isEmpty else {
+            return .failure("Error: Search API is not configured for this adapter.")
+        }
         do {
             var request: URLRequest
             switch provider {

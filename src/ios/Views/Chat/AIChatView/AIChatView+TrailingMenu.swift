@@ -24,15 +24,33 @@ import WebKit
 extension AIChatView {
     // MARK: - Toolbar Trailing Menu
 
-    var canStartLiveCallFromMenu: Bool {
-        !voiceInputActive && vm.editingMessageIndex == nil && vm.inputText.isEmpty &&
-        !r20UsesPrivateUI && !vm.r20WillUsePrivateStorage && remoteDeviceId == nil &&
-        vm.remoteDeviceId == nil && !vm.isHelper
+    var showsLocalSessionMenuActions: Bool {
+        !r20UsesPrivateUI && remoteDeviceId == nil && vm.r29soul41ShowsSessionSoul
+    }
+
+    var callMenuState: R31CallMenuState {
+        R31CallMenuState(owner: showsLocalSessionMenuActions ? vm.r20SessionHandle : nil,
+                         hasDraft: !vm.inputText.isEmpty || !vm.attachments.isEmpty ||
+                             !vm.pastedTexts.isEmpty || vm.loadingVideoCount > 0,
+                         editing: vm.editingMessageIndex != nil, recording: voiceInputActive)
+    }
+
+    var sessionSoulMenu: R31SoulMenu? {
+        guard showsLocalSessionMenuActions else { return nil }
+        return R31SoulMenu(vm: vm, catalog: sessionSoulCatalog)
+    }
+
+    func reloadSessionSoulCatalog() {
+        sessionSoulCatalog = showsLocalSessionMenuActions ? R31SoulMenu.Catalog.load() : nil
     }
 
     @ViewBuilder
     var trailingMenu: some View {
-        trailingMenuButton
+        if ChatNavMenuBarItem.usesNativeSwiftUIFallback {
+            trailingMenuButton.swiftUIMenu
+        } else {
+            trailingMenuButton
+        }
     }
 
     /// [T-ios-navbar-menu-baritem] The menu with this page's actions; shown
@@ -66,11 +84,16 @@ extension AIChatView {
             showUltrafast: activeModelSupportsUltrafast,
             keepAwakeEnabled: keepAwakeThisChat,
             screenSaverNowEnabled: screenSaverNowThisChat,
-            canStartLiveCall: canStartLiveCallFromMenu,
-            onLiveCall: {
-                guard canStartLiveCallFromMenu, !showLiveCall else { return }
+            callMenuState: callMenuState,
+            soulMenu: sessionSoulMenu,
+            onSelectSoul: { id, snapshot in
+                guard showsLocalSessionMenuActions else { return }
+                vm.r29soul41SelectSoul(id, owner: snapshot.owner, generation: snapshot.generation, scope: snapshot.scope)
+            },
+            onLiveCall: { owner in
+                guard callMenuState.enabledOwner == owner, vm.r20CanCommit(owner), liveCallPresentation == nil else { return }
                 inputFocused = false
-                showLiveCall = true
+                liveCallPresentation = R31CallPresentation(owner: owner)
             },
             onNewChat: { requestNewChatFromMenu() },
             // [T-chat-menu-compact-entry] Same effect as the /compact slash

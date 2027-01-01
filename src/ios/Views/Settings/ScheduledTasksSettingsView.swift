@@ -229,7 +229,7 @@ struct ScheduledTasksSettingsView: View {
     }
 }
 
-private struct ScheduleWakeSettings: View {
+struct ScheduleWakeSettings: View {
     @AppStorage("scheduled.home.showCount") private var showCount = true
     @Environment(\.scenePhase) private var phase
     @State private var notificationsAllowed: Bool?

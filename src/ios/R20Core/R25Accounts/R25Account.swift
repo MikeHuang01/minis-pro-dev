@@ -18,6 +18,8 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
 
     // Preserve only the public transfer schema fields needed to round-trip an OAuth account.
     // Global issuers are not interchangeable. Never derive an endpoint from arbitrary input.
+    // Local-only generation. Never derived from a credential or included in transfer files.
+    var authorizationVersion: UUID?
     var webAuthorized: Bool? = nil
     var transferDomain: String?
     var transferUIN: String?
@@ -38,7 +40,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
     // Derive id again on decode; a document cannot supply or spoof it.
     private enum CodingKeys: String, CodingKey {
         case region, uid, label, accessToken, refreshToken, expiresAt, isAPIKey
-        case transferDomain, transferUIN, transferRefreshExpiresAt, webAuthorized, enterpriseID
+        case transferDomain, transferUIN, transferRefreshExpiresAt, webAuthorized, enterpriseID, authorizationVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -52,6 +54,7 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
             expiresAt: c.decodeIfPresent(Date.self, forKey: .expiresAt),
             isAPIKey: c.decode(Bool.self, forKey: .isAPIKey)
         )
+        authorizationVersion = try c.decodeIfPresent(UUID.self, forKey: .authorizationVersion)
         webAuthorized = try c.decodeIfPresent(Bool.self, forKey: .webAuthorized)
         transferDomain = try c.decodeIfPresent(String.self, forKey: .transferDomain)
         enterpriseID = Self.organization(try c.decodeIfPresent(String.self, forKey: .enterpriseID))
@@ -65,6 +68,14 @@ struct R25Account: Codable, Identifiable, Sendable, CustomStringConvertible, Cus
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 95].contains($0)
         }) else { return nil }
         return raw
+    }
+
+    // Compare only in memory. An alias edit is not a change of authorization.
+    func matchesAuthorization(of other: R25Account) -> Bool {
+        id == other.id && uid == other.uid && region == other.region && isAPIKey == other.isAPIKey &&
+        authorizationVersion == other.authorizationVersion && transferDomain == other.transferDomain &&
+        enterpriseID == other.enterpriseID && expiresAt == other.expiresAt &&
+        accessToken == other.accessToken && refreshToken == other.refreshToken
     }
 
     static func normalizedUID(_ uid: String) -> String {

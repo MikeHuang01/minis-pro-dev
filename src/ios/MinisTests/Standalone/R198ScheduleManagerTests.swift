@@ -22,6 +22,12 @@ func check(_ text: String, _ needle: String) {
 }
 check(home, "if !isSelecting && homeSchedulesEnabled")
 check(home, "ScheduledHomeClock()")
+let toolsPage = try read("Views/Settings/ToolsSettingsView.swift")
+let scheduledCard = section(toolsPage, "if scheduledEnabled {", "} footer: {")
+let enabledRows = section(scheduledCard, "showScheduledTasks = true", "BurnSettingsView()")
+check(enabledRows, "All Scheduled Tasks")
+check(enabledRows, "ScheduleWakeSettings()")
+check(scheduledCard, "BurnSettingsView()")
 check(manager, ".font(.system(size: 18, weight: .regular))")
 check(manager, ".frame(width: 24, height: 24)")
 check(manager, "registry.enabledScheduleCount")

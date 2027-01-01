@@ -1,6 +1,6 @@
 name: r18-build
 
-# Minis Pro R30 candidate builds.
+# Minis Pro R31 candidate builds.
 #
 # Security boundary:
 #   * manual dispatch only; no push/tag/cron trigger;
@@ -40,12 +40,12 @@ env:
   EXPECTED_GO: go1.25.5
   EXPECTED_XCODE: Xcode 26.3
   EXPECTED_SDK: '26.2'
-  EXPECTED_VERSION: '1.10.17'
-  EXPECTED_BUILD: '42'
+  EXPECTED_VERSION: '1.10.18'
+  EXPECTED_BUILD: '43'
 
 jobs:
   build:
-    name: Verify source gate and build R30 TIPA candidate
+    name: Verify source gate and build R31 TIPA candidate
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 360
     permissions:
@@ -83,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R30-${{ github.run_id }}-standalone-test-logs
+          name: MinisPro-R31-${{ github.run_id }}-standalone-test-logs
           path: test-logs/
           if-no-files-found: warn
           retention-days: 30
@@ -510,7 +510,46 @@ jobs:
           print("entitlements match the proven r2 release set exactly")
           PY
           cd tipa
-          zip -9qry "../out/${{ inputs.app_name }}-TrollStore.tipa" Payload
+          # Compress the same signed payload; never change installed bytes or Unix modes.
+          base="../out/${{ inputs.app_name }}-TrollStore.tipa"
+          zip -9qry "$base" Payload
+          zip -9Xqry "$RUNNER_TEMP/minis-compact.zip" Payload
+          if command -v 7zz >/dev/null; then
+            7zz a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=5 -snl -bso0 "$RUNNER_TEMP/minis-dense.zip" Payload || echo "Optional dense ZIP unavailable"
+          fi
+          python3 - "$base" "$RUNNER_TEMP/minis-compact.zip" "$RUNNER_TEMP/minis-dense.zip" <<'PY'
+          import hashlib, pathlib, shutil, sys, zipfile
+          original, *choices = map(pathlib.Path, sys.argv[1:])
+          def inventory(path):
+              result = {}
+              with zipfile.ZipFile(path) as archive:
+                  for entry in archive.infolist():
+                      if entry.filename in result or entry.compress_type not in (0, 8):
+                          raise ValueError("invalid archive entry")
+                      with archive.open(entry) as stream:
+                          digest = hashlib.sha256()
+                          for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                              digest.update(chunk)
+                      result[entry.filename] = (entry.external_attr >> 16, entry.file_size, digest.digest())
+              return result
+          expected = inventory(original)
+          before = original.stat().st_size
+          best = original
+          for candidate in choices:
+              if not candidate.is_file() or candidate.stat().st_size >= best.stat().st_size:
+                  continue
+              try:
+                  if inventory(candidate) == expected:
+                      best = candidate
+              except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+                  print("Rejected optional archive:", type(exc).__name__)
+          if best != original:
+              shutil.copyfile(best, original)
+          print("Lossless ZIP audit:", len(expected), "entries; baseline", before, "selected", original.stat().st_size, "bytes; encoder", best.name)
+          with zipfile.ZipFile(original) as archive:
+              for entry in sorted(archive.infolist(), key=lambda e: e.compress_size, reverse=True)[:12]:
+                  print("Compressed bytes:", entry.compress_size, entry.filename)
+          PY
           ls -lh "../out/${{ inputs.app_name }}-TrollStore.tipa"
           shasum -a 256 "../out/${{ inputs.app_name }}-TrollStore.tipa"
 
@@ -585,7 +624,7 @@ jobs:
               print("TIPA CRC and all four ARM64 bundles OK:", len(z.namelist()))
           PY
           {
-            echo "### Minis Pro R30 $EXPECTED_VERSION ($EXPECTED_BUILD) candidate"
+            echo "### Minis Pro R31 $EXPECTED_VERSION ($EXPECTED_BUILD) candidate"
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -622,7 +661,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R30-${{ github.run_id }}-dSYMs
+          name: MinisPro-R31-${{ github.run_id }}-dSYMs
           path: build/Minis.xcarchive/dSYMs
           if-no-files-found: error
           retention-days: 30
@@ -631,7 +670,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R30-${{ github.run_id }}-xcodebuild-log
+          name: MinisPro-R31-${{ github.run_id }}-xcodebuild-log
           path: xcodebuild.log
           if-no-files-found: warn
           retention-days: 30

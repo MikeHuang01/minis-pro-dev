@@ -143,7 +143,7 @@ jobs:
           # wrong, non-iOS runtime).
           xcrun simctl bootstatus "$UDID" -b
 
-      - name: Run R17–R30 behavior suites on iOS Simulator
+      - name: Run R17–R31 behavior suites on iOS Simulator
         env:
           # Keep xcodebuild/XCTest output visible while the step is running so
           # a wedged case can be identified from the live log instead of only
@@ -192,6 +192,11 @@ jobs:
             -only-testing:MinisTests/R30RegionTests \
             -only-testing:MinisTests/R30CallTests \
             -only-testing:MinisTests/R30FloatingTests \
+            -only-testing:MinisTests/R31ProviderPresetTests \
+            -only-testing:MinisTests/R31PoolTests \
+            -only-testing:MinisTests/R31SearchTests \
+            -only-testing:MinisTests/R31MenuTests \
+            -only-testing:MinisTests/R31PickerTests \
             -only-testing:MinisTests/R28TurnRecoveryTests \
             -only-testing:MinisTests/R26SpeedTests \
             CODE_SIGNING_ALLOWED=NO \
@@ -202,7 +207,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R30-${{ github.run_id }}-simulator-unit-tests
+          name: MinisPro-R31-${{ github.run_id }}-simulator-unit-tests
           path: |
             xcodebuild-unit-tests.log
             test-results/

@@ -7,6 +7,33 @@ final class R26PoolTests: XCTestCase {
     private let c = String(repeating: "c", count: 64)
     private let model = "synthetic-model"
 
+    @MainActor func testFreshPoolDefaultsToSmartWithoutOverwritingSavedChoices() throws {
+        let suite = "R31.policy." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let state = R26Pool.State(defaults: prefs)
+        XCTAssertEqual(state.settings(.cn).policy, .smart)
+        XCTAssertEqual(state.settings(.global).policy, .smart)
+        state.update(.cn) { $0.members = [a]; $0.policy = .roundRobin }
+        state.update(.global) { $0.members = [b]; $0.policy = .manual; $0.preferred = b }
+        let fresh = R26Pool.State(defaults: prefs)
+        XCTAssertEqual(fresh.settings(.cn).policy, .roundRobin)
+        XCTAssertEqual(fresh.settings(.global).policy, .manual)
+        XCTAssertEqual(fresh.settings(.global).preferred, b)
+    }
+
+    @MainActor func testDeferredCatalogIsLocalAndScopedToOneNewProvider() throws {
+        let suite = "R31.discovery." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(ProviderConfigStore.discoveryDeferred("new", defaults: prefs))
+        ProviderConfigStore.setDiscoveryDeferred(true, for: "new", defaults: prefs)
+        XCTAssertTrue(ProviderConfigStore.discoveryDeferred("new", defaults: prefs))
+        XCTAssertFalse(ProviderConfigStore.discoveryDeferred("existing", defaults: prefs))
+        ProviderConfigStore.setDiscoveryDeferred(false, for: "new", defaults: prefs)
+        XCTAssertFalse(ProviderConfigStore.discoveryDeferred("new", defaults: prefs))
+    }
+
     func testRegionalIDsDoNotCaptureLegacyOrCustomProviders() {
         XCTAssertEqual(R26Pool.instanceID(.cn), "r26-workbuddy-cn")
         XCTAssertEqual(R26Pool.instanceID(.global), "r26-workbuddy-global")
@@ -362,7 +389,7 @@ final class R26PoolTests: XCTestCase {
     @MainActor
     private func configured(bindingLimit: Int = 16) -> R26Pool.State {
         let state = R26Pool.State(defaults: nil, bindingLimit: bindingLimit)
-        state.update(.cn) { $0.members = [a, b] }
+        state.update(.cn) { $0.members = [a, b]; $0.policy = .roundRobin }
         state.recordCatalog([model], accountID: a)
         state.recordCatalog([model], accountID: b)
         return state

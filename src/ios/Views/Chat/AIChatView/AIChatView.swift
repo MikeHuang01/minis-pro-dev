@@ -463,7 +463,8 @@ struct AIChatView: View {
     @State var showSessionSkills = false
     @State var showSessionMCPs = false
     @State var showSessionMemory = false
-    @State var showLiveCall = false
+    @State var sessionSoulCatalog: R31SoulMenu.Catalog?
+    @State var liveCallPresentation: R31CallPresentation?
     @State var showR20BurnOptions = false
     @State var r22ConfirmKeep = false
     @State var r22KeepOwner: SessionHandle?
@@ -885,7 +886,7 @@ struct AIChatView: View {
         // .background position — the gate silently never engaged. EquatableView
         // wrapping is the only guaranteed path to ==.
         .background(
-            ChatToolbarHost(key: chatToolbarKey, showsTrailing: !ChatNavMenuBarItem.isEnabled || ChatNavMenuBarItem.usesNativeSwiftUIFallback, title: {
+            ChatToolbarHost(key: chatToolbarKey, showsTrailing: !ChatNavMenuBarItem.isEnabled, title: {
                 chatNavPrincipalContent
             }, trailing: {
                 trailingMenu
@@ -895,6 +896,12 @@ struct AIChatView: View {
         // [T-ios-navbar-menu-baritem] Outside the equatable host on purpose:
         // its update pass is what refreshes the menu's action closures.
         .background(navBarMenuInstaller)
+        .task(id: showsLocalSessionMenuActions) { reloadSessionSoulCatalog() }
+        .onChange(of: showsLocalSessionMenuActions) { allowed in
+            if !allowed { liveCallPresentation = nil }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .soulMdChanged)) { _ in reloadSessionSoulCatalog() }
+        .onReceive(NotificationCenter.default.publisher(for: R29soul41SessionSelection.changed)) { _ in reloadSessionSoulCatalog() }
         .sheet(item: $titlePillEditSession) { session in
             SessionEditSheet(session: session) { newTitle, newCategory in
                 Task {
@@ -1243,8 +1250,8 @@ struct AIChatView: View {
             }
             .compatDetents([.large])
         }
-        .sheet(isPresented: $showLiveCall) {
-            R29CallSheet(vm: cached.vm, owner: cached.vm.r20SessionHandle)
+        .sheet(item: $liveCallPresentation) { call in
+            if showsLocalSessionMenuActions { R29CallSheet(vm: cached.vm, owner: call.owner) }
         }
         .sheet(isPresented: $showTokenUsage) {
             TokenUsageSheet(vm: cached.vm)

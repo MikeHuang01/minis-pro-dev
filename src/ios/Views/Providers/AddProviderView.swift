@@ -134,36 +134,10 @@ struct AIDataSharingConsentView: View {
     }
 }
 
-/// Preselected configurations for the subscription hub. No credentials travel in the shortcut.
-enum R26ProviderShortcut: String, CaseIterable, Identifiable {
-    case codex, kimi, claude
-
-    var id: Self { self }
-
-    var providerType: ProviderType {
-        switch self {
-        case .codex: return .openAI
-        case .kimi: return .kimiCode
-        case .claude: return .anthropic
-        }
-    }
-
-    var credential: ProviderCredential { .oauth }
-
-    var title: String {
-        switch self {
-        case .codex: return "ChatGPT / Codex"
-        case .kimi: return "Kimi Code"
-        case .claude: return "Claude Code"
-        }
-    }
-
-}
 /// Flow to add a new provider instance: pick type → credential → enter key/OAuth → done.
 struct AddProviderView: View {
     @ObservedObject private var store = ProviderConfigStore.shared
     @Environment(\.presentationMode) private var presentationMode
-    private let shortcut: R26ProviderShortcut?
 
     @State private var selectedType: ProviderType?
     @State private var selectedCredential: ProviderCredential?
@@ -220,15 +194,6 @@ struct AddProviderView: View {
 
     private var isAuthorizing: Bool { browserAttempt != nil }
 
-    init(shortcut: R26ProviderShortcut? = nil) {
-        self.shortcut = shortcut
-        _selectedType = State(initialValue: shortcut?.providerType)
-        _selectedCredential = State(initialValue: shortcut?.credential)
-        _configuringVendorName = State(initialValue: shortcut?.title)
-        _labelInput = State(initialValue: shortcut?.title ?? "")
-
-    }
-
     /// Whether the data-sharing consent has been accepted (persisted in UserDefaults).
     private var consentAccepted: Bool {
         UserDefaults.standard.bool(forKey: aiDataSharingConsentKey)
@@ -281,7 +246,7 @@ struct AddProviderView: View {
     /// relays commonly need no key. Mirrors ProviderInstance.allowsEmptyAPIKey —
     /// OAuth flows and official endpoints keep requiring a credential.
     private var emptyKeyAllowedForCurrentInput: Bool {
-        guard selectedCredential == .apiKey, shortcut == nil,
+        guard selectedCredential == .apiKey,
               !customBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let type = selectedType else { return false }
         switch type {
@@ -331,7 +296,7 @@ struct AddProviderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .compatTopBarLeading) {
-                if shortcut != nil || selectedType == nil {
+                if selectedType == nil {
                     Button(AppLocalized("Cancel")) { requestExit() }
                 } else {
                     Button(AppLocalized("Back")) { goBack() }
@@ -344,7 +309,7 @@ struct AddProviderView: View {
             // is the visible path to the save/discard choice — the same
             // pattern as Mail's compose sheet.
             ToolbarItem(placement: .compatTopBarTrailing) {
-                if selectedType != nil && shortcut == nil {
+                if selectedType != nil {
                     Button {
                         requestExit()
                     } label: {
@@ -412,7 +377,7 @@ struct AddProviderView: View {
             }
         }
         .onAppear {
-            if !consentAccepted && (shortcut != nil || store.instances.isEmpty) {
+            if !consentAccepted && store.instances.isEmpty {
                 showDataSharingConsent = true
             }
         }
@@ -574,6 +539,21 @@ struct AddProviderView: View {
                 }
                 .buttonStyle(SettingsRowButtonStyle())
                 .listRowInsets(EdgeInsets())
+            }
+            NavigationLink {
+                R25AccountsView(region: .cn, start: "import")
+            } label: {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: CompatSymbol.resolve("person.2.fill"))
+                        .foregroundColor(.blue).frame(width: 32, height: 32)
+                        .background(Color.blue.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("WorkBuddy").font(.body.weight(.medium)).foregroundColor(Color(UIColor.label))
+                        Text(R20UIStrings.text("从文件添加国内版或国际版订阅账号", "Import a China or Global subscription account"))
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
             }
         } header: {
             Text(AppLocalized("Choose Provider"))
@@ -893,7 +873,7 @@ struct AddProviderView: View {
             }
 
             // API Format picker for OpenAI provider (hidden for voice-only endpoints).
-            if shortcut == nil, !enteredViaVoiceTemplate, selectedType == .openAI || selectedType == .openAIResponses {
+            if !enteredViaVoiceTemplate, selectedType == .openAI || selectedType == .openAIResponses {
                 Section {
                     Picker(AppLocalized("API Format"), selection: $useResponsesAPI) {
                         Text(AppLocalized("Chat Completions")).tag(false)
@@ -988,7 +968,7 @@ struct AddProviderView: View {
                 }
             }
         } header: {
-            Text(shortcut == nil ? AppLocalized("OAuth") : R20UIStrings.text("账号授权", "Account Authorization"))
+            Text(AppLocalized("OAuth"))
         }
 
         // Manual OAuth entry — available for all providers (supports proxy services, Coding Plan tokens, etc.)
@@ -1001,7 +981,7 @@ struct AddProviderView: View {
         // stored, shown as a configured credential, and then ignored on every
         // request. There is also no token a user could paste: the credential is
         // minted from a GitHub OAuth token and lives ~25 minutes.
-        if shortcut == nil, selectedType != .antigravity, selectedType != .githubCopilot, !pendingOAuthDone, !isAuthorizing {
+        if selectedType != .antigravity, selectedType != .githubCopilot, !pendingOAuthDone, !isAuthorizing {
             Section {
                 TextField(defaultBaseURL, text: $customBaseURLInput)
                     .font(.system(.body, design: .monospaced))

@@ -225,6 +225,16 @@ struct R25AccountsView: View {
             }
             ForEach(regionalAccounts) { accountSection($0) }
             accountActions
+            Section {
+                NavigationLink { AnyView(R25AccountsView(region: region, start: "import")) } label: {
+                    Label(t("导入账号", "Import Accounts"), systemImage: "square.and.arrow.down").foregroundColor(.accentColor)
+                }
+                if !exportable.isEmpty {
+                    NavigationLink { AnyView(R25AccountsView(region: region, start: "export")) } label: {
+                        Label(t("导出账号", "Export Accounts"), systemImage: "square.and.arrow.up").foregroundColor(.accentColor)
+                    }
+                }
+            }
         }
     }
 

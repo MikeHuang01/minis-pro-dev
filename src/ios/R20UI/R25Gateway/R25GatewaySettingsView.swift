@@ -30,7 +30,7 @@ import UniformTypeIdentifiers
                         }
                     }
                 } footer: {
-                    Text(R20UIStrings.text("仅供网关使用。请选择账号详情中的编号，再勾选共享模型。更换账号需重新勾选。", "Choose the ID shown in account details, then allow models. Changing the gateway account clears its model selection."))
+                    Text(R20UIStrings.text("先选网关账号，再勾选该账号的共享模型。WorkBuddy 仅支持流式 Chat Completions。切换账号需重新勾选。", "Choose a gateway account, then select its models. WorkBuddy requires streaming Chat Completions. Changing accounts clears the selection."))
                 }
             }
         }
@@ -130,7 +130,7 @@ import UniformTypeIdentifiers
                 } else {
                     ForEach(publishableEntries) { entry in
                         Toggle(isOn: Binding(get: { controller.allowed.contains(entry.id) }, set: { controller.setAllowed(entry.id, $0) })) {
-                            VStack(alignment: .leading, spacing: 2) { Text(entry.model.displayName); Text(entry.id).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                            VStack(alignment: .leading, spacing: 2) { Text(entry.model.displayName); Text(entry.id).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled) }
                         }
                     }
                 }

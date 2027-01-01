@@ -900,7 +900,7 @@ struct UnifiedModelPicker: View {
             CompatNavigationStack {
                 Group {
                     if let region = R26Pool.region(target.id) {
-                        R25AccountsView(region: region, start: R26SubscriptionStart.accounts.rawValue)
+                        R25AccountsView(region: region)
                     } else {
                         ProviderInstanceDetailView(instanceId: target.id)
                     }

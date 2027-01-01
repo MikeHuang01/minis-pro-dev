@@ -79,12 +79,12 @@ enum R26Pool {
     /// A failed refresh must not erase the last confirmed catalog.
     static func recordCatalog(_ ids: Set<String>, accountID: String) { state.recordCatalog(ids, accountID: accountID) }
 
-    /// Explicit local configuration, not evidence of upstream support.
-    @discardableResult
+    /// Directory or explicit local configuration; not proof of a successful call.
     static func knownModel(_ id: String, accountID: String) -> Bool {
         state.supports(id, accountID: accountID)
     }
 
+    @discardableResult
     static func addManualModel(_ modelID: String, accountID: String) -> Bool {
         state.addManualModel(modelID, accountID: accountID)
     }

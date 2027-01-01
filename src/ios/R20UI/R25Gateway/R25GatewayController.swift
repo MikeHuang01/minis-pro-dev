@@ -180,8 +180,8 @@ import UniformTypeIdentifiers
             return
         }
         active += 1
-        let published = allowed.intersection(R25Bridge.eligibleModelIDs())
-        await R25Bridge.handle(path: path, body: body, writer: writer, allowed: published)
+        // The bridge intersects the allowlist with live eligible entries once.
+        await R25Bridge.handle(path: path, body: body, writer: writer, allowed: allowed)
         guard self.generation == generation else { return }
         active -= 1
         if !foreground, active == 0 {

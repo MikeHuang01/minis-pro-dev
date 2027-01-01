@@ -106,6 +106,10 @@ enum R25Bridge {
             return store.entries(for: instance.id).compactMap { entry in
                 guard allowed?.contains(entry.id) ?? true, !entry.isHidden, !entry.isUnavailableFromProvider,
                       !entry.baseModel.id.isEmpty else { return nil }
+                // Regional entries are a union. A gateway grant is for ONE local
+                // account, not every account that contributed to this region.
+                if R26Pool.region(instance.id) != nil, case .buddy(let id) = target,
+                   !R26Pool.knownModel(entry.baseModel.id, accountID: id) { return nil }
                 return Route(publicID: entry.id, upstreamModel: entry.baseModel.id, rpc: rpc, target: target)
             }
         }

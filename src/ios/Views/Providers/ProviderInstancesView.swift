@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 // R19.6: the definitions manager is pushed through the enclosing settings
 // stack's `SettingsDestination.providerDefinitions` route. The previous
@@ -14,9 +13,7 @@ import UniformTypeIdentifiers
 struct ProviderInstancesView: View {
     @ObservedObject private var store = ProviderConfigStore.shared
     @State private var showAddProvider = false
-    @State private var showImportFile = false
-    @State private var importMessage: String?
-    @State private var showImportResult = false
+    @State private var transfer: R27ProviderTransfer.Mode?
     @State private var forceSyncToast: String?
     @AppStorage("cloudSync.v2.enabled") private var iCloudSyncEnabled: Bool = false
     @AppStorage("modelProviderDefinitions.enabled") private var providerDefinitionsEnabled: Bool = true
@@ -71,6 +68,7 @@ struct ProviderInstancesView: View {
                 // Anchor to the Responses slot, not to whether it has any rows.
                 if type == .openAIResponses {
                     subscriptionSection(legacy: sections.legacy)
+                    Section { R27GatewayLink() }
                 }
             }
             // [T-mimo-shadow-voice] Voice Services = a read-only SHADOW view of any
@@ -149,9 +147,12 @@ struct ProviderInstancesView: View {
                         Label(LKey("Add Provider"), systemImage: CompatSymbol.resolve("plus"))
                     }
                     Button {
-                        showImportFile = true
+                        transfer = .importFile
                     } label: {
                         Label(LKey("Import Provider"), systemImage: CompatSymbol.resolve("square.and.arrow.down"))
+                    }
+                    Button { transfer = .exportFile } label: {
+                        Label(R20UIStrings.text("导出服务商配置", "Export Provider Settings"), systemImage: "square.and.arrow.up")
                     }
                     if #available(iOS 17.0, *), iCloudSyncEnabled {
                         Divider()
@@ -172,31 +173,7 @@ struct ProviderInstancesView: View {
                 AddProviderView()
             }
         }
-        .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json]) { result in
-            switch result {
-            case .success(let url):
-                guard url.startAccessingSecurityScopedResource() else {
-                    importMessage = AppLocalized("Cannot access the selected file.")
-                    showImportResult = true
-                    return
-                }
-                defer { url.stopAccessingSecurityScopedResource() }
-                guard let data = try? Data(contentsOf: url),
-                      let json = String(data: data, encoding: .utf8) else {
-                    importMessage = AppLocalized("Failed to read file.")
-                    showImportResult = true
-                    return
-                }
-                if let label = store.importInstanceJSON(json) {
-                    importMessage = AppLocalized("Imported provider \"\(label)\" successfully.")
-                } else {
-                    importMessage = AppLocalized("Invalid provider configuration file.")
-                }
-                showImportResult = true
-            case .failure:
-                break
-            }
-        }
+        .sheet(item: $transfer) { R27ProviderTransfer(mode: $0) }
         // [T-provider-group-swipe-actions] Swipe-Edit lands on the very screen
         // the row taps into, so there is one provider editor, not two.
         //
@@ -233,14 +210,6 @@ struct ProviderInstancesView: View {
             }
             CompatAlertAction(AppLocalized("Cancel"), role: .cancel) {
                 pendingDeleteInstance = nil 
-            }
-        }
-        .compatAlert(AppLocalized("Import"), isPresented: $showImportResult,
-            message: importMessage
-        ) {
-
-            CompatAlertAction(AppLocalized("OK")) {
-
             }
         }
         .overlay(Group {

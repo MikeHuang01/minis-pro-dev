@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 // MARK: - AI Data Sharing Consent
 
@@ -182,10 +181,7 @@ struct AddProviderView: View {
     @State private var deviceLogin: DeviceLoginAttempt?
     @State private var oauthAuthTime: Date?
     @State private var showDataSharingConsent = false
-    @State private var showImportFile = false
-    @State private var importMessage: String?
-    @State private var showImportResult = false
-    @State private var importSucceeded = false
+    @State private var transfer: R27ProviderTransfer.Mode?
     // [T-add-provider-unsaved-exit-confirm]
     @State private var showUnsavedExitDialog = false
     @State private var browserAttempt: String?
@@ -364,18 +360,7 @@ struct AddProviderView: View {
             }
             .compat14InteractiveDismissDisabled()
         }
-        .fileImporter(isPresented: $showImportFile, allowedContentTypes: [.json]) { result in
-            handleImport(result)
-        }
-        .compatAlert(AppLocalized("Import"), isPresented: $showImportResult,
-            message: importMessage
-        ) {
-
-            CompatAlertAction(AppLocalized("OK")) {
-                if importSucceeded { presentationMode.wrappedValue.dismiss() }
-
-            }
-        }
+        .sheet(item: $transfer) { R27ProviderTransfer(mode: $0) }
         .onAppear {
             if !consentAccepted && store.instances.isEmpty {
                 showDataSharingConsent = true
@@ -408,34 +393,6 @@ struct AddProviderView: View {
             return
         }
         apiKeyInput = trimmed
-    }
-
-    private func handleImport(_ result: Result<URL, Error>) {
-        importSucceeded = false
-        switch result {
-        case .success(let url):
-            guard url.startAccessingSecurityScopedResource() else {
-                importMessage = AppLocalized("Cannot access the selected file.")
-                showImportResult = true
-                return
-            }
-            defer { url.stopAccessingSecurityScopedResource() }
-            guard let data = try? Data(contentsOf: url),
-                  let json = String(data: data, encoding: .utf8) else {
-                importMessage = AppLocalized("Failed to read file.")
-                showImportResult = true
-                return
-            }
-            if let label = store.importInstanceJSON(json) {
-                importMessage = AppLocalized("Imported provider \"\(label)\" successfully.")
-                importSucceeded = true
-            } else {
-                importMessage = AppLocalized("Invalid provider configuration file.")
-            }
-            showImportResult = true
-        case .failure:
-            break
-        }
     }
 
     private var navigationTitle: String {
@@ -540,21 +497,6 @@ struct AddProviderView: View {
                 .buttonStyle(SettingsRowButtonStyle())
                 .listRowInsets(EdgeInsets())
             }
-            NavigationLink {
-                R25AccountsView(region: .cn, start: "import")
-            } label: {
-                HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: CompatSymbol.resolve("person.2.fill"))
-                        .foregroundColor(.blue).frame(width: 32, height: 32)
-                        .background(Color.blue.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("WorkBuddy").font(.body.weight(.medium)).foregroundColor(Color(UIColor.label))
-                        Text(R20UIStrings.text("从文件添加国内版或国际版订阅账号", "Import a China or Global subscription account"))
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                }
-            }
         } header: {
             Text(AppLocalized("Choose Provider"))
         } footer: {
@@ -564,36 +506,34 @@ struct AddProviderView: View {
             }
         }
 
+        Section {
+            ForEach(R25Region.allCases, id: \.self) { region in
+                NavigationLink {
+                    AnyView(R25AccountsView(region: region))
+                } label: {
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: CompatSymbol.resolve(region == .cn ? "person.2.fill" : "globe"))
+                            .foregroundColor(.blue).frame(width: 32, height: 32)
+                            .background(Color.blue.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        Text(R26SubscriptionRegionLink.title(for: region))
+                            .font(.body.weight(.medium)).foregroundColor(Color(UIColor.label))
+                    }
+                }
+            }
+        } header: { Text(R20UIStrings.text("号池", "Account pools")) }
+
         voiceProviderSection
 
         Section {
-            Button {
-                showImportFile = true
-                SettingsRowPressSignal.resolveAfterPresentation()
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: CompatSymbol.resolve("square.and.arrow.down"))
-                        .font(.body)
-                        .frame(width: 32, height: 32)
-                        .foregroundColor(Color.accentColor)
-                        .background(Color.accentColor.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                    Text(AppLocalized("Or Import Provider from File"))
-                        .font(.body.weight(.medium))
-                        .foregroundColor(Color(UIColor.label))
-
-                    Spacer()
-
-                    Image(systemName: CompatSymbol.resolve("chevron.right"))
-                        .font(.caption)
-                        .foregroundColor(Color(UIColor.tertiaryLabel))
-                }
+            Button { transfer = .importFile } label: {
+                Label(R20UIStrings.text("从文件导入", "Import from File"), systemImage: "square.and.arrow.down")
             }
-            .buttonStyle(SettingsNavigationButtonStyle())
-            .listRowInsets(EdgeInsets())
+            Button { transfer = .exportFile } label: {
+                Label(R20UIStrings.text("导出", "Export"), systemImage: "square.and.arrow.up")
+            }
         } footer: {
-            Text(AppLocalized("Import a provider configuration that was exported from another device."))
+            Text(R20UIStrings.text("支持 Minis 服务商配置和 WorkBuddy 账号迁移文件。", "Supports Minis provider settings and WorkBuddy account transfers."))
         }
     }
 

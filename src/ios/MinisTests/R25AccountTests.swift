@@ -3,6 +3,19 @@ import XCTest
 @testable import Minis
 
 final class R25AccountTests: XCTestCase {
+    func testPoolImportSeparatesProvidersRegionsAndExistingAccounts() throws {
+        let data = Data(#"{"accounts":[{"uid":"same","domain":"codebuddy.cn","access_token":"fixture-cn"},{"uid":"same","domain":"workbuddy.ai","access_token":"fixture-global"}]}"#.utf8)
+        XCTAssertThrowsError(try R27ProviderTemplate.validate(data))
+        let (both, _) = try R25AccountsImportFile.decode(data, existing: [], updateID: nil, region: nil)
+        XCTAssertEqual(both.count, 2)
+        let (one, page) = try R25AccountsImportFile.decode(data, existing: [], updateID: nil, region: .global)
+        XCTAssertEqual(one.count, 1)
+        XCTAssertEqual(page.accounts.map { $0.region }, [.global])
+        let (newOnly, duplicate) = try R25AccountsImportFile.decode(data, existing: one, updateID: nil, region: .global)
+        XCTAssertTrue(newOnly.isEmpty)
+        XCTAssertTrue(duplicate.accounts.first?.replacesExisting == true)
+    }
+
     func testTemplateDoesNotCopyProviderCredentialsOrHeaders() throws {
         let instance = ProviderInstance(id: "local-id", label: "Sample", providerType: .openAI,
             credentialType: .apiKey, customBaseURL: "https://private.invalid", appendV1Suffix: true)

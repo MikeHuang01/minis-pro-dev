@@ -42,77 +42,58 @@ enum R27ProviderTemplate {
     let mode: Mode
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = ProviderConfigStore.shared
-    @State private var choosing = false
     @State private var saving = false
-    @State private var busy = false
     @State private var notice: String?
     @State private var document: R25AccountsExportDocument?
-    @State private var pending: String?
-    @State private var confirm = false
 
     var body: some View {
         CompatNavigationStack {
-            Form {
-                if let notice { Text(notice).font(.footnote) }
+            Group {
                 if mode == .importFile {
-                    Section {
-                        Button(R20UIStrings.text("选择 Minis 服务商文件", "Choose a Minis provider file")) { choosing = true }
-                            .disabled(busy)
-                        if busy { ProgressView() }
-                    } footer: {
-                        Text(R20UIStrings.text("仅导入本人可信的 Minis 配置。文件可能包含密钥或自定义地址。WorkBuddy 账号请使用专用迁移入口。", "Only open a trusted Minis configuration. It may contain credentials or a custom endpoint. Use the WorkBuddy option for WorkBuddy accounts."))
-                    }
+                    R25AccountsView(start: "import")
                 } else {
-                    let available = store.instances.filter {
-                        $0.providerType != .unsupported && R26Pool.region($0.id) == nil && R25Buddy.accountID($0.id) == nil
-                    }
-                    Section {
-                        if available.isEmpty {
-                            Text(R20UIStrings.text("没有可导出的普通服务商。WorkBuddy 请从导出菜单选区。", "No providers to export. For WorkBuddy, select a region in Export."))
-                        }
-                        ForEach(available) { instance in
-                            Button(instance.label) {
-                                do {
-                                    let data = try R27ProviderTemplate.export(instance, entries: store.entries(for: instance.id))
-                                    document = R25AccountsExportDocument(data: data)
-                                    saving = true
-                                } catch { notice = R20UIStrings.text("无法导出此配置。", "Unable to export configuration.") }
-                            }
-                        }
-                    } header: { Text(R20UIStrings.text("选择服务商", "Choose a provider")) } footer: {
-                        Text(R20UIStrings.text("导出名称、类型和模型设置，不含密钥、登录授权、请求头或地址。导入后请重新配置地址并授权。", "Exports names, types and model settings only. Re-enter the endpoint and sign in after import."))
-                    }
+                    exportList
                 }
             }
-            .navigationTitle(R20UIStrings.text("服务商配置", "Provider settings"))
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(AppLocalized("Done")) { dismiss() } } }
-            .fileImporter(isPresented: $choosing, allowedContentTypes: [.json]) { selection in
-                guard case .success(let url) = selection else { return }
-                busy = true
-                Task {
-                    defer { busy = false }
-                    do {
-                        pending = try await Task.detached(priority: .userInitiated) {
-                            try R27ProviderTemplate.validate(R25AccountsImportFile.readData(url))
-                        }.value
-                        confirm = true
-                    } catch { notice = R20UIStrings.text("请选择有效的 Minis 配置（不超过 4 MiB）。", "Choose a valid Minis file up to 4 MiB.") }
+        }
+    }
+
+    private var exportList: some View {
+        Form {
+            if let notice { Text(notice).font(.footnote) }
+            Section {
+                ForEach(R25Region.allCases, id: \.self) { region in
+                    NavigationLink { R25AccountsView(region: region, start: "export") } label: {
+                        Text(R26SubscriptionRegionLink.title(for: region))
+                    }
                 }
+            } header: { Text(R20UIStrings.text("号池", "Account pools")) }
+            let available = store.instances.filter {
+                $0.providerType != .unsupported && R26Pool.region($0.id) == nil && R25Buddy.accountID($0.id) == nil
             }
-            .alert(R20UIStrings.text("确认导入可信配置？", "Import trusted configuration?"), isPresented: $confirm) {
-                Button(AppLocalized("Cancel"), role: .cancel) { pending = nil }
-                Button(AppLocalized("Import")) {
-                    defer { pending = nil }
-                    if let pending, store.importInstanceJSON(pending) != nil {
-                        notice = R20UIStrings.text("已添加，请在 AI 服务商中核对地址与授权。", "Added. Check endpoint and authorization under AI Providers.")
-                    } else { notice = R20UIStrings.text("导入失败。", "Import failed.") }
+            Section {
+                if available.isEmpty {
+                    Text(R20UIStrings.text("没有可导出的普通服务商。WorkBuddy 请从导出菜单选区。", "No providers to export. For WorkBuddy, select a region in Export."))
                 }
+                ForEach(available) { instance in
+                    Button(instance.label) {
+                        do {
+                            let data = try R27ProviderTemplate.export(instance, entries: store.entries(for: instance.id))
+                            document = R25AccountsExportDocument(data: data)
+                            saving = true
+                        } catch { notice = R20UIStrings.text("无法导出此配置。", "Unable to export configuration.") }
+                    }
+                }
+            } header: { Text(R20UIStrings.text("选择服务商", "Choose a provider")) } footer: {
+                Text(R20UIStrings.text("导出名称、类型和模型设置，不含密钥、登录授权、请求头或地址。导入后请重新配置地址并授权。", "Exports names, types and model settings only. Re-enter the endpoint and sign in after import."))
             }
-            .fileExporter(isPresented: $saving, document: document, contentType: .json, defaultFilename: "Minis-provider") { result in
-                document = nil
-                if case .failure = result { notice = R20UIStrings.text("文件未保存。", "File not saved.") }
-            }
+        }
+        .navigationTitle(R20UIStrings.text("导出", "Export"))
+        .navigationBarTitleDisplayMode(.inline)
+        .fileExporter(isPresented: $saving, document: document, contentType: .json, defaultFilename: "Minis-provider") { result in
+            document = nil
+            if case .failure = result { notice = R20UIStrings.text("文件未保存。", "File not saved.") }
         }
     }
 }

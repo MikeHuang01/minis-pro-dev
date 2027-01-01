@@ -9,6 +9,22 @@ final class R25BridgeTests: XCTestCase {
                      target: buddy ? .buddy("fixture") : .key(url, instanceID: "instance"))
     }
 
+    func testSharedModelsGroupExactIDsWithoutGrantingOtherSources() throws {
+        func row(_ owner: String, _ id: String, _ name: String) -> ModelEntry {
+            ModelEntry(providerInstanceId: owner, model: LLMModel(id: id, displayName: name, provider: "OpenAI"))
+        }
+        let first = row("a", "vendor/demo", "Sample")
+        let second = row("b", "vendor/demo", "Alias")
+        let other = row("c", "other/demo", "Sample")
+        let groups = R27SharedModelGroup.make([first, second, other])
+        XCTAssertEqual(groups.count, 2)
+        let group = try XCTUnwrap(groups.first { $0.id == "vendor/demo" })
+        XCTAssertEqual(group.sources.map { $0.id }, [first.id, second.id])
+        XCTAssertEqual(group.sharedCount(in: []), 0)
+        XCTAssertEqual(group.sharedCount(in: [other.id, first.id]), 1)
+        XCTAssertEqual(group.sharedCount(in: [first.id, second.id]), 2)
+    }
+
     func testRegionalAccountIsOptInAndNeverCrossesRegions() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

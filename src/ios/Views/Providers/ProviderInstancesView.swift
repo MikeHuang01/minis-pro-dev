@@ -149,10 +149,10 @@ struct ProviderInstancesView: View {
                     Button {
                         transfer = .importFile
                     } label: {
-                        Label(LKey("Import Provider"), systemImage: CompatSymbol.resolve("square.and.arrow.down"))
+                        Label(R20UIStrings.text("从文件导入", "Import from File"), systemImage: CompatSymbol.resolve("square.and.arrow.down"))
                     }
                     Button { transfer = .exportFile } label: {
-                        Label(R20UIStrings.text("导出服务商配置", "Export Provider Settings"), systemImage: "square.and.arrow.up")
+                        Label(R20UIStrings.text("导出", "Export"), systemImage: "square.and.arrow.up")
                     }
                     if #available(iOS 17.0, *), iCloudSyncEnabled {
                         Divider()
@@ -254,7 +254,7 @@ struct ProviderInstancesView: View {
                 .accessibilityIdentifier("subscriptions.legacyBindings")
             }
         } header: {
-            Text(R20UIStrings.text("订阅", "Subscriptions"))
+            Text(R20UIStrings.text("号池", "Account pools"))
         }
     }
 

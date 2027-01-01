@@ -5,15 +5,15 @@ import SwiftUI
 struct R26SubscriptionRegionLink: View {
     let region: R25Region
 
-    fileprivate static func title(for region: R25Region) -> String {
-        region == .cn
+    static func title(for region: R25Region) -> String {
+        "WorkBuddy · " + (region == .cn
             ? R20UIStrings.text("国内版", "China")
-            : R20UIStrings.text("国际版", "Global")
+            : R20UIStrings.text("国际版", "Global"))
     }
 
     var body: some View {
         NavigationLink(value: SettingsDestination.regionalSubscription(region: region)) {
-            Label("WorkBuddy · " + Self.title(for: region),
+            Label(Self.title(for: region),
                   systemImage: CompatSymbol.resolve(region == .cn ? "person.crop.circle" : "globe"))
         }
         .accessibilityIdentifier("subscriptions.region.\(region.rawValue)")

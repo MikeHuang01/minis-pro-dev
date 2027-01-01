@@ -113,7 +113,7 @@ enum R25Transfer {
         }
     }
 
-    private static func parse(_ data: Data) throws -> (accounts: [R25Account], skipped: Int, duplicates: Int) {
+    static func parse(_ data: Data) throws -> (accounts: [R25Account], skipped: Int, duplicates: Int) {
         guard data.count <= maximumFileBytes else { throw Failure.fileTooLarge }
         let object: Any
         do { object = try JSONSerialization.jsonObject(with: data) }

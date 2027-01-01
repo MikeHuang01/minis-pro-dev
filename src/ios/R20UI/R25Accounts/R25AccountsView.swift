@@ -78,9 +78,13 @@ struct R25AccountsView: View {
     @State private var readingImport = false
     @State private var showImportPreview = false
     @State private var imported: [R25Account] = []
+    @State private var importLabels: [String: String] = [:]
     @State private var importPreview: R25Transfer.ImportPreview?
     @State private var importSelection: Set<String> = []
     @State private var importError: String?
+    @State private var pendingProvider: String?
+    @State private var confirmProvider = false
+    private var singleImport: Bool { start == "accounts" }
 
     @State private var confirmingExport = false
     @State private var exporting = false
@@ -98,7 +102,6 @@ struct R25AccountsView: View {
         Form {
             if let status { Section { Text(status).font(.footnote) } }
             switch start {
-            case "add": addSubscription
             case "import": importPage
             case "export": exportPage
             default:
@@ -121,6 +124,17 @@ struct R25AccountsView: View {
             acceptImport(result)
         }
         .sheet(isPresented: $showImportPreview, onDismiss: clearImport) { importSheet }
+        .alert(t("导入此 Minis 服务商？", "Import this Minis provider?"), isPresented: $confirmProvider) {
+            Button(AppLocalized("Cancel"), role: .cancel) { pendingProvider = nil }
+            Button(AppLocalized("Import")) {
+                defer { pendingProvider = nil }
+                if let pendingProvider, store.importInstanceJSON(pendingProvider) != nil {
+                    status = t("已添加服务商，请核对地址与授权。", "Provider added. Verify the endpoint and authorization.")
+                } else { status = t("导入失败。", "Import failed.") }
+            }
+        } message: {
+            Text(t("配置可能包含授权和自定义地址。仅导入本人可信的配置。", "Configurations can include credentials and endpoints. Import only your own trusted file."))
+        }
         .alert(t("导出明文凭据？", "Export plaintext credentials?"), isPresented: $confirmingExport) {
             Button(t("取消", "Cancel"), role: .cancel) {}
             Button(t("继续保存", "Continue to Save"), role: .destructive, action: prepareExport)
@@ -166,24 +180,11 @@ struct R25AccountsView: View {
         }
     }
 
-    @ViewBuilder private var addSubscription: some View {
-        Section {
-            if let url = URL(string: region == .cn ? "https://www.workbuddy.cn/" : "https://www.workbuddy.ai/") {
-                Link(destination: url) {
-                    Label(t("打开 WorkBuddy 官网", "Open WorkBuddy website"), systemImage: "safari")
-                }
-            }
-        } header: { Text("WorkBuddy · " + regionTitle(region)) } footer: {
-            Text(t("官网登录只用于管理订阅，不会自动添加到 Minis。已有本人授权的账号文件时，请在下方导入。", "Signing in on the website manages your subscription but does not connect it to Minis. Import your own authorized account file below."))
-        }
-        importPage
-    }
 
     private var pageTitle: String {
         let title: String
         switch start {
-        case "add": title = t("添加账号", "Add Account")
-        case "import": title = t("导入账号", "Import Accounts")
+        case "import": title = t("从文件导入", "Import from File")
         case "export": title = t("导出账号", "Export Accounts")
         default: return "WorkBuddy · " + regionTitle(region)
         }
@@ -193,21 +194,18 @@ struct R25AccountsView: View {
     private var importPage: some View {
         Section {
             Button { choosingImport = true } label: {
-                Label(t("选择迁移 JSON", "Choose Migration JSON"), systemImage: "square.and.arrow.down")
+                Label(t("选择 JSON 文件", "Choose JSON File"), systemImage: "square.and.arrow.down")
             }.disabled(readingImport || writingAccounts)
             if readingImport { ProgressView() }
         } footer: {
-            Text(t("导入的登录授权可能与其他设备共用。为避免影响其他设备，本机不会自动续期。到期后请在账号详情更新授权。可分区或全选，不覆盖已有账号。", "Imported sign-ins may be shared with another device. They will not renew automatically. Update authorization in account details when needed. Existing accounts are preserved."))
+            Text(t("支持 Minis 服务商配置和 dsh-connect-workbuddy 导出的账号。导入前先核对；已有号池账号不覆盖。迁移授权不会自动续期。", "Imported sign-ins may be shared with another device. They will not renew automatically. Update authorization in account details when needed. Existing accounts are preserved."))
         }
     }
 
     @ViewBuilder private var accountPage: some View {
         if regionalAccounts.isEmpty {
-            Section {
-                NavigationLink { AnyView(R25AccountsView(region: region, start: "add")) } label: {
-                    Label(t("添加订阅账号", "Add Subscription Account"), systemImage: "person.badge.plus")
-                }
-            }
+            Text(t("本区还没有账号。可在下方从迁移文件单独导入。", "No accounts in this region. Import one from a transfer file below."))
+                .foregroundStyle(.secondary)
         } else {
             let ids = Set(regionalAccounts.map(\.id))
             Section {
@@ -225,16 +223,19 @@ struct R25AccountsView: View {
             }
             ForEach(regionalAccounts) { accountSection($0) }
             accountActions
-            Section {
-                NavigationLink { AnyView(R25AccountsView(region: region, start: "import")) } label: {
-                    Label(t("导入账号", "Import Accounts"), systemImage: "square.and.arrow.down").foregroundColor(.accentColor)
-                }
-                if !exportable.isEmpty {
-                    NavigationLink { AnyView(R25AccountsView(region: region, start: "export")) } label: {
-                        Label(t("导出账号", "Export Accounts"), systemImage: "square.and.arrow.up").foregroundColor(.accentColor)
-                    }
+        }
+        Section {
+            Button { choosingImport = true } label: {
+                Label(t("单独导入账号", "Import One Account"), systemImage: "person.badge.plus")
+            }.disabled(regionBusy || accountsBusy || readingImport)
+            if readingImport { ProgressView() }
+            if !exportable.isEmpty {
+                NavigationLink { AnyView(R25AccountsView(region: region, start: "export")) } label: {
+                    Label(t("导出账号", "Export Accounts"), systemImage: "square.and.arrow.up").foregroundColor(.accentColor)
                 }
             }
+        } footer: {
+            Text(t("从 WorkBuddy 迁移文件选择本区一个账号。导入授权不会自动续期。批量迁移请用“从文件导入”。", "Choose one account in this region. Imported sign-ins do not renew automatically. Use Import from File for batches."))
         }
     }
 
@@ -488,6 +489,22 @@ struct R25AccountsView: View {
         Set((importPreview?.accounts ?? []).filter { !$0.replacesExisting }.map(\.id))
     }
 
+    private func importRow(_ row: R25Transfer.Preview) -> some View {
+        let isChosen = Binding<Bool>(get: { importSelection.contains(row.id) }, set: { enabled in
+            if singleImport { importSelection = enabled ? [row.id] : [] }
+            else if enabled { importSelection.insert(row.id) }
+            else { importSelection.remove(row.id) }
+        })
+        let fallback = t("迁移账号", "Migration account") + " · " + String(row.id.prefix(8)).uppercased()
+        return Toggle(isOn: isChosen) {
+            VStack(alignment: .leading) {
+                Text(verbatim: importLabels[row.id] ?? fallback)
+                Text(row.replacesExisting ? t("已存在 · 跳过", "Already on This Device · Skipped") : authorization(row.expiresAt))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.disabled(row.replacesExisting || writingAccounts)
+    }
+
     private var importSheet: some View {
         NavigationStack {
             List {
@@ -495,8 +512,8 @@ struct R25AccountsView: View {
                     Section {
                         LabeledContent(t("文件内重复", "Duplicates in File"), value: String(preview.duplicates))
                         LabeledContent(t("不支持的记录", "Unsupported Records"), value: String(preview.skipped))
-                        if preview.accounts.isEmpty { Text(t("文件中没有可识别的账号。", "No recognized accounts in this file.")) }
-                        if !importableIDs.isEmpty {
+                        if preview.accounts.isEmpty { Text(t("没有匹配的账号，请核对文件与分区。", "No matching accounts. Check the file and region.")) }
+                        if !singleImport && !importableIDs.isEmpty {
                             Button(importSelection == importableIDs ? t("取消全选", "Deselect All") : t("全选可导入账号", "Select All Importable")) {
                                 importSelection = importSelection == importableIDs ? [] : importableIDs
                             }.disabled(writingAccounts)
@@ -508,7 +525,7 @@ struct R25AccountsView: View {
                         let selectable = Set(rows.filter { !$0.replacesExisting }.map(\.id))
                         if !rows.isEmpty {
                             Section(regionTitle(group)) {
-                                if !selectable.isEmpty {
+                                if !singleImport && !selectable.isEmpty {
                                     let allSelected = selectable.isSubset(of: importSelection)
                                     Button(allSelected ? t("取消全选此区", "Deselect This Region") : t("全选此区", "Select This Region")) {
                                         if allSelected { importSelection.subtract(selectable) }
@@ -516,13 +533,7 @@ struct R25AccountsView: View {
                                     }.disabled(writingAccounts)
                                 }
                                 ForEach(rows) { row in
-                                    Toggle(isOn: selectionBinding(row.id, selection: $importSelection)) {
-                                        VStack(alignment: .leading) {
-                                            Text(t("迁移账号", "Migration Account") + " · " + String(row.id.prefix(8)).uppercased())
-                                            Text(row.replacesExisting ? t("已存在 · 跳过", "Already on This Device · Skipped") : authorization(row.expiresAt))
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    }.disabled(row.replacesExisting || writingAccounts)
+                                    importRow(row)
                                 }
                             }
                         }
@@ -558,9 +569,10 @@ struct R25AccountsView: View {
     }
 
     private func reload() async {
+        guard start != "import" else { return }
         do {
             accounts = try await R25Vault.shared.accounts().filter { $0.region == region }
-            if start != "add" && start != "import" && start != "export" {
+            if start == "accounts" {
                 policy = R26Pool.policy(region)
                 members = R26Pool.members(region)
                 preferred = R26Pool.preferred(region)
@@ -582,9 +594,21 @@ struct R25AccountsView: View {
         Task {
             defer { readingImport = false }
             do {
+                let universal = start == "import" && updateTarget == nil
+                let (data, provider) = try await Task.detached(priority: .userInitiated) {
+                    let bytes = try R25AccountsImportFile.readData(url)
+                    let json = universal ? (try? R27ProviderTemplate.validate(bytes)) : nil
+                    return (bytes, json)
+                }.value
+                if let provider {
+                    pendingProvider = provider
+                    confirmProvider = true
+                    return
+                }
                 let existing = try await R25Vault.shared.accounts()
+                let filterRegion = singleImport ? region : nil
                 let (candidates, preview) = try await Task.detached(priority: .userInitiated) {
-                    try R25AccountsImportFile.read(url, existing: existing, updateID: updateTarget?.id)
+                    try R25AccountsImportFile.decode(data, existing: existing, updateID: updateTarget?.id, region: filterRegion)
                 }.value
                 if let updateTarget {
                     guard let match = candidates.first(where: { $0.id == updateTarget.id && $0.region == region }) else {
@@ -595,6 +619,7 @@ struct R25AccountsView: View {
                     confirmingUpdate = true
                 } else {
                     imported = candidates
+                    importLabels = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, Self.accountLabel($0)) })
                     importPreview = preview
                     showImportPreview = true
                 }
@@ -612,7 +637,7 @@ struct R25AccountsView: View {
         guard !writingAccounts, importPreview != nil else { return }
         let allowed = importableIDs
         let selected = imported.filter { allowed.contains($0.id) && importSelection.contains($0.id) }
-        guard !selected.isEmpty else { return }
+        guard !selected.isEmpty, !singleImport || (selected.count == 1 && selected.first?.region == region) else { return }
         writingAccounts = true
         importError = nil
         Task {
@@ -630,6 +655,7 @@ struct R25AccountsView: View {
 
     private func clearImport() {
         imported = []
+        importLabels.removeAll()
         importPreview = nil
         importSelection = []
         importError = nil
@@ -990,13 +1016,16 @@ struct R25AccountsView: View {
 
 enum R25AccountsImportFile {
     // Called on a detached task. Copy at most the transfer limit plus one sentinel byte.
-    static func read(_ url: URL, existing: [R25Account], updateID: String?) throws -> ([R25Account], R25Transfer.ImportPreview) {
-        let data = try readData(url)
-        let preview = try R25Transfer.inspectImport(data, existing: existing)
+    static func decode(_ data: Data, existing: [R25Account], updateID: String?, region: R25Region?) throws -> ([R25Account], R25Transfer.ImportPreview) {
+        let parsed = try R25Transfer.parse(data)
+        let accounts = parsed.accounts.filter { region == nil || $0.region == region }
+        let preview = R25Transfer.ImportPreview(accounts: R25Transfer.preview(accounts: accounts, existing: existing),
+                                                skipped: parsed.skipped, duplicates: parsed.duplicates)
         let newIDs = Set(preview.accounts.filter { !$0.replacesExisting }.map(\.id))
-        return (try R25Transfer.decode(data).filter { account in
+        let selected = accounts.filter { account in
             !account.isAPIKey && (updateID.map { $0 == account.id } ?? newIDs.contains(account.id))
-        }, preview)
+        }
+        return (selected, preview)
     }
 
     static func readData(_ url: URL) throws -> Data {

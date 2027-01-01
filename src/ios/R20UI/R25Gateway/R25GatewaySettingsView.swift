@@ -57,8 +57,6 @@ import UniformTypeIdentifiers
     }
 
     var body: some View {
-        let eligibleIDs = R25Bridge.eligibleModelIDs()
-        let publishableEntries = store.modelEntries.filter { eligibleIDs.contains($0.id) }
         Form {
             Section {
                 Toggle(R20UIStrings.text("启用本机网关", "Enable local gateway"), isOn: Binding(get: { controller.enabled }, set: { controller.setEnabled($0) }))
@@ -124,19 +122,7 @@ import UniformTypeIdentifiers
 
             subscriptionAccounts
 
-            Section {
-                if publishableEntries.isEmpty {
-                    Text(R20UIStrings.text("当前没有可发布模型。空选择不会发布任何模型。", "No eligible models are available. An empty selection publishes no models.")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(publishableEntries) { entry in
-                        Toggle(isOn: Binding(get: { controller.allowed.contains(entry.id) }, set: { controller.setAllowed(entry.id, $0) })) {
-                            VStack(alignment: .leading, spacing: 2) { Text(entry.model.displayName); Text(entry.id).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled) }
-                        }
-                    }
-                }
-            } header: { Text(R20UIStrings.text("共享模型", "Shared models")) } footer: {
-                Text(R20UIStrings.text("仅共享你在此手动勾选的模型；空选择不会发布任何模型。取消选择会立即撤销访问。", "Only models you manually select here are shared; an empty selection publishes no models. Deselecting a model immediately revokes access."))
-            }
+            R27SharedModels(controller: controller, store: store, grants: grants)
 
             Section(R20UIStrings.text("API 路由", "API routes")) {
                 LabeledContent("GET", value: "/v1/models")
@@ -171,5 +157,112 @@ import UniformTypeIdentifiers
     private func applyPort() {
         guard let port = UInt16(portText), port > 0 else { return }
         controller.setPort(port)
+    }
+}
+
+/// Group by the complete upstream identifier, not editable display names.
+/// Each source retains its own API model ID and independent grant.
+struct R27SharedModelGroup: Identifiable {
+    let id: String
+    let title: String
+    let sources: [ModelEntry]
+
+    static func make(_ entries: [ModelEntry]) -> [Self] {
+        let grouped = Dictionary(grouping: entries, by: { $0.baseModel.id })
+        return grouped.compactMap { key, rows -> Self? in
+            guard !key.isEmpty, let first = rows.first else { return nil }
+            return Self(id: key, title: first.model.displayName, sources: rows)
+        }.sorted { a, b in
+            a.title == b.title ? a.id < b.id : a.title.localizedStandardCompare(b.title) == .orderedAscending
+        }
+    }
+
+    func sharedCount(in allowed: Set<String>) -> Int {
+        sources.reduce(0) { $0 + (allowed.contains($1.id) ? 1 : 0) }
+    }
+}
+
+@MainActor private struct R27SharedModels: View {
+    @ObservedObject var controller: R25GatewayController
+    @ObservedObject var store: ProviderConfigStore
+    let grants: [R25Region: String]
+    @State private var groups: [R27SharedModelGroup] = []
+    @State private var names: [String: String] = [:]
+    @State private var expanded = Set<String>()
+    @State private var search = ""
+    @State private var copied: String?
+
+    private func rebuild() {
+        let ids = R25Bridge.eligibleModelIDs()
+        let config = store.config
+        names = Dictionary(config.instances.map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
+        groups = R27SharedModelGroup.make(config.modelEntries.filter { ids.contains($0.id) })
+    }
+
+    private func label(_ group: R27SharedModelGroup) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: group.title).foregroundColor(.primary)
+            if group.id != group.title { Text(verbatim: group.id).font(.caption).foregroundColor(.secondary) }
+        }
+    }
+
+    private func source(_ entry: ModelEntry, single: Bool) -> some View {
+        let name = names[entry.providerInstanceId] ?? entry.providerInstanceId
+        return Toggle(isOn: Binding(get: { controller.allowed.contains(entry.id) }, set: { controller.setAllowed(entry.id, $0) })) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: single ? entry.model.displayName : name)
+                Text(verbatim: single ? name + " · " + entry.baseModel.id : entry.model.displayName)
+                    .font(.caption).foregroundColor(.secondary)
+                if copied == entry.id { Text(R20UIStrings.text("已复制完整模型 ID", "Full model ID copied")).font(.caption) }
+            }
+        }.contextMenu {
+            Button {
+                UIPasteboard.general.setItems([[UTType.plainText.identifier: entry.id]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                copied = entry.id
+            } label: { Label(R20UIStrings.text("复制完整模型 ID", "Copy full model ID"), systemImage: "doc.on.doc") }
+            Text(verbatim: entry.id)
+        }
+    }
+
+    var body: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = groups.filter { group in
+            query.isEmpty || group.id.localizedCaseInsensitiveContains(query) || group.title.localizedCaseInsensitiveContains(query) ||
+                group.sources.contains { (names[$0.providerInstanceId] ?? "").localizedCaseInsensitiveContains(query) }
+        }
+        return Section {
+            if groups.count > 5 || !search.isEmpty {
+                TextField(R20UIStrings.text("搜索模型或服务商", "Search models or providers"), text: $search)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+            }
+            if visible.isEmpty {
+                Text(R20UIStrings.text("没有匹配的可共享模型。", "No matching models available to share.")).foregroundStyle(.secondary)
+            }
+            ForEach(visible) { group in
+                if group.sources.count == 1, let entry = group.sources.first {
+                    source(entry, single: true)
+                } else {
+                    DisclosureGroup(isExpanded: Binding(get: { expanded.contains(group.id) }, set: { open in
+                        if open { expanded.insert(group.id) } else { expanded.remove(group.id) }
+                    })) {
+                        if expanded.contains(group.id) {
+                            ForEach(group.sources) { entry in source(entry, single: false) }
+                        }
+                    } label: {
+                        HStack {
+                            label(group)
+                            Spacer()
+                            Text(String(group.sharedCount(in: controller.allowed)) + " / " + String(group.sources.count))
+                                .monospacedDigit().font(.subheadline).foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        } header: { Text(R20UIStrings.text("共享模型", "Shared models")) } footer: {
+            Text(R20UIStrings.text("仅供持有网关令牌的客户端调用，Minis 自己聊天无需开启。相同模型按服务商分别授权，数字为已共享来源 / 总来源。长按来源复制完整模型 ID。", "Only for clients with your gateway token. Minis chats do not require sharing. Expand a model to select providers independently. Counts show shared / total sources. Hold a source to copy its full model ID."))
+        }
+        .onAppear(perform: rebuild)
+        .onChange(of: store.configRevision) { _ in rebuild() }
+        .onChange(of: grants) { _ in rebuild() }
     }
 }

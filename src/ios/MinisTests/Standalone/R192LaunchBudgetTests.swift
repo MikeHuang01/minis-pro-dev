@@ -91,7 +91,9 @@ let skillSiblingBudgeted = skillStoreSource.contains("LaunchTaskBudget.shared.ru
     && skillStoreSource.contains("await self.downloadSiblingFiles(ghInfo: ghInfo, destDir: skillDir, skill: skill)")
 check("post-import skill sibling download yields as budgeted background work", skillSiblingBudgeted)
 let cacheKeepAliveBudgeted = cacheKeepAliveSource.contains("LaunchTaskBudget.shared.run(.prefetch)")
-    && cacheKeepAliveSource.contains("await sendWarmup(sessionId: sessionId, vm: vm)")
+    && cacheKeepAliveSource.contains("await sendWarmup(sessionId: sessionId, generation: generation)")
+    && cacheKeepAliveSource.contains("guard Self.allowsWarmup, let state = sessions[sessionId], state.generation == generation,")
+    && cacheKeepAliveSource.contains("state.timer === timer")
 check("prompt-cache keep-alive warm-up is prefetch-budgeted", cacheKeepAliveBudgeted)
 let priceCatalogAutoBudgeted = priceCatalogSource.contains("LaunchTaskBudget.shared.run(.background)")
     && priceCatalogSource.components(separatedBy: "LaunchTaskBudget.shared.run(.background)").count - 1 >= 2

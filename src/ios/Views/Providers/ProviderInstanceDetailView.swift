@@ -346,22 +346,8 @@ struct ProviderInstanceDetailView: View {
                     // preserves them), so even a vendor whose /v1/models omits its
                     // voice models can safely refresh to pull its text models.
                     do {
-                        Button {
+                        R33ModelRefreshButton(isRefreshing: isFetchingModels) {
                             refreshModels(instance)
-                        } label: {
-                            if isFetchingModels {
-                                ProgressView()
-                                    .compatControlSize(.small)
-                            } else {
-                                HStack(spacing: 4) {
-                                    Image(systemName: CompatSymbol.resolve("arrow.clockwise"))
-                                    Text(AppLocalized("Refresh"))
-                                }
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .compatBackground(Color.secondary.opacity(0.15), in: Capsule())
-                            }
                         }
                         .disabled(isFetchingModels)
                     }
@@ -1161,6 +1147,29 @@ struct ProviderInstanceDetailView: View {
     }
 }
 
+struct R33ModelRefreshButton: View {
+    let isRefreshing: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            if isRefreshing {
+                ProgressView()
+                    .compatControlSize(.small)
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: CompatSymbol.resolve("arrow.clockwise"))
+                    Text(AppLocalized("Refresh"))
+                }
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .compatBackground(Color.secondary.opacity(0.15), in: Capsule())
+            }
+        }
+    }
+}
+
 // MARK: - Add Custom Model Sheet
 
 struct AddCustomModelSheet: View {
@@ -1721,6 +1730,10 @@ struct ModelEntryDetailSheet: View {
             Text(R20UIStrings.text("自定义", "Custom")).tag(RoundLimitChoice.custom)
         }
         .pickerStyle(.menu)
+        Text(R20UIStrings.text("对支持无状态请求的服务商，轮数上限可用于按轮次交接；它与 Token 容量限制相互独立。",
+            "For providers that support stateless requests, the round limit can be used for handoff by turn. It is independent of the token-capacity limit."))
+            .font(.footnote)
+            .foregroundStyle(.secondary)
 
         if roundLimitChoice == .custom {
             HStack {

@@ -1,5 +1,22 @@
 import Foundation
 
+/// Only the ordinary pre-stream dispatch may authorize a replacement. Never carries credentials.
+enum R33PoolDispatch {
+    @TaskLocal static var replacement: Replacement?
+    struct Replacement: Sendable {
+        let region: R25Region
+        let session: String
+        let model: String
+        let prior: String
+        let target: String
+        let revision: UUID
+        let settings: R26Pool.Settings
+        let valid: @MainActor @Sendable () -> Bool
+    }
+    enum Decision { case unchanged, replace(Replacement), exhausted }
+}
+
+
 /// WorkBuddy account selection for the two new regional instances only.
 /// This type never sends, retries or queues a request and never sees request bodies.
 @MainActor
@@ -68,6 +85,36 @@ enum R26Pool {
             if let preferred = $0.preferred, !ids.contains(preferred) { $0.preferred = nil }
         }
     }
+    static func recoveryEnabled(_ region: R25Region) -> Bool { state.settings(region).canRecover }
+    static func setRecovery(_ enabled: Bool, region: R25Region) {
+        state.update(region) { $0.recoverAuthorization = enabled && $0.policy != .manual }
+    }
+
+    static func recovery(_ region: R25Region, model: String, session: String,
+                         failed: Set<String>, ticket: R25Vault.SendTicket?,
+                         valid: @escaping @MainActor @Sendable () -> Bool) async throws -> R33PoolDispatch.Decision {
+        let settings = state.settings(region)
+        guard settings.canRecover, let prior = current(region, sessionID: session) else {
+            if ticket != nil { throw CancellationError() }
+            return .unchanged
+        }
+        let (accounts, revision) = try await R25Vault.shared.routingSnapshot()
+        try Task.checkCancellation()
+        guard valid(), settings == state.settings(region), current(region, sessionID: session) == prior,
+              ticket.map({ $0.id == prior && $0.revision == revision }) ?? true else { throw CancellationError() }
+        guard let bound = accounts.first(where: { $0.region == region && $0.id == prior }),
+              settings.members.contains(prior), state.supports(model, accountID: prior) else {
+            if ticket != nil { throw CancellationError() }
+            return .unchanged
+        }
+        let health = R32AccountHealth.shared
+        guard failed.contains(prior) || health.incident(for: bound) != nil ||
+              bound.expiresAt.map({ $0 <= Date() }) == true else { return .unchanged }
+        let usable = Set(accounts.filter { isLocallyUsable($0, region: region) && health.incident(for: $0) == nil }.map(\.id))
+        return try state.replacement(region, model: model, session: session, prior: prior,
+                                     candidates: usable.subtracting(failed), revision: revision, valid: valid)
+    }
+
     static func policy(_ region: R25Region) -> Policy { state.settings(region).policy }
     static func setPolicy(_ value: Policy, region: R25Region) { state.update(region) { $0.policy = value } }
     static func preferred(_ region: R25Region) -> String? { state.settings(region).preferred }
@@ -122,7 +169,11 @@ enum R26Pool {
     static func reserve(_ region: R25Region, modelID: String, sessionID: String?,
                         persist: Bool = false) async throws -> Reservation {
         try await state.reserve(region, modelID: modelID, sessionID: sessionID, persist: persist) {
-            try await localAccountIDs(region)
+            if persist, recoveryEnabled(region), let sessionID, current(region, sessionID: sessionID) == nil {
+                let rows = try await R25Vault.shared.accounts()
+                return Set(rows.filter { isLocallyUsable($0, region: region) && R32AccountHealth.shared.incident(for: $0) == nil }.map(\.id))
+            }
+            return try await localAccountIDs(region)
         }
     }
 
@@ -140,12 +191,18 @@ enum R26Pool {
     }
 
     /// Read a single local snapshot; never probes providers and returns no credential material.
-    static func availableInventory() async throws -> [R25Region: Set<String>] {
+    static func availableInventory(forRecovery session: String? = nil) async throws -> [R25Region: Set<String>] {
         let accounts = try await R25Vault.shared.accounts()
         try Task.checkCancellation()
         let now = Date()
         return Dictionary(uniqueKeysWithValues: R25Region.allCases.map { region in
-            (region, Set(accounts.lazy.filter { isLocallyUsable($0, region: region, now: now) }.map(\.id)))
+            let recover = session != nil && recoveryEnabled(region)
+            var ids = Set(accounts.filter { isLocallyUsable($0, region: region, now: now) &&
+                (!recover || R32AccountHealth.shared.incident(for: $0) == nil) }.map(\.id))
+            // A still-enrolled expired binding belongs to the inner recovery planner.
+            if recover, let session, let bound = current(region, sessionID: session), members(region).contains(bound),
+               accounts.contains(where: { $0.id == bound && $0.region == region }) { ids.insert(bound) }
+            return (region, ids)
         })
     }
 
@@ -193,6 +250,8 @@ enum R26Pool {
         var members: Set<String> = []
         var policy: Policy = .smart
         var preferred: String?
+        var recoverAuthorization: Bool?
+        var canRecover: Bool { recoverAuthorization == true && policy != .manual }
     }
 
     /// Local defaults retain settings, model IDs and explicitly opted-in ordinary bindings.
@@ -213,6 +272,7 @@ enum R26Pool {
             let modelID: String
             let policy: Policy?
             let persist: Bool
+            let replacement: R33PoolDispatch.Replacement?
         }
 
         private var bindings: [BindingKey: String] = [:]
@@ -295,13 +355,14 @@ enum R26Pool {
             let old = settings(region)
             var next = old
             change(&next)
+            if next.policy == .manual || next.members.isEmpty { next.recoverAuthorization = nil }
             guard Self.validSettings(next), next != old else { return }
             configurations[region] = next
             if let defaults, let data = try? JSONEncoder().encode(next) { defaults.set(data, forKey: defaultsKey(region)) }
             if next.members != old.members {
                 smartHistory[region]?.removeAll { !next.members.contains($0) }
             }
-            if next.policy != old.policy || next.preferred != old.preferred {
+            if next.policy != old.policy || next.preferred != old.preferred || next.canRecover != old.canRecover {
                 let keys = Set(pending.values.lazy.filter { $0.key.region == region && $0.policy != nil }.map(\.key))
                 for key in keys { discardPending(for: key) }
             }
@@ -546,6 +607,20 @@ enum R26Pool {
             if pendingKeys[item.key]?.isEmpty == true { pendingKeys.removeValue(forKey: item.key) }
         }
 
+        func replacement(_ region: R25Region, model: String, session: String, prior: String,
+                         candidates: Set<String>, revision: UUID,
+                         valid: @escaping @MainActor @Sendable () -> Bool) throws -> R33PoolDispatch.Decision {
+            let config = settings(region)
+            guard config.canRecover, config.members.contains(prior), supports(model, accountID: prior),
+                  durableBindings(region)[session] == prior, !hasPendingReservation(region: region, sessionID: session),
+                  valid() else { throw Failure.reservationExpired }
+            do {
+                let target = try choose(region, modelID: model, localIDs: candidates.subtracting([prior]))
+                return .replace(.init(region: region, session: session, model: model, prior: prior, target: target,
+                                      revision: revision, settings: config, valid: valid))
+            } catch Failure.noEligibleAccount { return .exhausted }
+        }
+
         func reserve(_ region: R25Region, modelID: String, sessionID: String?, persist: Bool = false,
                      localAccountIDs: @MainActor () async throws -> Set<String>) async throws -> Reservation {
             let key = try bindingKey(region, sessionID: sessionID)
@@ -560,7 +635,16 @@ enum R26Pool {
             guard pending.count < bindingLimit else { throw Failure.capacityReached }
             let id: String
             let policy: Policy?
-            if let bound = boundAccount(key, includeStored: persist) {
+            let replacement = R33PoolDispatch.replacement
+            if let change = replacement {
+                guard persist, change.region == region, change.model == modelID, change.session == key.sessionID,
+                      change.valid(), settings(region) == change.settings, change.settings.canRecover,
+                      durableBindings(region)[key.sessionID] == change.prior, pendingAccount(key) == nil else { throw CancellationError() }
+                id = change.target
+                try validate(id, region: region, modelID: modelID, localIDs: localIDs)
+                policy = change.settings.policy
+            } else if let bound = boundAccount(key, includeStored: persist) {
+                guard pendingAccount(key)?.replacement == nil else { throw Failure.reservationExpired }
                 try validate(bound, region: region, modelID: modelID, localIDs: localIDs)
                 id = bound
                 policy = nil
@@ -576,7 +660,7 @@ enum R26Pool {
                 policy = settings(region).policy
             }
             let token = UUID()
-            pending[token] = Pending(key: key, accountID: id, modelID: modelID, policy: policy, persist: persist)
+            pending[token] = Pending(key: key, accountID: id, modelID: modelID, policy: policy, persist: persist, replacement: replacement)
             pendingKeys[key, default: []].insert(token)
             return Reservation(accountID: id, token: token)
         }
@@ -589,7 +673,11 @@ enum R26Pool {
             let config = settings(key.region)
             try validate(item.accountID, region: key.region, modelID: item.modelID)
             let bound = boundAccount(key, includeStored: item.persist)
-            if let bound {
+            if let change = item.replacement {
+                guard change.valid(), change.settings == config, config.canRecover, bound == change.prior,
+                      item.accountID == change.target, pendingKeys[key]?.count == 1,
+                      supports(item.modelID, accountID: change.prior) else { throw CancellationError() }
+            } else if let bound {
                 guard bound == item.accountID else { throw Failure.bindingImmutable }
             } else {
                 guard let policy = item.policy, config.policy == policy,
@@ -600,7 +688,7 @@ enum R26Pool {
                 try storeBinding(item.accountID, for: key)
                 bindings.removeValue(forKey: key)
             } else { bindings[key] = item.accountID }
-            if bound == nil, let policy = item.policy {
+            if bound == nil || item.replacement != nil, let policy = item.policy {
                 noteAssignment(item.accountID, region: key.region, policy: policy)
             }
         }

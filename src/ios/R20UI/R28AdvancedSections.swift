@@ -21,8 +21,6 @@ struct R28AdvancedSections: View {
     @State private var override = "automatic"
     @State private var explicitEnabled: Bool?
     @State private var configuredProvider: String?
-    @State private var showSettings = false
-    @State private var pendingAdapter: String?
 
     private var choice: String {
         if override.isEmpty || override == "automatic" { return "automatic" }
@@ -52,51 +50,28 @@ struct R28AdvancedSections: View {
     }
 
     private func setEnabled(_ enabled: Bool) {
+        sync()
         if enabled {
-            if !enableIfConfigured() { showSettings = true }
-        } else {
-            WebSearchSettings.setProviderEnabled(false, providerId: instanceID)
-            sync()
+            guard let selected = WebSearchPolicy.regionalActivationOverride(choice: choice, configuredProvider: configuredProvider,
+                                                                            globalEnabled: globalEnabled, providerEnabled: providerEnabled) else { return }
+            if selected != choice { WebSearchSettings.setAdapterOverride(selected, providerId: instanceID) }
         }
-    }
-
-    private func enableIfConfigured() -> Bool {
+        WebSearchSettings.setProviderEnabled(enabled, providerId: instanceID)
         sync()
-        guard let selected = WebSearchPolicy.regionalActivationOverride(choice: choice,
-                                                                       configuredProvider: configuredProvider,
-                                                                       globalEnabled: globalEnabled,
-                                                                       providerEnabled: providerEnabled) else { return false }
-        if selected != choice { WebSearchSettings.setAdapterOverride(selected, providerId: instanceID) }
-        WebSearchSettings.setProviderEnabled(true, providerId: instanceID)
-        sync()
-        return true
     }
 
     var body: some View {
         Section {
             Toggle(AppLocalized("Web Search"), isOn: Binding(
                 get: { globalEnabled && providerEnabled && adapter != "off" }, set: setEnabled
-            )).disabled(!globalEnabled || !providerEnabled)
+            )).disabled(!globalEnabled || !providerEnabled || configuredProvider == nil || (choice != "off" && matchedAdapter == "off"))
             Picker(AppLocalized("Search Adapter"), selection: Binding(get: { choice }, set: { selected in
-                if selected != "automatic" && selected != "off",
-                   (!WebSearchPolicy.independentAdapters.contains(selected) || configuredProvider != selected) {
-                    pendingAdapter = selected
-                    showSettings = true
-                    return
-                }
                 WebSearchSettings.setAdapterOverride(selected, providerId: instanceID)
-                if WebSearchPolicy.regionalSelectionEnables(choice: selected,
-                                                          configuredProvider: configuredProvider,
-                                                          globalEnabled: globalEnabled,
-                                                          providerEnabled: providerEnabled) {
-                    WebSearchSettings.setProviderEnabled(true, providerId: instanceID)
-                } else if selected == "off" {
-                    WebSearchSettings.setProviderEnabled(false, providerId: instanceID)
-                }
+                // As in provider details, selecting an adapter never overrides an explicit opt-out.
                 sync()
             })) {
                 Text(automaticLabel).tag("automatic")
-                ForEach(WebSearchSettings.Provider.allCases.filter { $0 != .none }) { provider in
+                ForEach(WebSearchSettings.Provider.allCases.filter { WebSearchPolicy.independentAdapters.contains($0.rawValue) }) { provider in
                     Text(provider.title).tag(provider.rawValue)
                 }
                 Text(AppLocalized("Off")).tag("off")
@@ -116,28 +91,6 @@ struct R28AdvancedSections: View {
             }
         }
         .onAppear { sync() }
-        .sheet(isPresented: $showSettings, onDismiss: {
-            sync()
-            if let pending = pendingAdapter {
-                pendingAdapter = nil
-                if configuredProvider == pending {
-                    WebSearchSettings.setAdapterOverride(pending, providerId: instanceID)
-                    if WebSearchPolicy.regionalSelectionEnables(choice: pending,
-                                                                configuredProvider: configuredProvider,
-                                                                globalEnabled: globalEnabled,
-                                                                providerEnabled: providerEnabled) {
-                        WebSearchSettings.setProviderEnabled(true, providerId: instanceID)
-                    }
-                }
-                sync()
-            } else {
-                _ = enableIfConfigured()
-            }
-        }) {
-            CompatNavigationStack {
-                WebSearchSettingsView()
-            }
-            .settingsNavigationResponse()
-        }
+        .onChange(of: store.authRevision) { _ in sync() }
     }
 }

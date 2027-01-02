@@ -1,6 +1,6 @@
 name: r18-build
 
-# Minis Pro R32 candidate builds.
+# Minis Pro R33 candidate builds.
 #
 # Security boundary:
 #   * manual dispatch only; no push/tag/cron trigger;
@@ -40,12 +40,12 @@ env:
   EXPECTED_GO: go1.25.5
   EXPECTED_XCODE: Xcode 26.3
   EXPECTED_SDK: '26.2'
-  EXPECTED_VERSION: '1.10.19'
-  EXPECTED_BUILD: '44'
+  EXPECTED_VERSION: '1.10.20'
+  EXPECTED_BUILD: '45'
 
 jobs:
   build:
-    name: Verify source gate and build R32 TIPA candidate
+    name: Verify source gate and build R33 TIPA candidate
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 360
     permissions:
@@ -83,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R32-${{ github.run_id }}-standalone-test-logs
+          name: MinisPro-R33-${{ github.run_id }}-standalone-test-logs
           path: test-logs/
           if-no-files-found: warn
           retention-days: 30
@@ -624,7 +624,7 @@ jobs:
               print("TIPA CRC and all four ARM64 bundles OK:", len(z.namelist()))
           PY
           {
-            echo "### Minis Pro R32 $EXPECTED_VERSION ($EXPECTED_BUILD) candidate"
+            echo "### Minis Pro R33 $EXPECTED_VERSION ($EXPECTED_BUILD) candidate"
             echo ''
             echo "- Source commit: \`${{ github.sha }}\`"
             echo "- Run: [${{ github.run_id }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -661,7 +661,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R32-${{ github.run_id }}-dSYMs
+          name: MinisPro-R33-${{ github.run_id }}-dSYMs
           path: build/Minis.xcarchive/dSYMs
           if-no-files-found: error
           retention-days: 30
@@ -670,7 +670,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R32-${{ github.run_id }}-xcodebuild-log
+          name: MinisPro-R33-${{ github.run_id }}-xcodebuild-log
           path: xcodebuild.log
           if-no-files-found: warn
           retention-days: 30
@@ -703,7 +703,7 @@ jobs:
         id: upload-packages
         uses: actions/upload-artifact@v4
         with:
-          name: MinisPro-R32-${{ github.run_id }}-packages
+          name: MinisPro-R33-${{ github.run_id }}-packages
           path: |
             out/${{ inputs.app_name }}-unsigned.ipa
             out/${{ inputs.app_name }}-TrollStore.tipa

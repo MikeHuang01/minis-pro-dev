@@ -30,13 +30,15 @@ actor R25Vault {
     // A request may wait for a network lease after being signed. Never retain a
     // second token in its ticket or assume a still-valid account just from its ID.
     struct SendTicket: Sendable {
-        fileprivate let revision: UUID
+        let revision: UUID
         let id: String
         let authorization: UUID?
         let started = Date()
         fileprivate let expiresAt: Date?
     }
     private var revision = UUID()
+
+    func routingSnapshot() throws -> ([R25Account], UUID) { (try accounts(), revision) }
 
     func accountForSend(_ id: String) throws -> (R25Account, SendTicket) {
         guard let account = try accounts().first(where: { $0.id == id }) else { throw R25Buddy.Failure.missing }
@@ -47,6 +49,7 @@ actor R25Vault {
     func validateSend(_ ticket: SendTicket, now: Date = Date()) throws {
         try Task.checkCancellation()
         if let expiry = ticket.expiresAt, expiry <= now { throw R25Buddy.Failure.expired }
+        if R33PoolDispatch.replacement != nil, ticket.revision != revision { throw CancellationError() }
         guard ticket.revision != revision else { return }
         // Legacy rows have no generation. Any intervening write makes them uncertain.
         guard let version = ticket.authorization,

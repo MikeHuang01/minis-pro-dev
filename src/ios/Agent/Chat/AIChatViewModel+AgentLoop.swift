@@ -1190,6 +1190,7 @@ extension AIChatViewModel {
                         chatMessage: messages[msgIdx],
                         activeGroupId: &activeGroupId,
                         activeEntryId: &activeEntryId,
+                        allowPoolRecovery: true,
                         continuity: requestContinuity
                     )
                 } catch {

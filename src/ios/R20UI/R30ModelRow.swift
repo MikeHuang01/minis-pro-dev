@@ -39,8 +39,8 @@ import SwiftUI
     let model: LLMModel
     let entry: ModelEntry?
     var catalogRegion: R25Region? = nil
-    @ScaledMetric(relativeTo: .caption2) private var benefitWidth: CGFloat = 62
-    @ScaledMetric(relativeTo: .caption2) private var rateWidth: CGFloat = 39
+    @ScaledMetric(relativeTo: .caption2) private var benefitWidth: CGFloat = 54
+    @ScaledMetric(relativeTo: .caption2) private var rateWidth: CGFloat = 32
     @ObservedObject private var buddyDirectory = R28RegionRefresh.shared
     let edit: () -> Void
     let toggleVisibility: () -> Void
@@ -60,12 +60,18 @@ import SwiftUI
     // Presentation only: keep the original model and structured zero-rate flag intact.
     private var title: (name: String, rate: String?) {
         let name = entry?.baseModel.displayName ?? model.displayName
-        let regional = entry.map { R26Pool.region($0.providerInstanceId) != nil } ?? (model.subscriptionZeroRate != nil)
+        let regional = catalogRegion != nil || (entry.map { R26Pool.region($0.providerInstanceId) != nil } ?? (model.subscriptionZeroRate != nil))
+        let parsed = Self.parseCatalogRateTitle(name: name, displayName: model.displayName, regional: regional)
+        return parsed ?? (model.displayName, nil)
+    }
+
+    static func parseCatalogRateTitle(name: String, displayName: String, regional: Bool) -> (name: String, rate: String?)? {
         guard regional,
-              let divider = name.range(of: " · ", options: .backwards), divider.lowerBound != name.startIndex else { return (model.displayName, nil) }
+              let divider = name.range(of: " · ", options: .backwards), divider.lowerBound != name.startIndex else { return nil }
         let rate = String(name[divider.upperBound...])
-        guard rate.range(of: #"^[xX×]?[0-9]+(?:[.][0-9]+)?$"#, options: .regularExpression) != nil else { return (model.displayName, nil) }
-        return (model.displayName == name ? String(name[..<divider.lowerBound]) : model.displayName, rate)
+        guard let number = rate.range(of: #"^[xX×]?[0-9]+(?:[.][0-9]+)?(?=\s*(?:credits?|积分)?$)"#,
+                                      options: [.regularExpression, .caseInsensitive]) else { return nil }
+        return (displayName == name ? String(name[..<divider.lowerBound]) : displayName, String(rate[number]))
     }
 
     var body: some View {
@@ -75,7 +81,7 @@ import SwiftUI
             Button {
                 edit()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: catalogRegion == nil ? 8 : 4) {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 5) {
                             Text(verbatim: title.name)
@@ -86,7 +92,7 @@ import SwiftUI
                                 Spacer(minLength: 0)
                                 R32BuddyBadgePills(badges: effectiveWorkBuddyBadges)
                                     .lineLimit(1).minimumScaleFactor(0.8)
-                                    .frame(width: min(benefitWidth, 96), alignment: .center)
+                                    .frame(width: min(benefitWidth, 96), alignment: .trailing)
                             }
                         }
                         HStack(spacing: 4) {
@@ -112,6 +118,7 @@ import SwiftUI
                     VStack(alignment: .trailing, spacing: 2) {
                         if let rate = title.rate {
                             Text(verbatim: rate).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.75)
                         }
                         Image(systemName: CompatSymbol.resolve("chevron.right"))
                             .font(.caption.weight(.semibold))

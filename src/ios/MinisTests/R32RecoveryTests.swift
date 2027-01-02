@@ -5,6 +5,19 @@ final class R32RecoveryTests: XCTestCase {
     private let model = "synthetic-recovery-model"
 
     @MainActor
+    func testRegionalModelRateParserKeepsLegacyCreditsAndRejectsCustomNames() {
+        let legacy = R30ModelRow.parseCatalogRateTitle(name: "deepseek-chat · x0.13 credits", displayName: "deepseek-chat · x0.13 credits", regional: true)
+        XCTAssertEqual(legacy?.name, "deepseek-chat")
+        XCTAssertEqual(legacy?.rate, "x0.13")
+
+        let custom = R30ModelRow.parseCatalogRateTitle(name: "Mine · x0.13 credits", displayName: "My custom model", regional: true)
+        XCTAssertEqual(custom?.name, "My custom model")
+        XCTAssertEqual(custom?.rate, "x0.13")
+        XCTAssertNil(R30ModelRow.parseCatalogRateTitle(name: "deepseek-chat · x0.13 credits", displayName: "deepseek-chat", regional: false))
+        XCTAssertNil(R30ModelRow.parseCatalogRateTitle(name: "My model · premium", displayName: "My model", regional: true))
+    }
+
+    @MainActor
     func testExplicitRecoveryChangesOnlyTheDurableBinding() async throws {
         let suite = "R32Recovery.binding." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

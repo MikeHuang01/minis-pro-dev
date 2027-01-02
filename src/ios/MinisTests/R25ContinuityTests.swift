@@ -289,4 +289,38 @@ final class R25ContinuityTests: XCTestCase {
         XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: marker(last: "missing")), 0)
         XCTAssertEqual(Policy.estimatedModelRequestsAfterMarker(history, marker: nil, limit: 1), 1)
     }
+
+    @MainActor func testModelRoundsHandoffInsideOneToolTaskAcrossEpochs() throws {
+        let goal = AgentMessage(role: .user, parts: [.text("build once")], dbMessageId: "goal")
+        var source = [goal]
+        for index in 1...180 {
+            let id = String(index)
+            source.append(AgentMessage(role: .assistant, parts: [.toolUse(id: id, name: "write", input: ["n": index])], dbMessageId: "c" + id))
+            XCTAssertNil(R29continuity41Dispatch.requestSegment(in: source, freshUser: goal.anchorId, limit: 100))
+            source.append(AgentMessage(role: .user, parts: [.toolResult(id: id, name: "write", content: "saved-" + id, isError: false)], dbMessageId: "r" + id))
+            if index == 89 { XCTAssertNil(R29continuity41Dispatch.requestSegment(in: source, freshUser: goal.anchorId, limit: 100)) }
+            if index == 90 || index == 180 {
+                let next = try XCTUnwrap(R29continuity41Dispatch.requestSegment(in: source, freshUser: goal.anchorId, limit: 100))
+                XCTAssertEqual(next.first?.anchorId, goal.anchorId)
+                XCTAssertEqual(next.last?.anchorId, source.last?.anchorId)
+                XCTAssertLessThan(next.count, 60)
+                guard case .text(let record) = next[0].parts[0] else { return XCTFail("Missing ledger") }
+                XCTAssertTrue(record.contains("saved-1"))
+                XCTAssertEqual(source[0].parts.count, 1)
+                XCTAssertNil(R29continuity41Dispatch.requestSegment(in: source, freshUser: goal.anchorId, limit: 250))
+            }
+        }
+    }
+
+    @MainActor func testParallelToolBatchStaysClosedAndUnsavedWorkDoesNotMove() throws {
+        let goal = AgentMessage(role: .user, parts: [.text("test")], dbMessageId: "goal")
+        let tools = AgentMessage(role: .assistant, parts: [.toolUse(id: "a", name: "read", input: [:]), .toolUse(id: "b", name: "read", input: [:])], dbMessageId: "calls")
+        var results = AgentMessage(role: .user, parts: [.toolResult(id: "a", name: "read", content: "first", isError: false), .toolResult(id: "b", name: "read", content: "second", isError: false)])
+        XCTAssertNil(R29continuity41Dispatch.requestSegment(in: [goal, tools, results], freshUser: goal.anchorId, limit: 3))
+        results.dbMessageId = "results"
+        let next = try XCTUnwrap(R29continuity41Dispatch.requestSegment(in: [goal, tools, results], freshUser: goal.anchorId, limit: 3))
+        XCTAssertEqual(next.count, 1)
+        guard case .text(let ledger) = next[0].parts[0] else { return XCTFail("No ledger") }
+        XCTAssertTrue(ledger.contains("first") && ledger.contains("second"))
+    }
 }

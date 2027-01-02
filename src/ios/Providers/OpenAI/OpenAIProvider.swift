@@ -315,6 +315,10 @@ final class OpenAIProvider: LLMProvider {
             let snapshot: (R25Account, R25Vault.SendTicket)
             do { snapshot = try await R25Vault.shared.accountForSend(account) }
             catch R25Buddy.Failure.missing where expectedAccount != nil { throw CancellationError() }
+            if let change = R33PoolDispatch.replacement {
+                guard ordinarySession == change.session, snapshot.1.id == change.target,
+                      snapshot.1.revision == change.revision else { throw CancellationError() }
+            }
             if let ordinarySession { await onPoolAttempt?(ordinarySession, snapshot.1) }
             var authorized = try R25Buddy.chatRequest(snapshot.0, body: data, expectedAccount: expectedAccount)
             if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,

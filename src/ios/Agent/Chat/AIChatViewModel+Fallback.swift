@@ -256,6 +256,7 @@ extension AIChatViewModel {
         chatMessage: ChatMessage?,
         activeGroupId: inout String?,
         activeEntryId: inout String?,
+        allowPoolRecovery: Bool = false,
         continuity: R29continuity41Dispatch? = nil
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var currentProvider = initialProvider
@@ -263,13 +264,18 @@ extension AIChatViewModel {
         var currentTools = tools
         var currentEntryId = activeEntryId
         var triedEntries: Set<String> = []
+        let generation = sessionGeneration
+        var failedAccounts: Set<String> = []
+        var refusedTicket: R25Vault.SendTicket?
+        var lastRefusal: R25Buddy.Failure?
         var poolInventory: [R25Region: Set<String>]?
         if let gid = activeGroupId, let group = ProviderConfigStore.shared.group(for: gid),
            group.memberEntryIds.contains(where: { id in
                guard let entry = ProviderConfigStore.shared.entry(for: id) else { return false }
                return R26Pool.region(entry.providerInstanceId) != nil
            }) {
-            poolInventory = (try? await R26Pool.availableInventory()) ?? [:]
+            let recoverySession = allowPoolRecovery && r29continuity41IsOrdinary ? sessionId : nil
+            poolInventory = (try? await R26Pool.availableInventory(forRecovery: recoverySession)) ?? [:]
             try Task.checkCancellation()
         }
         // Once per logical request, before the original request goes out.
@@ -307,6 +313,8 @@ extension AIChatViewModel {
             // REQUEST returned and would send this to the retry ladder.
             // A stream that is already open is never interrupted - this runs
             // only when a new request is about to be made.
+            if let lastRefusal, providerProblem(forEntryId: currentEntryId) != nil { throw lastRefusal }
+            if allowPoolRecovery, generation != sessionGeneration { throw CancellationError() }
             if let hit = providerProblem(forEntryId: currentEntryId), let unavailableEid = currentEntryId {
                 let store = ProviderConfigStore.shared
                 let trailLine = (model: hit.identity.modelName, instance: hit.identity.instanceLabel,
@@ -352,6 +360,51 @@ extension AIChatViewModel {
                     continue
                 }
             }
+            var replacement: R33PoolDispatch.Replacement?
+            if allowPoolRecovery, let sid = sessionId, let eid = currentEntryId,
+               let entry = ProviderConfigStore.shared.entry(for: eid),
+               let region = R26Pool.region(entry.providerInstanceId),
+               R26Pool.recoveryEnabled(region), r29continuity41IsOrdinary {
+                let expectedModel = entry.model.id
+                let valid: @MainActor @Sendable () -> Bool = { [weak self] in
+                    guard let self, self.sessionId == sid, self.sessionGeneration == generation,
+                          self.isProcessing, self.r29continuity41IsOrdinary, !self.pendingModelSwitch,
+                          self.pendingR20ToolBatch == nil, !self.isRetryingR20ToolBatchSave,
+                          self.pendingMessageSaveFailure == nil, self.pendingMessagePartsUpdateForCurrentSession == nil,
+                          let current = ProviderConfigStore.shared.entry(for: eid), current.model.id == expectedModel,
+                          R26Pool.region(current.providerInstanceId) == region,
+                          ProviderConfigStore.shared.instance(for: current.providerInstanceId)?.isEnabled == true else { return false }
+                    return true
+                }
+                if valid() {
+                    let decision = try await R26Pool.recovery(region, model: expectedModel, session: sid,
+                        failed: failedAccounts, ticket: refusedTicket, valid: valid)
+                    switch decision {
+                    case .unchanged: break
+                    case .replace(let plan): replacement = plan
+                    case .exhausted:
+                        let store = ProviderConfigStore.shared
+                        guard let groupID = activeGroupId, let group = store.group(for: groupID),
+                              group.memberEntryIds.contains(eid), requestBudget.canAttempt,
+                              let next = ModelGroupRouter.nextFallback(group: group, currentEntryId: eid, store: store,
+                                  excluding: triedEntries, sessionId: sid, poolInventory: poolInventory),
+                              !triedEntries.contains(next), let target = store.entry(for: next) else {
+                            throw lastRefusal ?? R25Buddy.Failure.unauthorized
+                        }
+                        fallbackReasons.append((model: entry.model.displayName, instance: store.instance(for: entry.providerInstanceId)?.label ?? entry.model.provider,
+                                                reason: R20UIStrings.text("本区账号授权不可用", "No authorized account available")))
+                        triedEntries.insert(next)
+                        currentEntryId = next
+                        currentProvider = await makeAgentProvider(for: target)
+                        (currentSystemPrompt, currentTools) = reroutedRequest(target, base: baseSystemPrompt, tools: tools)
+                        refusedTicket = nil
+                        lastRefusal = nil
+                        continue
+                    }
+                } else if let lastRefusal { throw lastRefusal }
+            } else if let lastRefusal { throw lastRefusal }
+            refusedTicket = nil
+            lastRefusal = nil
             let outbound = try await continuity?.messages(for: currentEntryId, from: messages) ?? messages
             try Task.checkCancellation()
             if continuity != nil, providerProblem(forEntryId: currentEntryId) != nil { continue }
@@ -385,14 +438,12 @@ extension AIChatViewModel {
                 try reserveSend(requestBudget, currentEntryId == activeEntryId ? .direct : .routeChange)
                 r32AttemptEntryID = currentEntryId
                 r32AttemptTicket = nil
-                let stream = try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
-                    try await currentProvider.streamAgentMessage(
-                    messages: outbound,
-                    systemPrompt: currentSystemPrompt,
-                    tools: currentTools,
-                    maxTokens: maxTok,
-                    thinkingLevel: thinkLvl
-                    )
+                let stream = try await R33PoolDispatch.$replacement.withValue(replacement) {
+                    try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
+                        try await currentProvider.streamAgentMessage(
+                            messages: outbound, systemPrompt: currentSystemPrompt, tools: currentTools,
+                            maxTokens: maxTok, thinkingLevel: thinkLvl)
+                    }
                 }
                 ModelGroupRouter.succeeded(group: activeGroupId, entry: currentEntryId)
                 // Success — update binding if we fell back to a different entry
@@ -478,8 +529,21 @@ extension AIChatViewModel {
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 if error is RequestBudgetExhausted || !requestBudget.canAttempt { throw error }
-                // A subscription refusal is not a reason to spend from a second account.
-                if error is R25Buddy.Failure { throw error }
+                // Only a refusal before stream creation can retry this logical request.
+                if let failure = error as? R25Buddy.Failure {
+                    guard allowPoolRecovery, failure == .unauthorized || failure == .expired,
+                          let sid = sessionId, sessionGeneration == generation, r29continuity41IsOrdinary,
+                          !pendingModelSwitch, let eid = currentEntryId, r32AttemptEntryID == eid,
+                          let entry = ProviderConfigStore.shared.entry(for: eid),
+                          let region = R26Pool.region(entry.providerInstanceId), R26Pool.recoveryEnabled(region),
+                          let ticket = r32AttemptTicket, ticket.id == R26Pool.current(region, sessionID: sid),
+                          failedAccounts.insert(ticket.id).inserted else { throw error }
+                    R32AccountHealth.shared.record(failure, ticket: ticket)
+                    refusedTicket = ticket
+                    lastRefusal = failure
+                    continue
+                }
+                if error is R26Pool.Failure || error is R25Vault.Failure { throw error }
                 // Check if group uses "always" fallback strategy — if so, treat all
                 // errors as immediately fallbackable (skip auto-retry on current model).
                 let groupFallbackStrategy = activeGroupId

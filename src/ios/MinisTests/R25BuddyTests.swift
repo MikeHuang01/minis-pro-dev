@@ -328,6 +328,29 @@ final class R25BuddyTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    func testGlobalChatCorrelationIsRequestScopedAndNeverSentToCatalog() throws {
+        let account = fixture(.global, key: false)
+        let body = Data(#"{"model":"fixture","messages":[{"role":"user","content":"test"}]}"#.utf8)
+        let fields = ["X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID"]
+        let probe = try R25Buddy.chatRequest(account, body: body, expectedAccount: account)
+        let chat = try R25Buddy.chatRequest(account, body: body)
+        let domestic = try R25Buddy.chatRequest(fixture(.cn), body: body)
+        let catalog = try R25Buddy.authorized(account, path: "/v3/config")
+        var identifiers = Set<UUID>()
+        for field in fields {
+            for request in [probe, chat] {
+                let raw = try XCTUnwrap(request.value(forHTTPHeaderField: field))
+                let id = try XCTUnwrap(UUID(uuidString: raw))
+                XCTAssertTrue(identifiers.insert(id).inserted)
+            }
+            XCTAssertNil(catalog.value(forHTTPHeaderField: field))
+            XCTAssertNil(domestic.value(forHTTPHeaderField: field))
+        }
+        XCTAssertEqual(R32Refusal.classify(Data(#"{"code":11128}"#.utf8)), .conversation)
+        XCTAssertEqual(R32Refusal.classify(Data(#"{"error":{"code":"11128"}}"#.utf8)), .conversation)
+        XCTAssertNil(R32Refusal.classify(Data(#"{"message":"11128"}"#.utf8)))
+    }
+
     func testInternationalQuickTestPayloadStartsWithSystemAndKeepsCatalogID() throws {
         let catalog = try JSONSerialization.data(withJSONObject: ["models": [["id": "test-family/model-v2", "name": "Display label"]]])
         let model = try XCTUnwrap(R25Buddy.decodeCatalog(catalog).first)
@@ -426,6 +449,18 @@ final class R25BuddyTests: XCTestCase {
         XCTAssertEqual(R25Buddy.streamFailure(400), .badRequest(400))
         XCTAssertEqual(R25Buddy.streamFailure(429), .rateLimited)
         XCTAssertEqual(R25Buddy.streamFailure(401), .unauthorized)
+    }
+
+    func testInternational400ClassificationAcceptsNestedDataEnvelopeAndOnlyFixedFields() throws {
+        let nested = Data(#"{"data":{"error":{"code":"context_length_exceeded","message":"private-fixture"}}}"#.utf8)
+        XCTAssertEqual(R32Refusal.classify(nested), .context)
+
+        let parameter = Data(#"{"data":{"error":{"param":"reasoning_effort.mode","message":"private-fixture"}}}"#.utf8)
+        XCTAssertEqual(R32Refusal.classify(parameter), .parameters)
+
+        let unrecognizedText = Data(#"{"data":{"error":{"message":"context_length_exceeded private-fixture"}}}"#.utf8)
+        XCTAssertNil(R32Refusal.classify(unrecognizedText))
+        XCTAssertFalse(R25Buddy.userMessage(R25Buddy.Failure.badRequest(400)).contains("private-fixture"))
     }
 
     func testStreamErrorDoesNotBecomeAnEmptySuccess() {

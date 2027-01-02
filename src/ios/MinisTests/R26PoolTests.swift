@@ -316,6 +316,97 @@ final class R26PoolTests: XCTestCase {
         state.cancel(next)
     }
 
+
+    @MainActor
+    func testReplacementReservationRequiresRecoveryAuthorizationAndCommit() async throws {
+        let state = configured()
+        state.update(.cn) { $0.recoverAuthorization = true }
+        let original = try await state.reserve(.cn, modelID: model, sessionID: "replace", persist: true) { [a, b] }
+        try state.commitSend(original)
+        XCTAssertEqual(state.current(.cn, sessionID: "replace"), a)
+        let valid: @MainActor @Sendable () -> Bool = { true }
+        let decision = try state.replacement(.cn, model: model, session: "replace", prior: a, candidates: [b], revision: UUID(), valid: valid)
+        guard case .replace(let replacement) = decision else { return XCTFail("Expected replacement") }
+        let pending = try await R33PoolDispatch.$replacement.withValue(replacement) {
+            try await state.reserve(.cn, modelID: model, sessionID: "replace", persist: true) { [a, b] }
+        }
+        XCTAssertEqual(pending.accountID, b)
+        XCTAssertEqual(state.current(.cn, sessionID: "replace"), a)
+        state.cancel(pending)
+        XCTAssertEqual(state.current(.cn, sessionID: "replace"), a)
+        let decision2 = try state.replacement(.cn, model: model, session: "replace", prior: a, candidates: [b], revision: UUID(), valid: valid)
+        guard case .replace(let replacement2) = decision2 else { return XCTFail("Expected replacement") }
+        let committed = try await R33PoolDispatch.$replacement.withValue(replacement2) {
+            try await state.reserve(.cn, modelID: model, sessionID: "replace", persist: true) { [a, b] }
+        }
+        try state.commitSend(committed)
+        XCTAssertEqual(state.current(.cn, sessionID: "replace"), b)
+    }
+
+    @MainActor
+    func testRecoverySwitchOffManualAndExhaustionAreFailClosed() async throws {
+        let state = configured()
+        state.update(.cn) { $0.recoverAuthorization = true }
+        let original = try await state.reserve(.cn, modelID: model, sessionID: "guard", persist: true) { [a, b] }
+        try state.commitSend(original)
+        let valid: @MainActor @Sendable () -> Bool = { true }
+        let decision = try state.replacement(.cn, model: model, session: "guard", prior: a, candidates: [b], revision: UUID(), valid: valid)
+        guard case .replace(let proposed) = decision else { return XCTFail("Expected replacement") }
+        let pending = try await R33PoolDispatch.$replacement.withValue(proposed) {
+            try await state.reserve(.cn, modelID: model, sessionID: "guard", persist: true) { [a, b] }
+        }
+        state.update(.cn) { $0.recoverAuthorization = false }
+        XCTAssertFalse(state.settings(.cn).canRecover)
+        XCTAssertThrowsError(try state.commitSend(pending)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+        XCTAssertEqual(state.current(.cn, sessionID: "guard"), a)
+        XCTAssertThrowsError(try state.replacement(.cn, model: model, session: "guard", prior: a, candidates: [b], revision: UUID(), valid: valid)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+        state.update(.cn) { $0.recoverAuthorization = true; $0.policy = .manual; $0.preferred = a }
+        XCTAssertFalse(state.settings(.cn).canRecover)
+        XCTAssertThrowsError(try state.replacement(.cn, model: model, session: "guard", prior: a, candidates: [b], revision: UUID(), valid: valid)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+        state.update(.cn) { $0.policy = .roundRobin; $0.recoverAuthorization = true }
+        let exhausted = try state.replacement(.cn, model: model, session: "guard", prior: a, candidates: [a], revision: UUID(), valid: valid)
+        guard case .exhausted = exhausted else { return XCTFail("Expected exhausted pool") }
+        XCTAssertEqual(state.current(.cn, sessionID: "guard"), a)
+    }
+
+    @MainActor
+    func testSameSessionIDKeepsRegionalBindingsAndRecoveryAuthorizationSeparate() async throws {
+        let state = configured()
+        state.update(.global) { $0.members = [c]; $0.policy = .roundRobin }
+        state.recordCatalog([model], accountID: c)
+        let cn = try await state.reserve(.cn, modelID: model, sessionID: "regional", persist: true) { [a, b] }
+        try state.commitSend(cn)
+        let global = try await state.reserve(.global, modelID: model, sessionID: "regional", persist: true) { [c] }
+        try state.commitSend(global)
+        XCTAssertEqual(state.current(.cn, sessionID: "regional"), a)
+        XCTAssertEqual(state.current(.global, sessionID: "regional"), c)
+        state.update(.cn) { $0.recoverAuthorization = true }
+        XCTAssertTrue(state.settings(.cn).canRecover)
+        XCTAssertFalse(state.settings(.global).canRecover)
+        XCTAssertThrowsError(try state.replacement(.global, model: model, session: "regional", prior: c, candidates: [], revision: UUID(), valid: { true })) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+    }
+
+    @MainActor
+    func testManualReservationNeedsExactPreferredMember() async throws {
+        let state = configured()
+        state.update(.cn) { $0.policy = .manual; $0.preferred = b }
+        let selected = try await state.reserve(.cn, modelID: model, sessionID: "manual-reserve") { [a, b] }
+        XCTAssertEqual(selected.accountID, b)
+        state.update(.cn) { $0.preferred = a }
+        XCTAssertThrowsError(try state.commitSend(selected)) {
+            XCTAssertEqual($0 as? R26Pool.Failure, .reservationExpired)
+        }
+        XCTAssertNil(state.current(.cn, sessionID: "manual-reserve"))
+    }
+
     @MainActor
     func testPoolPreflightUsesTheExactModelAndExistingAccount() async throws {
         let state = configured()

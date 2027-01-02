@@ -147,6 +147,13 @@ enum R25Buddy {
         request.timeoutInterval = 600
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // Request-scoped correlation only. Never transmit a local session ID, account
+        // label or device identifier. Metadata and domestic requests are unchanged.
+        if account.region == .global {
+            for field in ["X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID"] {
+                request.setValue(UUID().uuidString, forHTTPHeaderField: field)
+            }
+        }
         do {
             request.httpBody = try chatPayload(body, region: account.region)
         } catch {

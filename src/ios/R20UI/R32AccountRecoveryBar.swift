@@ -166,3 +166,28 @@ struct R32PoolFailure {
         }
     }
 }
+
+@MainActor struct R33PoolRecoveryToggle: View {
+    let region: R25Region
+    @State private var confirming = false
+    @State private var enabled = false
+
+    var body: some View {
+        Toggle(R20UIStrings.text("授权失效时自动换号", "Switch accounts on authorization failure"), isOn: Binding(
+            get: { enabled }, set: { value in
+                if value { confirming = true }
+                else { R26Pool.setRecovery(false, region: region); enabled = false }
+            }))
+        .onAppear { enabled = R26Pool.recoveryEnabled(region) }
+        .alert(R20UIStrings.text("允许本区自动换号？", "Allow automatic switching in this region?"), isPresented: $confirming) {
+            Button(AppLocalized("Cancel"), role: .cancel) {}
+            Button(R20UIStrings.text("允许", "Allow")) {
+                R26Pool.setRecovery(true, region: region)
+                enabled = R26Pool.recoveryEnabled(region)
+            }
+        } message: {
+            Text(R20UIStrings.text("普通会话授权失效时，当前请求和历史可能发给本区其他入池账号，并可能消耗积分。没有可用账号后，分组会尝试其他模型。",
+                                   "If authorization fails, ordinary chats may send the request and history to other enrolled accounts in this region and spend credits. Groups can then try another model if none remain."))
+        }
+    }
+}

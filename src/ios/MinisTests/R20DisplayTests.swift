@@ -7,14 +7,14 @@ import Foundation
 @MainActor
 final class R20DisplayTests: XCTestCase {
     func testContinuationWaitAfterCompletedToolsKeepsHistoryAndYieldsToContent() {
-        let tool = AssistantBlock(kind: .tool, content: "read_file", toolStatus: .completed)
+        let tool = AssistantBlock(kind: .fileReadTool(path: "/fixture"), content: "read_file", toolStatus: .success)
         let text = AssistantBlock(kind: .text, content: "Existing answer")
         let row = ChatMessage(role: .assistant, content: "", blocks: [tool])
         row.isAwaitingModelResponse = true
         XCTAssertTrue(row.shouldShowTypingIndicator)
         tool.toolStatus = .running
         XCTAssertFalse(row.shouldShowTypingIndicator)
-        tool.toolStatus = .completed
+        tool.toolStatus = .success
         row.blocks.append(text)
         XCTAssertTrue(row.shouldShowTypingIndicator)
         row.isAwaitingModelResponse = false

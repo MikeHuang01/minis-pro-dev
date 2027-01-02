@@ -384,6 +384,7 @@ extension AIChatViewModel {
                 self.lastRequestMaxTokens = maxTok
                 try reserveSend(requestBudget, currentEntryId == activeEntryId ? .direct : .routeChange)
                 r32AttemptEntryID = currentEntryId
+                r32AttemptTicket = nil
                 let stream = try await LogicalRequestBudgetContext.$current.withValue(requestBudget) {
                     try await currentProvider.streamAgentMessage(
                     messages: outbound,

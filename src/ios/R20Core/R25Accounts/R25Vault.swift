@@ -31,8 +31,9 @@ actor R25Vault {
     // second token in its ticket or assume a still-valid account just from its ID.
     struct SendTicket: Sendable {
         fileprivate let revision: UUID
-        fileprivate let id: String
-        fileprivate let authorization: UUID?
+        let id: String
+        let authorization: UUID?
+        let started = Date()
         fileprivate let expiresAt: Date?
     }
     private var revision = UUID()

@@ -47,6 +47,12 @@ extension AIChatViewModel {
                 guard await ChatStore.shared.sessionExists(id: id) else { return false }
                 return self.sessionId == id && !self.r20WillUsePrivateStorage
             },
+            onPoolAttempt: { [weak self, entryID = entry.id] sid, ticket in
+                guard let self, self.sessionId == sid, self.isProcessing, self.r32AttemptEntryID == entryID,
+                      !self.r20WillUsePrivateStorage, !self.isHelper, self.remoteDeviceId == nil,
+                      self.sessionSource != "shortcut" else { return }
+                self.r32AttemptTicket = ticket
+            },
             resolveSessionId: { box.value }
         )
         applyPendingThoughtSignatures(to: provider)
@@ -94,6 +100,7 @@ extension AIChatViewModel {
     static func makeAgentProvider(
         for entry: ModelEntry,
         canPersistSubscription: (@MainActor @Sendable (String) async -> Bool)? = nil,
+        onPoolAttempt: (@MainActor @Sendable (String, R25Vault.SendTicket) -> Void)? = nil,
         resolveSessionId: @escaping @Sendable () -> String?
     ) async -> AgentProvider {
         let store = ProviderConfigStore.shared
@@ -113,6 +120,7 @@ extension AIChatViewModel {
             if R26Pool.region(instance.id) != nil {
                 p.subscriptionSession = resolveSessionId
                 p.canPersistSubscription = canPersistSubscription
+                p.onPoolAttempt = onPoolAttempt
             }
             if instance.isOpenCodeChannel {
                 OpenCodeChannel.attach(to: p, resolveSessionId: resolveSessionId)

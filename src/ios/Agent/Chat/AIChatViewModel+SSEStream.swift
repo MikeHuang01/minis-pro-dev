@@ -690,6 +690,9 @@ extension AIChatViewModel {
                 // Model started producing output — clear the "thinking" indicator
                 await MainActor.run {
                     guard ownsMessage() else { return }
+                    if let ticket = self.r32AttemptTicket, !self.r20WillUsePrivateStorage {
+                        R32AccountHealth.shared.clear(ticket.id, started: ticket.started)
+                    }
                     if messages[msgIdx].isAwaitingModelResponse {
                         messages[msgIdx].isAwaitingModelResponse = false
                     }

@@ -90,6 +90,7 @@ struct R25AccountsView: View {
     @State private var catalogs: [String: [LLMModel]] = [:]
     @State private var balances: [String: String] = [:]
     @ObservedObject private var regionRefresh = R28RegionRefresh.shared
+    @ObservedObject private var accountHealth = R32AccountHealth.shared
 
     private enum AccountOperation: Equatable { case catalog, balance, testCatalog, testModel }
     @State private var accountOperations: [String: AccountOperation] = [:]
@@ -227,47 +228,58 @@ struct R25AccountsView: View {
         start == "export" ? regionTitle(region) + " · " + t("导出账号", "Export Accounts") : R26SubscriptionRegionLink.title(for: region)
     }
 
+    private var accountHeader: some View {
+        let rows = regionalAccounts
+        let count = rows.filter { members.contains($0.id) }.count
+        let title = t("账号池 · ", "Account pool · ") + String(count) + " / " + String(rows.count)
+        return HStack {
+            Text(title)
+            Spacer()
+            Button {
+                accountEditMode = accountEditMode == .active ? .inactive : .active
+            } label: {
+                Text(accountEditMode == .active ? t("完成", "Done") : t("排序", "Reorder"))
+            }
+            .buttonStyle(.borderless)
+            .disabled(accountEditMode != .active && (regionBusy || accountsBusy || regionalAccounts.count < 2))
+            if let testTask {
+                if testingAccount == nil {
+                    Text("\(completedCount) / \(testTotal)").monospacedDigit()
+                }
+                ProgressView().compatControlSize(.small)
+                Button { testTask.cancel() } label: {
+                    Image(systemName: "xmark.circle").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(t("停止测试", "Stop testing"))
+            } else {
+                Button { prepareTests(regionalAccounts, batch: true) } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(t("全部测试", "Test All"))
+                .accessibilityIdentifier("workbuddy-pool-refresh")
+                .disabled(regionBusy || accountsBusy || pendingTest != nil || accountEditMode == .active)
+            }
+        }.textCase(nil)
+    }
+
     @ViewBuilder private var accountPage: some View {
-        if regionalAccounts.isEmpty {
+        let rows = regionalAccounts
+        if rows.isEmpty {
             Text(t("本区还没有账号。请在「添加 AI 服务商」中选择此区域。", "Select this region in Add AI Provider to add an account."))
                 .foregroundStyle(.secondary)
         } else {
             Section {
-                ForEach(regionalAccounts) { accountSection($0) }
-                    .onMove(perform: accountEditMode == .active ? moveAccounts : nil)
+                if accountEditMode == .active {
+                    ForEach(rows) { accountSection($0) }.onMove(perform: moveAccounts)
+                } else {
+                    ForEach(rows) { accountSection($0) }
+                }
             } header: {
-                HStack {
-                    Text(t("账号池 · ", "Account pool · ") + String(regionalAccounts.filter { members.contains($0.id) }.count) + " / " + String(regionalAccounts.count))
-                    Spacer()
-                    Button {
-                        accountEditMode = accountEditMode == .active ? .inactive : .active
-                    } label: {
-                        Text(accountEditMode == .active ? t("完成", "Done") : t("排序", "Reorder"))
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(accountEditMode != .active && (regionBusy || accountsBusy || regionalAccounts.count < 2))
-                    if let testTask {
-                        if testingAccount == nil {
-                            Text("\(completedCount) / \(testTotal)").monospacedDigit()
-                        }
-                        ProgressView().compatControlSize(.small)
-                        Button { testTask.cancel() } label: {
-                            Image(systemName: "xmark.circle").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                        }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(t("停止测试", "Stop testing"))
-                    } else {
-                        Button { prepareTests(regionalAccounts, batch: true) } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(t("全部测试", "Test All"))
-                        .accessibilityIdentifier("workbuddy-pool-refresh")
-                        .disabled(regionBusy || accountsBusy || pendingTest != nil || accountEditMode == .active)
-                    }
-                }.textCase(nil)
+                accountHeader
             } footer: {
-                Text(t("勾选用于新会话。长按中间改名，左滑更新授权或删除。排序只调整显示顺序。全部测试会按下方模型设置发送轻量请求。", "Select for new chats. Hold the center to rename or swipe left to update or delete. Reordering only changes display order. Test All sends lightweight requests using the model setting below."))
+                Text(t("勾选用于新会话。长按中间改名，左滑更新授权或删除。排序只调整显示顺序。顶部刷新会测试账号，可能消耗积分。", "Select for new chats. Hold the center to rename or swipe left to update or delete. Reordering only changes display order. Test All may use credits."))
             }
         }
     }
@@ -323,7 +335,8 @@ struct R25AccountsView: View {
 
     private func accountSummary(_ account: R25Account, disabled: Bool) -> some View {
         let id = account.id
-        let result = testResults[id]
+        let incident = accountHealth.incident(for: account)
+        let result = incident == nil ? testResults[id] : nil
         let expired = account.expiresAt.map { $0 <= Date() } ?? false
         let operation = accountOperations[id]
         let testing = operation == .testCatalog || operation == .testModel
@@ -361,7 +374,13 @@ struct R25AccountsView: View {
                     }
                 }.lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 HStack(alignment: .center, spacing: 4) {
-                    if let result, !testing, !expired {
+                    if let incident, !testing {
+                        Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        Text(incident.expired ? t("聊天授权已过期", "Chat authorization expired")
+                                              : t("聊天授权失败", "Chat authorization failed"))
+                            .foregroundStyle(Color.orange)
+                        Text(incident.date, style: .relative)
+                    } else if let result, !testing, !expired {
                         TimelineView(.periodic(from: result.date, by: 60)) { context in
                             let stale = R31TestPolicy.isStale(result.date, at: context.date)
                             let age = lastTestAge(result.date, at: context.date)
@@ -705,6 +724,7 @@ struct R25AccountsView: View {
     private func reloadCachedRegionMetadata() { restoreCache() }
 
     private func clearAccountResults(_ id: String) {
+        accountHealth.clear(id)
         R26Pool.invalidateAccountMetadata(id)
         regionRefresh.invalidate(id)
         catalogs[id] = nil
@@ -1022,11 +1042,15 @@ struct R25AccountsView: View {
             }
             guard !needsConfirmation(item), !Task.isCancelled, !accountBusy(account.id) else { continue }
             sentCount += 1
+            let testStarted = Date()
             let result = await testAccount(account, model: item.model)
             guard !Task.isCancelled else { return }
             if let result, await liveAccount(matching: account) != nil {
                 testResults[account.id] = result
-                if result.passed { passedCount += 1 } else { failedCount += 1 }
+                if result.passed {
+                    accountHealth.clear(account.id, started: testStarted)
+                    passedCount += 1
+                } else { failedCount += 1 }
                 if let data = try? JSONEncoder().encode(result) { UserDefaults.standard.set(data, forKey: resultKey(account.id)) }
             }
             await refreshBalance(account, force: true)

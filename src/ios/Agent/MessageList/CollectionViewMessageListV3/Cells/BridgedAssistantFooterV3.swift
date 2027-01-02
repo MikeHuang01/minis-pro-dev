@@ -302,7 +302,8 @@ struct BridgedAssistantFooterV3: View {
             HStack(spacing: 6) {
                 Image(systemName: CompatSymbol.resolve("exclamationmark.triangle.fill"))
                     .font(.caption).foregroundColor(.red)
-                SearchHighlightText(error, key: ChatSearchUnitKey(messageId: message.id, blockId: nil, field: .footerError))
+                let shown = message.r32FailedAccountSuffix.map { "WorkBuddy · " + $0 + "\n" + R20UIStrings.text("授权失败，请检查账号", "Check account authorization") } ?? error
+                SearchHighlightText(shown, key: ChatSearchUnitKey(messageId: message.id, blockId: nil, field: .footerError))
                     .font(.caption).foregroundColor(.red).lineLimit(2)
             }
             .contentShape(Rectangle())

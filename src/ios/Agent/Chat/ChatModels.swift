@@ -117,7 +117,11 @@ final class ChatMessage: Identifiable, ObservableObject {
         }
     }
     /// Error that terminated this assistant turn (nil = no error).
-    @Published var error: String?
+    // Presentation only. Never part of error_info, clipboard text, exports or sync.
+    var r32FailedAccountSuffix: String?
+    @Published var error: String? {
+        didSet { if error == nil { r32FailedAccountSuffix = nil } }
+    }
     /// Number of mid-stream auto-retries that completed successfully before this turn finished.
     /// Shown as a small badge in the UI. Reset to 0 when the user manually retries.
     @Published var streamInterruptCount: Int = 0

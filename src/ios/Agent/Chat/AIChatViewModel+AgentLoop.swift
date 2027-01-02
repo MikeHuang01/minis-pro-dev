@@ -117,6 +117,7 @@ extension AIChatViewModel {
         guard pendingR20ToolBatch == nil else { throw R20ToolBatchFailure.unsaved }
         let poolGeneration = sessionGeneration
         r32AttemptEntryID = nil
+        r32AttemptTicket = nil
         do {
             try await runAgentLoopCore(resumingAt: existingMsgIdx, committedBlocks: committedBlocks,
                                        continuity: continuity, alreadyCompactedForSend: alreadyCompactedForSend)
@@ -142,7 +143,13 @@ extension AIChatViewModel {
             noteContextOverflow(errorText: text, modelId: nil)
             if R28TurnRecovery.canOfferLimitHint(error) { r25ConsiderLimit(text) }
             if !Task.isCancelled, !turnWasStopped, sessionGeneration == poolGeneration {
-                r32PoolFailure = R32PoolFailure.capture(error, in: self)
+                if let issue = R32PoolFailure.capture(error, in: self),
+                   let ticket = r32AttemptTicket, ticket.id == issue.account,
+                   let failure = error as? R25Buddy.Failure {
+                    R32AccountHealth.shared.record(failure, ticket: ticket)
+                    messages.last(where: { $0.role == .assistant })?.r32FailedAccountSuffix = issue.shortID
+                    r32PoolFailure = issue
+                }
             }
             throw error
         }

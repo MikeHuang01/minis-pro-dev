@@ -3,6 +3,37 @@ import XCTest
 @testable import Minis
 
 final class R25AccountTests: XCTestCase {
+    @MainActor
+    func testChatFailureFollowsOnlyTheFailedAuthorization() async throws {
+        let suite = "R32.health." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let health = R32AccountHealth(defaults: prefs)
+        let vault = R25Vault(storage: R25MemoryStorage())
+        let row = R25Account(region: .cn, uid: "fixture-health", label: "Synthetic alias",
+                             accessToken: "synthetic-access", refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        try await vault.save([row])
+        let (current, ticket) = try await vault.accountForSend(row.id)
+        for failure in [R25Buddy.Failure.badRequest(400), .network, .rateLimited, .rejected, .timedOut] {
+            health.record(failure, ticket: ticket)
+            XCTAssertNil(health.incident(for: current))
+        }
+        health.record(.unauthorized, ticket: ticket)
+        XCTAssertNotNil(R32AccountHealth(defaults: prefs).incident(for: current))
+        var replacement = current
+        replacement.authorizationVersion = UUID()
+        XCTAssertNil(health.incident(for: replacement))
+        let other = R25Account(region: .global, uid: row.uid, label: "Other", accessToken: "synthetic-other",
+                               refreshToken: nil, expiresAt: nil, isAPIKey: false)
+        XCTAssertNil(health.incident(for: other))
+        health.clear(current.id, started: ticket.started.addingTimeInterval(-1))
+        XCTAssertNotNil(health.incident(for: current))
+        health.clear(current.id, started: ticket.started.addingTimeInterval(1))
+        health.record(.expired, ticket: ticket)
+        XCTAssertNil(health.incident(for: current))
+        XCTAssertNil(R32AccountHealth(defaults: prefs).incident(for: current))
+    }
+
     func testQueuedAuthorizationIsRevalidatedBeforeTransport() async throws {
         let vault = R25Vault(storage: R25MemoryStorage())
         let deadline = Date().addingTimeInterval(3600)

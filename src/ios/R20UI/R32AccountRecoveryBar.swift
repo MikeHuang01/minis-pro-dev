@@ -9,6 +9,7 @@ struct R32PoolFailure {
     let entryID: String
     let model: String
     let account: String
+    var shortID: String { String(account.prefix(8)).uppercased() }
 
     @MainActor static func capture(_ error: Error, in vm: AIChatViewModel) -> Self? {
         guard let failure = error as? R25Buddy.Failure, failure == .unauthorized || failure == .expired,
@@ -37,11 +38,12 @@ struct R32PoolFailure {
     @ObservedObject var vm: AIChatViewModel
     let issue: R32PoolFailure
     @State private var showing = false
+    @State private var displayName: String?
 
     var body: some View {
         HStack(spacing: 10) {
             Button { showing = true } label: {
-                Label(R20UIStrings.text("本会话授权失败 · 更换账号", "Authorization failed · Change account"),
+                Label((displayName ?? issue.shortID) + R20UIStrings.text(" · 授权失败，换号", " · Authorization failed, change"),
                       systemImage: "person.crop.circle.badge.exclamationmark")
                     .font(.subheadline.weight(.medium)).frame(minHeight: 44)
             }
@@ -51,6 +53,10 @@ struct R32PoolFailure {
             }.foregroundStyle(.secondary).accessibilityLabel(R20UIStrings.text("关闭", "Dismiss"))
         }
         .padding(.leading, 14).background(Color.orange.opacity(0.1))
+        .task(id: issue.id) {
+            if let row = try? await R25Vault.shared.accounts().first(where: { $0.id == issue.account }),
+               !Task.isCancelled, issue.isCurrent(in: vm) { displayName = R25AccountsView.accountLabel(row) }
+        }
         .sheet(isPresented: $showing) {
             R32RecoverySheet(vm: vm, issue: issue)
         }

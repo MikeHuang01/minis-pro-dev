@@ -863,6 +863,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     @Published var r25LimitHint: R25LimitHint?
     @Published var r32PoolFailure: R32PoolFailure?
     var r32AttemptEntryID: String?
+    var r32AttemptTicket: R25Vault.SendTicket?
     var lastDispatchWindow = 0
     /// The ratio and calibrated size used for the request in flight, so its
     /// response can be scored against the prediction ([CtxMeter] actual).

@@ -287,6 +287,7 @@ final class OpenAIProvider: LLMProvider {
 
     // Resolve at send time, after a draft has a real conversation identity.
     // Never fall back to a generic API key or reissue a failed tool request.
+    var onPoolAttempt: (@MainActor @Sendable (String, R25Vault.SendTicket) -> Void)?
     var canPersistSubscription: (@MainActor @Sendable (String) async -> Bool)?
     private func subscriptionRequest(_ request: URLRequest) async throws -> (URLRequest, R26Pool.Reservation?, R25Vault.SendTicket) {
         guard let instance = providerInstanceId, let data = request.httpBody else { throw R25Buddy.Failure.invalid }
@@ -294,6 +295,7 @@ final class OpenAIProvider: LLMProvider {
         let account: String
         let expectedAccount: R25Account?
         var reservation: R26Pool.Reservation?
+        var ordinarySession: String?
         if let region = R26Pool.region(instance) {
             let current = subscriptionSession?()
             let session = current ?? oneOffSubscriptionID
@@ -301,6 +303,7 @@ final class OpenAIProvider: LLMProvider {
             if let current, let check = canPersistSubscription { persist = await check(current) }
             let pending = try await R26Pool.reserve(region, modelID: model.id, sessionID: session, persist: persist)
             reservation = pending
+            if persist { ordinarySession = current }
             account = pending.accountID
             expectedAccount = nil
         } else if let id = R25Buddy.accountID(instance) {
@@ -312,6 +315,7 @@ final class OpenAIProvider: LLMProvider {
             let snapshot: (R25Account, R25Vault.SendTicket)
             do { snapshot = try await R25Vault.shared.accountForSend(account) }
             catch R25Buddy.Failure.missing where expectedAccount != nil { throw CancellationError() }
+            if let ordinarySession { await onPoolAttempt?(ordinarySession, snapshot.1) }
             var authorized = try R25Buddy.chatRequest(snapshot.0, body: data, expectedAccount: expectedAccount)
             if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,
                userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {

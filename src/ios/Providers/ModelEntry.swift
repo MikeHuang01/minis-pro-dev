@@ -245,6 +245,9 @@ struct ModelEntry: Identifiable, Codable, Hashable {
         // [OpenMinis#438] Same reason: re-enriching the effective model must
         // not let models.dev overwrite the limits the endpoint reported.
         rebuilt.limitsReportedByEndpoint = baseModel.limitsReportedByEndpoint
+        // WorkBuddy directory benefits are catalog metadata, not user overrides.
+        // Keep them attached when rebuilding the effective model for display.
+        rebuilt.workBuddyBadges = baseModel.workBuddyBadges
         return rebuilt
     }
 

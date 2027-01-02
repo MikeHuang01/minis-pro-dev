@@ -32,6 +32,31 @@ final class R31SearchTests: XCTestCase {
         XCTAssertNil(activation("automatic", "exa", provider: false))
     }
 
+    func testExplicitValidAdapterSelectionEnablesOnlyWithBothGates() {
+        for provider in ["tavily", "brave", "exa"] {
+            XCTAssertTrue(WebSearchPolicy.regionalSelectionEnables(choice: provider,
+                                                                    configuredProvider: provider,
+                                                                    globalEnabled: true,
+                                                                    providerEnabled: true))
+            XCTAssertFalse(WebSearchPolicy.regionalSelectionEnables(choice: provider,
+                                                                     configuredProvider: provider == "exa" ? "brave" : "exa",
+                                                                     globalEnabled: true,
+                                                                     providerEnabled: true))
+            XCTAssertFalse(WebSearchPolicy.regionalSelectionEnables(choice: provider,
+                                                                     configuredProvider: provider,
+                                                                     globalEnabled: false,
+                                                                     providerEnabled: true))
+            XCTAssertFalse(WebSearchPolicy.regionalSelectionEnables(choice: provider,
+                                                                     configuredProvider: provider,
+                                                                     globalEnabled: true,
+                                                                     providerEnabled: false))
+        }
+        XCTAssertFalse(WebSearchPolicy.regionalSelectionEnables(choice: "automatic", configuredProvider: "tavily",
+                                                                 globalEnabled: true, providerEnabled: true))
+        XCTAssertFalse(WebSearchPolicy.regionalSelectionEnables(choice: "off", configuredProvider: "tavily",
+                                                                 globalEnabled: true, providerEnabled: true))
+    }
+
     func testSubscriptionsCannotRouteToNativeAdapters() {
         for native in WebSearchPolicy.nativeAdapters {
             XCTAssertEqual(route(native, "tavily", true), "off")

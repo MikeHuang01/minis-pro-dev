@@ -288,7 +288,7 @@ final class OpenAIProvider: LLMProvider {
     // Resolve at send time, after a draft has a real conversation identity.
     // Never fall back to a generic API key or reissue a failed tool request.
     var canPersistSubscription: (@MainActor @Sendable (String) async -> Bool)?
-    private func subscriptionRequest(_ request: URLRequest) async throws -> (URLRequest, R26Pool.Reservation?) {
+    private func subscriptionRequest(_ request: URLRequest) async throws -> (URLRequest, R26Pool.Reservation?, R25Vault.SendTicket) {
         guard let instance = providerInstanceId, let data = request.httpBody else { throw R25Buddy.Failure.invalid }
         try Task.checkCancellation()
         let account: String
@@ -309,12 +309,15 @@ final class OpenAIProvider: LLMProvider {
         } else { throw R25Buddy.Failure.missing }
         do {
             try Task.checkCancellation()
-            var authorized = try await R25Buddy.request(accountID: account, body: data, expectedAccount: expectedAccount)
+            let snapshot: (R25Account, R25Vault.SendTicket)
+            do { snapshot = try await R25Vault.shared.accountForSend(account) }
+            catch R25Buddy.Failure.missing where expectedAccount != nil { throw CancellationError() }
+            var authorized = try R25Buddy.chatRequest(snapshot.0, body: data, expectedAccount: expectedAccount)
             if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty,
                userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {
                 authorized.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             }
-            return (authorized, reservation)
+            return (authorized, reservation, snapshot.1)
         } catch {
             if let reservation { await R26Pool.cancel(reservation) }
             throw error
@@ -805,8 +808,9 @@ final class OpenAIProvider: LLMProvider {
         )
 
         let reservation: R26Pool.Reservation?
-        if isWorkBuddy { (request, reservation) = try await subscriptionRequest(request) }
-        else { reservation = nil }
+        let sendTicket: R25Vault.SendTicket?
+        if isWorkBuddy { (request, reservation, sendTicket) = try await subscriptionRequest(request) }
+        else { reservation = nil; sendTicket = nil }
         // [R19.7 BOT-OFFICIAL] Same self-answered definition path as
         // sendMessage, exposed as the existing stream chunk enum so the Agent
         // loop receives produced text/finish/usage without any network call.
@@ -838,6 +842,7 @@ final class OpenAIProvider: LLMProvider {
             let wireRequest = request
             (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) { [request = wireRequest] in
                 try Task.checkCancellation()
+                if let sendTicket { try await R25Vault.shared.validateSend(sendTicket) }
                 if let reservation { try await R26Pool.commitSend(reservation) }
                 if subscription { return try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout) }
                 return try await session.compat14Bytes(for: request)
@@ -859,9 +864,9 @@ final class OpenAIProvider: LLMProvider {
             // session survives until URLSession's internal timeout.
             defer { session.finishTasksAndInvalidate() }
             if isWorkBuddy {
-                byteStream.cancel()
                 if international { R31BuddyDiagnostics.record(.http, status: statusCode) }
-                throw R25Buddy.streamFailure(statusCode) ?? R25Buddy.Failure.unavailable
+                let failure = try await Self.subscriptionFailure(byteStream, response: response, status: statusCode)
+                throw failure
             }
             let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
@@ -1269,8 +1274,9 @@ final class OpenAIProvider: LLMProvider {
 
         // Authorize only the fixed subscription endpoint, after diagnostics.
         let reservation: R26Pool.Reservation?
-        if isWorkBuddy { (request, reservation) = try await subscriptionRequest(request) }
-        else { reservation = nil }
+        let sendTicket: R25Vault.SendTicket?
+        if isWorkBuddy { (request, reservation, sendTicket) = try await subscriptionRequest(request) }
+        else { reservation = nil; sendTicket = nil }
 
         // Keep URLSession's own inactivity limit above the app's sliding
         // deadline when the instance setting exceeds its 600 s session default.
@@ -1295,6 +1301,7 @@ final class OpenAIProvider: LLMProvider {
             let wireRequest = request
             (byteStream, response) = try await HeavyResourceScheduler.shared.withLease(.network) { [request = wireRequest] in
                 try Task.checkCancellation()
+                if let sendTicket { try await R25Vault.shared.validateSend(sendTicket) }
                 if let reservation { try await R26Pool.commitSend(reservation) }
                 return try await session.compat14Bytes(for: request, idleTimeout: streamIdleTimeout)
             }
@@ -1316,9 +1323,9 @@ final class OpenAIProvider: LLMProvider {
         if !(200..<300).contains(statusCode) {
             defer { session.finishTasksAndInvalidate() }
             if isWorkBuddy {
-                byteStream.cancel()
                 if international { R31BuddyDiagnostics.record(.http, status: statusCode) }
-                throw R25Buddy.streamFailure(statusCode) ?? R25Buddy.Failure.unavailable
+                let failure = try await Self.subscriptionFailure(byteStream, response: response, status: statusCode)
+                throw failure
             }
             let body = try await Self.readStreamError(byteStream)
             throw mapHTTPError(statusCode: statusCode, body: body, url: request.url)
@@ -1362,6 +1369,36 @@ final class OpenAIProvider: LLMProvider {
         }
 
         return (lineStream, statusCode)
+    }
+
+    // Keep authorization, transport and rate-limit errors on the original path.
+    // Read only a small, short-lived response for HTTP 400; never expose its bytes.
+    private static func subscriptionFailure(_ stream: Compat14AsyncBytes, response: URLResponse,
+                                            status: Int) async throws -> R25Buddy.Failure {
+        defer { stream.cancel() }
+        let fallback = R25Buddy.streamFailure(status) ?? .unavailable
+        guard status == 400, response.expectedContentLength != 0,
+              response.expectedContentLength <= 8192 else { return fallback }
+        let deadline = Task {
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            stream.cancel()
+        }
+        defer { deadline.cancel() }
+        var data = Data()
+        do {
+            for try await line in stream.lines {
+                try Task.checkCancellation()
+                guard line.utf8.count < 8192 - data.count else { return fallback }
+                data.append(contentsOf: line.utf8)
+                data.append(10)
+            }
+        } catch {
+            try Task.checkCancellation()
+            return fallback
+        }
+        try Task.checkCancellation()
+        guard let reason = R32Refusal.classify(data) else { return fallback }
+        return .requestRefusal(reason)
     }
 
     // Limit only the diagnostic assembled for a failed HTTP response. Never

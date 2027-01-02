@@ -87,7 +87,7 @@ final class R26PoolTests: XCTestCase {
     }
 
     @MainActor
-    func testSmartUsesPreferenceThenLocalAssignmentRecencyOnly() async throws {
+    func testSmartIgnoresManualPreferenceAndUsesAssignmentRecency() async throws {
         let state = configured()
         state.update(.cn) {
             $0.policy = .smart
@@ -95,13 +95,14 @@ final class R26PoolTests: XCTestCase {
         }
         state.recordBalance(100.0 as Double, accountID: a)
         state.recordBalance(0.0 as Double, accountID: b)
-        let preferred = try await state.select(.cn, modelID: model, sessionID: "s1") { [a, b] }
-        XCTAssertEqual(preferred, b)
+        let first = try await state.select(.cn, modelID: model, sessionID: "s1") { [a, b] }
+        XCTAssertEqual(first, a)
+        XCTAssertEqual(state.settings(.cn).preferred, b)
         state.update(.cn) { $0.preferred = nil }
         let next = try await state.select(.cn, modelID: model, sessionID: "s2") { [a, b] }
-        XCTAssertEqual(next, a)
+        XCTAssertEqual(next, b)
         let leastRecent = try await state.select(.cn, modelID: model, sessionID: "s3") { [a, b] }
-        XCTAssertEqual(leastRecent, b)
+        XCTAssertEqual(leastRecent, a)
     }
 
     @MainActor

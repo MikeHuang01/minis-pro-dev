@@ -291,7 +291,8 @@ final class ChatMessage: Identifiable, ObservableObject {
         // [T-working-persists] Claude style, opt-in (Appearance): the
         // "thinking…" line stays through tool calls and only gives way while
         // the model is writing its reply (or its own thinking header shows).
-        if ThinkingIndicatorStyle.persistsThroughTools, let last = blocks.last {
+        // A previous text/thinking block belongs to the interrupted request, not the new wait.
+        if !isAwaitingModelResponse, ThinkingIndicatorStyle.persistsThroughTools, let last = blocks.last {
             switch last.kind {
             case .text: return !last.content.contains(where: { !$0.isWhitespace })
             case .thinking: return false

@@ -79,6 +79,31 @@ final class R31PoolTests: XCTestCase {
         XCTAssertEqual(R31TestPolicy.orderedIDs(current: ["b", "a"], saved: []), ["b", "a"])
     }
 
+    func testAutomaticPoolModesIgnoreStoredManualChoiceAndPreserveBillingScope() {
+        let choice = "id:manual-model"
+        let version = UUID()
+        let priorManualApproval = scope(version: version, model: "manual-model")
+        for policy in [R26Pool.Policy.smart, .roundRobin] {
+            let followed = R32PoolUIFeedback.testTarget(policy: policy, manualChoice: choice, lastModel: "recent-chat")
+            XCTAssertEqual(followed, .exact("recent-chat"))
+            XCTAssertEqual(R32PoolUIFeedback.testTarget(policy: policy, manualChoice: choice, lastModel: nil), .freeOnly)
+            XCTAssertEqual(R32PoolUIFeedback.testTarget(policy: policy, manualChoice: "free", lastModel: "recent-chat"), followed)
+            XCTAssertTrue(R31TestPolicy.needsConfirmation(price: .paid, scope: scope(version: version, model: "recent-chat"),
+                                                            authorized: [priorManualApproval]))
+        }
+        XCTAssertEqual(R32PoolUIFeedback.testTarget(policy: .manual, manualChoice: choice, lastModel: "recent-chat"), .exact("manual-model"))
+    }
+
+    func testPoolFeedbackReportsSuccessPartialFailureAndCancellation() {
+        XCTAssertTrue(R32PoolUIFeedback.directory(succeeded: 2, failed: 0, skipped: 0, cancelled: false).isSuccess)
+        XCTAssertFalse(R32PoolUIFeedback.directory(succeeded: 1, failed: 1, skipped: 0, cancelled: false).isSuccess)
+        XCTAssertTrue(R32PoolUIFeedback.directory(succeeded: 0, failed: 1, skipped: 0, cancelled: false).message.contains("失败") ||
+                      R32PoolUIFeedback.directory(succeeded: 0, failed: 1, skipped: 0, cancelled: false).message.contains("failed"))
+        XCTAssertFalse(R32PoolUIFeedback.directory(succeeded: 1, failed: 0, skipped: 0, cancelled: true).isSuccess)
+        XCTAssertTrue(R32PoolUIFeedback.testSummary(passed: 1, failed: 1, skipped: 0).contains("部分成功") ||
+                      R32PoolUIFeedback.testSummary(passed: 1, failed: 1, skipped: 0).contains("partially"))
+    }
+
     private func scope(region: R25Region = .cn, account: String = "account", version: UUID?,
                        model: String = "model") -> R31TestPolicy.Scope {
         .init(region: region, accountID: account, authorizationVersion: version, modelID: model)

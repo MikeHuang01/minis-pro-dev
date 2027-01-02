@@ -3,6 +3,33 @@ import XCTest
 @testable import Minis
 
 final class R25AccountTests: XCTestCase {
+    func testQueuedAuthorizationIsRevalidatedBeforeTransport() async throws {
+        let vault = R25Vault(storage: R25MemoryStorage())
+        let deadline = Date().addingTimeInterval(3600)
+        let account = R25Account(region: .cn, uid: "synthetic-queue", label: "Example",
+                                 accessToken: "synthetic-access", refreshToken: nil, expiresAt: deadline, isAPIKey: false)
+        try await vault.save([account])
+        let (_, ticket) = try await vault.accountForSend(account.id)
+        try await vault.validateSend(ticket)
+        try await vault.rename(id: account.id, label: "Updated")
+        try await vault.validateSend(ticket)
+        do {
+            try await vault.validateSend(ticket, now: deadline.addingTimeInterval(1))
+            XCTFail("An expired request must not reach the transport")
+        } catch { XCTAssertEqual(error as? R25Buddy.Failure, .expired) }
+        try await vault.replaceExisting(account)
+        do {
+            try await vault.validateSend(ticket)
+            XCTFail("Reauthorization must cancel a queued request even for the same identity")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        let (_, renewed) = try await vault.accountForSend(account.id)
+        try await vault.remove(id: account.id)
+        do {
+            try await vault.validateSend(renewed)
+            XCTFail("Revoked account must not send")
+        } catch { XCTAssertTrue(error is CancellationError) }
+    }
+
     func testPoolImportSeparatesProvidersRegionsAndExistingAccounts() throws {
         let data = Data(#"{"accounts":[{"uid":"same","domain":"codebuddy.cn","access_token":"fixture-cn"},{"uid":"same","domain":"workbuddy.ai","access_token":"fixture-global"}]}"#.utf8)
         XCTAssertThrowsError(try R27ProviderTemplate.validate(data))

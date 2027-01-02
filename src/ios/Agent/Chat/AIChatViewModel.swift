@@ -861,6 +861,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var lastDispatchModelId: String?
     var r25DispatchEntryID: String?
     @Published var r25LimitHint: R25LimitHint?
+    @Published var r32PoolFailure: R32PoolFailure?
+    var r32AttemptEntryID: String?
     var lastDispatchWindow = 0
     /// The ratio and calibrated size used for the request in flight, so its
     /// response can be scored against the prediction ([CtxMeter] actual).
@@ -876,6 +878,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         didSet {
             _deinitSnapshot = "isProcessing=\(isProcessing) session=\(sessionId ?? "nil") draft=\(draftId ?? "nil")"
             if isProcessing && !oldValue {
+                r32PoolFailure = nil
+                r32AttemptEntryID = nil
                 // [R19.2 E1] Tell the shared launch budget that the user's core
                 // chat/tool work is active, so new non-critical background and
                 // prefetch admissions yield (already-running work is not
@@ -1770,7 +1774,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             if sessionId != oldValue { idleSummaryTask?.cancel() }
             // A helper shares its parent's pool; never restamp it with the
             // child's id (that would move tab persistence to the child).
-            if sessionId != oldValue { invalidateBrowserBinding() }
+            if sessionId != oldValue { invalidateBrowserBinding(); r32PoolFailure = nil }
             // [T-opencode-dedicated-channel] Keep the off-MainActor mirror in
             // step. This `didSet` is the single choke point every promotion
             // path flows through (ensureSessionReturningId, loadSession, the

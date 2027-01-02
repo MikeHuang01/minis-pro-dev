@@ -442,4 +442,60 @@ final class R25BuddyTests: XCTestCase {
         XCTAssertEqual(R25Buddy.remaining(["CreditGroups": [["CycleTotalCapacity": "17", "CycleUsedCapacity": "4"]],
                                            "Packages": [["CycleRemainCapacity": 13]]]), "13")
     }
+
+    func testCatalogAttachesOnlyExactKnownPromotionAndTierBadges() throws {
+        let payload: [String: Any] = ["data": [
+            "models": [["id": "deepseek-v4.1-flash"], ["id": "deepseek-v4.1-flash-sg"], ["id": "other"]],
+            "modelPromotions": [
+                ["id": "flash-free", "enabled": true, "modelIds": ["deepseek-v4.1-flash"],
+                 "badge": ["label": "限时免费", "display": "activeOnly"],
+                 "discount": ["discountedCredits": "0x"],
+                 "schedule": ["validFrom": "2026-12-01T00:00:00+08:00", "validUntil": "2027-02-01T00:00:00+08:00"]],
+                ["id": "not-free", "modelIds": ["deepseek-v4.1-flash-sg"], "badge": ["label": "Not Free"]],
+                ["id": "unrelated-media", "tags": ["video"]]
+            ],
+            "modelTiers": [["id": "flash-pro", "modelIds": ["other"],
+                              "badge": ["label": "Pro Only"], "requiredUserType": "standard"]]
+        ]]
+        let models = R25Buddy.parseModels(payload)
+        XCTAssertEqual(models.first(where: { $0.id == "deepseek-v4.1-flash" })?.workBuddyBadges?.map(\.id), ["flash-free"])
+        XCTAssertNil(models.first(where: { $0.id == "deepseek-v4.1-flash-sg" })?.workBuddyBadges)
+        let other = try XCTUnwrap(models.first(where: { $0.id == "other" })?.workBuddyBadges)
+        XCTAssertEqual(R32BuddyBadge.activeLabels(other, now: Date(timeIntervalSince1970: 1_800_000_000)), ["Pro Only"])
+    }
+
+    func testBadgeDailyWindowAndUnknownLabelsFailClosed() throws {
+        let payload: [String: Any] = ["models": [["id": "m"]], "modelPromotions": [
+            ["id": "night", "modelIds": ["m"], "badge": ["label": "夜间折扣", "display": "activeOnly"],
+             "discount": ["discountedCredits": "0.5x"],
+             "schedule": ["timezone": "Asia/Shanghai", "daily": [["start": "23:00", "end": "07:50"]]]],
+            ["id": "unknown", "modelIds": ["m"], "badge": ["label": "membership priority"]]
+        ]]
+        let model = try XCTUnwrap(R25Buddy.parseModels(payload).first)
+        let badges = try XCTUnwrap(model.workBuddyBadges)
+        let morning = ISO8601DateFormatter().date(from: "2027-01-01T18:00:00Z")!
+        let daytime = ISO8601DateFormatter().date(from: "2027-01-02T12:00:00Z")!
+        XCTAssertEqual(R32BuddyBadge.activeLabels(badges, now: morning), ["限时折扣"])
+        XCTAssertEqual(R32BuddyBadge.activeLabels(badges, now: daytime), [])
+        XCTAssertEqual(R32BuddyBadge.activeLabels(nil, now: morning), [])
+    }
+
+    func testInternationalInferenceAndCatalogCarryOnlyVerifiedOAuthContext() throws {
+        var oauth = fixture(.global, key: false)
+        oauth.transferDomain = "www.workbuddy.ai"
+        oauth.enterpriseID = "org-42"
+        let body = try JSONSerialization.data(withJSONObject: ["model": "deepseek-v4.1-flash",
+            "messages": [["role": "user", "content": "Reply OK."]],
+            "max_tokens": 1, "stream": true] as [String: Any])
+        let request = try R25Buddy.chatRequest(oauth, body: body)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Enterprise-Id"), "org-42")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Tenant-Id"), "org-42")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Domain"), "www.workbuddy.ai")
+        var apiKey = fixture(.global, key: true)
+        apiKey.transferDomain = "www.workbuddy.ai"
+        apiKey.enterpriseID = "org-42"
+        let keyRequest = try R25Buddy.chatRequest(apiKey, body: body)
+        XCTAssertNil(keyRequest.value(forHTTPHeaderField: "X-Enterprise-Id"))
+        XCTAssertNil(keyRequest.value(forHTTPHeaderField: "X-Domain"))
+    }
 }

@@ -22,6 +22,7 @@ struct R28AdvancedSections: View {
     @State private var explicitEnabled: Bool?
     @State private var configuredProvider: String?
     @State private var showSettings = false
+    @State private var pendingAdapter: String?
 
     private var choice: String {
         if override.isEmpty || override == "automatic" { return "automatic" }
@@ -30,6 +31,17 @@ struct R28AdvancedSections: View {
     private var adapter: String {
         WebSearchPolicy.regionalAdapter(override: override, configuredProvider: configuredProvider,
                                         explicitEnabled: explicitEnabled)
+    }
+    private var matchedAdapter: String {
+        WebSearchPolicy.regionalAdapter(override: override, configuredProvider: configuredProvider,
+                                        explicitEnabled: true)
+    }
+    private var automaticLabel: String {
+        guard choice == "automatic" else { return AppLocalized("Automatic") }
+        guard let provider = WebSearchSettings.Provider(rawValue: matchedAdapter) else {
+            return R20UIStrings.text("自动（无）", "Automatic (none)")
+        }
+        return String(format: R20UIStrings.text("自动（%@）", "Automatic (%@)"), provider.title)
     }
     private var providerEnabled: Bool { store.settingsInstance(for: instanceID)?.isEnabled != false }
 
@@ -66,10 +78,24 @@ struct R28AdvancedSections: View {
                 get: { globalEnabled && providerEnabled && adapter != "off" }, set: setEnabled
             )).disabled(!globalEnabled || !providerEnabled)
             Picker(AppLocalized("Search Adapter"), selection: Binding(get: { choice }, set: { selected in
+                if selected != "automatic" && selected != "off",
+                   (!WebSearchPolicy.independentAdapters.contains(selected) || configuredProvider != selected) {
+                    pendingAdapter = selected
+                    showSettings = true
+                    return
+                }
                 WebSearchSettings.setAdapterOverride(selected, providerId: instanceID)
+                if WebSearchPolicy.regionalSelectionEnables(choice: selected,
+                                                          configuredProvider: configuredProvider,
+                                                          globalEnabled: globalEnabled,
+                                                          providerEnabled: providerEnabled) {
+                    WebSearchSettings.setProviderEnabled(true, providerId: instanceID)
+                } else if selected == "off" {
+                    WebSearchSettings.setProviderEnabled(false, providerId: instanceID)
+                }
                 sync()
             })) {
-                Text(AppLocalized("Automatic")).tag("automatic")
+                Text(automaticLabel).tag("automatic")
                 ForEach(WebSearchSettings.Provider.allCases.filter { $0 != .none }) { provider in
                     Text(provider.title).tag(provider.rawValue)
                 }
@@ -90,7 +116,24 @@ struct R28AdvancedSections: View {
             }
         }
         .onAppear { sync() }
-        .sheet(isPresented: $showSettings, onDismiss: { _ = enableIfConfigured() }) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            sync()
+            if let pending = pendingAdapter {
+                pendingAdapter = nil
+                if configuredProvider == pending {
+                    WebSearchSettings.setAdapterOverride(pending, providerId: instanceID)
+                    if WebSearchPolicy.regionalSelectionEnables(choice: pending,
+                                                                configuredProvider: configuredProvider,
+                                                                globalEnabled: globalEnabled,
+                                                                providerEnabled: providerEnabled) {
+                        WebSearchSettings.setProviderEnabled(true, providerId: instanceID)
+                    }
+                }
+                sync()
+            } else {
+                _ = enableIfConfigured()
+            }
+        }) {
             CompatNavigationStack {
                 WebSearchSettingsView()
             }

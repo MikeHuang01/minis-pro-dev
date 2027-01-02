@@ -6,6 +6,22 @@ import Foundation
 /// @MainActor VM entry points; no network, provider, SQLite, or device timing.
 @MainActor
 final class R20DisplayTests: XCTestCase {
+    func testContinuationWaitAfterCompletedToolsKeepsHistoryAndYieldsToContent() {
+        let tool = AssistantBlock(kind: .tool, content: "read_file", toolStatus: .completed)
+        let text = AssistantBlock(kind: .text, content: "Existing answer")
+        let row = ChatMessage(role: .assistant, content: "", blocks: [tool])
+        row.isAwaitingModelResponse = true
+        XCTAssertTrue(row.shouldShowTypingIndicator)
+        tool.toolStatus = .running
+        XCTAssertFalse(row.shouldShowTypingIndicator)
+        tool.toolStatus = .completed
+        row.blocks.append(text)
+        XCTAssertTrue(row.shouldShowTypingIndicator)
+        row.isAwaitingModelResponse = false
+        XCTAssertFalse(row.shouldShowTypingIndicator)
+        XCTAssertEqual(row.blocks.map(\.id), [tool.id, text.id])
+    }
+
     private func makeVM() -> AIChatViewModel {
         // Tests run in the app-host process. No session is loaded and no send
         // is issued; only in-memory models/tokens are exercised.

@@ -9,6 +9,8 @@ extension Notification.Name {
 @MainActor
 final class R28RegionRefresh: ObservableObject {
     static let shared = R28RegionRefresh()
+    /// UI-only invalidation for fresh catalog metadata; never persisted.
+    @Published private(set) var catalogRevision: UInt = 0
 
     struct Snapshot: Equatable {
         var isRefreshing = true
@@ -38,6 +40,7 @@ final class R28RegionRefresh: ObservableObject {
         let models: [LLMModel]
         let userAgent: String?
         let authorizationVersion: UUID?
+        let region: R25Region
     }
     private var catalogs: [String: Cached<Directory>] = [:]
     private struct Balance {
@@ -72,7 +75,8 @@ final class R28RegionRefresh: ObservableObject {
     // metadata must not revoke pool permissions or remove persisted settings.
     private func cacheCatalog(_ models: [LLMModel], for account: R25Account) {
         let ua = R25Buddy.catalogUserAgent(for: R26Pool.instanceID(account.region))
-        catalogs[account.id] = Cached(value: Directory(models: models, userAgent: ua, authorizationVersion: account.authorizationVersion))
+        catalogs[account.id] = Cached(value: Directory(models: models, userAgent: ua, authorizationVersion: account.authorizationVersion, region: account.region))
+        catalogRevision &+= 1
         var total = catalogs.values.reduce(0) { $0 + $1.value.models.count }
         while catalogs.count > 64 || total > 4096 {
             guard let oldest = catalogs.min(by: { $0.value.freshUntil < $1.value.freshUntil }) else { break }
@@ -87,6 +91,19 @@ final class R28RegionRefresh: ObservableObject {
         cacheCatalog(safe, for: account)
     }
 
+    /// Fresh in-memory WorkBuddy benefits for a region/model. If account catalogs
+    /// disagree, return nil rather than attributing one account's terms to another.
+    func cachedBuddyBadges(modelID: String, region: R25Region) -> [R32BuddyBadge]? {
+        let expectedUserAgent = R25Buddy.catalogUserAgent(for: R26Pool.instanceID(region))
+        let candidates = catalogs.values.compactMap { cached -> [R32BuddyBadge]? in
+            guard let directory = cached.read(freshOnly: true), directory.region == region,
+                  directory.userAgent == expectedUserAgent else { return nil }
+            return directory.models.first(where: { $0.id == modelID })?.workBuddyBadges ?? []
+        }
+        guard let first = candidates.first, candidates.dropFirst().allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
     func storeBalance(_ balance: String, for account: R25Account) {
         guard Self.balanceAmount(balance, for: account) != nil else { return }
         balances[account.id] = Cached(value: Balance(value: balance, authorizationVersion: account.authorizationVersion))
@@ -95,6 +112,7 @@ final class R28RegionRefresh: ObservableObject {
     func invalidate(_ accountID: String) {
         R29CreditMeter.shared.invalidate(accountID)
         catalogs[accountID] = nil
+        catalogRevision &+= 1
         balances[accountID] = nil
         if isDraining { invalidated.insert(accountID) }
     }

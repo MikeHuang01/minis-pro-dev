@@ -88,6 +88,9 @@ extension AIChatView {
             if isChatSearchActive {
                 ChatSearchBar(search: vm.chatSearch, onDone: {})
             }
+            if let issue = vm.r32PoolFailure, issue.isCurrent(in: vm) {
+                R32AccountRecoveryBar(vm: vm, issue: issue).id(issue.id)
+            }
             if let error = vm.errorMessage {
                 errorBanner(error)
             }

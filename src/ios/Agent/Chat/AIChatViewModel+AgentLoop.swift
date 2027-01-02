@@ -115,6 +115,8 @@ extension AIChatViewModel {
     func runAgentLoop(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil,
                       continuity: R29continuity41Dispatch? = nil, alreadyCompactedForSend: Bool = false) async throws {
         guard pendingR20ToolBatch == nil else { throw R20ToolBatchFailure.unsaved }
+        let poolGeneration = sessionGeneration
+        r32AttemptEntryID = nil
         do {
             try await runAgentLoopCore(resumingAt: existingMsgIdx, committedBlocks: committedBlocks,
                                        continuity: continuity, alreadyCompactedForSend: alreadyCompactedForSend)
@@ -139,6 +141,9 @@ extension AIChatViewModel {
             let text = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             noteContextOverflow(errorText: text, modelId: nil)
             if R28TurnRecovery.canOfferLimitHint(error) { r25ConsiderLimit(text) }
+            if !Task.isCancelled, !turnWasStopped, sessionGeneration == poolGeneration {
+                r32PoolFailure = R32PoolFailure.capture(error, in: self)
+            }
             throw error
         }
     }

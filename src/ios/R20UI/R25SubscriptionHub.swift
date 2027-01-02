@@ -36,7 +36,8 @@ struct R26SubscriptionRegionLink: View {
     }
 
     var body: some View {
-        let snapshot = refresh.snapshot(for: region)
+        let snapshot = accountCount == 0 ? nil : refresh.snapshot(for: region)
+        let modelCount = accountCount == 0 ? 0 : self.modelCount
         let total = accountCount.map { "/" + String($0) } ?? ""
         ProviderSettingsLink { onNavigate(.regionalSubscription(region: region)) } label: {
             HStack(spacing: 12) {

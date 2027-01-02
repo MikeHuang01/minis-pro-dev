@@ -39,6 +39,7 @@ enum R25Buddy {
     enum Failure: LocalizedError, Equatable {
         case missing, expired, rejected, invalid, noModels, unsupported, unavailable
         case badRequest(Int), invalidIdentity, invalidEndpoint
+        case requestRefusal(R32Refusal)
         case unauthorized, rateLimited, timedOut, network, cancelled, invalidResponse, catalogUnavailable
         case reasoningOnly, outputLimit, emptyReply, businessFailure, redirect
         var errorDescription: String? { R25Buddy.userMessage(self) }
@@ -55,6 +56,7 @@ enum R25Buddy {
         case .invalid: copy = ("无法生成请求，请核对模型参数。", "Could not prepare the request. Check model parameters.")
         case .invalidIdentity: copy = ("本机账号标识格式异常，请重新核对导入文件。", "Check the imported account identifier.")
         case .invalidEndpoint: copy = ("无法使用当前服务地址。", "Invalid service endpoint.")
+        case .requestRefusal(let reason): copy = reason.copy
         case .badRequest(let status): copy = ("服务不接受此请求（HTTP \(status)），不代表账号已过期。", "The service rejected the request format (HTTP \(status)). This does not indicate an expired account.")
         case .noModels: copy = ("WorkBuddy 未返回可用模型。请保留现有列表或手动添加模型 ID。", "WorkBuddy returned no available models. Keep the current list or enter a model ID manually.")
         case .unsupported: copy = ("此 WorkBuddy 账号的签发区域不受支持。", "The issuing region of this WorkBuddy account is not supported.")
@@ -104,6 +106,18 @@ enum R25Buddy {
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.httpShouldHandleCookies = false
         request.setValue("Bearer " + account.accessToken, forHTTPHeaderField: "Authorization")
+        if (path == catalogPath || path == "/v2/chat/completions"), account.region == .global, !account.isAPIKey {
+            if let org = R25Account.organization(account.enterpriseID) {
+                request.setValue(org, forHTTPHeaderField: "X-Enterprise-Id")
+                request.setValue(org, forHTTPHeaderField: "X-Tenant-Id")
+            }
+            if let issuer = account.transferDomain, R25Transfer.region(ofDomain: issuer) == .global {
+                let host = issuer.lowercased().replacingOccurrences(of: "https://", with: "")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard host == "workbuddy.ai" || host == "www.workbuddy.ai" else { throw Failure.unsupported }
+                request.setValue(host, forHTTPHeaderField: "X-Domain")
+            }
+        }
         if account.isAPIKey {
             request.setValue(account.accessToken, forHTTPHeaderField: "X-API-Key")
             request.setValue("anonymous_" + String(account.accessToken.suffix(8)), forHTTPHeaderField: "X-User-Id")
@@ -277,16 +291,6 @@ enum R25Buddy {
             if account.region == .global {
                 // The issuer is data, never an endpoint. Do not forward CN or unverified domains.
                 query.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-                if !account.isAPIKey, let org = R25Account.organization(account.enterpriseID) {
-                    query.setValue(org, forHTTPHeaderField: "X-Enterprise-Id")
-                    query.setValue(org, forHTTPHeaderField: "X-Tenant-Id")
-                }
-                if let issuer = account.transferDomain, R25Transfer.region(ofDomain: issuer) == .global {
-                    let host = issuer.lowercased().replacingOccurrences(of: "https://", with: "")
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    guard host == "workbuddy.ai" || host == "www.workbuddy.ai" else { throw Failure.unsupported }
-                    query.setValue(host, forHTTPHeaderField: "X-Domain")
-                }
             }
         }
         if let userAgent {
@@ -390,7 +394,7 @@ enum R25Buddy {
         }
         func decode(_ reply: (status: Int, body: Data)) throws -> [LLMModel] {
             if let failure = metadataFailure(status: reply.status, isCatalog: true) { throw failure }
-            return try decodeCatalog(reply.body)
+            return try decodeCatalog(reply.body, region: account.region)
         }
         let primary = try await fetch(catalogPath)
         // Only a transport-level request-format mismatch qualifies. Never
@@ -405,14 +409,14 @@ enum R25Buddy {
         }
     }
 
-    static func decodeCatalog(_ data: Data) throws -> [LLMModel] {
-        let models = try catalogModels(metadataJSON(data))
+    static func decodeCatalog(_ data: Data, region: R25Region = .cn) throws -> [LLMModel] {
+        let models = try catalogModels(metadataJSON(data), region: region)
         guard !models.isEmpty else { throw Failure.noModels }
         return models
     }
 
     static func parseModels(_ payload: [String: Any]) -> [LLMModel] {
-        (try? catalogModels(payload)) ?? []
+        (try? catalogModels(payload, region: .cn)) ?? []
     }
 
     private static func validateMetadata(_ payload: [String: Any]) throws {
@@ -441,7 +445,7 @@ enum R25Buddy {
         }
     }
 
-    private static func catalogModels(_ payload: Any) throws -> [LLMModel] {
+    private static func catalogModels(_ payload: Any, region: R25Region) throws -> [LLMModel] {
         var current: Any = payload
         // Keep outer restrictions when the directory itself lives inside an envelope.
         // If multiple levels declare a CLI allowlist, intersect them below.
@@ -485,7 +489,7 @@ enum R25Buddy {
             guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
             return number.boolValue
         }
-        return models.prefix(2048).compactMap { item -> LLMModel? in
+        let parsedModels = models.prefix(2048).compactMap { item -> LLMModel? in
             guard let item = item as? [String: Any], let id = safeText(item["id"], byteLimit: 256),
                   selection?.contains(id) ?? true, seen.insert(id).inserted else { return nil }
             var name = safeText(item["name"], byteLimit: 256) ?? id
@@ -505,6 +509,7 @@ enum R25Buddy {
             if model.contextWindow != nil || model.maxOutputTokens != nil { model.limitsReportedByEndpoint = true }
             return model
         }
+        return R32BuddyCatalog.apply(data: payload, to: parsedModels, region: region, now: Date())
     }
 
     static func balance(_ account: R25Account) async throws -> String {

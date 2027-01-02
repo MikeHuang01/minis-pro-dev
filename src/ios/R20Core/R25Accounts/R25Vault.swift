@@ -27,6 +27,32 @@ actor R25Vault {
         let accounts: [R25Account]
     }
 
+    // A request may wait for a network lease after being signed. Never retain a
+    // second token in its ticket or assume a still-valid account just from its ID.
+    struct SendTicket: Sendable {
+        fileprivate let revision: UUID
+        fileprivate let id: String
+        fileprivate let authorization: UUID?
+        fileprivate let expiresAt: Date?
+    }
+    private var revision = UUID()
+
+    func accountForSend(_ id: String) throws -> (R25Account, SendTicket) {
+        guard let account = try accounts().first(where: { $0.id == id }) else { throw R25Buddy.Failure.missing }
+        return (account, SendTicket(revision: revision, id: id, authorization: account.authorizationVersion,
+                                    expiresAt: account.expiresAt))
+    }
+
+    func validateSend(_ ticket: SendTicket, now: Date = Date()) throws {
+        try Task.checkCancellation()
+        if let expiry = ticket.expiresAt, expiry <= now { throw R25Buddy.Failure.expired }
+        guard ticket.revision != revision else { return }
+        // Legacy rows have no generation. Any intervening write makes them uncertain.
+        guard let version = ticket.authorization,
+              try accounts().contains(where: { $0.id == ticket.id && $0.authorizationVersion == version })
+        else { throw CancellationError() }
+    }
+
     private let storage: any R25VaultStorage
 
     init(storage: any R25VaultStorage) { self.storage = storage }
@@ -115,6 +141,7 @@ actor R25Vault {
         guard data.count <= Self.maximumSnapshotBytes else { throw Failure.snapshotTooLarge }
         // No delete-then-add, stale in-memory cache, or fallback to plaintext storage.
         try storage.write(data)
+        revision = UUID()
     }
 
     private static func isValid(_ account: R25Account) -> Bool {

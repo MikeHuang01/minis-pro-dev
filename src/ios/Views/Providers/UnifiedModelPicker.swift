@@ -312,6 +312,7 @@ private struct ModelLocatorButton: View {
 struct UnifiedModelPicker: View {
     let config: ModelPickerConfig
     @ObservedObject private var store = ProviderConfigStore.shared
+    @ObservedObject private var buddyDirectory = R28RegionRefresh.shared
     /// Observed so the System voice rows rebuild when the available-voices roster
     /// changes (Enhanced/Premium pack download, Personal Voice creation).
     @ObservedObject private var systemVoiceRoster = SystemVoiceRoster.shared
@@ -432,6 +433,7 @@ struct UnifiedModelPicker: View {
         let prefs = config.effectivePreferModality
         var pool = store.modelEntries.filter { entry in
             guard !entry.isHidden else { return false }
+            if let region = R26Pool.region(entry.providerInstanceId), R26Pool.members(region).isEmpty { return false }
             guard store.instance(for: entry.providerInstanceId)?.isEnabled == true else { return false }
             guard let prefs, !prefs.isEmpty else { return true }
             return matchesPreference(entry.model.capabilities.supportedModalities, prefs: prefs)
@@ -1449,6 +1451,7 @@ struct UnifiedModelPicker: View {
                     }
                     stackedMemberRow(entry, isActive: isActive, disabled: disabled)
                 }
+                R32BuddyBadgePills(badges: buddyBadges(for: entry))
                 HStack(spacing: 4) {
                     if let instanceLabel = store.instance(for: entry.providerInstanceId)?.label {
                         Text(instanceLabel)
@@ -1848,6 +1851,7 @@ struct UnifiedModelPicker: View {
                             }
                         }
                     }
+                    R32BuddyBadgePills(badges: buddyBadges(for: entry))
                 }
                 // [T-model-row-premature-wrap] Same fix as the group rows: the
                 // column takes the free width instead of a Spacer.
@@ -1917,6 +1921,11 @@ struct UnifiedModelPicker: View {
 
     private func dismissIfNeeded() {
         if config.dismissOnSelect { presentationMode.wrappedValue.dismiss() }
+    }
+
+    private func buddyBadges(for entry: ModelEntry) -> [R32BuddyBadge]? {
+        guard let region = R26Pool.region(entry.providerInstanceId) else { return nil }
+        return buddyDirectory.cachedBuddyBadges(modelID: entry.baseModel.id, region: region)
     }
 
     @ViewBuilder

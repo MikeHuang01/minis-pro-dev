@@ -42,6 +42,32 @@ struct ModelCapabilities: Sendable, Codable, Hashable {
     let supportedAuth: Set<ProviderAuthMethod>
 }
 
+/// Structured WorkBuddy directory benefit metadata. Presentation only; never billing authority.
+struct R32BuddyBadge: Codable, Hashable, Sendable {
+    enum Category: String, Codable, Hashable, Sendable {
+        case free, limitedFree, limitedDiscount, proOnly
+    }
+
+    struct DailyWindow: Codable, Hashable, Sendable {
+        let startMinute: Int
+        let endMinute: Int
+    }
+
+    let id: String
+    let label: String
+    let category: Category
+    let modelIDs: [String]
+    /// Unix milliseconds, matching the WorkBuddy directory schedule.
+    let startAt: Int64?
+    let endAt: Int64?
+    let timezone: String?
+    let dailyWindows: [DailyWindow]?
+    let dailyUnusable: Bool
+    let activeOnly: Bool
+    let priority: Int
+}
+
+
 // MARK: - LLMModel
 
 struct LLMModel: Equatable, Hashable, Identifiable, Sendable, Codable {
@@ -128,6 +154,9 @@ struct LLMModel: Equatable, Hashable, Identifiable, Sendable, Codable {
     var limitsReportedByEndpoint: Bool?
     /// A hint on a fresh subscription directory row only. Never infer cost from a display name.
     var subscriptionZeroRate: Bool? = nil
+    /// Structured WorkBuddy directory benefits for presentation only. Optional so older
+    /// persisted models decode as unknown; these hints never participate in billing.
+    var workBuddyBadges: [R32BuddyBadge]? = nil
 
     init(id: String, displayName: String, provider: String, modalityOverride: ModelModality? = nil,
          contextWindow: Int? = nil, maxOutputTokens: Int? = nil,

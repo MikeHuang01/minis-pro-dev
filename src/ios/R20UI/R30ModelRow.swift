@@ -1,5 +1,49 @@
 import SwiftUI
 
+/// WorkBuddy directory benefits are presentation-only and expire without a catalog refresh.
+@MainActor struct R32BuddyBadgePills: View {
+    let badges: [R32BuddyBadge]?
+
+    init(model: LLMModel) {
+        badges = model.workBuddyBadges
+    }
+
+    init(badges: [R32BuddyBadge]?) {
+        self.badges = badges
+    }
+
+    var body: some View {
+        Group {
+            if let badges, !badges.isEmpty {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    let labels = R32BuddyBadge.activeLabels(badges, now: context.date)
+                    HStack(spacing: 4) {
+                        ForEach(labels, id: \.self) { label in
+                            Text(label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(tint(for: label))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(tint(for: label).opacity(0.12))
+                                .clipShape(Capsule())
+                                .accessibilityLabel(label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func tint(for label: String) -> Color {
+        switch label {
+        case "免费", "限时免费": return .green
+        case "限时折扣": return .orange
+        case "Pro Only": return .purple
+        default: return .secondary
+        }
+    }
+}
+
 @MainActor struct R30HiddenModelsToggle: View {
     let count: Int
     @Binding var expanded: Bool
@@ -38,9 +82,24 @@ import SwiftUI
 @MainActor struct R30ModelRow: View {
     let model: LLMModel
     let entry: ModelEntry?
+    var catalogRegion: R25Region? = nil
+    @ScaledMetric(relativeTo: .caption2) private var benefitWidth: CGFloat = 62
+    @ScaledMetric(relativeTo: .caption2) private var rateWidth: CGFloat = 39
+    @ObservedObject private var buddyDirectory = R28RegionRefresh.shared
     let edit: () -> Void
     let toggleVisibility: () -> Void
     let delete: (ModelEntry) -> Void
+
+    init(model: LLMModel, entry: ModelEntry?, catalogRegion: R25Region? = nil,
+         edit: @escaping () -> Void, toggleVisibility: @escaping () -> Void,
+         delete: @escaping (ModelEntry) -> Void) {
+        self.model = model
+        self.entry = entry
+        self.catalogRegion = catalogRegion
+        self.edit = edit
+        self.toggleVisibility = toggleVisibility
+        self.delete = delete
+    }
 
     // Presentation only: keep the original model and structured zero-rate flag intact.
     private var title: (name: String, rate: String?) {
@@ -67,6 +126,12 @@ import SwiftUI
                                 .font(.subheadline)
                                 .foregroundColor(isHidden || entry?.isUnavailableFromProvider == true ? .secondary : .primary)
                             modalityIcons(for: model)
+                            if catalogRegion != nil {
+                                Spacer(minLength: 0)
+                                R32BuddyBadgePills(badges: effectiveWorkBuddyBadges)
+                                    .lineLimit(1).minimumScaleFactor(0.8)
+                                    .frame(width: min(benefitWidth, 96), alignment: .center)
+                            }
                         }
                         HStack(spacing: 4) {
                             Text(verbatim: model.id)
@@ -87,8 +152,8 @@ import SwiftUI
                             }
                         }
                     }
-                    Spacer(minLength: 4)
-                    VStack(spacing: 2) {
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 2) {
                         if let rate = title.rate {
                             Text(verbatim: rate).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -96,6 +161,7 @@ import SwiftUI
                             .font(.caption.weight(.semibold))
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
+                    .frame(width: catalogRegion == nil ? nil : min(rateWidth, 72), alignment: .trailing)
                 }
                 .contentShape(Rectangle())
             }
@@ -128,11 +194,19 @@ import SwiftUI
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 .accessibilityLabel(String(format: AppLocalized("Delete Model: %@"), entry.model.displayName))
+            } else if catalogRegion != nil {
+                // Keep the same trailing action slot for unsaved hidden catalog rows.
+                Color.clear.frame(width: 32, height: 1).allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .padding(.leading, 20)
         .padding(.trailing, 12)
         .listRowInsets(EdgeInsets())
+    }
+
+    private var effectiveWorkBuddyBadges: [R32BuddyBadge]? {
+        guard let region = catalogRegion else { return nil }
+        return buddyDirectory.cachedBuddyBadges(modelID: model.id, region: region)
     }
 
     private func modalityIcons(for model: LLMModel) -> some View {

@@ -156,6 +156,24 @@ enum R26Pool {
         }
     }
 
+    /// Explicitly replace a failed pooled account after the user confirms. This
+    /// changes only the durable session binding; it never creates or sends a request.
+    static func rebindAfterAuthorizationFailure(_ accountID: String, expectedBoundAccountID: String,
+                                                region: R25Region, modelID: String, sessionID: String,
+                                                expectedAuthorization: R25Account,
+                                                stillCurrent: @MainActor () -> Bool) async throws {
+        try await state.rebindAfterAuthorizationFailure(
+            accountID, expectedBoundAccountID: expectedBoundAccountID, region: region,
+            modelID: modelID, sessionID: sessionID, expectedAuthorization: expectedAuthorization,
+            stillCurrent: stillCurrent
+        ) { try await R25Vault.shared.accounts() }
+    }
+
+    /// Read-only UI guard; pending reservations are never exposed or persisted.
+    static func hasPendingReservation(region: R25Region, sessionID: String) -> Bool {
+        state.hasPendingReservation(region: region, sessionID: sessionID)
+    }
+
     private static func localAccountIDs(_ region: R25Region) async throws -> Set<String> {
         let accounts = try await R25Vault.shared.accounts()
         let now = Date()
@@ -457,6 +475,46 @@ enum R26Pool {
             bindings[key] = accountID
         }
 
+        func hasPendingReservation(region: R25Region, sessionID: String) -> Bool {
+            let key = BindingKey(region: region, sessionID: sessionID)
+            return !(pendingKeys[key]?.isEmpty ?? true)
+        }
+
+        func rebindAfterAuthorizationFailure(_ accountID: String, expectedBoundAccountID: String,
+                                             region: R25Region, modelID: String, sessionID: String,
+                                             expectedAuthorization: R25Account,
+                                             stillCurrent: @MainActor () -> Bool,
+                                             accounts: @MainActor () async throws -> [R25Account]) async throws {
+            let key = try bindingKey(region, sessionID: sessionID)
+            guard !expectedBoundAccountID.isEmpty,
+                  durableBindings(region)[sessionID] == expectedBoundAccountID,
+                  boundAccount(key) == expectedBoundAccountID else {
+                throw Failure.reservationExpired
+            }
+            guard !hasPendingReservation(region: region, sessionID: sessionID) else {
+                throw Failure.reservationExpired
+            }
+            let generation = removalGeneration
+            let config = settings(region)
+            guard config.policy != .manual || config.preferred == accountID else {
+                throw Failure.manualUnavailable
+            }
+            let inventory = try await accounts()
+            try Task.checkCancellation()
+            guard stillCurrent(), generation == removalGeneration,
+                  durableBindings(region)[sessionID] == expectedBoundAccountID,
+                  boundAccount(key) == expectedBoundAccountID,
+                  !hasPendingReservation(region: region, sessionID: sessionID), settings(region) == config else {
+                throw Failure.reservationExpired
+            }
+            guard let account = inventory.first(where: { $0.id == accountID }),
+                  account.matchesAuthorization(of: expectedAuthorization),
+                  R26Pool.isLocallyUsable(account, region: region), config.members.contains(accountID),
+                  supports(modelID, accountID: accountID) else { throw Failure.manualUnavailable }
+            try storeBinding(accountID, for: key)
+            bindings.removeValue(forKey: key)
+        }
+
         func eligibilityFailure(_ region: R25Region, modelID: String, sessionID: String?,
                                 localIDs: Set<String>? = nil) -> Failure? {
             do {
@@ -562,7 +620,6 @@ enum R26Pool {
                 guard let first = options.min() else { throw Failure.noEligibleAccount }
                 return cursor[region].flatMap { last in options.lazy.filter { $0 > last }.min() } ?? first
             case .smart:
-                if let preferred = config.preferred, eligible.contains(preferred) { return preferred }
                 let unreserved = eligible.subtracting(reserved)
                 let options = unreserved.isEmpty ? eligible : unreserved
                 let history = smartHistory[region] ?? []

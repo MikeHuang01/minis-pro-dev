@@ -30,6 +30,19 @@ struct FileGuardSettingsView: View {
             }
 
             Section(header: Text(AppLocalized("Protected Folders"))) {
+                NavigationLink {
+                    MountedFoldersSettingsView()
+                } label: {
+                    HStack {
+                        Label(AppLocalized("External Folders"), systemImage: CompatSymbol.resolve("externaldrive.badge.plus"))
+                        Spacer()
+                        Text(model.mounts.isEmpty ? AppLocalized("None") : String(model.mounts.count))
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("fileGuard.externalFolders.manage")
+
                 ForEach(model.categories) { row in
                     FileGuardSwitchRow(
                         title: row.title,
@@ -56,11 +69,6 @@ struct FileGuardSettingsView: View {
                             )
                         )
                     }
-                }
-            } else {
-                Section(header: Text(AppLocalized("External Folders"))) {
-                    Text(AppLocalized("None"))
-                        .foregroundColor(.secondary)
                 }
             }
 

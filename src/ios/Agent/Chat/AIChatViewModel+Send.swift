@@ -984,6 +984,7 @@ extension AIChatViewModel {
         clearSupersededErrors(reason: "retry", keeping: lastMsg)
         let existingMsgIdx = messages.count - 1
         let existingBlockCount = lastMsg.blocks.count
+        lastMsg.isAwaitingModelResponse = true
         isProcessing = true
         isNearBottom = true
         forceScrollToBottom.send()
@@ -1212,7 +1213,12 @@ extension AIChatViewModel {
         prevCommittedBlockCount = existingBlockCount
         let resumeMessageId = lastMsg.id
         let existingBlockContents = lastMsg.blocks.map(\.content)
+        // Reuse the assistant row. Arm its existing footer before the kernel/slot wait;
+        // the first SSE content block replaces it without adding transcript content.
+        lastMsg.isAwaitingModelResponse = true
         isProcessing = true
+        isNearBottom = true
+        forceScrollToBottom.send()
 
         ensureKernelBooted()
         beginBackgroundProcessing()

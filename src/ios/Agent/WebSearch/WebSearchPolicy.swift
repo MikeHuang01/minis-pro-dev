@@ -49,6 +49,15 @@ enum WebSearchPolicy {
                                explicitEnabled: true) == "off" ? nil : selected
     }
 
+    /// A manual selection is an explicit opt-in only when it matches the
+    /// configured independent API and neither gate is off.
+    static func regionalSelectionEnables(choice: String, configuredProvider: String?,
+                                         globalEnabled: Bool, providerEnabled: Bool) -> Bool {
+        guard choice != "automatic", choice != "off", globalEnabled, providerEnabled else { return false }
+        return regionalAdapter(override: choice, configuredProvider: configuredProvider,
+                               explicitEnabled: true) == choice
+    }
+
     // MARK: - Provider address facts
 
     /// Default API host for each provider type (what the chat provider uses).
